@@ -88,6 +88,9 @@ interface LibraryItemDao {
         matchedIdsJson: String? = null,
     )
 
+    @Query("DELETE FROM library_items WHERE id = :id")
+    suspend fun deleteById(id: String)
+
     @Query("DELETE FROM library_items")
     suspend fun deleteAll()
 }

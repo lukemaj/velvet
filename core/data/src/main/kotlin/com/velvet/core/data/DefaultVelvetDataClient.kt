@@ -150,6 +150,7 @@ class DefaultVelvetDataClient private constructor(
     private val recentWatchlistMutations = mutableMapOf<String, Long>()
     private val lastPlaybackPositions = mutableMapOf<String, Long>()
     private val pendingElapsedWatchedMs = mutableMapOf<String, Long>()
+    private val unackedProgressPuts = mutableMapOf<String, UnackedProgressPut>()
     private val lastActiveVideoIdByItem = mutableMapOf<String, String>()
     private val explicitlyMarkedWatchedInPlay = mutableSetOf<String>()
     private val lastProgressPushAttemptMs = mutableMapOf<String, Long>()
@@ -296,6 +297,14 @@ class DefaultVelvetDataClient private constructor(
         }
     }
 
+    private data class UnackedProgressPut(
+        val targetVideoId: String,
+        val sentElapsedMs: Long,
+        val expectedTimeWatchedMs: Long,
+        val expectedTimeOffsetMs: Long,
+        val expectedMtimeEpochMs: Long,
+    )
+
     @Serializable
     private data class DurableScrobbleAttempt(
         val playId: String,
@@ -305,6 +314,7 @@ class DefaultVelvetDataClient private constructor(
         val unresolvedConflict: Boolean = false,
         val conflictWatchedAtEpochMs: Long? = null,
         val conflictExpiresAtEpochMs: Long? = null,
+        val conflictParked: Boolean = false,
     ) {
         fun allAttemptTimestamps(): List<Long> =
             (attemptTimestampsEpochMs + listOf(originalAttemptEpochMs, request.occurredAtEpochMs))
@@ -346,7 +356,8 @@ class DefaultVelvetDataClient private constructor(
         SUCCEEDED,
         QUEUED_OFFLINE,
         UNMATCHED,
-        SKIPPED_STALE,
+        SESSION_CHANGED,
+        ALREADY_HANDLED,
     }
 
     private sealed interface ScrobbleClaim {
@@ -389,6 +400,7 @@ class DefaultVelvetDataClient private constructor(
 
     private sealed interface OnlineLibraryTransformResult {
         data class Write(val outcome: OnlineLibraryTransformOutcome) : OnlineLibraryTransformResult
+        data class LocalOnlyCommit(val commitInActor: suspend () -> Unit) : OnlineLibraryTransformResult
         data object NoOp : OnlineLibraryTransformResult
         data class Abort(val result: LibraryWriteResult) : OnlineLibraryTransformResult
     }
@@ -545,6 +557,7 @@ class DefaultVelvetDataClient private constructor(
     private suspend fun clearStremioLocalDataInActor() {
         lastPlaybackPositions.clear()
         pendingElapsedWatchedMs.clear()
+        unackedProgressPuts.clear()
         lastActiveVideoIdByItem.clear()
         explicitlyMarkedWatchedInPlay.clear()
         lastProgressPushAttemptMs.clear()
@@ -763,6 +776,21 @@ class DefaultVelvetDataClient private constructor(
             val outcome = when (planned) {
                 is OnlineLibraryTransformResult.Abort -> return planned.result
                 OnlineLibraryTransformResult.NoOp -> return LibraryWriteResult.Saved
+                is OnlineLibraryTransformResult.LocalOnlyCommit -> {
+                    return runActorNonCancellable {
+                        val current = readStremioSessionInActor()
+                        if (current is StremioSessionState.Unreadable) {
+                            return@runActorNonCancellable LibraryWriteResult.NotSaved("credentials_unreadable")
+                        }
+                        if (current.key != activeKey) {
+                            return@runActorNonCancellable LibraryWriteResult.SessionChanged
+                        }
+                        database.withTransaction {
+                            planned.commitInActor()
+                        }
+                        LibraryWriteResult.Saved
+                    }
+                }
                 is OnlineLibraryTransformResult.Write -> planned.outcome
             }
 
@@ -986,8 +1014,8 @@ class DefaultVelvetDataClient private constructor(
                     )
                 }
                 when (claim) {
-                    TraktWatchlistClaim.DoneNothingToSend -> return TraktMutationSendResult.SKIPPED_STALE
-                    TraktWatchlistClaim.SessionMismatch -> return TraktMutationSendResult.SKIPPED_STALE
+                    TraktWatchlistClaim.DoneNothingToSend -> return TraktMutationSendResult.ALREADY_HANDLED
+                    TraktWatchlistClaim.SessionMismatch -> return TraktMutationSendResult.SESSION_CHANGED
                     TraktWatchlistClaim.CredentialsUnreadable -> return TraktMutationSendResult.QUEUED_OFFLINE
                     is TraktWatchlistClaim.WaitOn -> claim.deferred.await()
                     is TraktWatchlistClaim.Claimed -> claimed = claim
@@ -997,7 +1025,18 @@ class DefaultVelvetDataClient private constructor(
             currentCoroutineContext().ensureActive()
             val active = claimed!!
             val validTrakt = requireValidTraktSession(expectedKey = active.session.key)
-                ?: return TraktMutationSendResult.QUEUED_OFFLINE
+            if (validTrakt == null) {
+                return runActorNonCancellable {
+                    val live = readTraktSessionInActor()
+                    if (live !is TraktSessionState.Connected || live.key != active.session.key) {
+                        TraktMutationSendResult.SESSION_CHANGED
+                    } else if (database.offlineMutationDao().findById(active.row.id) != null) {
+                        TraktMutationSendResult.QUEUED_OFFLINE
+                    } else {
+                        TraktMutationSendResult.ALREADY_HANDLED
+                    }
+                }
+            }
 
             return try {
                 val counts = if (active.mutation.add) {
@@ -1008,7 +1047,7 @@ class DefaultVelvetDataClient private constructor(
                 val unmatched = isTraktMutationUnmatched(active.mutation.add, counts)
                 runActorNonCancellable {
                     if (readTraktSessionInActor().key != active.session.key) {
-                        return@runActorNonCancellable TraktMutationSendResult.SKIPPED_STALE
+                        return@runActorNonCancellable TraktMutationSendResult.SESSION_CHANGED
                     }
                     val liveRow = database.offlineMutationDao().findLatestForDedupeKey(
                         accountScope = active.session.accountScope,
@@ -1016,7 +1055,7 @@ class DefaultVelvetDataClient private constructor(
                         dedupeKey = itemId,
                     )
                     if (liveRow?.id != active.row.id) {
-                        return@runActorNonCancellable TraktMutationSendResult.SKIPPED_STALE
+                        return@runActorNonCancellable TraktMutationSendResult.ALREADY_HANDLED
                     }
                     if (unmatched) {
                         handleUnmatchedTraktWatchlistMutationInActor(active.session.key, active.mutation, active.row.id)
@@ -1030,22 +1069,30 @@ class DefaultVelvetDataClient private constructor(
                 throw e
             } catch (e: TraktApiException) {
                 runActorNonCancellable {
-                    if (readTraktSessionInActor().key == active.session.key &&
-                        database.offlineMutationDao().findById(active.row.id) != null
-                    ) {
+                    val live = readTraktSessionInActor()
+                    if (live !is TraktSessionState.Connected || live.key != active.session.key) {
+                        return@runActorNonCancellable TraktMutationSendResult.SESSION_CHANGED
+                    }
+                    if (database.offlineMutationDao().findById(active.row.id) != null) {
                         database.offlineMutationDao().recordFailure(active.row.id, e.errorCode)
+                        TraktMutationSendResult.QUEUED_OFFLINE
+                    } else {
+                        TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
-                TraktMutationSendResult.QUEUED_OFFLINE
             } catch (_: Exception) {
                 runActorNonCancellable {
-                    if (readTraktSessionInActor().key == active.session.key &&
-                        database.offlineMutationDao().findById(active.row.id) != null
-                    ) {
+                    val live = readTraktSessionInActor()
+                    if (live !is TraktSessionState.Connected || live.key != active.session.key) {
+                        return@runActorNonCancellable TraktMutationSendResult.SESSION_CHANGED
+                    }
+                    if (database.offlineMutationDao().findById(active.row.id) != null) {
                         database.offlineMutationDao().recordFailure(active.row.id, "trakt_watchlist_error")
+                        TraktMutationSendResult.QUEUED_OFFLINE
+                    } else {
+                        TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
-                TraktMutationSendResult.QUEUED_OFFLINE
             }
         } finally {
             val done = claimed
@@ -1414,11 +1461,13 @@ class DefaultVelvetDataClient private constructor(
                     if (switchedLocalVideo) {
                         val oldKey = "${item.id}|$prevActiveVideo"
                         pendingElapsedWatchedMs.remove(oldKey)
+                        unackedProgressPuts.remove(oldKey)
                         lastPlaybackPositions.remove(oldKey)
                         explicitlyMarkedWatchedInPlay.remove(oldKey)
                     }
                     if (isNewPlaySession) {
                         pendingElapsedWatchedMs.remove(posKey)
+                        unackedProgressPuts.remove(posKey)
                         lastPlaybackPositions.remove(posKey)
                         explicitlyMarkedWatchedInPlay.remove(posKey)
                     }
@@ -1466,7 +1515,7 @@ class DefaultVelvetDataClient private constructor(
                         null
                     }
                 },
-            ) { _, existingEntity, baseItem, now ->
+            ) { session, existingEntity, baseItem, now ->
                 val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
                 val orderedVideoIds = if (item.type == "series") {
                     getOrderedVideoIdsFromCacheInActor(item.type, item.id)
@@ -1475,6 +1524,11 @@ class DefaultVelvetDataClient private constructor(
                 }
                 val posKey = "${item.id}|$targetVideoId"
                 val accumulatorKey = if (pendingElapsedWatchedMs.containsKey(posKey)) posKey else (tickPosKey ?: posKey)
+
+                // Blocker #4: If a previous PUT succeeded on the server but its ack was lost, the
+                // fresh remote row already reflects it; deduct its sentElapsedMs before adding again!
+                reconcileUnackedProgressPutInActor(posKey, accumulatorKey, baseItem)
+
                 val elapsedToApply = pendingElapsedWatchedMs[accumulatorKey] ?: 0L
                 val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
                 val prevPos = if (isNewPlaySession) null else lastPlaybackPositions[posKey]
@@ -1514,6 +1568,16 @@ class DefaultVelvetDataClient private constructor(
                     )
                 }
 
+                if (session is StremioSessionState.SignedIn && elapsedToApply > 0L) {
+                    unackedProgressPuts[posKey] = UnackedProgressPut(
+                        targetVideoId = targetVideoId,
+                        sentElapsedMs = elapsedToApply,
+                        expectedTimeWatchedMs = updated.state.timeWatchedMs,
+                        expectedTimeOffsetMs = updated.state.timeOffsetMs,
+                        expectedMtimeEpochMs = updated.mtimeEpochMs,
+                    )
+                }
+
                 OnlineLibraryTransformResult.Write(
                     OnlineLibraryTransformOutcome(
                         updatedItem = updated,
@@ -1526,6 +1590,7 @@ class DefaultVelvetDataClient private constructor(
                             if (isNewPlaySession || switchedVideo) {
                                 explicitlyMarkedWatchedInPlay.remove(posKey)
                             }
+                            unackedProgressPuts.remove(posKey)
                             val remaining = (pendingElapsedWatchedMs[accumulatorKey] ?: 0L) - elapsedToApply
                             if (remaining <= 0L) {
                                 pendingElapsedWatchedMs.remove(accumulatorKey)
@@ -1538,6 +1603,29 @@ class DefaultVelvetDataClient private constructor(
                         },
                     ),
                 )
+            }
+        }
+
+        private fun reconcileUnackedProgressPutInActor(
+            posKey: String,
+            accumulatorKey: String,
+            remoteItem: StremioLibraryItem?,
+        ) {
+            val unacked = unackedProgressPuts[posKey] ?: return
+            if (remoteItem != null &&
+                remoteItem.state.videoId == unacked.targetVideoId &&
+                remoteItem.state.timeWatchedMs >= unacked.expectedTimeWatchedMs &&
+                (remoteItem.mtimeEpochMs >= unacked.expectedMtimeEpochMs ||
+                    remoteItem.state.timeOffsetMs >= unacked.expectedTimeOffsetMs)
+            ) {
+                val remaining = (pendingElapsedWatchedMs[accumulatorKey] ?: 0L) - unacked.sentElapsedMs
+                if (remaining <= 0L) {
+                    pendingElapsedWatchedMs.remove(accumulatorKey)
+                    if (accumulatorKey != posKey) pendingElapsedWatchedMs.remove(posKey)
+                } else {
+                    pendingElapsedWatchedMs[accumulatorKey] = remaining
+                }
+                unackedProgressPuts.remove(posKey)
             }
         }
 
@@ -1554,7 +1642,7 @@ class DefaultVelvetDataClient private constructor(
                 }
                 null
             },
-        ) { _, existingEntity, baseItem, now ->
+        ) { session, existingEntity, baseItem, now ->
             val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
             val orderedVideoIds = if (item.type == "series") {
                 getOrderedVideoIdsFromCacheInActor(item.type, item.id)
@@ -1562,6 +1650,8 @@ class DefaultVelvetDataClient private constructor(
                 emptyList()
             }
             val posKey = "${item.id}|$targetVideoId"
+            reconcileUnackedProgressPutInActor(posKey, posKey, baseItem)
+
             val explicitMark = posKey in explicitlyMarkedWatchedInPlay
             val clampedPos = positionMs.coerceAtLeast(0L)
             val prevPos = lastPlaybackPositions[posKey]
@@ -1601,6 +1691,16 @@ class DefaultVelvetDataClient private constructor(
                 )
             }
 
+            if (session is StremioSessionState.SignedIn && accumulatedMs > 0L) {
+                unackedProgressPuts[posKey] = UnackedProgressPut(
+                    targetVideoId = targetVideoId,
+                    sentElapsedMs = accumulatedMs,
+                    expectedTimeWatchedMs = updated.state.timeWatchedMs,
+                    expectedTimeOffsetMs = updated.state.timeOffsetMs,
+                    expectedMtimeEpochMs = updated.mtimeEpochMs,
+                )
+            }
+
             OnlineLibraryTransformResult.Write(
                 OnlineLibraryTransformOutcome(
                     updatedItem = updated,
@@ -1612,6 +1712,7 @@ class DefaultVelvetDataClient private constructor(
                     onCommitInActor = {
                         lastPlaybackPositions.remove(posKey)
                         pendingElapsedWatchedMs.remove(posKey)
+                        unackedProgressPuts.remove(posKey)
                         explicitlyMarkedWatchedInPlay.remove(posKey)
                         if (lastActiveVideoIdByItem[item.id] == targetVideoId) {
                             lastActiveVideoIdByItem.remove(item.id)
@@ -1685,6 +1786,7 @@ class DefaultVelvetDataClient private constructor(
                         ),
                         onCommitInActor = {
                             pendingElapsedWatchedMs.remove(posKey)
+                            unackedProgressPuts.remove(posKey)
                             if (watched) {
                                 explicitlyMarkedWatchedInPlay.add(posKey)
                             } else {
@@ -1702,57 +1804,45 @@ class DefaultVelvetDataClient private constructor(
             orderedVideoIds: List<String>,
             watched: Boolean,
         ): LibraryWriteResult {
-            val (startSession, cachedOrder) = runActor {
-                val s = readStremioSessionInActor()
-                if (s.isUnreadable) {
-                    s to emptyList()
-                } else {
-                    val order = orderedVideoIds.ifEmpty { getOrderedVideoIdsFromCacheInActor(item.type, item.id) }
-                    s to order
-                }
-            }
+            val startSession = runActor { readStremioSessionInActor() }
             if (startSession.isUnreadable) {
                 return LibraryWriteResult.NotSaved("credentials_unreadable")
             }
             val startKey = startSession.key!!
 
+            // Resolve complete episode order from metadata (cache-first via MetaRepository).
+            // Distinguishes network/addon failure (fetchedMeta == null) from HTTP 200 with videos=[].
             var metaFetchFailed = false
-            val resolvedOrder = if (cachedOrder.isNotEmpty() && cachedOrder.contains(videoId)) {
-                cachedOrder
-            } else {
-                val fetched = try {
-                    meta.getMeta(item.type, item.id)?.let { sortVideosToOrderedIds(it.videos) }.orEmpty()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    metaFetchFailed = true
-                    emptyList()
+            val fetchedMeta = try {
+                meta.getMeta(item.type, item.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                metaFetchFailed = true
+                null
+            }
+            val metaOrder = fetchedMeta?.let { sortVideosToOrderedIds(it.videos) }.orEmpty()
+
+            val sessionStillValid = runActor {
+                val live = readStremioSessionInActor()
+                !live.isUnreadable && live.key == startKey
+            }
+            if (!sessionStillValid) return LibraryWriteResult.SessionChanged
+
+            // S-B & Should Fix #7: When caller omits orderedVideoIds, distinguish network/unreachable
+            // (Offline) from HTTP 200 with videos=[] or missing videoId (NotSaved).
+            if (orderedVideoIds.isEmpty()) {
+                if (metaFetchFailed || fetchedMeta == null) {
+                    return LibraryWriteResult.Offline
                 }
-                fetched.ifEmpty {
-                    runActor {
-                        if (readStremioSessionInActor().key == startKey) {
-                            getOrderedVideoIdsFromCacheInActor(item.type, item.id)
-                        } else {
-                            emptyList()
-                        }
-                    }
+                if (metaOrder.isEmpty() || !metaOrder.contains(videoId)) {
+                    return LibraryWriteResult.NotSaved("episode_order_unavailable")
                 }
+            } else if (!orderedVideoIds.contains(videoId)) {
+                return LibraryWriteResult.NotSaved("episode_order_unavailable")
             }
 
-            // S-B: Online-only; no pending episode watch intents. If episode order cannot be resolved,
-            // leave Room completely unchanged and return an explicit failure result.
-            if (resolvedOrder.isEmpty() || !resolvedOrder.contains(videoId)) {
-                val sessionStillValid = runActor {
-                    val live = readStremioSessionInActor()
-                    !live.isUnreadable && live.key == startKey
-                }
-                if (!sessionStillValid) return LibraryWriteResult.SessionChanged
-                return if (metaFetchFailed || resolvedOrder.isEmpty()) {
-                    LibraryWriteResult.Offline
-                } else {
-                    LibraryWriteResult.NotSaved("episode_order_unavailable")
-                }
-            }
+            val effectiveOrder = if (orderedVideoIds.isNotEmpty()) orderedVideoIds else metaOrder
 
             return executeOnlineStremioLibraryWrite(
                 itemId = item.id,
@@ -1771,11 +1861,25 @@ class DefaultVelvetDataClient private constructor(
                     mtimeEpochMs = now,
                 )
 
-                // Fix #6: Require a compatible (full) episode order whenever an existing bitfield is
-                // present; refuse a partial order that would erase previously watched episode bits.
+                // Blocker #3 (per S-B): Require the complete episode order from metadata before
+                // changing ANY existing watched bitfield (prevents partial-order identity shifts
+                // like [1,3,4] erasing episode 2 when episodes 2 & 4 are watched).
+                val hasExistingBitfield = !currentItem.state.watchedBitfield.isNullOrBlank()
+                if (hasExistingBitfield) {
+                    if (metaOrder.isEmpty() || effectiveOrder != metaOrder) {
+                        return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.Abort(
+                            LibraryWriteResult.NotSaved("incompatible_episode_order"),
+                        )
+                    }
+                } else if (metaOrder.isNotEmpty() && effectiveOrder != metaOrder) {
+                    return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.Abort(
+                        LibraryWriteResult.NotSaved("incompatible_episode_order"),
+                    )
+                }
+
                 val compatible = StremioWatchedBitfield.tryConstructAndResize(
                     serialized = currentItem.state.watchedBitfield,
-                    videoIds = resolvedOrder,
+                    videoIds = effectiveOrder,
                 )
                 if (compatible == null) {
                     return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.Abort(
@@ -1786,7 +1890,7 @@ class DefaultVelvetDataClient private constructor(
                 val nextState = LibraryProgressCalculator.applyMarkEpisodeWatched(
                     prevState = currentItem.state,
                     videoId = videoId,
-                    orderedVideoIds = resolvedOrder,
+                    orderedVideoIds = effectiveOrder,
                     watched = watched,
                     nowEpochMs = now,
                 )
@@ -1814,24 +1918,36 @@ class DefaultVelvetDataClient private constructor(
         }
 
         override suspend fun removeFromLibrary(itemId: String): LibraryWriteResult =
-            executeOnlineStremioLibraryWrite(itemId = itemId) { _, _, baseItem, now ->
-                val existing = baseItem ?: return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
-                val tombstone = existing.copy(
+            executeOnlineStremioLibraryWrite(itemId = itemId) { _, existingEntity, baseItem, now ->
+                val clearItemState: () -> Unit = {
+                    val prefix = "$itemId|"
+                    pendingElapsedWatchedMs.keys.removeAll { it.startsWith(prefix) }
+                    unackedProgressPuts.keys.removeAll { it.startsWith(prefix) }
+                    lastPlaybackPositions.keys.removeAll { it.startsWith(prefix) }
+                    explicitlyMarkedWatchedInPlay.removeAll { it.startsWith(prefix) }
+                    lastActiveVideoIdByItem.remove(itemId)
+                }
+                if (baseItem == null) {
+                    // Should Fix #5: Confirmed remote row is absent -> delete any stale local row!
+                    return@executeOnlineStremioLibraryWrite if (existingEntity != null) {
+                        OnlineLibraryTransformResult.LocalOnlyCommit {
+                            database.libraryItemDao().deleteById(itemId)
+                            clearItemState()
+                        }
+                    } else {
+                        OnlineLibraryTransformResult.NoOp
+                    }
+                }
+                val tombstone = baseItem.copy(
                     removed = true,
                     temp = false,
-                    mtimeEpochMs = maxOf(now, existing.mtimeEpochMs + 1L),
+                    mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
                 )
                 OnlineLibraryTransformResult.Write(
                     OnlineLibraryTransformOutcome(
                         updatedItem = tombstone,
                         mirror = MirrorMetadata(isMirror = false, traktAccountScope = null, matchedIdsJson = null),
-                        onCommitInActor = {
-                            val prefix = "$itemId|"
-                            pendingElapsedWatchedMs.keys.removeAll { it.startsWith(prefix) }
-                            lastPlaybackPositions.keys.removeAll { it.startsWith(prefix) }
-                            explicitlyMarkedWatchedInPlay.removeAll { it.startsWith(prefix) }
-                            lastActiveVideoIdByItem.remove(itemId)
-                        },
+                        onCommitInActor = { clearItemState() },
                     ),
                 )
             }
@@ -2083,7 +2199,10 @@ class DefaultVelvetDataClient private constructor(
                 }
             }
 
-            // 4. Trakt connected -> send ordered durable Trakt mutation; QueuedOffline is reserved for this row!
+            // 4. Trakt connected -> send ordered durable Trakt mutation AND honor Stremio result (Blocker #1 & Should Fix #6):
+            //    Return Synced ONLY when Stremio is Saved AND Trakt succeeded (or was already handled);
+            //    QueuedOffline ONLY when Stremio is Saved AND a durable Trakt row remains queued;
+            //    otherwise surface the Stremio failure (or Trakt UnmatchedOnTrakt / SessionChanged).
             val traktSendResult = sendTraktWatchlistMutationForItem(
                 expectedTraktKey = plan.traktSession.key,
                 itemId = item.id,
@@ -2092,9 +2211,25 @@ class DefaultVelvetDataClient private constructor(
 
             return when (traktSendResult) {
                 TraktMutationSendResult.UNMATCHED -> WatchlistToggleResult.UnmatchedOnTrakt(item.id)
-                TraktMutationSendResult.QUEUED_OFFLINE -> WatchlistToggleResult.QueuedOffline
-                TraktMutationSendResult.SKIPPED_STALE -> WatchlistToggleResult.SessionChanged
-                TraktMutationSendResult.SUCCEEDED -> WatchlistToggleResult.Synced
+                TraktMutationSendResult.SESSION_CHANGED -> WatchlistToggleResult.SessionChanged
+                TraktMutationSendResult.QUEUED_OFFLINE -> when (stremioResult) {
+                    LibraryWriteResult.Saved,
+                    LibraryWriteResult.Throttled,
+                    -> WatchlistToggleResult.QueuedOffline
+                    LibraryWriteResult.Offline -> WatchlistToggleResult.Offline
+                    LibraryWriteResult.SessionChanged -> WatchlistToggleResult.SessionChanged
+                    is LibraryWriteResult.NotSaved -> WatchlistToggleResult.NotSaved(stremioResult.reason)
+                }
+                TraktMutationSendResult.SUCCEEDED,
+                TraktMutationSendResult.ALREADY_HANDLED,
+                -> when (stremioResult) {
+                    LibraryWriteResult.Saved,
+                    LibraryWriteResult.Throttled,
+                    -> WatchlistToggleResult.Synced
+                    LibraryWriteResult.Offline -> WatchlistToggleResult.Offline
+                    LibraryWriteResult.SessionChanged -> WatchlistToggleResult.SessionChanged
+                    is LibraryWriteResult.NotSaved -> WatchlistToggleResult.NotSaved(stremioResult.reason)
+                }
             }
         }
 
@@ -2594,8 +2729,17 @@ class DefaultVelvetDataClient private constructor(
                     //      multi-window reconciliation with next-unconsumed candidate fallback.
                     if (request.completesHistoryEntry && plan.priorAttemptExists && plan.attempt != null) {
                         if (plan.attempt.unresolvedConflict) {
+                            if (plan.attempt.conflictParked) {
+                                return ScrobbleExecutionResult.Skipped("scrobble_conflict_parked")
+                            }
                             val conflictWatchedAt = plan.attempt.conflictWatchedAtEpochMs
+                            val expiresAt = plan.attempt.conflictExpiresAtEpochMs
+                            val expired = expiresAt != null && clockMs() >= expiresAt
                             if (conflictWatchedAt == null) {
+                                if (expired || expiresAt == null) {
+                                    parkUnresolvedConflictInActor(plan.session.key, plan.durableRowId, plan.attempt)
+                                    return ScrobbleExecutionResult.Skipped("scrobble_conflict_parked")
+                                }
                                 return ScrobbleExecutionResult.QueuedOffline(plan.playId)
                             }
                             val exactMatches = findExactConflictMatches(
@@ -2626,12 +2770,16 @@ class DefaultVelvetDataClient private constructor(
                                 }
                                 // Unique exact match is ALREADY owned by another play: stay pending until
                                 // conflict window expires, then allow a fresh POST for this distinct play.
-                                val expiresAt = plan.attempt.conflictExpiresAtEpochMs
                                 if (expiresAt != null && clockMs() < expiresAt) {
                                     return ScrobbleExecutionResult.QueuedOffline(plan.playId)
                                 }
                             } else {
-                                // 0 matches (off-timestamp) or >1 matches (ambiguous tie): stay pending!
+                                // 0 matches (off-timestamp) or >1 matches (ambiguous tie): stay pending
+                                // until conflictExpiresAt, then park so flushes stop looping forever!
+                                if (expired) {
+                                    parkUnresolvedConflictInActor(plan.session.key, plan.durableRowId, plan.attempt)
+                                    return ScrobbleExecutionResult.Skipped("scrobble_conflict_parked")
+                                }
                                 return ScrobbleExecutionResult.QueuedOffline(plan.playId)
                             }
                         } else {
@@ -2676,6 +2824,7 @@ class DefaultVelvetDataClient private constructor(
                             unresolvedConflict = false,
                             conflictWatchedAtEpochMs = null,
                             conflictExpiresAtEpochMs = null,
+                            conflictParked = false,
                         )
                         currentAttempt = updatedAttempt
                         runActorNonCancellable {
@@ -2699,13 +2848,40 @@ class DefaultVelvetDataClient private constructor(
                         return ScrobbleExecutionResult.Sent(result)
                     }
 
-                    // 4. Strict HTTP 409 Conflict resolution:
-                    //    Claim ONLY when there is a UNIQUE history entry matching the conflict's exact
-                    //    `watched_at` timestamp AND it is not already owned by another play.
-                    //    Otherwise persist `unresolvedConflict = true` + `conflictWatchedAtEpochMs` so
-                    //    replay enforces the exact same rule and never resolves ties via closest-match!
+                    // 4. Strict HTTP 409 Conflict resolution (Blocker #2):
+                    //    Persist `unresolvedConflict = true` + conflict timestamps BEFORE the first
+                    //    history lookup so even if history lookup fails (503/timeout), replay STILL
+                    //    enforces the unique-exact-match rule and never claims an ambiguous tie!
                     if (result.alreadyRecorded && result.historyId == null) {
                         val conflictWatchedAt = result.conflictWatchedAtEpochMs
+                        val persistedConflict = (currentAttempt ?: DurableScrobbleAttempt(
+                            playId = plan.playId,
+                            request = request,
+                            originalAttemptEpochMs = request.occurredAtEpochMs,
+                            attemptTimestampsEpochMs = listOf(sendTimeMs),
+                        )).copy(
+                            unresolvedConflict = true,
+                            conflictWatchedAtEpochMs = conflictWatchedAt,
+                            conflictExpiresAtEpochMs = result.conflictExpiresAtEpochMs,
+                            conflictParked = false,
+                        )
+                        runActorNonCancellable {
+                            if (readTraktSessionInActor().key == plan.session.key && plan.durableRowId != null) {
+                                val existing = database.offlineMutationDao().findById(plan.durableRowId)
+                                if (existing != null) {
+                                    database.offlineMutationDao().updatePayloadAndAttempt(
+                                        id = plan.durableRowId,
+                                        payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), persistedConflict),
+                                        attemptCount = existing.attemptCount,
+                                    )
+                                    database.offlineMutationDao().recordFailure(
+                                        plan.durableRowId,
+                                        "scrobble_conflict_unresolved_or_owned",
+                                    )
+                                }
+                            }
+                        }
+
                         if (conflictWatchedAt != null) {
                             val exactMatches = findExactConflictMatches(
                                 creds = creds,
@@ -2724,32 +2900,6 @@ class DefaultVelvetDataClient private constructor(
                                 )
                                 if (claimedEntry != null) {
                                     return ScrobbleExecutionResult.Sent(result.copy(historyId = claimedEntry.historyId))
-                                }
-                            }
-                        }
-                        val persistedConflict = (currentAttempt ?: DurableScrobbleAttempt(
-                            playId = plan.playId,
-                            request = request,
-                            originalAttemptEpochMs = request.occurredAtEpochMs,
-                            attemptTimestampsEpochMs = listOf(sendTimeMs),
-                        )).copy(
-                            unresolvedConflict = true,
-                            conflictWatchedAtEpochMs = conflictWatchedAt,
-                            conflictExpiresAtEpochMs = result.conflictExpiresAtEpochMs,
-                        )
-                        runActorNonCancellable {
-                            if (readTraktSessionInActor().key == plan.session.key && plan.durableRowId != null) {
-                                val existing = database.offlineMutationDao().findById(plan.durableRowId)
-                                if (existing != null) {
-                                    database.offlineMutationDao().updatePayloadAndAttempt(
-                                        id = plan.durableRowId,
-                                        payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), persistedConflict),
-                                        attemptCount = existing.attemptCount,
-                                    )
-                                    database.offlineMutationDao().recordFailure(
-                                        plan.durableRowId,
-                                        "scrobble_conflict_unresolved_or_owned",
-                                    )
                                 }
                             }
                         }
@@ -2812,6 +2962,28 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                     done.gate.complete(Unit)
+                }
+            }
+        }
+
+        private suspend fun parkUnresolvedConflictInActor(
+            expectedKey: TraktSessionKey,
+            durableRowId: Long?,
+            attempt: DurableScrobbleAttempt,
+        ) {
+            if (durableRowId == null) return
+            val parked = attempt.copy(unresolvedConflict = true, conflictParked = true)
+            runActorNonCancellable {
+                if (readTraktSessionInActor().key == expectedKey) {
+                    val existing = database.offlineMutationDao().findById(durableRowId)
+                    if (existing != null) {
+                        database.offlineMutationDao().updatePayloadAndAttempt(
+                            id = durableRowId,
+                            payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), parked),
+                            attemptCount = existing.attemptCount,
+                        )
+                        database.offlineMutationDao().recordFailure(durableRowId, "scrobble_conflict_parked")
+                    }
                 }
             }
         }
@@ -3257,6 +3429,12 @@ class DefaultVelvetDataClient private constructor(
                             skipped++
                             continue
                         }
+                        if (attempt.conflictParked) {
+                            // Should Fix #8: Parked unresolved 409 stays visible in offline_mutations
+                            // without issuing repeated history GETs on every flush.
+                            skipped++
+                            continue
+                        }
                         when (
                             scrobbleRepo.executeScrobble(
                                 request = attempt.request,
@@ -3287,7 +3465,9 @@ class DefaultVelvetDataClient private constructor(
                             TraktMutationSendResult.SUCCEEDED -> succeeded++
                             TraktMutationSendResult.QUEUED_OFFLINE -> failed++
                             TraktMutationSendResult.UNMATCHED -> skipped++
-                            TraktMutationSendResult.SKIPPED_STALE -> droppedAsStale++
+                            TraktMutationSendResult.SESSION_CHANGED,
+                            TraktMutationSendResult.ALREADY_HANDLED,
+                            -> droppedAsStale++
                         }
                     }
                 }
