@@ -1,6 +1,7 @@
 package com.velvet.fake
 
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.Section
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -31,12 +32,12 @@ class FakeDataTest {
         val home = FakeHome(watch)
         fun List<HomeRow>.watchlist() = filterIsInstance<HomeRow.Posters>().firstOrNull { it.id == "watchlist" }
 
-        assertEquals(listOf("orchard"), home.rows.first().watchlist()?.items?.map { it.id })
+        assertEquals(listOf("orchard"), home.rows(Section.Home).first().watchlist()?.items?.map { it.id })
         watch.setOnWatchlist("hollow", true)
-        assertEquals(listOf("hollow", "orchard"), home.rows.first().watchlist()?.items?.map { it.id })
+        assertEquals(listOf("hollow", "orchard"), home.rows(Section.Home).first().watchlist()?.items?.map { it.id })
         watch.setOnWatchlist("hollow", false)
         watch.setOnWatchlist("orchard", false)
-        assertEquals(null, home.rows.first().watchlist())
+        assertEquals(null, home.rows(Section.Home).first().watchlist())
     }
 
     @Test

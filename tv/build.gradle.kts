@@ -68,7 +68,9 @@ dependencies {
     implementation(project(":feature:details"))
     implementation(project(":feature:search"))
     implementation(project(":feature:player"))
+    implementation(project(":feature:account"))
     implementation(project(":player"))
+    implementation(project(":core:data"))
 
     implementation(libs.androidx.activity.compose)
     implementation(libs.coil.compose)
@@ -80,4 +82,5 @@ dependencies {
     baselineProfile(project(":baselineprofile"))
 
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

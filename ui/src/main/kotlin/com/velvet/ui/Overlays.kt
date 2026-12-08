@@ -13,7 +13,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
@@ -38,6 +41,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 const val MENU_ZONE = "menu"
+private const val MENU_VISIBLE = 7
 
 class MenuItem(val label: String, val detail: String? = null, val tag: String? = null)
 
@@ -105,9 +109,16 @@ fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier =
                 .padding(start = 14.px, end = 14.px, top = 26.px, bottom = 14.px),
         ) {
             VText(model.title, 28, Modifier.padding(start = 20.px, end = 20.px, bottom = 12.px), weight = 700)
-            model.items.forEachIndexed { i, item ->
+            // A long list (every source an addon found) scrolls inside the menu.
+            val listState = remember(model) { LazyListState((model.selected - MENU_VISIBLE / 2).coerceAtLeast(0)) }
+            ColumnScroll(focus, MENU_ZONE, listState, pitch = 84, visible = MENU_VISIBLE)
+            LazyColumn(
+                Modifier.height((84 * minOf(model.items.size, MENU_VISIBLE)).px), state = listState, userScrollEnabled = false,
+            ) {
+              items(model.items.size) { i ->
+                val item = model.items[i]
                 val focused by focus.focusedState(MENU_ZONE, i)
-                ListRow(focused, minHeight = 84, corner = 20, scale = 1.03f, paddingH = 20) { ink, dim, p ->
+                ListRow(focused, minHeight = 84, corner = 20, scale = 1.03f, paddingH = 20, modifier = Modifier.height(84.px)) { ink, dim, p ->
                     Box(Modifier.width(30.px)) {
                         if (i == model.selected) VelvetIcon(VIcon.Check, 28, stroke = 3f, tint = ink)
                     }
@@ -117,6 +128,7 @@ fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier =
                     }
                     if (item.tag != null) AmberTag(item.tag, 20, p)
                 }
+              }
             }
         }
     }

@@ -59,6 +59,11 @@ import java.util.Locale
 fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         val item = state.item ?: return@Box
+        val problem = state.problem ?: state.engine?.error?.let { "This source could not be played. Choose another source.\n$it" }
+        if (problem != null) {
+            Message(item.title.name, problem)
+            return@Box
+        }
         val engine = state.engine ?: return@Box
         val video = engine.video
         if (video != null) {
@@ -78,6 +83,15 @@ fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
         AnimatedVisibility(state.hudVisible, enter = fadeIn(tween(250)), exit = fadeOut(tween(250))) {
             Hud(state, item, engine)
         }
+    }
+}
+
+/** Playback cannot start or has failed: say why. Back leaves. */
+@Composable
+private fun Message(title: String, text: String) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 80.px), verticalArrangement = Arrangement.Center) {
+        VText(title, 36, weight = 700, maxLines = 1)
+        VText(text, 28, Modifier.padding(top = 16.px), color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 4)
     }
 }
 
@@ -147,7 +161,11 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
         ) {
             VelvetIcon(if (engine.playing) VIcon.Pause else VIcon.Play, 40, tint = VelvetColors.white(0.8f))
             VText(
-                if (engine.playing) "Ends at ${endsAt(remaining)}" else "Paused", 26, weight = 500,
+                when {
+                    !engine.playing -> "Paused"
+                    engine.buffering -> "Loading…"
+                    else -> "Ends at ${endsAt(remaining)}"
+                }, 26, weight = 500,
                 color = VelvetColors.white(0.8f), maxLines = 1, tabularNumbers = true,
             )
         }
@@ -174,10 +192,11 @@ private fun TopLine(state: PlayerState, item: PlaybackItem, engine: PlayerEngine
         val source = state.source
         if (source != null) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.px)) {
-                Chip(source.quality, large = true)
-                Chip(source.dynamicRange, large = true)
-                // What playback reports wins; before it reports, the source's own hint.
-                val pcm = engine.decodingToPcm ?: (source.decodesToPcm && state.audioIndex == 0)
+                if (source.quality.isNotBlank()) Chip(source.quality, large = true)
+                if (source.dynamicRange.isNotBlank()) Chip(source.dynamicRange, large = true)
+                // The badge warns that a lossless track the TV cannot pass through is being
+                // decoded. Formats that are always decoded, such as AAC, get no warning.
+                val pcm = source.decodesToPcm && (engine.decodingToPcm ?: (state.audioIndex == 0))
                 if (pcm) {
                     val (label, why) = pcmBadge(source)
                     Chip("", large = true, borderColor = VelvetColors.Amber) {

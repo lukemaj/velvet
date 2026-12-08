@@ -69,15 +69,23 @@ internal fun Modifier.heroScrim(): Modifier = drawWithContent {
 @Composable
 fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Modifier = Modifier) {
     val rows = state.rows
-    val tops = remember(rows) { rowTops(rows) }
+    // Under the hero on Home; directly under the tab bar elsewhere.
+    val tops = remember(rows, state.hasHero) { rowTops(rows, if (state.hasHero) 576 else 210) }
+    val pinned = if (state.hasHero) 0 else -1
     val focusedRow by remember(state) { derivedStateOf { state.focusedRow } }
     // The page slides so the focused row's heading sits under the tab bar.
     // Continue Watching (row 0) shares the first screen with the hero.
-    val pageY by animateFloatAsState(if (focusedRow > 0) tops[focusedRow] - 210f else 0f, Motion.page(), label = "page")
+    val pageY by animateFloatAsState(if (focusedRow > pinned && focusedRow >= 0) tops[focusedRow] - 210f else 0f, Motion.page(), label = "page")
 
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         Box(Modifier.fillMaxSize().graphicsLayer { translationY = -pageY.px.toPx() }) {
-            HeroLayer(state, watchState, scrolled = focusedRow > 0)
+            if (state.hasHero) HeroLayer(state, watchState, scrolled = focusedRow > 0)
+            if (rows.isEmpty() && state.featured.isEmpty()) {
+                VText(
+                    if (state.loaded) "Nothing here yet" else "Loading…", 30,
+                    Modifier.padding(start = 80.px, top = 210.px), weight = 700, color = VelvetColors.Dim,
+                )
+            }
             rows.forEachIndexed { i, row ->
                 // Only rows near the focused one are composed.
                 if (i in (focusedRow - 1)..(focusedRow + 3)) {
@@ -85,7 +93,7 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
                 }
             }
         }
-        TopBar(Tab.Home, state.focus)
+        TopBar(state.tab, state.focus)
     }
 }
 
@@ -136,10 +144,10 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
         Column {
             Column(Modifier.graphicsLayer { alpha = textAlpha.value }) {
                 TitleLogo(title, logoSize(title))
-                MetaLine(title.metaLine(title.runtimeMinutes?.let(::formatRuntime)), title, Modifier.padding(top = 26.px))
+                MetaLine(title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year), title, Modifier.padding(top = 26.px))
                 VText(
                     title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 760.px),
-                    color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3,
+                    color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 2,
                 )
             }
             Row(

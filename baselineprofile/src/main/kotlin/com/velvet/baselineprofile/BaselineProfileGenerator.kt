@@ -27,7 +27,8 @@ class BaselineProfileGenerator {
         }
 
         pressHome()
-        startActivityAndWait()
+        // Demo mode: the same screens on synthetic data, with no account on the device.
+        startActivityAndWait { it.putExtra("velvet.demo", true) }
         Thread.sleep(1_000)
 
         // Home: hero carousel, then down and along the rows.

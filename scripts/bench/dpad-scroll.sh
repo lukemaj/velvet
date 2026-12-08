@@ -15,6 +15,7 @@ set -euo pipefail
 #   ACTIVITY=<component>   (default com.velvet.tv/.app.MainActivity)
 #   KEY_GAP_MS=<int>       (default 400: each move finishes its 220 ms slide)
 #   SETTLE_SEC=<int>       (default 4: wait after launch before measuring)
+#   DEMO=true|false        (default false: the signed-in account's rows; true: synthetic catalog)
 
 : "${TV_ADB:?TV_ADB is required (adb serial or host:port)}"
 PKG="${PKG:-com.velvet.tv}"
@@ -48,7 +49,11 @@ if [[ "${#KEYS[@]}" -ne 18 ]]; then
 fi
 
 adb_tv shell am force-stop "$PKG"
-adb_tv shell am start -W -n "$ACTIVITY" >/dev/null
+if [[ "${DEMO:-false}" == "true" ]]; then
+  adb_tv shell am start -W -n "$ACTIVITY" --ez velvet.demo true >/dev/null
+else
+  adb_tv shell am start -W -n "$ACTIVITY" >/dev/null
+fi
 sleep "$SETTLE_SEC"
 adb_tv shell dumpsys gfxinfo "$PKG" reset >/dev/null
 

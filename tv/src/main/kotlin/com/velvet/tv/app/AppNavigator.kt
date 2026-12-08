@@ -4,6 +4,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.velvet.core.data.AccountRepository
+import com.velvet.feature.account.AboutState
+import com.velvet.feature.account.AccountNavigator
+import com.velvet.feature.account.AddonsState
+import com.velvet.feature.account.SettingsState
+import com.velvet.feature.account.SignInState
+import com.velvet.feature.account.TextEntrySpec
+import com.velvet.feature.account.TextEntryState
+import com.velvet.feature.account.TraktConnectState
+import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
@@ -16,6 +26,7 @@ import com.velvet.feature.player.PlayerNavigator
 import com.velvet.feature.player.PlayerState
 import com.velvet.feature.search.SearchNavigator
 import com.velvet.feature.search.SearchState
+import com.velvet.tv.app.data.RealData
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Tab
@@ -24,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** One screen on the stack: its state and the scope that state loads in. */
@@ -37,7 +49,11 @@ class AppNavigator(
     private val data: VelvetData,
     private val playbackDeps: PlaybackDeps?,
     private val appScope: CoroutineScope,
-) : HomeNavigator, DetailsNavigator, SearchNavigator, PlayerNavigator {
+    /** The account behind real data. Null in demo mode, where there is nothing to sign in to. */
+    private val account: AccountRepository? = null,
+    private val real: RealData? = null,
+    private val version: String = "",
+) : HomeNavigator, DetailsNavigator, SearchNavigator, PlayerNavigator, AccountNavigator {
     val stack = mutableStateListOf<Entry>()
     val toast = ToastState(appScope)
 
@@ -45,11 +61,37 @@ class AppNavigator(
     var popping by mutableStateOf(false)
         private set
     private var nextId = 0
+    private var pendingLink: Triple<String, Int?, Int?>? = null
 
     val top: Entry? get() = stack.lastOrNull()
 
     init {
-        push { HomeState(data, this, it) }
+        if (account == null) {
+            push { HomeState(data, this, it) }
+        } else {
+            // The first screen depends on whether an account is stored on this TV.
+            appScope.launch {
+                val signedIn = account.observeAccountState().first().stremioSignedIn
+                if (stack.isNotEmpty()) return@launch
+                if (signedIn) {
+                    real?.sync()
+                    push { HomeState(data, this@AppNavigator, it) }
+                    pendingLink?.let { (id, s, e) -> openPlayback(id, s, e) }
+                } else {
+                    push { SignInState(account, this@AppNavigator, it) }
+                }
+            }
+        }
+    }
+
+    private fun resetTo(build: (CoroutineScope) -> KeyTarget) {
+        while (stack.isNotEmpty()) dispose(stack.removeAt(stack.lastIndex))
+        push(build)
+    }
+
+    private fun popToRoot() {
+        popping = true
+        while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
     }
 
     private fun push(build: (CoroutineScope) -> KeyTarget) {
@@ -101,16 +143,44 @@ class AppNavigator(
         play(titleId, season, episode, sourceIndex)
     }
 
+    /** Tabs are top-level: each one replaces whatever sits above Home. */
     override fun openTab(tab: Tab) {
+        val accountRepo = account
+        if (accountRepo == null && (tab == Tab.Addons || tab == Tab.Settings)) return notAvailable("${tab.label ?: "Settings"} in demo mode")
+        popToRoot()
         when (tab) {
-            Tab.Search -> if (top?.state !is SearchState) push { SearchState(data, this, it) }
-            Tab.Home -> {
-                popping = true
-                while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
-            }
-            else -> notAvailable(tab.label ?: "Settings")
+            Tab.Home -> Unit
+            Tab.Search -> push { SearchState(data, this, it) }
+            Tab.Movies -> push { HomeState(data, this, it, Section.Movies) }
+            Tab.Series -> push { HomeState(data, this, it, Section.Series) }
+            Tab.Library -> push { HomeState(data, this, it, Section.Library) }
+            Tab.Addons -> push { AddonsState(accountRepo!!, this, it) }
+            Tab.Settings -> push { SettingsState(accountRepo!!, this, it) }
         }
     }
+
+    // ---- account screens ----
+
+    override fun openTextEntry(spec: TextEntrySpec) = push { TextEntryState(spec, this) }
+    override fun openTraktConnect() = push { TraktConnectState(account!!, this, it) }
+    override fun openAddons() = openTab(Tab.Addons)
+    override fun openAbout() = push { AboutState(version) }
+
+    override fun signedIn() {
+        real?.sync()
+        resetTo { HomeState(data, this, it) }
+    }
+
+    override fun signedOut() {
+        val accountRepo = account ?: return
+        resetTo { SignInState(accountRepo, this, it) }
+    }
+
+    override fun serverChanged() {
+        appScope.launch { real?.refreshServerConfig() }
+    }
+
+    override fun message(text: String) = toast.show(text)
 
     override fun back() {
         pop()
@@ -120,6 +190,13 @@ class AppNavigator(
 
     /** A Watch Next card or another deep link: velvet://play/<title>?s=&e= */
     fun openPlayback(titleId: String, season: Int?, episode: Int?) {
+        // Before the first screen is up the link waits; before sign-in it has nowhere to play from.
+        if (stack.isEmpty()) {
+            pendingLink = Triple(titleId, season, episode)
+            return
+        }
+        pendingLink = null
+        if (stack.firstOrNull()?.state !is HomeState) return
         while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
         play(titleId, season, episode, 0)
     }

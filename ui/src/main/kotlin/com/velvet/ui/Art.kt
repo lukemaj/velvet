@@ -16,7 +16,7 @@ import coil3.request.ImageRequest
  * screen shows.
  */
 @Composable
-fun Art(model: String?, width: Int, height: Int, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop, alignment: Alignment = Alignment.Center) {
+fun Art(model: String?, width: Int, height: Int, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop, alignment: Alignment = Alignment.Center, onError: (() -> Unit)? = null) {
     // No picture known: the caller's placeholder fill shows instead.
     if (model == null) return
     val context = LocalContext.current
@@ -26,5 +26,8 @@ fun Art(model: String?, width: Int, height: Int, modifier: Modifier = Modifier, 
         val h = with(density) { height.px.roundToPx() }
         ImageRequest.Builder(context).data(model).size(w, h).build()
     }
-    AsyncImage(model = request, contentDescription = null, modifier = modifier, contentScale = contentScale, alignment = alignment)
+    AsyncImage(
+        model = request, contentDescription = null, modifier = modifier, contentScale = contentScale, alignment = alignment,
+        onError = if (onError != null) { _ -> onError() } else null,
+    )
 }

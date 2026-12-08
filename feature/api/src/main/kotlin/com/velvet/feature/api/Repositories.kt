@@ -7,15 +7,20 @@ import kotlinx.coroutines.flow.StateFlow
  * What the browsing and player screens need from the data layer. Screens only
  * know these interfaces; the app module decides what implements them.
  */
+/** A page of rows reached from the tab bar. */
+enum class Section { Home, Movies, Series, Library }
+
 interface HomeRepository {
     /** Titles the Home hero cycles through. */
     val featured: Flow<List<Title>>
 
     /**
-     * Rows in display order: Continue Watching, Watchlist, enabled personal
-     * lists, then addon catalogs. Emits again when any of them changes.
+     * A section's rows in display order. Home: Continue Watching, Watchlist,
+     * enabled personal lists, then addon catalogs. Movies and Series: that
+     * type's catalogs. Library: what the account holds. Emits again whenever
+     * a row changes, and may emit a growing list while catalogs load.
      */
-    val rows: Flow<List<HomeRow>>
+    fun rows(section: Section): Flow<List<HomeRow>>
 }
 
 /** Watchlist and watched membership, shared by Home and Details. */

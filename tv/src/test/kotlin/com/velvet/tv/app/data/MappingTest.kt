@@ -1,0 +1,107 @@
+package com.velvet.tv.app.data
+
+import com.velvet.core.model.LibraryItemState
+import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.VideoEpisode
+import com.velvet.feature.api.TitleKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MappingTest {
+    @Test
+    fun aTitleIdSplitsAtTheFirstColonOnly() {
+        assertEquals(ContentKey("series", "kitsu:55"), ContentKey.parse("series:kitsu:55"))
+        assertEquals("movie:tt0000001", ContentKey("movie", "tt0000001").titleId)
+        assertNull(ContentKey.parse("tt0000001"))
+        assertNull(ContentKey.parse("movie:"))
+    }
+
+    @Test
+    fun aBareCatalogItemStillBecomesATitleWithArtwork() {
+        val t = MetaPreview(id = "tt0000001", type = "series", name = "Fixture").toTitle()
+        assertEquals("series:tt0000001", t.id)
+        assertEquals(TitleKind.Series, t.kind)
+        assertEquals("https://images.metahub.space/background/medium/tt0000001/img", t.backdrop)
+        assertEquals("https://images.metahub.space/logo/medium/tt0000001/img", t.logoUrl)
+        assertNull(t.year)
+    }
+
+    @Test
+    fun anAddonsOwnArtworkWinsAndUnknownIdsGetNoGuessedArtwork() {
+        val t = MetaPreview(id = "custom:9", type = "movie", name = "Fixture", poster = "https://example.invalid/p.jpg").toTitle()
+        assertEquals("https://example.invalid/p.jpg", t.poster)
+        assertNull(t.backdrop)
+        assertNull(t.logoUrl)
+    }
+
+    @Test
+    fun runtimeTextBecomesMinutes() {
+        assertEquals(52, parseRuntimeMinutes("52 min"))
+        assertEquals(124, parseRuntimeMinutes("2h 4min"))
+        assertEquals(118, parseRuntimeMinutes("1 h 58 min"))
+        assertEquals(95, parseRuntimeMinutes("95"))
+        assertNull(parseRuntimeMinutes("N/A"))
+        assertNull(parseRuntimeMinutes(null))
+    }
+
+    @Test
+    fun seasonAndEpisodeComeFromTheEndOfAVideoId() {
+        assertEquals(2 to 4, seasonEpisodeOf("tt0000001:2:4"))
+        assertEquals(1 to 12, seasonEpisodeOf("kitsu:55:1:12"))
+        assertNull(seasonEpisodeOf("tt0000001"))
+        assertNull(seasonEpisodeOf(null))
+    }
+
+    @Test
+    fun continueWatchingShowsWhatIsLeftOfTheEpisodeInProgress() {
+        val item = StremioLibraryItem(
+            id = "tt0000001", name = "Fixture", type = "series", mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 30 * 60_000L, durationMs = 50 * 60_000L, videoId = "tt0000001:3:2"),
+        )
+        val p = item.toProgress()
+        assertEquals(3, p.season)
+        assertEquals(2, p.episode)
+        assertEquals(20, p.remainingMinutes)
+        assertEquals(0.6f, p.fraction, 0.001f)
+    }
+
+    @Test
+    fun specialsComeAfterTheNumberedSeasons() {
+        val videos = listOf(0, 2, 1, 2).mapIndexed { i, s -> VideoEpisode(id = "v$i", season = s, episode = i + 1) }
+        assertEquals(listOf(1, 2, 0), seasonsOf(videos))
+        assertEquals(listOf(2, 4), episodesOf(videos, 2).map { it.number })
+    }
+
+    @Test
+    fun streamTextIsReadIntoTheFactsTheSourceListShows() {
+        val a = streamLabels("Fixture.2160p.UHD.BluRay.DV.HDR.TrueHD.7.1.Atmos.x265 \n 61.2 GB")
+        assertEquals("4K", a.quality)
+        assertEquals("Dolby Vision", a.dynamicRange)
+        assertEquals("TrueHD 7.1 Atmos", a.audio)
+        assertEquals("61.2 GB", a.size)
+        assertTrue(a.decodesToPcm)
+
+        val b = streamLabels("1080p WEB-DL DDP5.1 H.264", sizeBytes = 6_549_825_946L)
+        assertEquals("1080p", b.quality)
+        assertEquals("", b.dynamicRange)
+        assertEquals("E-AC-3 5.1", b.audio)
+        assertEquals("6.1 GB", b.size)
+        assertFalse(b.decodesToPcm)
+
+        assertEquals("HDR10+", streamLabels("4K HDR10+ DTS-HD MA 5.1").dynamicRange)
+        assertTrue(streamLabels("4K HDR10+ DTS-HD MA 5.1").decodesToPcm)
+    }
+
+    @Test
+    fun unstatedStreamFactsStayBlank() {
+        val none = streamLabels("Some Release Name")
+        assertEquals("", none.quality)
+        assertEquals("", none.dynamicRange)
+        assertEquals("", none.audio)
+        assertEquals("", none.size)
+    }
+}

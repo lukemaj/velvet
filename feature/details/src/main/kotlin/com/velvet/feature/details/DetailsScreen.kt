@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -35,6 +36,7 @@ import com.velvet.ui.ActionButton
 import com.velvet.ui.AmberTag
 import com.velvet.ui.Art
 import com.velvet.ui.CardRow
+import com.velvet.ui.ColumnScroll
 import com.velvet.ui.Chip
 import com.velvet.ui.GlassButton
 import com.velvet.ui.ListRow
@@ -52,6 +54,8 @@ import com.velvet.ui.WideCard
 import com.velvet.ui.focusedState
 import com.velvet.ui.insetLine
 import com.velvet.ui.px
+
+private const val SHEET_VISIBLE = 7
 
 private fun Modifier.detailsScrim(): Modifier = drawWithContent {
     drawContent()
@@ -112,7 +116,11 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
             GlassButton(source, rest = if (state.sheetOpen) VelvetColors.white(0.3f) else VelvetColors.Glass, gap = 14) { ink ->
                 VelvetIcon(VIcon.Source, 30, tint = ink)
                 VText(
-                    if (chosen != null) "Source · ${chosen.quality} ${chosen.dynamicRange}" else "Source",
+                    when {
+                        chosen != null -> "Source · ${chosen.quality} ${chosen.dynamicRange}".trim()
+                        state.sourcesLoaded -> "No sources found"
+                        else -> "Finding sources…"
+                    },
                     26, weight = 600, color = ink, maxLines = 1,
                 )
                 VelvetIcon(VIcon.ChevronRight, 26, stroke = 2.6f, tint = ink)
@@ -140,7 +148,7 @@ private fun BottomRow(state: DetailsState) {
                     VelvetIcon(VIcon.ChevronDown, 26, stroke = 2.6f, tint = ink)
                 }
                 VText("${state.episodes.size} episodes", 24, Modifier.padding(start = 4.px), weight = 500, color = VelvetColors.Dim, maxLines = 1)
-            } else {
+            } else if (details.related.isNotEmpty()) {
                 VText("More Like This", 30, weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
             }
         }
@@ -220,12 +228,18 @@ private fun SourceSheet(state: DetailsState, title: Title) {
             listOfNotNull(title.year, title.runtimeMinutes?.let(::formatRuntime)).joinToString(" · ")
         }
         VText(sub, 23, Modifier.padding(start = 20.px, end = 20.px, top = 6.px, bottom = 18.px), color = VelvetColors.Dim, maxLines = 1)
-        state.sources.forEachIndexed { i, s ->
+        // Addons can return dozens of sources: seven show, the rest scroll.
+        ColumnScroll(focus, SHEET, state.sheetState, pitch = 114, visible = SHEET_VISIBLE)
+        LazyColumn(
+            Modifier.height((114 * minOf(state.sources.size, SHEET_VISIBLE)).px), state = state.sheetState, userScrollEnabled = false,
+        ) {
+          items(state.sources.size) { i ->
+            val s = state.sources[i]
             val focused by focus.focusedState(SHEET, i)
-            ListRow(focused, minHeight = 108, corner = 22, scale = 1.045f, paddingH = 22, modifier = Modifier.padding(top = 6.px)) { ink, dim, p ->
+            ListRow(focused, minHeight = 108, corner = 22, scale = 1.045f, paddingH = 22, modifier = Modifier.padding(top = 6.px).height(108.px)) { ink, dim, p ->
                 Column(Modifier.weight(1f)) {
-                    VText("${s.quality} · ${s.dynamicRange}", 28, weight = 700, color = ink, maxLines = 1)
-                    VText("${s.audio} · ${s.sizeLabel}", 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
+                    VText(listOf(s.quality, s.dynamicRange).filter { it.isNotBlank() }.joinToString(" · "), 28, weight = 700, color = ink, maxLines = 1)
+                    VText(listOf(s.audio, s.sizeLabel).filter { it.isNotBlank() }.joinToString(" · "), 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
                     if (i == state.sourceIndex) VelvetIcon(VIcon.Check, 30, stroke = 2.8f, tint = ink)
@@ -245,6 +259,7 @@ private fun SourceSheet(state: DetailsState, title: Title) {
                     ) { VText(s.addonName, 22, weight = 600, color = ink, maxLines = 1) }
                 }
             }
+          }
         }
     }
 }

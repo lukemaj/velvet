@@ -33,6 +33,12 @@ interface PlayerEngine {
     /** True or false once the audio path is known; null before, or when it cannot be known. */
     val decodingToPcm: Boolean?
 
+    /** True while the picture has not started or has stalled. */
+    val buffering: Boolean
+
+    /** Set when playback failed for good. Already redacted; safe to show. */
+    val error: String?
+
     /** Buffered position, or null when the engine does not report one. */
     fun bufferedMs(): Long?
     fun positionMs(): Long
@@ -61,6 +67,8 @@ class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : Play
     override var ended by mutableStateOf(false)
         private set
     override val decodingToPcm: Boolean? = null
+    override val buffering: Boolean = false
+    override val error: String? = null
     override val video: VideoOutput? = null
 
     private var anchorPositionMs = startPositionMs
@@ -118,6 +126,11 @@ class ControllerEngine(
     private val fallbackDurationMs: Long,
     subtitlesEnabled: Boolean,
     scope: CoroutineScope,
+    /**
+     * Where the account says this title was left. The controller resumes from
+     * its own store; when that has nothing, playback jumps here once.
+     */
+    private val accountPositionMs: Long = 0L,
 ) : PlayerEngine, VideoOutput {
     private val controller = VelvetPlayerController(
         context = deps.context,
@@ -130,6 +143,11 @@ class ControllerEngine(
         private set
     override var decodingToPcm by mutableStateOf<Boolean?>(null)
         private set
+    override var buffering by mutableStateOf(true)
+        private set
+    override var error by mutableStateOf<String?>(null)
+        private set
+    private var accountResumePending = accountPositionMs > 0L
     private var reportedDurationMs by mutableLongStateOf(0L)
     override val durationMs: Long get() = reportedDurationMs.takeIf { it > 0L } ?: fallbackDurationMs
     override val video: VideoOutput get() = this
@@ -148,6 +166,13 @@ class ControllerEngine(
                 anchorPositionMs = ui.positionMs
                 anchorClockMs = SystemClock.elapsedRealtime()
                 advancing = ui.playbackState == Player.STATE_READY
+                buffering = !advancing && ui.status != "ENDED" && ui.status != "ERROR"
+                if (ui.status == "ERROR") error = ui.lastError ?: "Playback failed"
+                if (advancing && accountResumePending) {
+                    accountResumePending = false
+                    // Started from the beginning although the account has a position: go there.
+                    if (ui.positionMs < 5_000L && accountPositionMs < durationMs - 5_000L) seekTo(accountPositionMs)
+                }
                 if (ui.status == "ENDED") {
                     ended = true
                     playing = false

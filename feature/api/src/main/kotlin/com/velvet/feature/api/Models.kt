@@ -30,6 +30,8 @@ data class Title(
     /** Facts shown as chips: "4K", "Dolby Vision". Empty when unknown. */
     val badges: List<String> = emptyList(),
     val poster: String? = null,
+    /** A real poster carries the title in its artwork, so cards draw no wordmark over it. */
+    val posterShowsName: Boolean = false,
     /** A 16:9 picture for wide cards. */
     val landscape: String? = null,
     val backdrop: String? = null,
@@ -113,6 +115,8 @@ data class PlaybackItem(
     val audioTracks: List<TrackOption>,
     val subtitleTracks: List<TrackOption>,
     val skipSegments: List<SkipSegment>,
+    /** Why nothing here can play yet, in words for the viewer. Null when playback can start. */
+    val problem: String? = null,
 )
 
 data class SearchResults(

@@ -1,0 +1,38 @@
+package com.velvet.feature.account
+
+import com.velvet.ui.Tab
+
+/** A request for one line of typed text: an address, an email, a password. */
+class TextEntrySpec(
+    val title: String,
+    val hint: String,
+    val initial: String = "",
+    val kind: Kind = Kind.Text,
+    /** Called with the trimmed text when the viewer confirms. */
+    val onDone: (String) -> Unit,
+) {
+    enum class Kind { Text, Email, Password, Url }
+}
+
+/** Where the account screens send the viewer. */
+interface AccountNavigator {
+    fun back()
+    fun openTab(tab: Tab)
+    fun openTextEntry(spec: TextEntrySpec)
+    fun openTraktConnect()
+    fun openAddons()
+    fun openAbout()
+
+    /** Signed in: leave the sign-in screen for Home and load the account. */
+    fun signedIn()
+
+    /** Signed out: everything from the account is gone; return to sign-in. */
+    fun signedOut()
+
+    /** The streaming server address changed. */
+    fun serverChanged()
+    fun message(text: String)
+}
+
+/** Splits `https://host/path?code=ABCD` so the screen can show host and code apart. */
+fun linkHost(link: String): String = link.substringAfter("://").substringBefore('/').substringBefore('?')

@@ -1,6 +1,10 @@
 package com.velvet.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -15,10 +19,12 @@ import com.velvet.feature.api.Title
 @Composable
 fun TitleLogo(title: Title, size: Float, modifier: Modifier = Modifier, maxWidth: Int = 900, maxLines: Int = 3, compact: Boolean = false) {
     val url = title.logoUrl
-    if (url != null) {
-        // An image logo takes about the height two lines of the wordmark would.
-        val height = (size * 1.6f).toInt()
-        Art(url, maxWidth, height, modifier.size(maxWidth.px, height.px), ContentScale.Fit, Alignment.BottomStart)
+    // Not every title has a logo behind its URL; a failed load falls back to the name.
+    var failed by remember(url) { mutableStateOf(false) }
+    if (url != null && !failed) {
+        // An image logo gets a little more than one line of the wordmark, so the block under it keeps its place.
+        val height = (size * 1.15f).toInt()
+        Art(url, maxWidth, height, modifier.size(maxWidth.px, height.px), ContentScale.Fit, Alignment.BottomStart, onError = { failed = true })
     } else {
         TitleLogo(title.name, title.logoStyle, size, modifier, maxLines, compact)
     }

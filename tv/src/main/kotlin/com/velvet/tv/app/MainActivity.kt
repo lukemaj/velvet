@@ -21,7 +21,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import com.velvet.core.storage.PlaybackResumeStore
+import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.fake.FakeCatalog
+import com.velvet.feature.account.AboutScreen
+import com.velvet.feature.account.AboutState
+import com.velvet.feature.account.AddonsScreen
+import com.velvet.feature.account.AddonsState
+import com.velvet.feature.account.SettingsScreen
+import com.velvet.feature.account.SettingsState
+import com.velvet.feature.account.SignInScreen
+import com.velvet.feature.account.SignInState
+import com.velvet.feature.account.TextEntryScreen
+import com.velvet.feature.account.TextEntryState
+import com.velvet.feature.account.TraktConnectScreen
+import com.velvet.feature.account.TraktConnectState
+import com.velvet.tv.app.data.RealData
 import com.velvet.fake.fakeVelvetData
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.details.DetailsScreen
@@ -51,29 +65,41 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Until the Milestone 2 data layer lands, the app shows the synthetic
-        // catalog. A stream to exercise real playback comes in at launch only:
-        //   am start -n com.velvet.tv/.app.MainActivity --es velvet.demo_stream_url <url>
-        val demoStreamUrl = intent?.getStringExtra(EXTRA_DEMO_STREAM_URL)?.takeIf { it.isNotBlank() }
-        // Debuggable builds log playback moments (never titles) so the hook can be checked by hand.
         val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-        val data = fakeVelvetData(demoStreamUrl) { report ->
-            if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
+        val resume = PlaybackResumeStore.create(applicationContext).also { resumeStore = it }
+        val data: VelvetData
+        if (intent?.getBooleanExtra(EXTRA_DEMO, false) == true) {
+            // Demo mode: the synthetic catalog, no account, nothing leaves the TV. Used for
+            // screenshots, the Baseline Profile run and benchmarks:
+            //   am start -n com.velvet.tv/.app.MainActivity --ez velvet.demo true
+            // A stream to exercise real playback can ride along: --es velvet.demo_stream_url <url>
+            val demoStreamUrl = intent?.getStringExtra(EXTRA_DEMO_STREAM_URL)?.takeIf { it.isNotBlank() }
+            data = fakeVelvetData(demoStreamUrl) { report ->
+                // Debuggable builds log playback moments (never titles) so the hook can be checked by hand.
+                if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
+            }
+            navigator = AppNavigator(data, PlaybackDeps(applicationContext, resume) { null }, appScope)
+            if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
+                // Synthetic titles stay off the launcher unless a test asks for them.
+                appScope.launch { WatchNextPublisher(applicationContext).sync(FakeCatalog.continueWatching) }
+            }
+        } else {
+            // The account's own addons, library and watchlist through :core:data.
+            val client = DefaultVelvetDataClient.create(applicationContext)
+            val real = RealData(client, appScope)
+            data = real.data
+            navigator = AppNavigator(
+                data, PlaybackDeps(applicationContext, resume) { real.serverConfig }, appScope,
+                account = client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
+            )
+            // The launcher's Watch Next row follows the account's Continue Watching.
+            val publisher = WatchNextPublisher(applicationContext)
+            appScope.launch { real.continueWatching.collect { publisher.sync(it) } }
         }
-        val deps = PlaybackDeps(
-            context = applicationContext,
-            resumeStore = PlaybackResumeStore.create(applicationContext).also { resumeStore = it },
-            serverConfig = { null },
-        )
-        navigator = AppNavigator(data, deps, appScope)
 
         setContent { VelvetRoot(navigator, data) }
 
         handleIntent(intent)
-        if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
-            // Synthetic titles stay off the launcher unless a test asks for them.
-            appScope.launch { WatchNextPublisher(applicationContext).sync(FakeCatalog.continueWatching) }
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -122,6 +148,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val EXTRA_DEMO = "velvet.demo"
         const val EXTRA_DEMO_STREAM_URL = "velvet.demo_stream_url"
         const val EXTRA_PUBLISH_WATCH_NEXT = "velvet.publish_watch_next"
 
@@ -160,6 +187,12 @@ private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
                 is DetailsState -> DetailsScreen(state, data.watchState)
                 is SearchState -> SearchScreen(state)
                 is PlayerState -> PlayerScreen(state)
+                is SignInState -> SignInScreen(state)
+                is SettingsState -> SettingsScreen(state)
+                is AddonsState -> AddonsScreen(state)
+                is TraktConnectState -> TraktConnectScreen(state)
+                is TextEntryState -> TextEntryScreen(state)
+                is AboutState -> AboutScreen(state)
                 else -> Box(Modifier.fillMaxSize())
             }
         }

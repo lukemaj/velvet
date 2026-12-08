@@ -6,6 +6,8 @@ import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.PlaybackReporter
 import com.velvet.feature.api.SearchRepository
+import com.velvet.feature.api.Section
+import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
@@ -34,15 +36,33 @@ class FakeWatchState(initialWatchlist: Set<String> = FakeCatalog.initialWatchlis
 class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
     override val featured: Flow<List<Title>> = flowOf(FakeCatalog.featured)
 
-    override val rows: Flow<List<HomeRow>> = watchState.watchlist.map { onList ->
+    override fun rows(section: Section): Flow<List<HomeRow>> = watchState.watchlist.map { onList ->
+        // Newest first, as a synced watchlist lists them. Hidden while empty.
+        val listed = onList.reversed().mapNotNull { FakeCatalog.title(it) }
+        val movies = FakeCatalog.titles.filter { it.kind == TitleKind.Movie }
         buildList {
-            add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
-            // Newest first, as a synced watchlist lists them. Hidden while empty.
-            val listed = onList.reversed().mapNotNull { FakeCatalog.title(it) }
-            if (listed.isNotEmpty()) add(HomeRow.Posters("watchlist", "Watchlist", listed))
-            add(HomeRow.Posters("top-picks", "Top Picks for You", FakeCatalog.topPicks))
-            add(HomeRow.Posters("new-series", "New Series", FakeCatalog.newSeries))
-            add(HomeRow.Posters("thrillers", "Thrillers and Mysteries", FakeCatalog.thrillers))
+            when (section) {
+                Section.Home -> {
+                    add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
+                    if (listed.isNotEmpty()) add(HomeRow.Posters("watchlist", "Watchlist", listed))
+                    add(HomeRow.Posters("top-picks", "Top Picks for You", FakeCatalog.topPicks))
+                    add(HomeRow.Posters("new-series", "New Series", FakeCatalog.newSeries))
+                    add(HomeRow.Posters("thrillers", "Thrillers and Mysteries", FakeCatalog.thrillers))
+                }
+                Section.Movies -> {
+                    add(HomeRow.Posters("movies", "Popular Movies", movies))
+                    add(HomeRow.Posters("movies-thrillers", "Thrillers and Mysteries", movies.filter { "Thriller" in it.genres || "Mystery" in it.genres }))
+                    add(HomeRow.Posters("movies-drama", "Drama", movies.filter { "Drama" in it.genres }))
+                }
+                Section.Series -> {
+                    add(HomeRow.Posters("series", "Popular Series", FakeCatalog.newSeries))
+                    add(HomeRow.Posters("series-drama", "Drama", FakeCatalog.newSeries.filter { "Drama" in it.genres }))
+                }
+                Section.Library -> {
+                    add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
+                    if (listed.isNotEmpty()) add(HomeRow.Posters("watchlist", "Watchlist", listed))
+                }
+            }
         }
     }
 }

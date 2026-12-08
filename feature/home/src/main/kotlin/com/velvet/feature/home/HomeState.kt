@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
@@ -15,7 +16,6 @@ import com.velvet.ui.TABS_ZONE
 import com.velvet.ui.Tab
 import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
-import com.velvet.ui.tabsZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -34,7 +34,21 @@ class HomeState(
     private val data: VelvetData,
     private val nav: HomeNavigator,
     scope: CoroutineScope,
+    /** Home has the hero; the other sections are rows only. */
+    val section: Section = Section.Home,
 ) : KeyTarget {
+    val tab: Tab = when (section) {
+        Section.Home -> Tab.Home
+        Section.Movies -> Tab.Movies
+        Section.Series -> Tab.Series
+        Section.Library -> Tab.Library
+    }
+    val hasHero: Boolean get() = section == Section.Home
+
+    /** False until the first rows arrive, so the screen can say it is loading. */
+    var loaded by mutableStateOf(false)
+        private set
+
     var featured by mutableStateOf<List<Title>>(emptyList())
         private set
     var featuredIndex by mutableIntStateOf(0)
@@ -42,7 +56,7 @@ class HomeState(
     var rows by mutableStateOf<List<HomeRow>>(emptyList())
         private set
 
-    val focus = ZoneFocus(zones(emptyList()), start = HERO)
+    val focus = ZoneFocus(zones(emptyList()), start = if (section == Section.Home) HERO else TABS_ZONE)
     private val rowStates = HashMap<String, LazyListState>()
     fun rowState(rowId: String): LazyListState = rowStates.getOrPut(rowId) { LazyListState() }
 
@@ -56,17 +70,42 @@ class HomeState(
         }
 
     init {
-        scope.launch { data.home.featured.collect { featured = it; featuredIndex = featuredIndex.coerceIn(0, maxOf(0, it.size - 1)) } }
+        if (hasHero) {
+            scope.launch {
+                data.home.featured.collect {
+                    val hadHero = featured.isNotEmpty()
+                    featured = it
+                    featuredIndex = featuredIndex.coerceIn(0, maxOf(0, it.size - 1))
+                    // The hero arrives after the tabs took focus on an empty page.
+                    if (!hadHero && it.isNotEmpty() && focus.zoneId == TABS_ZONE && !focus.hasVisited(HERO)) focus.focus(HERO)
+                }
+            }
+        }
         scope.launch {
-            data.home.rows.collect {
+            data.home.rows(section).collect {
+                val first = rows.isEmpty() && it.isNotEmpty()
                 rows = it
-                focus.setZones(zones(it), fallback = HERO)
+                loaded = true
+                focus.setZones(zones(it), fallback = top())
+                if (first && !hasHero) focus.focus(rowZone(it.first().id))
             }
         }
     }
 
+    /** Where focus rests when nothing else can take it. */
+    private fun top(): String = if (hasHero && featured.isNotEmpty()) HERO else TABS_ZONE
+
     private fun zones(rows: List<HomeRow>): List<Zone> = buildList {
-        add(tabsZone(Tab.Home, below = HERO) { if (it != Tab.Home) nav.openTab(it) })
+        add(
+            Zone(
+                TABS_ZONE, count = { Tab.entries.size }, fresh = true, enter = { tab.ordinal },
+                neighbors = { key ->
+                    if (key != RemoteKey.Down) emptyList()
+                    else listOfNotNull(HERO.takeIf { hasHero }, rows.firstOrNull()?.let { rowZone(it.id) })
+                },
+                onAct = { if (Tab.entries[it] != tab) nav.openTab(Tab.entries[it]) },
+            ),
+        )
         add(
             Zone(
                 HERO, count = { if (featured.isEmpty()) 0 else 3 },
@@ -100,7 +139,7 @@ class HomeState(
                     rowZone(row.id), count = { row.size },
                     neighbors = {
                         when (it) {
-                            RemoteKey.Up -> listOf(if (i == 0) HERO else rowZone(rows[i - 1].id))
+                            RemoteKey.Up -> if (i == 0) listOf(HERO, TABS_ZONE) else listOf(rowZone(rows[i - 1].id))
                             RemoteKey.Down -> rows.getOrNull(i + 1)?.let { r -> listOf(rowZone(r.id)) }.orEmpty()
                             else -> emptyList()
                         }
@@ -118,9 +157,9 @@ class HomeState(
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {
-            // Back climbs to the hero before it leaves the app.
-            if (focus.zoneId == HERO) return false
-            focus.focus(HERO)
+            // Back climbs to the top of the page before it leaves it.
+            if (focus.zoneId == top() || focus.zoneId == TABS_ZONE) return false
+            focus.focus(top())
             return true
         }
         return focus.handle(key)
@@ -139,9 +178,9 @@ internal fun HomeRow.titleAt(i: Int): Title? = when (this) {
 }
 
 /** Row tops on the page, in design pixels: 302 for a landscape row, 372 for posters. */
-internal fun rowTops(rows: List<HomeRow>): IntArray {
+internal fun rowTops(rows: List<HomeRow>, firstTop: Int): IntArray {
     val tops = IntArray(rows.size)
-    var y = 576
+    var y = firstTop
     rows.forEachIndexed { i, row ->
         tops[i] = y
         y += if (row is HomeRow.ContinueWatching) 302 else 372

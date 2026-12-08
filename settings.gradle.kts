@@ -30,6 +30,7 @@ include(
     ":feature:details",
     ":feature:search",
     ":feature:player",
+    ":feature:account",
     ":tv",
     ":baselineprofile",
 )

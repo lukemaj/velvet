@@ -83,6 +83,22 @@ private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitc
     }
 }
 
+/**
+ * Keeps the focused item of a column of equal rows in view: the list slides
+ * so the focused row sits mid-window, and stops at either end.
+ */
+@Composable
+fun ColumnScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int, visible: Int) {
+    val selected = focus.selected(zone)
+    val pitchPx = with(LocalDensity.current) { pitch.px.toPx() }
+    LaunchedEffect(selected, pitchPx) {
+        val first = (selected - visible / 2).coerceAtLeast(0)
+        val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
+        val delta = first * pitchPx - current
+        if (delta != 0f) state.animateScrollBy(delta, Motion.page())
+    }
+}
+
 /** Shared lift of a card in a row: it grows, and the cards after it make room. */
 @Composable
 private fun Modifier.cardLift(focused: Boolean, after: Boolean, scale: Float, shift: Int, afterShift: Int, corner: Int): Modifier {
@@ -113,11 +129,15 @@ private fun Modifier.bottomScrim(fromFraction: Float, alpha: Float) = drawWithCo
 fun PosterCard(title: Title, focused: Boolean, after: Boolean, modifier: Modifier = Modifier) {
     Box(modifier.size(190.px, 285.px).cardLift(focused, after, 1.1f, 6, 16, 16)) {
         Box(Modifier.fillMaxSize().clip(RoundedCornerShape(16.px)).drawBehind { drawRect(VelvetColors.Placeholder) }) {
-            Art(title.poster, 190, 285, Modifier.fillMaxSize().bottomScrim(0.45f, 0.78f))
-            TitleLogo(
-                title, 25.65f, Modifier.align(Alignment.BottomStart).padding(start = 15.px, end = 15.px, bottom = 17.px),
-                maxWidth = 160, compact = true,
-            )
+            if (title.poster != null && title.posterShowsName) {
+                Art(title.poster, 190, 285, Modifier.fillMaxSize())
+            } else {
+                Art(title.poster, 190, 285, Modifier.fillMaxSize().bottomScrim(0.45f, 0.78f))
+                TitleLogo(
+                    title.name, title.logoStyle, 25.65f,
+                    Modifier.align(Alignment.BottomStart).padding(start = 15.px, end = 15.px, bottom = 17.px), compact = true,
+                )
+            }
         }
     }
 }

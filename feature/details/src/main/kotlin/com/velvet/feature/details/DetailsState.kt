@@ -54,6 +54,9 @@ class DetailsState(
         private set
 
     val rowState = LazyListState()
+    val sheetState = LazyListState()
+    var sourcesLoaded by mutableStateOf(false)
+        private set
     val isSeries: Boolean get() = details?.title?.kind == TitleKind.Series
 
     /** The episode Play starts: the one in progress, or the first. Null for a movie. */
@@ -96,10 +99,10 @@ class DetailsState(
             Zone(
                 EPISODES, count = { rowCount },
                 // A series row opens on the episode in progress.
-                enter = { episodeInProgress()?.let { it - 1 } ?: 0 },
+                enter = { episodeInProgress()?.let { n -> episodes.indexOfFirst { it.number == n } }?.coerceAtLeast(0) ?: 0 },
                 neighbors = { if (it == RemoteKey.Up) listOf(SEASON, BUTTONS) else emptyList() },
                 onAct = { i ->
-                    if (isSeries) nav.play(titleId, season, i + 1, sourceIndex)
+                    if (isSeries) episodes.getOrNull(i)?.let { nav.play(titleId, it.season, it.number, 0) }
                     else details?.related?.getOrNull(i)?.let { nav.openDetails(it.id) }
                 },
             ),
@@ -119,10 +122,12 @@ class DetailsState(
             if (cur != null) {
                 season = cur.first
                 episodes = data.titles.episodes(titleId, season)
-                currentEpisodeName = episodes.getOrNull(cur.second - 1)?.name
+                currentEpisodeName = episodes.firstOrNull { it.number == cur.second }?.name
             }
-            sources = data.titles.sources(titleId, cur?.first, cur?.second)
             focus.focus(BUTTONS, 0)
+            // Sources come from every addon and can take seconds; the page does not wait for them.
+            sources = data.titles.sources(titleId, cur?.first, cur?.second)
+            sourcesLoaded = true
         }
     }
 

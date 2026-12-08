@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.velvet.core.model.StreamSource
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.PlaybackMoment
@@ -73,6 +74,10 @@ class PlayerState(
     var segment by mutableStateOf<SkipSegment?>(null)
         private set
 
+    /** Why playback cannot start, in words for the viewer. Null while it can. */
+    var problem by mutableStateOf<String?>(null)
+        private set
+
     val source: SourceOption? get() = item?.sources?.getOrNull(sourceIndex)
     val menu: MenuHost = MenuHost { focus }
 
@@ -126,7 +131,10 @@ class PlayerState(
             val loaded = data.titles.playback(titleId, season, episode) ?: return@launch nav.back()
             item = loaded
             sourceIndex = sourceIndex.coerceIn(0, maxOf(0, loaded.sources.size - 1))
+            problem = loaded.problem
+            if (problem != null) return@launch
             startEngine(loaded, loaded.startPositionMs)
+            if (problem != null) return@launch
             report(PlaybackMoment.Started)
             refresh()
             focus.focus(restZone())
@@ -137,9 +145,16 @@ class PlayerState(
     private fun startEngine(loaded: PlaybackItem, positionMs: Long) {
         engine?.release()
         val stream = loaded.sources.getOrNull(sourceIndex)?.stream
+        if (stream is StreamSource.RemoteTorrent && deps != null && deps.serverConfig() == null) {
+            // This source plays through the streaming server, and none is set.
+            engine = null
+            problem = "This source needs your streaming server. Set its address in Settings, then play again."
+            return
+        }
+        problem = null
         engine = if (stream != null && deps != null) {
             val key = listOfNotNull(titleId, season, episode).joinToString(":")
-            ControllerEngine(deps, key, stream, loaded.durationMs, subtitlesEnabled = subtitleIndex > 0, scope = scope)
+            ControllerEngine(deps, key, stream, loaded.durationMs, subtitlesEnabled = subtitleIndex > 0, scope = scope, accountPositionMs = positionMs)
         } else {
             PreviewEngine(loaded.durationMs, positionMs)
         }
@@ -242,7 +257,7 @@ class PlayerState(
     private fun openOption(i: Int) {
         val loaded = item ?: return
         when (i) {
-            0 -> menu.open(MenuModel("Audio", loaded.audioTracks.mapIndexed { n, t ->
+            0 -> if (loaded.audioTracks.isEmpty()) nav.notAvailable("Choosing an audio track") else menu.open(MenuModel("Audio", loaded.audioTracks.mapIndexed { n, t ->
                 // The first track is the source's own; only it can need decoding on the TV.
                 MenuItem(t.label, if (n == 0) source?.audio ?: t.detail else t.detail, if (n == 0 && source?.decodesToPcm == true) pcmBadge(source!!).first else null)
             }, audioIndex) { audioIndex = it })
@@ -303,7 +318,10 @@ class PlayerState(
         val at = stoppedAtMs ?: return
         stoppedAtMs = null
         val loaded = item ?: return
-        if (engine is ControllerEngine) startEngine(loaded, at)
+        if (engine is ControllerEngine) {
+            startEngine(loaded, at)
+            report(PlaybackMoment.Started)
+        }
         refresh()
     }
 
