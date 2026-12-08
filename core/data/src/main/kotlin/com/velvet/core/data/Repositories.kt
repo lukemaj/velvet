@@ -1,0 +1,194 @@
+package com.velvet.core.data
+
+import com.velvet.core.model.AccountState
+import com.velvet.core.model.AddonDescriptor
+import com.velvet.core.model.AddonStream
+import com.velvet.core.model.CatalogPage
+import com.velvet.core.model.CatalogRef
+import com.velvet.core.model.ExternalSubtitle
+import com.velvet.core.model.MetaItem
+import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.PersonalList
+import com.velvet.core.model.PersonalListItem
+import com.velvet.core.model.RemoteServerConfig
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.StremioQrLinkCode
+import com.velvet.core.model.StremioUser
+import com.velvet.core.model.SubtitleParseResult
+import com.velvet.core.model.SubtitleSelectionResult
+import com.velvet.core.model.SubtitleTrackDescriptor
+import com.velvet.core.model.TraktClientCredentials
+import com.velvet.core.model.TraktDeviceCode
+import com.velvet.core.model.TraktMediaIds
+import com.velvet.core.model.TraktScrobbleRequest
+import com.velvet.core.model.TraktScrobbleResult
+import com.velvet.core.model.WatchlistItem
+import com.velvet.core.stremio.AddonFanOutResult
+import com.velvet.core.stremio.ServerHealth
+import com.velvet.core.stremio.TraktDevicePollResult
+import kotlinx.coroutines.flow.Flow
+
+data class LibrarySyncOutcome(
+    val syncedRemoteCount: Int,
+    val pushedLocalCount: Int,
+    val queuedOffline: Boolean = false,
+)
+
+data class WatchlistSyncOutcome(
+    val itemCount: Int,
+    val personalListsCount: Int,
+    val skippedUnchangedByLastActivities: Boolean = false,
+    val stremioMirrorsRemoved: Int = 0,
+)
+
+sealed interface WatchlistToggleResult {
+    data object Synced : WatchlistToggleResult
+    data object QueuedOffline : WatchlistToggleResult
+    data class UnmappedForTrakt(val itemId: String) : WatchlistToggleResult
+    data class UnmatchedOnTrakt(val itemId: String) : WatchlistToggleResult
+}
+
+data class OfflineQueueFlushResult(
+    val succeeded: Int,
+    val failed: Int,
+    val droppedAsStale: Int,
+    val skippedByGuard: Int,
+)
+
+sealed interface ScrobbleExecutionResult {
+    data class Sent(val result: TraktScrobbleResult) : ScrobbleExecutionResult
+    data class Skipped(val reason: String) : ScrobbleExecutionResult
+    data class QueuedOffline(val idempotencyKey: String) : ScrobbleExecutionResult
+}
+
+interface CatalogRepository {
+    fun observeHomeCatalogs(): Flow<List<CatalogRef>>
+    suspend fun loadCatalogPage(
+        ref: CatalogRef,
+        extra: Map<String, String> = emptyMap(),
+        forceRefresh: Boolean = false,
+    ): CatalogPage
+}
+
+interface MetaRepository {
+    suspend fun getMeta(
+        type: String,
+        id: String,
+        forceRefresh: Boolean = false,
+    ): MetaItem?
+}
+
+interface StreamRepository {
+    suspend fun getStreams(
+        type: String,
+        id: String,
+    ): AddonFanOutResult<AddonStream>
+
+    suspend fun resolveStreamUrl(
+        source: StreamSource,
+        serverConfig: RemoteServerConfig? = null,
+    ): String
+}
+
+interface LibraryRepository {
+    fun observeLibrary(): Flow<List<StremioLibraryItem>>
+    fun observeContinueWatching(): Flow<List<StremioLibraryItem>>
+    fun observeItem(id: String): Flow<StremioLibraryItem?>
+    suspend fun syncWithRemote(): LibrarySyncOutcome
+    suspend fun recordPlaybackProgress(
+        item: MetaPreview,
+        positionMs: Long,
+        durationMs: Long,
+        videoId: String? = null,
+    )
+    suspend fun markWatched(
+        item: MetaPreview,
+        watched: Boolean,
+        videoId: String? = null,
+    )
+    suspend fun markEpisodeWatched(
+        item: MetaPreview,
+        videoId: String,
+        orderedVideoIds: List<String> = emptyList(),
+        watched: Boolean,
+    )
+    suspend fun removeFromLibrary(itemId: String)
+}
+
+interface WatchlistRepository {
+    fun observeWatchlist(): Flow<List<WatchlistItem>>
+    fun observeIsOnWatchlist(id: String): Flow<Boolean>
+    fun observePersonalLists(): Flow<List<PersonalList>>
+    fun observeHomePersonalLists(): Flow<List<PersonalList>>
+    fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>>
+    suspend fun toggleWatchlist(
+        item: MetaPreview,
+        add: Boolean,
+        explicitIds: TraktMediaIds? = null,
+    ): WatchlistToggleResult
+    suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean)
+    suspend fun syncWatchlistAndLists(forceRefresh: Boolean = false): WatchlistSyncOutcome
+}
+
+interface SearchRepository {
+    suspend fun search(
+        query: String,
+        typeFilter: String? = null,
+    ): AddonFanOutResult<MetaPreview>
+}
+
+interface SubtitleRepository {
+    suspend fun getSubtitles(
+        type: String,
+        id: String,
+        extra: Map<String, String> = emptyMap(),
+    ): AddonFanOutResult<ExternalSubtitle>
+
+    suspend fun loadExternalSubtitle(subtitle: ExternalSubtitle): SubtitleParseResult
+
+    fun selectSubtitleTrack(
+        availableTracks: List<SubtitleTrackDescriptor>,
+        subtitlesEnabledByUser: Boolean,
+        preferredSubtitleLanguage: String?,
+        activeAudioLanguage: String?,
+        preferredAudioLanguage: String?,
+    ): SubtitleSelectionResult
+}
+
+interface TraktScrobbleRepository {
+    suspend fun scrobble(request: TraktScrobbleRequest): ScrobbleExecutionResult
+}
+
+interface AccountRepository {
+    fun observeAccountState(): Flow<AccountState>
+    fun observeInstalledAddons(): Flow<List<AddonDescriptor>>
+    suspend fun startStremioQrLogin(): StremioQrLinkCode
+    suspend fun pollStremioQrLogin(code: String): Boolean
+    suspend fun signInStremioWithPassword(email: String, password: String): StremioUser
+    suspend fun signOutStremio()
+    suspend fun refreshAddons(): List<AddonDescriptor>
+    suspend fun configureTraktCredentials(credentials: TraktClientCredentials)
+    suspend fun startTraktDeviceAuth(): TraktDeviceCode
+    suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult
+    suspend fun disconnectTrakt()
+    suspend fun getRemoteServerConfig(): RemoteServerConfig?
+    suspend fun setRemoteServerConfig(config: RemoteServerConfig)
+    suspend fun probeRemoteServer(config: RemoteServerConfig): ServerHealth
+    suspend fun flushOfflineQueue(): OfflineQueueFlushResult
+}
+
+/**
+ * Aggregated data facade for Milestone 3 UI screens and ViewModels.
+ */
+interface VelvetDataClient {
+    val catalogs: CatalogRepository
+    val meta: MetaRepository
+    val streams: StreamRepository
+    val library: LibraryRepository
+    val watchlist: WatchlistRepository
+    val search: SearchRepository
+    val subtitles: SubtitleRepository
+    val scrobble: TraktScrobbleRepository
+    val account: AccountRepository
+}

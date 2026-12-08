@@ -20,6 +20,7 @@ include(
     ":core:model",
     ":core:stremio",
     ":core:storage",
+    ":core:data",
     ":player",
     ":app",
     ":feature:api",
