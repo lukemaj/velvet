@@ -1,0 +1,545 @@
+package com.velvet.core.stremio
+
+import com.velvet.core.model.PersonalList
+import com.velvet.core.model.PersonalListItem
+import com.velvet.core.model.TelemetryRedactor
+import com.velvet.core.model.TraktClientCredentials
+import com.velvet.core.model.TraktDeviceCode
+import com.velvet.core.model.TraktLastActivities
+import com.velvet.core.model.TraktMediaIds
+import com.velvet.core.model.TraktMediaType
+import com.velvet.core.model.TraktScrobbleAction
+import com.velvet.core.model.TraktScrobbleRequest
+import com.velvet.core.model.TraktScrobbleResult
+import com.velvet.core.model.TraktToken
+import com.velvet.core.model.TraktWatchlistMutation
+import com.velvet.core.model.WatchlistItem
+import com.velvet.core.model.WatchlistSource
+import java.io.IOException
+import java.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+sealed interface TraktDevicePollResult {
+    data class Authorized(val token: TraktToken) : TraktDevicePollResult
+    data object Pending : TraktDevicePollResult
+    data object SlowDown : TraktDevicePollResult
+    data object Expired : TraktDevicePollResult
+    data object Denied : TraktDevicePollResult
+    data object AlreadyUsed : TraktDevicePollResult
+    data object InvalidCode : TraktDevicePollResult
+}
+
+data class TraktSyncCounts(
+    val addedMovies: Int = 0,
+    val addedShows: Int = 0,
+    val deletedMovies: Int = 0,
+    val deletedShows: Int = 0,
+)
+
+data class TraktHistoryEntry(
+    val historyId: Long,
+    val watchedAtEpochMs: Long,
+    val mediaType: TraktMediaType,
+    val ids: TraktMediaIds,
+    val season: Int? = null,
+    val episode: Int? = null,
+)
+
+class TraktApiException(
+    message: String,
+    val httpStatus: Int? = null,
+    cause: Throwable? = null,
+) : IOException(TelemetryRedactor.redactText(message), cause)
+
+/**
+ * Pure Kotlin Trakt API v2 client with zero embedded secrets:
+ * - Device-code OAuth (`POST /oauth/device/code`, `/oauth/device/token`, `/oauth/token`)
+ * - Scrobbling (`POST /scrobble/start|pause|stop`) & History (`GET /sync/history`)
+ * - Watchlist & Last Activities (`GET /sync/last_activities`, `GET/POST /sync/watchlist`, `POST /sync/watchlist/remove`)
+ * - Optional Personal Lists (`GET /users/me/lists`, `GET /users/me/lists/{id}/items`)
+ */
+class TraktClient(
+    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
+    private val json: Json = Json { ignoreUnknownKeys = true },
+) {
+    suspend fun requestDeviceCode(
+        credentials: TraktClientCredentials,
+    ): TraktDeviceCode = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("client_id", JsonPrimitive(credentials.clientId))
+        }
+        val body = executeJson(
+            method = "POST",
+            path = "/oauth/device/code",
+            credentials = credentials,
+            accessToken = null,
+            payload = payload,
+        )
+        val obj = parseObject(body, "device_code")
+        TraktDeviceCode(
+            deviceCode = obj.str("device_code") ?: throw TraktApiException("Missing device_code"),
+            userCode = obj.str("user_code") ?: throw TraktApiException("Missing user_code"),
+            verificationUrl = obj.str("verification_url") ?: "https://trakt.tv/activate",
+            expiresInSec = obj.int("expires_in") ?: 600,
+            intervalSec = obj.int("interval") ?: 5,
+        )
+    }
+
+    suspend fun pollDeviceToken(
+        credentials: TraktClientCredentials,
+        deviceCode: String,
+    ): TraktDevicePollResult = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("code", JsonPrimitive(deviceCode))
+            put("client_id", JsonPrimitive(credentials.clientId))
+            put("client_secret", JsonPrimitive(credentials.clientSecret))
+        }
+        val request = buildRequest(
+            method = "POST",
+            path = "/oauth/device/token",
+            credentials = credentials,
+            accessToken = null,
+            payload = payload,
+        )
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                when (response.code) {
+                    200 -> TraktDevicePollResult.Authorized(parseToken(parseObject(raw, "device_token")))
+                    400 -> TraktDevicePollResult.Pending
+                    404 -> TraktDevicePollResult.InvalidCode
+                    409 -> TraktDevicePollResult.AlreadyUsed
+                    410 -> TraktDevicePollResult.Expired
+                    418 -> TraktDevicePollResult.Denied
+                    429 -> TraktDevicePollResult.SlowDown
+                    else -> throw TraktApiException(
+                        message = "Trakt device token poll failed with HTTP ${response.code}",
+                        httpStatus = response.code,
+                    )
+                }
+            }
+        } catch (e: TraktApiException) {
+            throw e
+        } catch (e: IOException) {
+            throw TraktApiException("Trakt network error: ${e.javaClass.simpleName}", cause = e)
+        }
+    }
+
+    suspend fun refreshToken(
+        credentials: TraktClientCredentials,
+        refreshToken: String,
+    ): TraktToken = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("refresh_token", JsonPrimitive(refreshToken))
+            put("client_id", JsonPrimitive(credentials.clientId))
+            put("client_secret", JsonPrimitive(credentials.clientSecret))
+            put("grant_type", JsonPrimitive("refresh_token"))
+        }
+        val body = executeJson(
+            method = "POST",
+            path = "/oauth/token",
+            credentials = credentials,
+            accessToken = null,
+            payload = payload,
+        )
+        parseToken(parseObject(body, "refresh_token"))
+    }
+
+    suspend fun scrobble(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        request: TraktScrobbleRequest,
+    ): TraktScrobbleResult = withContext(Dispatchers.IO) {
+        val endpoint = when (request.action) {
+            TraktScrobbleAction.START -> "/scrobble/start"
+            TraktScrobbleAction.PAUSE -> "/scrobble/pause"
+            TraktScrobbleAction.STOP -> "/scrobble/stop"
+        }
+        val payload = buildScrobblePayload(request)
+        val body = executeJson(
+            method = "POST",
+            path = endpoint,
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = payload,
+        )
+        val obj = parseObject(body, "scrobble")
+        val actionStr = obj.str("action") ?: request.action.name.lowercase()
+        val progress = (obj["progress"] as? JsonPrimitive)?.doubleOrNull ?: request.progressPercent
+        TraktScrobbleResult(
+            action = actionStr,
+            progressPercent = progress,
+            historyEntryRecorded = actionStr.equals("scrobble", ignoreCase = true) || request.completesHistoryEntry,
+        )
+    }
+
+    suspend fun getHistory(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        limit: Int = 20,
+    ): List<TraktHistoryEntry> = withContext(Dispatchers.IO) {
+        val body = executeJson(
+            method = "GET",
+            path = "/sync/history?limit=$limit",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = null,
+        )
+        val array = parseArray(body, "history")
+        array.mapNotNull { el -> (el as? JsonObject)?.let(::parseHistoryEntry) }
+    }
+
+    suspend fun getLastActivities(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+    ): TraktLastActivities = withContext(Dispatchers.IO) {
+        val body = executeJson(
+            method = "GET",
+            path = "/sync/last_activities",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = null,
+        )
+        val obj = parseObject(body, "last_activities")
+        val movies = obj["movies"] as? JsonObject
+        val shows = obj["shows"] as? JsonObject
+        val episodes = obj["episodes"] as? JsonObject
+        val lists = obj["lists"] as? JsonObject
+        TraktLastActivities(
+            allIso = obj.str("all"),
+            moviesWatchedAtIso = movies?.str("watched_at"),
+            moviesWatchlistedAtIso = movies?.str("watchlisted_at"),
+            showsWatchlistedAtIso = shows?.str("watchlisted_at"),
+            episodesWatchedAtIso = episodes?.str("watched_at"),
+            listsUpdatedAtIso = lists?.str("updated_at"),
+        )
+    }
+
+    suspend fun getWatchlist(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+    ): List<WatchlistItem> = withContext(Dispatchers.IO) {
+        val body = executeJson(
+            method = "GET",
+            path = "/sync/watchlist",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = null,
+        )
+        val array = parseArray(body, "watchlist")
+        array.mapNotNull { el -> (el as? JsonObject)?.let(::parseWatchlistItem) }
+    }
+
+    suspend fun addToWatchlist(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        mutation: TraktWatchlistMutation,
+    ): TraktSyncCounts = withContext(Dispatchers.IO) {
+        val payload = buildWatchlistMutationPayload(mutation)
+        val body = executeJson(
+            method = "POST",
+            path = "/sync/watchlist",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = payload,
+        )
+        parseSyncCounts(parseObject(body, "watchlist_add"))
+    }
+
+    suspend fun removeFromWatchlist(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        mutation: TraktWatchlistMutation,
+    ): TraktSyncCounts = withContext(Dispatchers.IO) {
+        val payload = buildWatchlistMutationPayload(mutation)
+        val body = executeJson(
+            method = "POST",
+            path = "/sync/watchlist/remove",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = payload,
+        )
+        parseSyncCounts(parseObject(body, "watchlist_remove"))
+    }
+
+    suspend fun getPersonalLists(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+    ): List<PersonalList> = withContext(Dispatchers.IO) {
+        val body = executeJson(
+            method = "GET",
+            path = "/users/me/lists",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = null,
+        )
+        val array = parseArray(body, "personal_lists")
+        array.mapNotNull { el -> (el as? JsonObject)?.let(::parsePersonalList) }
+    }
+
+    suspend fun getPersonalListItems(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        listId: String,
+    ): List<PersonalListItem> = withContext(Dispatchers.IO) {
+        val body = executeJson(
+            method = "GET",
+            path = "/users/me/lists/$listId/items",
+            credentials = credentials,
+            accessToken = accessToken,
+            payload = null,
+        )
+        val array = parseArray(body, "personal_list_items")
+        array.mapNotNull { el -> (el as? JsonObject)?.let { parsePersonalListItem(listId, it) } }
+    }
+
+    private fun buildScrobblePayload(request: TraktScrobbleRequest): JsonObject = buildJsonObject {
+        when (request.mediaType) {
+            TraktMediaType.MOVIE -> {
+                put("movie", buildJsonObject { put("ids", serializeIds(request.ids)) })
+            }
+            TraktMediaType.SHOW -> {
+                put("show", buildJsonObject { put("ids", serializeIds(request.ids)) })
+            }
+            TraktMediaType.EPISODE -> {
+                put("show", buildJsonObject { put("ids", serializeIds(request.ids)) })
+                put(
+                    "episode",
+                    buildJsonObject {
+                        request.season?.let { put("season", JsonPrimitive(it)) }
+                        request.episode?.let { put("number", JsonPrimitive(it)) }
+                    },
+                )
+            }
+        }
+        put("progress", JsonPrimitive(request.progressPercent.coerceIn(0.0, 100.0)))
+    }
+
+    private fun buildWatchlistMutationPayload(mutation: TraktWatchlistMutation): JsonObject = buildJsonObject {
+        val key = if (mutation.type.equals("series", ignoreCase = true) || mutation.type.equals("show", ignoreCase = true)) {
+            "shows"
+        } else {
+            "movies"
+        }
+        put(
+            key,
+            buildJsonArray {
+                add(buildJsonObject { put("ids", serializeIds(mutation.ids)) })
+            },
+        )
+    }
+
+    private fun serializeIds(ids: TraktMediaIds): JsonObject = buildJsonObject {
+        ids.imdb?.let { put("imdb", JsonPrimitive(it)) }
+        ids.trakt?.let { put("trakt", JsonPrimitive(it)) }
+        ids.tmdb?.let { put("tmdb", JsonPrimitive(it)) }
+        ids.tvdb?.let { put("tvdb", JsonPrimitive(it)) }
+        ids.slug?.let { put("slug", JsonPrimitive(it)) }
+    }
+
+    private fun buildRequest(
+        method: String,
+        path: String,
+        credentials: TraktClientCredentials,
+        accessToken: String?,
+        payload: JsonObject?,
+    ): Request {
+        val url = "${apiBaseUrl.trimEnd('/')}$path"
+        val builder = Request.Builder()
+            .url(url)
+            .header("content-type", "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", credentials.clientId)
+        if (!accessToken.isNullOrBlank()) {
+            builder.header("authorization", "Bearer $accessToken")
+        }
+        when (method) {
+            "GET" -> builder.get()
+            "POST" -> {
+                val raw = json.encodeToString(JsonObject.serializer(), payload ?: buildJsonObject {})
+                builder.post(raw.toRequestBody(JSON_MEDIA_TYPE))
+            }
+            else -> throw IllegalArgumentException("Unsupported HTTP method $method")
+        }
+        return builder.build()
+    }
+
+    private fun executeJson(
+        method: String,
+        path: String,
+        credentials: TraktClientCredentials,
+        accessToken: String?,
+        payload: JsonObject?,
+    ): String {
+        val request = buildRequest(method, path, credentials, accessToken, payload)
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw TraktApiException(
+                        message = "Trakt $method $path failed with HTTP ${response.code}",
+                        httpStatus = response.code,
+                    )
+                }
+                raw
+            }
+        } catch (e: TraktApiException) {
+            throw e
+        } catch (e: IOException) {
+            throw TraktApiException("Trakt network error: ${e.javaClass.simpleName}", cause = e)
+        }
+    }
+
+    private fun parseObject(body: String, label: String): JsonObject =
+        try {
+            json.parseToJsonElement(body).jsonObject
+        } catch (e: Exception) {
+            throw TraktApiException("Invalid JSON in Trakt $label response", cause = e)
+        }
+
+    private fun parseArray(body: String, label: String): JsonArray =
+        try {
+            json.parseToJsonElement(body).jsonArray
+        } catch (e: Exception) {
+            throw TraktApiException("Invalid JSON array in Trakt $label response", cause = e)
+        }
+
+    private fun parseToken(obj: JsonObject): TraktToken = TraktToken(
+        accessToken = obj.str("access_token") ?: throw TraktApiException("Missing access_token"),
+        refreshToken = obj.str("refresh_token") ?: throw TraktApiException("Missing refresh_token"),
+        expiresInSec = obj.long("expires_in") ?: 7_776_000L,
+        createdAtEpochSec = obj.long("created_at") ?: Instant.now().epochSecond,
+    )
+
+    private fun parseIds(obj: JsonObject?): TraktMediaIds = TraktMediaIds(
+        imdb = obj?.str("imdb"),
+        trakt = obj?.long("trakt"),
+        tmdb = obj?.long("tmdb"),
+        tvdb = obj?.long("tvdb"),
+        slug = obj?.str("slug"),
+    )
+
+    private fun parseWatchlistItem(obj: JsonObject): WatchlistItem? {
+        val rawType = obj.str("type") ?: return null
+        val (stremioType, mediaObj) = when (rawType) {
+            "movie" -> "movie" to (obj["movie"] as? JsonObject)
+            "show" -> "series" to (obj["show"] as? JsonObject)
+            else -> return null
+        }
+        val media = mediaObj ?: return null
+        val ids = parseIds(media["ids"] as? JsonObject)
+        val contentId = ids.primaryContentId()
+        return WatchlistItem(
+            id = contentId,
+            type = stremioType,
+            title = media.str("title") ?: contentId,
+            year = media.int("year"),
+            ids = ids,
+            listedAtEpochMs = obj.str("listed_at")?.let(::parseIsoEpochMs) ?: 0L,
+            source = WatchlistSource.TRAKT,
+        )
+    }
+
+    private fun parsePersonalList(obj: JsonObject): PersonalList? {
+        val ids = obj["ids"] as? JsonObject ?: return null
+        val traktId = ids.long("trakt")?.toString() ?: ids.str("slug") ?: return null
+        val slug = ids.str("slug") ?: traktId
+        val name = obj.str("name") ?: slug
+        return PersonalList(
+            id = traktId,
+            slug = slug,
+            name = name,
+            description = obj.str("description"),
+            itemCount = obj.int("item_count") ?: 0,
+            updatedAtEpochMs = obj.str("updated_at")?.let(::parseIsoEpochMs) ?: 0L,
+        )
+    }
+
+    private fun parsePersonalListItem(listId: String, obj: JsonObject): PersonalListItem? {
+        val rawType = obj.str("type") ?: return null
+        val (stremioType, mediaObj) = when (rawType) {
+            "movie" -> "movie" to (obj["movie"] as? JsonObject)
+            "show" -> "series" to (obj["show"] as? JsonObject)
+            else -> return null
+        }
+        val media = mediaObj ?: return null
+        val ids = parseIds(media["ids"] as? JsonObject)
+        val contentId = ids.primaryContentId()
+        return PersonalListItem(
+            listId = listId,
+            rank = obj.int("rank") ?: 0,
+            id = contentId,
+            type = stremioType,
+            title = media.str("title") ?: contentId,
+            year = media.int("year"),
+            ids = ids,
+            listedAtEpochMs = obj.str("listed_at")?.let(::parseIsoEpochMs) ?: 0L,
+        )
+    }
+
+    private fun parseHistoryEntry(obj: JsonObject): TraktHistoryEntry? {
+        val historyId = obj.long("id") ?: return null
+        val watchedAt = obj.str("watched_at")?.let(::parseIsoEpochMs) ?: 0L
+        val rawType = obj.str("type") ?: return null
+        return when (rawType) {
+            "movie" -> {
+                val movie = obj["movie"] as? JsonObject ?: return null
+                TraktHistoryEntry(
+                    historyId = historyId,
+                    watchedAtEpochMs = watchedAt,
+                    mediaType = TraktMediaType.MOVIE,
+                    ids = parseIds(movie["ids"] as? JsonObject),
+                )
+            }
+            "episode" -> {
+                val show = obj["show"] as? JsonObject ?: return null
+                val ep = obj["episode"] as? JsonObject
+                TraktHistoryEntry(
+                    historyId = historyId,
+                    watchedAtEpochMs = watchedAt,
+                    mediaType = TraktMediaType.EPISODE,
+                    ids = parseIds(show["ids"] as? JsonObject),
+                    season = ep?.int("season"),
+                    episode = ep?.int("number"),
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun parseSyncCounts(obj: JsonObject): TraktSyncCounts {
+        val added = obj["added"] as? JsonObject
+        val deleted = obj["deleted"] as? JsonObject
+        return TraktSyncCounts(
+            addedMovies = added?.int("movies") ?: 0,
+            addedShows = added?.int("shows") ?: 0,
+            deletedMovies = deleted?.int("movies") ?: 0,
+            deletedShows = deleted?.int("shows") ?: 0,
+        )
+    }
+
+    private fun parseIsoEpochMs(raw: String): Long? =
+        runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+
+    companion object {
+        const val DEFAULT_API_BASE_URL = "https://api.trakt.tv"
+        const val TRAKT_API_VERSION = "2"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
