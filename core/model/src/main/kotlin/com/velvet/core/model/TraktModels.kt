@@ -153,6 +153,8 @@ data class TraktScrobbleResult(
     val historyEntryRecorded: Boolean,
     val alreadyRecorded: Boolean = false,
     val historyId: Long? = null,
+    val conflictWatchedAtEpochMs: Long? = null,
+    val conflictExpiresAtEpochMs: Long? = null,
 )
 
 @Serializable

@@ -198,6 +198,21 @@ interface OfflineMutationDao {
     ): OfflineMutationEntity?
 
     @Query(
+        "SELECT * FROM offline_mutations WHERE accountScope = :accountScope AND mutationType IN (:mutationTypes) AND dedupeKey = :dedupeKey ORDER BY id DESC LIMIT 1",
+    )
+    suspend fun findLatestForDedupeKey(
+        accountScope: String,
+        mutationTypes: List<String>,
+        dedupeKey: String,
+    ): OfflineMutationEntity?
+
+    @Query("SELECT * FROM offline_mutations WHERE id = :id LIMIT 1")
+    suspend fun findById(id: Long): OfflineMutationEntity?
+
+    @Query("UPDATE offline_mutations SET payloadJson = :payloadJson, attemptCount = :attemptCount WHERE id = :id")
+    suspend fun updatePayloadAndAttempt(id: Long, payloadJson: String, attemptCount: Int)
+
+    @Query(
         "DELETE FROM offline_mutations WHERE accountScope = :accountScope AND mutationType = :mutationType AND dedupeKey = :dedupeKey",
     )
     suspend fun deleteByDedupeKey(accountScope: String, mutationType: String, dedupeKey: String)
