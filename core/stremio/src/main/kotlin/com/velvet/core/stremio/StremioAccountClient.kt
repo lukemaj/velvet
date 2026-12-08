@@ -9,6 +9,7 @@ import com.velvet.core.model.StremioUser
 import java.io.IOException
 import java.net.URLEncoder
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -51,7 +52,7 @@ class StremioAccountException(
  * - Library datastore sync (`datastoreMeta`, `datastoreGet`, `datastorePut`) preserving unknown wire fields.
  */
 class StremioAccountClient(
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = defaultHttpClient(),
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
     private val linkApiBaseUrl: String = DEFAULT_LINK_API_BASE_URL,
     private val json: Json = Json { ignoreUnknownKeys = true },
@@ -390,5 +391,12 @@ class StremioAccountClient(
         private const val QR_CODE_PENDING = 101L
         private const val QR_CODE_EXPIRED = 102L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
     }
 }

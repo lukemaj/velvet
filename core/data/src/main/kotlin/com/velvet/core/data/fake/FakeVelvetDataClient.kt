@@ -4,6 +4,7 @@ import com.velvet.core.data.AccountRepository
 import com.velvet.core.data.CatalogRepository
 import com.velvet.core.data.LibraryRepository
 import com.velvet.core.data.LibrarySyncOutcome
+import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.MetaRepository
 import com.velvet.core.data.OfflineQueueFlushResult
 import com.velvet.core.data.ScrobbleExecutionResult
@@ -201,7 +202,7 @@ class FakeVelvetDataClient(
             videoId: String?,
             isSeek: Boolean,
             isNewPlaySession: Boolean,
-        ) {
+        ): LibraryWriteResult {
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
@@ -238,6 +239,7 @@ class FakeVelvetDataClient(
                 state = result.state,
             )
             fakeLibrary.value = current
+            return LibraryWriteResult.Saved
         }
 
         override suspend fun finishPlaybackSession(
@@ -245,9 +247,9 @@ class FakeVelvetDataClient(
             positionMs: Long,
             durationMs: Long,
             videoId: String?,
-        ) {
+        ): LibraryWriteResult {
             val current = fakeLibrary.value.toMutableMap()
-            val existing = current[item.id] ?: return
+            val existing = current[item.id] ?: return LibraryWriteResult.Saved
             val now = existing.mtimeEpochMs + 1000L
             val targetVideoId = videoId ?: existing.state.videoId ?: item.id
             val posKey = "${item.id}|$targetVideoId"
@@ -262,17 +264,17 @@ class FakeVelvetDataClient(
             )
             current[item.id] = existing.copy(mtimeEpochMs = now, state = ended)
             fakeLibrary.value = current
+            return LibraryWriteResult.Saved
         }
 
-        override suspend fun markWatched(item: MetaPreview, watched: Boolean, videoId: String?) {
+        override suspend fun markWatched(item: MetaPreview, watched: Boolean, videoId: String?): LibraryWriteResult {
             if (videoId != null && videoId != item.id) {
-                markEpisodeWatched(
+                return markEpisodeWatched(
                     item = item,
                     videoId = videoId,
                     orderedVideoIds = metaById[item.id]?.videos?.map { it.id }.orEmpty(),
                     watched = watched,
                 )
-                return
             }
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
@@ -299,6 +301,7 @@ class FakeVelvetDataClient(
                 ),
             )
             fakeLibrary.value = current
+            return LibraryWriteResult.Saved
         }
 
         override suspend fun markEpisodeWatched(
@@ -306,7 +309,7 @@ class FakeVelvetDataClient(
             videoId: String,
             orderedVideoIds: List<String>,
             watched: Boolean,
-        ) {
+        ): LibraryWriteResult {
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
@@ -332,13 +335,15 @@ class FakeVelvetDataClient(
                 state = nextState,
             )
             fakeLibrary.value = current
+            return LibraryWriteResult.Saved
         }
 
-        override suspend fun removeFromLibrary(itemId: String) {
+        override suspend fun removeFromLibrary(itemId: String): LibraryWriteResult {
             val current = fakeLibrary.value.toMutableMap()
-            val existing = current[itemId] ?: return
+            val existing = current[itemId] ?: return LibraryWriteResult.Saved
             current[itemId] = existing.copy(removed = true, temp = false, mtimeEpochMs = existing.mtimeEpochMs + 1000L)
             fakeLibrary.value = current
+            return LibraryWriteResult.Saved
         }
     }
 

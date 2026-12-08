@@ -16,6 +16,7 @@ import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistSource
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -79,7 +80,7 @@ class TraktApiException(
  * - HTTP 409 on scrobble treated as already recorded.
  */
 class TraktClient(
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = defaultHttpClient(),
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
     private val authBaseUrl: String = DEFAULT_AUTH_BASE_URL,
     private val json: Json = Json { ignoreUnknownKeys = true },
@@ -674,5 +675,12 @@ class TraktClient(
         private const val DEFAULT_PAGE_LIMIT = 100
         private const val MAX_PAGINATION_PAGES = 100
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
     }
 }

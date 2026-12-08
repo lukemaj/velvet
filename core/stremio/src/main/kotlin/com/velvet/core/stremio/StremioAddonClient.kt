@@ -71,7 +71,7 @@ class StremioAddonException(
  * (`proxyHeaders.request`, `notWebReady`, `bingeGroup`).
  */
 class StremioAddonClient(
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = defaultHttpClient(),
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val defaultTimeoutMs: Long = DEFAULT_ADDON_TIMEOUT_MS,
 ) {
@@ -680,6 +680,13 @@ class StremioAddonClient(
         const val DEFAULT_ADDON_TIMEOUT_MS = 8_000L
         private val ANIME_ABSOLUTE_ID_PREFIXES = setOf("kitsu", "mal", "anidb", "anilist")
         private val PREFIXED_SEASON_EPISODE_IDS = setOf("tmdb", "tvdb", "trakt")
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
     }
 }
 

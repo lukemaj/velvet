@@ -49,8 +49,8 @@ class VelvetDataStorageTest {
         )
         db1.offlineMutationDao().enqueueReplacingDedupe(
             OfflineMutationEntity(
-                accountScope = "stremio:u1",
-                mutationType = OfflineMutationTypes.STREMIO_LIBRARY_PUT,
+                accountScope = "trakt:u1",
+                mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
                 dedupeKey = "tt5551234",
                 payloadJson = """{"step":1}""",
                 createdAtMs = 100L,
@@ -58,8 +58,8 @@ class VelvetDataStorageTest {
         )
         db1.offlineMutationDao().enqueueReplacingDedupe(
             OfflineMutationEntity(
-                accountScope = "stremio:u1",
-                mutationType = OfflineMutationTypes.STREMIO_LIBRARY_PUT,
+                accountScope = "trakt:u1",
+                mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
                 dedupeKey = "tt5551234",
                 payloadJson = """{"step":2}""",
                 createdAtMs = 200L,
@@ -81,7 +81,7 @@ class VelvetDataStorageTest {
 
         val pending = db2.offlineMutationDao().getAllPending()
         assertEquals(1, pending.size)
-        assertEquals("stremio:u1", pending.single().accountScope)
+        assertEquals("trakt:u1", pending.single().accountScope)
         assertEquals("""{"step":2}""", pending.single().payloadJson)
         assertTrue(db2.completedScrobbleDao().exists("STOP:MOVIE:tt5551234:s1"))
         db2.close()

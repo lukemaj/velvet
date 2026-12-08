@@ -21,6 +21,16 @@ interface SecretCipher {
 }
 
 /**
+ * Distinguishes absent credentials ([Missing]) from transient or Keystore decryption failures
+ * ([Unreadable]) so startup validation never wipes valid local data or Trakt queues on a read error.
+ */
+sealed interface SecretReadResult<out T> {
+    data class Present<T>(val value: T) : SecretReadResult<T>
+    data object Missing : SecretReadResult<Nothing>
+    data class Unreadable(val reason: String) : SecretReadResult<Nothing>
+}
+
+/**
  * Hardware/OS-backed AES-256-GCM encryption via AndroidKeyStore (minSdk = 28).
  * Fails closed when AndroidKeyStore is unavailable; never falls back to an embedded or shared key.
  */
@@ -95,7 +105,9 @@ class SecureCredentialsStore(
         putEncrypted(KEY_STREMIO_AUTH_KEY, authKey)
     }
 
-    fun getStremioAuthKey(): String? = getDecrypted(KEY_STREMIO_AUTH_KEY)
+    fun getStremioAuthKey(): String? = (readStremioAuthKeyResult() as? SecretReadResult.Present)?.value
+
+    fun readStremioAuthKeyResult(): SecretReadResult<String> = getDecryptedResult(KEY_STREMIO_AUTH_KEY)
 
     /**
      * Atomically persists both Stremio `authKey` and `user` in a single synchronous `commit()`
@@ -121,10 +133,16 @@ class SecureCredentialsStore(
         putEncrypted(KEY_STREMIO_USER_JSON, json.encodeToString(StremioUser.serializer(), user))
     }
 
-    fun getStremioUser(): StremioUser? {
-        val raw = getDecrypted(KEY_STREMIO_USER_JSON) ?: return null
-        return runCatching { json.decodeFromString(StremioUser.serializer(), raw) }.getOrNull()
-    }
+    fun getStremioUser(): StremioUser? = (readStremioUserResult() as? SecretReadResult.Present)?.value
+
+    fun readStremioUserResult(): SecretReadResult<StremioUser> =
+        when (val res = getDecryptedResult(KEY_STREMIO_USER_JSON)) {
+            is SecretReadResult.Present -> runCatching {
+                SecretReadResult.Present(json.decodeFromString(StremioUser.serializer(), res.value))
+            }.getOrElse { SecretReadResult.Unreadable("corrupt_stremio_user") }
+            SecretReadResult.Missing -> SecretReadResult.Missing
+            is SecretReadResult.Unreadable -> res
+        }
 
     fun saveTraktCredentials(credentials: TraktClientCredentials) {
         putEncrypted(
@@ -142,16 +160,24 @@ class SecureCredentialsStore(
         putEncrypted(KEY_TRAKT_TOKEN, json.encodeToString(TraktToken.serializer(), token))
     }
 
-    fun getTraktToken(): TraktToken? {
-        val raw = getDecrypted(KEY_TRAKT_TOKEN) ?: return null
-        return runCatching { json.decodeFromString(TraktToken.serializer(), raw) }.getOrNull()
-    }
+    fun getTraktToken(): TraktToken? = (readTraktTokenResult() as? SecretReadResult.Present)?.value
+
+    fun readTraktTokenResult(): SecretReadResult<TraktToken> =
+        when (val res = getDecryptedResult(KEY_TRAKT_TOKEN)) {
+            is SecretReadResult.Present -> runCatching {
+                SecretReadResult.Present(json.decodeFromString(TraktToken.serializer(), res.value))
+            }.getOrElse { SecretReadResult.Unreadable("corrupt_trakt_token") }
+            SecretReadResult.Missing -> SecretReadResult.Missing
+            is SecretReadResult.Unreadable -> res
+        }
 
     fun saveTraktAccountId(accountId: String) {
         putEncrypted(KEY_TRAKT_ACCOUNT_ID, accountId)
     }
 
-    fun getTraktAccountId(): String? = getDecrypted(KEY_TRAKT_ACCOUNT_ID)
+    fun getTraktAccountId(): String? = (readTraktAccountIdResult() as? SecretReadResult.Present)?.value
+
+    fun readTraktAccountIdResult(): SecretReadResult<String> = getDecryptedResult(KEY_TRAKT_ACCOUNT_ID)
 
     /**
      * Atomically persists both Trakt `accountId` (slug) and `token` in a single synchronous `commit()`
@@ -186,9 +212,22 @@ class SecureCredentialsStore(
         prefs.edit().putString(key, cipher.encrypt(value)).apply()
     }
 
-    private fun getDecrypted(key: String): String? {
-        val raw = prefs.getString(key, null) ?: return null
-        return cipher.decrypt(raw)
+    private fun getDecrypted(key: String): String? =
+        (getDecryptedResult(key) as? SecretReadResult.Present)?.value
+
+    private fun getDecryptedResult(key: String): SecretReadResult<String> {
+        if (!prefs.contains(key)) return SecretReadResult.Missing
+        val raw = prefs.getString(key, null) ?: return SecretReadResult.Missing
+        val decrypted = try {
+            cipher.decrypt(raw)
+        } catch (_: Exception) {
+            return SecretReadResult.Unreadable("cipher_exception")
+        }
+        return if (decrypted != null) {
+            SecretReadResult.Present(decrypted)
+        } else {
+            SecretReadResult.Unreadable("decrypt_returned_null")
+        }
     }
 
     companion object {
