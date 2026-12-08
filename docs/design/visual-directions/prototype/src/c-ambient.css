@@ -1,0 +1,82 @@
+/* Direction C as a prototype: what ../../src/c-ambient/style.css draws, plus
+   movement. Focus grows with a transform on one layer, as the app will do it;
+   the PNG source sized the focused card instead, to render repeatably. */
+@property --acc { syntax: "<color>"; inherits: true; initial-value: #b9afff; }
+#screen { transition: --acc .25s ease; }
+.dock-item, .slide, .cw, .poster, .res, .play, .round, .p-opt, .src, .chip.lg, .eprow, .key, .genre, .mic, .t-btn, .skip, .timeline, .dots i { cursor: pointer; }
+.dock-item, .play, .round, .chip, .eprow, .key, .genre, .mic, .t-btn, .skip, .src, .mi, .cw, .poster, .res > b, .res > span {
+  transition: transform .2s cubic-bezier(.2, .7, .2, 1), background-color .18s ease, color .18s ease, box-shadow .2s ease, opacity .2s ease; }
+
+/* home */
+.page { position: absolute; inset: 0; }
+.glow-home { inset: auto; left: 0; top: 0; width: 1240px; height: 760px; will-change: transform;
+  background: radial-gradient(620px 380px at 50% 50%, color-mix(in srgb, var(--acc) 30%, transparent), transparent 70%);
+  transition: transform .25s cubic-bezier(.2, .7, .2, 1), opacity .25s ease; }
+.edge { position: absolute; left: 0; top: 0; bottom: 0; width: 184px; background: linear-gradient(90deg, #000 62%, transparent); pointer-events: none; }
+.track-x { position: absolute; left: 0; top: 0; height: 392px; }
+.slide { opacity: .42; transition: opacity .25s ease, box-shadow .2s ease; }
+.slide.cur { opacity: 1; }
+.slide.prev { opacity: 0; }
+.slide .slide-card, .slide .tag { transition: opacity .25s ease; }
+.slide:not(.cur) .slide-card, .slide:not(.cur) .tag { opacity: 0; }
+.slide.focus { box-shadow: 0 0 0 5px var(--acc), 0 0 80px color-mix(in srgb, var(--acc) 40%, transparent); }
+.dots i { transition: width .2s ease, background-color .2s ease; }
+
+/* focus */
+.dock-item.focus { color: #fff; transform: scale(1.08); box-shadow: 0 0 0 4px var(--acc), 0 0 40px color-mix(in srgb, var(--acc) 50%, transparent); }
+.dock-item.on.focus { color: #000; }
+.cw.focus { width: 372px; margin: 0; border-radius: 24px; transform: translateX(6px) scale(1.075); }
+.cw.focus ~ .cw { transform: translateX(14px); }
+.row .poster.focus, .res.focus .poster { transform: scale(1.1); z-index: 3;
+  box-shadow: 0 0 0 5px var(--acc), 0 0 70px color-mix(in srgb, var(--acc) 45%, transparent), 0 20px 40px rgba(0, 0, 0, .7); }
+.res { position: relative; }
+.res.focus { z-index: 3; }
+.res.focus > b, .res.focus > span { transform: translateY(16px); }
+.play.focus { transform: scale(1.03); box-shadow: 0 0 0 5px #fff, 0 0 0 12px color-mix(in srgb, var(--acc) 40%, transparent), 0 0 90px color-mix(in srgb, var(--acc) 55%, transparent); }
+.round.focus, .p-opt.focus .round, .t-btn.focus { transform: scale(1.08); box-shadow: 0 0 0 5px var(--acc), 0 0 60px color-mix(in srgb, var(--acc) 45%, transparent); }
+.round.liked { color: #ff6b81; }
+.round.liked svg { fill: currentColor; }
+.chip.focus { transform: scale(1.06); box-shadow: 0 0 0 4px var(--acc), 0 0 50px color-mix(in srgb, var(--acc) 45%, transparent); }
+.eprow.focus { background: var(--surf2); transform: scale(1.03); position: relative; z-index: 2;
+  box-shadow: 0 0 0 5px var(--acc), 0 0 70px color-mix(in srgb, var(--acc) 42%, transparent), 0 20px 40px rgba(0, 0, 0, .7); }
+.genre.focus { transform: scale(1.05); box-shadow: 0 0 0 5px #fff, 0 0 60px color-mix(in srgb, var(--acc) 50%, transparent); }
+.mic.focus { transform: scale(1.1); box-shadow: 0 0 0 5px #fff, 0 0 60px color-mix(in srgb, var(--acc) 60%, transparent); }
+
+/* details */
+.epwrap { position: absolute; left: 0; right: 0; top: 62px; height: 914px; clip-path: inset(0 -120px 0 -120px); }
+.eprows { transition: transform .22s cubic-bezier(.2, .7, .2, 1); will-change: transform; }
+.eprows > .eprow:first-child { margin-top: 0; }
+.pcm-tag { text-decoration: none; margin-left: 12px; font-weight: 800; color: #ffc55c; }
+
+/* pop-up menu */
+.menu { padding: 22px 12px 12px; border-radius: 32px; background: var(--surf); box-shadow: inset 0 0 0 1px var(--line), 0 30px 80px rgba(0, 0, 0, .75); }
+.menu h4 { font-size: 24px; font-weight: 800; color: var(--dim); padding: 0 18px 10px; }
+.mi { min-height: 80px; padding: 8px 18px; border-radius: 22px; gap: 18px; }
+.mi b { display: block; font-size: 25px; font-weight: 800; }
+.mi span { display: block; font-size: 21px; font-weight: 600; color: var(--dim); }
+.mi .mark { width: 30px; height: 30px; border-radius: 50%; border: 3px solid #5c5c66; flex: none; }
+.mi .mark svg { display: none; }
+.mi.sel .mark { border-color: var(--acc); background: radial-gradient(circle, var(--acc) 0 44%, transparent 48%); }
+.mi em { font-style: normal; font-size: 20px; font-weight: 800; color: #ffc55c; box-shadow: inset 0 0 0 2px #ffc55c; border-radius: 16px; padding: 5px 12px; white-space: nowrap; }
+.mi.focus { background: var(--surf2); transform: scale(1.02); box-shadow: 0 0 0 4px var(--acc), 0 0 50px color-mix(in srgb, var(--acc) 40%, transparent); }
+
+/* player */
+.hud { position: absolute; inset: 0; transition: opacity .25s ease; }
+.frame-dim { transition: opacity .25s ease; }
+.idle .hud, .idle .frame-dim { opacity: 0; }
+.idle .hud { pointer-events: none; }
+.t-btn { border-radius: 50%; }
+.t-btn.focus { background: rgba(255, 255, 255, .2); }
+.p-opt { transition: color .18s ease; }
+.p-opt.focus { color: #fff; }
+.skip.focus { transform: scale(1.06); }
+.played { transition: width .2s linear; }
+.track .thumb { transition: left .2s linear, transform .2s cubic-bezier(.2, .7, .2, 1), box-shadow .2s ease; }
+.timeline.focus .thumb { transform: scale(1.35); box-shadow: 0 0 0 6px color-mix(in srgb, var(--acc) 60%, transparent), 0 2px 12px rgba(0, 0, 0, .6); }
+
+/* search */
+.results { clip-path: inset(-30px -60px -2000px -60px); }
+.res-in { transition: transform .22s cubic-bezier(.2, .7, .2, 1); will-change: transform; }
+.mic { position: relative; }
+.mic.listening::after { content: ""; position: absolute; inset: 0; border-radius: 50%; box-shadow: 0 0 0 4px var(--acc); animation: mic-pulse .9s ease-out infinite; }
+@keyframes mic-pulse { from { transform: scale(1); opacity: .9; } to { transform: scale(1.8); opacity: 0; } }

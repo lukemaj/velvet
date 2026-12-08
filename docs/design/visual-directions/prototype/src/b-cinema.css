@@ -1,0 +1,81 @@
+/* Direction B as a prototype: what ../../src/b-cinema/style.css draws, plus
+   movement. Focus grows with a transform on one layer, as the app will do it;
+   the PNG source sized the focused card instead, to render repeatably. */
+.tab, .pill, .circle, .cw, .poster, .ep, .tr, .src, .opt, .k, .ka, .mic, .skip, .season, .timeline, .dots i { cursor: pointer; }
+.tab, .pill, .circle, .opt, .ka, .mic, .season, .skip, .src, .mi {
+  transition: transform .2s cubic-bezier(.2, .7, .2, 1), background-color .18s ease, color .18s ease, box-shadow .2s ease, opacity .2s ease; }
+.cw, .poster, .ep .wide, .tr .wide, .ep small, .ep b, .tr b, .tr small { transition: transform .2s cubic-bezier(.2, .7, .2, 1), box-shadow .2s ease; }
+
+/* backdrops and hero */
+.page { position: absolute; inset: 0; }
+.hb { position: absolute; inset: 0; opacity: 0; transition: opacity .25s ease; }
+.hb.on { opacity: 1; }
+.hero, .dots { transition: opacity .2s ease; }
+.page.scrolled .hero, .page.scrolled .dots { opacity: 0; }
+.hero-home { top: auto; bottom: 545px; }
+.hero .hero-text .hero-logo { font-size: var(--logo); }
+.hero-text { transition: opacity .14s ease; }
+.hero-text.swap { opacity: 0; }
+.dots i { transition: width .2s ease, background-color .2s ease; }
+
+/* focus: buttons */
+.tab.focus { background: #fff; color: #000; transform: scale(1.06); }
+.pill.focus { transform: scale(1.07); box-shadow: 0 0 0 6px rgba(255, 255, 255, .32), 0 30px 70px rgba(0, 0, 0, .85); }
+.pill.glass.focus, .circle.focus, .opt.focus, .ka.focus, .mic.focus, .season.focus { background: #fff; color: #000; transform: scale(1.08); box-shadow: 0 20px 50px rgba(0, 0, 0, .7); }
+
+/* focus: cards. The card lifts and its neighbours make room. */
+.cw.focus { width: 400px; margin: 0; border-radius: 20px; transform: translateX(4px) scale(1.11); z-index: 3; box-shadow: 0 0 0 4px #fff, 0 26px 44px rgba(0, 0, 0, .85); }
+.cw.focus .cw-info { left: 22px; right: 22px; bottom: 20px; }
+.cw.focus .cw-logo { font-size: 32px; }
+.cw.focus .cw-info > span { font-size: 22px; }
+.cw.focus ~ .cw { transform: translateX(32px); }
+.row .poster.focus { transform: translateX(6px) scale(1.1); z-index: 3; box-shadow: 0 0 0 4px #fff, 0 26px 44px rgba(0, 0, 0, .85); }
+.row .poster.focus ~ .poster { transform: translateX(16px); }
+.ep, .tr { position: relative; }
+.ep.focus, .tr.focus { z-index: 3; }
+.ep.focus .wide, .tr.focus .wide { transform: scale(1.08); box-shadow: 0 0 0 4px #fff, 0 26px 44px rgba(0, 0, 0, .85); }
+.ep.focus small, .ep.focus b, .tr.focus b, .tr.focus small { transform: translateY(10px); }
+
+/* details */
+h2 .season { display: inline-flex; align-items: center; gap: 10px; height: 56px; padding: 0 18px; margin: -10px -18px; border-radius: 28px;
+  font-size: 30px; font-weight: 700; color: #fff; }
+.sheet { transition: transform .22s cubic-bezier(.2, .7, .2, 1), opacity .2s ease; }
+.sheet.shut { opacity: 0; transform: translateX(70px); pointer-events: none; }
+.pcm-tag { text-decoration: none; height: 40px; padding: 0 12px; border-radius: 10px; border: 2px solid #ffc55c; color: #ffc55c;
+  display: flex; align-items: center; font-size: 20px; font-weight: 700; letter-spacing: .03em; white-space: nowrap; }
+.src.focus .pcm-tag { color: #8a5a00; border-color: #8a5a00; }
+
+/* pop-up menu, in the sheet's material */
+.menu { padding: 26px 14px 14px; border-radius: 30px; background: rgba(28, 28, 32, .97); box-shadow: inset 0 0 0 1px var(--line), 0 40px 100px rgba(0, 0, 0, .7); }
+.menu h4 { font-size: 28px; font-weight: 700; padding: 0 20px 12px; }
+.mi { min-height: 84px; padding: 10px 20px; border-radius: 20px; gap: 16px; }
+.mi b { display: block; font-size: 26px; font-weight: 700; }
+.mi span { display: block; font-size: 21px; color: var(--dim); margin-top: 2px; }
+.mi .mark { width: 30px; visibility: hidden; }
+.mi.sel .mark { visibility: visible; }
+.mi em { font-style: normal; font-size: 20px; font-weight: 700; color: #ffc55c; border: 2px solid #ffc55c; border-radius: 8px; padding: 3px 9px; white-space: nowrap; }
+.mi.focus { background: #fff; color: #000; transform: scale(1.03); box-shadow: 0 18px 44px rgba(0, 0, 0, .6); }
+.mi.focus span { color: rgba(0, 0, 0, .66); }
+.mi.focus em { color: #8a5a00; border-color: #8a5a00; }
+
+/* player */
+.hud { position: absolute; inset: 0; transition: opacity .25s ease; }
+.frame-dim { transition: opacity .25s ease; }
+.idle .hud, .idle .frame-dim { opacity: 0; }
+.idle .hud { pointer-events: none; }
+.menu-open .skip { opacity: 0; }
+.played { transition: width .2s linear; }
+.track .thumb { transition: left .2s linear, transform .2s cubic-bezier(.2, .7, .2, 1), box-shadow .2s ease; }
+.timeline.focus .thumb { transform: scale(1.4); box-shadow: 0 0 0 7px rgba(255, 255, 255, .28), 0 2px 12px rgba(0, 0, 0, .6); }
+
+/* search */
+.letters { width: 1438px; justify-content: center; }
+.k { transition: width .16s ease, height .16s ease, margin .16s ease, font-size .16s ease, background-color .16s ease, color .16s ease, box-shadow .16s ease; }
+.q-text.dim span { color: var(--dim); }
+.q-text.dim .caret { display: none; }
+.mic { position: relative; }
+.mic.listening { background: #fff; color: #000; }
+.mic.listening::after { content: ""; position: absolute; inset: 0; border-radius: 50%; box-shadow: 0 0 0 4px rgba(255, 255, 255, .7); animation: mic-pulse .9s ease-out infinite; }
+@keyframes mic-pulse { from { transform: scale(1); opacity: .9; } to { transform: scale(1.75); opacity: 0; } }
+.rows { position: absolute; inset: 0; pointer-events: none; }
+.rows > * { pointer-events: auto; }
