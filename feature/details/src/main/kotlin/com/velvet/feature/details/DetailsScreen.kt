@@ -1,0 +1,240 @@
+package com.velvet.feature.details
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.formatRuntime
+import com.velvet.ui.ActionButton
+import com.velvet.ui.AmberTag
+import com.velvet.ui.Art
+import com.velvet.ui.CardRow
+import com.velvet.ui.Chip
+import com.velvet.ui.GlassButton
+import com.velvet.ui.ListRow
+import com.velvet.ui.Motion
+import com.velvet.ui.PopupMenu
+import com.velvet.ui.ProgressBar
+import com.velvet.ui.TitleAction
+import com.velvet.ui.TitleLogo
+import com.velvet.ui.VIcon
+import com.velvet.ui.VText
+import com.velvet.ui.VelvetColors
+import com.velvet.ui.VelvetIcon
+import com.velvet.ui.WhitePill
+import com.velvet.ui.WideCard
+import com.velvet.ui.focusedState
+import com.velvet.ui.insetLine
+import com.velvet.ui.px
+
+private fun Modifier.detailsScrim(): Modifier = drawWithContent {
+    drawContent()
+    drawRect(
+        Brush.horizontalGradient(
+            0f to Color.Black.copy(alpha = 0.92f), 0.34f to Color.Black.copy(alpha = 0.8f),
+            0.56f to Color.Black.copy(alpha = 0.35f), 0.74f to Color.Transparent,
+        ),
+    )
+    drawRect(Brush.verticalGradient(0.38f to Color.Transparent, 0.6f to Color.Black.copy(alpha = 0.6f), 0.78f to Color.Black, 1f to Color.Black))
+}
+
+@Composable
+fun DetailsScreen(state: DetailsState, watchState: WatchStateRepository, modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
+        val details = state.details ?: return@Box
+        val title = details.title
+        Art(title.backdrop, 1280, 720, Modifier.fillMaxSize().detailsScrim())
+        Hero(state, title, watchState)
+        BottomRow(state)
+        SourceSheet(state, title)
+        PopupMenu(state.menu, state.focus, width = 420, Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 392.px))
+    }
+}
+
+@Composable
+private fun Hero(state: DetailsState, title: Title, watchState: WatchStateRepository) {
+    val focus = state.focus
+    Column(Modifier.padding(start = 80.px, top = 132.px).width(1040.px)) {
+        TitleLogo(title.name, title.logoStyle, 120f, maxLines = 2)
+        Row(Modifier.padding(top = 26.px), horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
+            VText(
+                (listOf(title.kind.label) + title.genres + title.year).joinToString(" · "), 26,
+                Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1,
+            )
+            title.badges.forEach { Chip(it) }
+            Chip(title.ageRating)
+        }
+        VText(
+            title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 900.px),
+            color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3,
+        )
+        Row(Modifier.padding(top = 28.px), horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically) {
+            val play by focus.focusedState(BUTTONS, 0)
+            val source by focus.focusedState(BUTTONS, 1)
+            val list by focus.focusedState(BUTTONS, 2)
+            val seen by focus.focusedState(BUTTONS, 3)
+            val onList by watchState.watchlist.collectAsState()
+            val watched by watchState.watched.collectAsState()
+            val verb = if (state.details?.progress != null) "Resume" else "Play"
+            val cur = state.current
+            WhitePill(if (cur != null) "$verb S${cur.first} · E${cur.second}" else verb, VIcon.Play, play)
+            val chosen = state.sources.getOrNull(state.sourceIndex)
+            GlassButton(source, rest = if (state.sheetOpen) VelvetColors.white(0.3f) else VelvetColors.Glass, gap = 14) { ink ->
+                VelvetIcon(VIcon.Source, 30, tint = ink)
+                VText(
+                    if (chosen != null) "Source · ${chosen.quality} ${chosen.dynamicRange}" else "Source",
+                    26, weight = 600, color = ink, maxLines = 1,
+                )
+                VelvetIcon(VIcon.ChevronRight, 26, stroke = 2.6f, tint = ink)
+            }
+            ActionButton(TitleAction.Watchlist, on = title.id in onList, focused = list)
+            ActionButton(TitleAction.Watched, on = title.id in watched, focused = seen)
+        }
+    }
+}
+
+@Composable
+private fun BottomRow(state: DetailsState) {
+    val details = state.details ?: return
+    val focus = state.focus
+    Column(Modifier.offset(y = 706.px)) {
+        Row(Modifier.padding(start = 80.px).height(36.px), verticalAlignment = Alignment.CenterVertically) {
+            if (state.isSeries) {
+                val seasonFocused by focus.focusedState(SEASON, 0)
+                // The pill is larger than the heading line; it overhangs by its padding.
+                GlassButton(
+                    seasonFocused, Modifier.offset(x = (-18).px), height = 56, rest = Color.Transparent, edged = false, gap = 10,
+                    padding = androidx.compose.foundation.layout.PaddingValues(horizontal = 18.px),
+                ) { ink ->
+                    VText("Season ${state.season}", 30, weight = 700, color = ink, letterSpacingEm = -0.01f, maxLines = 1)
+                    VelvetIcon(VIcon.ChevronDown, 26, stroke = 2.6f, tint = ink)
+                }
+                VText("${state.episodes.size} episodes", 24, Modifier.padding(start = 4.px), weight = 500, color = VelvetColors.Dim, maxLines = 1)
+            } else {
+                VText("More Like This", 30, weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+            }
+        }
+        if (state.isSeries) {
+            val now = state.episodeInProgress()
+            CardRow(
+                state.episodes, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.season * 1000 + it.number },
+                modifier = Modifier.padding(top = 22.px),
+            ) { ep, _, focused, _ ->
+                WideCard(
+                    ep.still, 316, 16, focused, restRing = ep.number == now,
+                    overlay = {
+                        when {
+                            ep.number == now -> ProgressBar(
+                                details.progress?.fraction ?: 0f,
+                                Modifier.align(Alignment.BottomStart).padding(start = 16.px, end = 16.px, bottom = 14.px).fillMaxWidth(),
+                            )
+                            state.isWatchedEpisode(ep.number) -> Box(
+                                Modifier.align(Alignment.TopEnd).padding(12.px).size(38.px).drawBehind { drawCircle(VelvetColors.black(0.6f)) },
+                                contentAlignment = Alignment.Center,
+                            ) { VelvetIcon(VIcon.Check, 22, stroke = 3f) }
+                        }
+                    },
+                ) {
+                    VText(
+                        "EPISODE ${ep.number} · ${formatRuntime(ep.runtimeMinutes).uppercase()}", 22, Modifier.padding(top = 14.px),
+                        weight = 600, color = VelvetColors.Dim, letterSpacingEm = 0.05f, maxLines = 1,
+                    )
+                    VText(ep.name, 27, Modifier.padding(top = 4.px), weight = 700, maxLines = 1)
+                }
+            }
+        } else {
+            CardRow(
+                details.related, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.id },
+                modifier = Modifier.padding(top = 22.px),
+            ) { t, _, focused, _ ->
+                WideCard(t.landscape, 316, 16, focused) {
+                    VText(
+                        "${t.year} · ${t.kind.label}".uppercase(), 22, Modifier.padding(top = 14.px),
+                        weight = 600, color = VelvetColors.Dim, letterSpacingEm = 0.05f, maxLines = 1,
+                    )
+                    VText(t.name, 27, Modifier.padding(top = 4.px), weight = 700, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+/** Sources open as a sheet on the right; the backdrop stays full screen behind it. */
+@Composable
+private fun SourceSheet(state: DetailsState, title: Title) {
+    val open by animateFloatAsState(if (state.sheetOpen) 1f else 0f, Motion.page(), label = "sheet")
+    if (open == 0f) return
+    val focus = state.focus
+    Column(
+        Modifier
+            .offset(x = 1196.px, y = 92.px)
+            .width(644.px)
+            .graphicsLayer {
+                alpha = open
+                translationX = 70.px.toPx() * (1f - open)
+            }
+            .drawBehind {
+                val r = 34.px.toPx()
+                drawRoundRect(VelvetColors.Sheet, cornerRadius = CornerRadius(r, r))
+                insetLine(r)
+            }
+            .padding(start = 20.px, end = 20.px, top = 34.px, bottom = 22.px),
+    ) {
+        VText("Choose Source", 32, Modifier.padding(horizontal = 20.px), weight = 700)
+        val cur = state.current
+        val sub = if (cur != null) {
+            listOfNotNull("Season ${cur.first}", "Episode ${cur.second}", state.currentEpisodeName).joinToString(" · ")
+        } else {
+            "${title.year} · ${formatRuntime(title.runtimeMinutes)}"
+        }
+        VText(sub, 23, Modifier.padding(start = 20.px, end = 20.px, top = 6.px, bottom = 18.px), color = VelvetColors.Dim, maxLines = 1)
+        state.sources.forEachIndexed { i, s ->
+            val focused by focus.focusedState(SHEET, i)
+            ListRow(focused, minHeight = 108, corner = 22, scale = 1.045f, paddingH = 22, modifier = Modifier.padding(top = 6.px)) { ink, dim, p ->
+                Column(Modifier.weight(1f)) {
+                    VText("${s.quality} · ${s.dynamicRange}", 28, weight = 700, color = ink, maxLines = 1)
+                    VText("${s.audio} · ${s.sizeLabel}", 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
+                    if (i == state.sourceIndex) VelvetIcon(VIcon.Check, 30, stroke = 2.8f, tint = ink)
+                    if (s.decodesToPcm) AmberTag("PCM 7.1", 20, p)
+                    Box(
+                        Modifier
+                            .height(40.px)
+                            .drawBehind {
+                                val on = p()
+                                drawRoundRect(
+                                    if (on > 0.5f) VelvetColors.black(0.1f) else VelvetColors.white(0.12f),
+                                    cornerRadius = CornerRadius(size.height / 2),
+                                )
+                            }
+                            .padding(horizontal = 14.px),
+                        contentAlignment = Alignment.Center,
+                    ) { VText(s.addonName, 22, weight = 600, color = ink, maxLines = 1) }
+                }
+            }
+        }
+    }
+}

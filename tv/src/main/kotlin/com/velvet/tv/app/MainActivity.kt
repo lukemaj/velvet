@@ -1,0 +1,160 @@
+package com.velvet.tv.app
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.KeyEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import com.velvet.core.storage.PlaybackResumeStore
+import com.velvet.fake.fakeVelvetData
+import com.velvet.feature.details.DetailsScreen
+import com.velvet.feature.details.DetailsState
+import com.velvet.feature.home.HomeScreen
+import com.velvet.feature.home.HomeState
+import com.velvet.feature.player.PlaybackDeps
+import com.velvet.feature.player.PlayerScreen
+import com.velvet.feature.player.PlayerState
+import com.velvet.feature.search.SearchScreen
+import com.velvet.feature.search.SearchState
+import com.velvet.ui.Motion
+import com.velvet.ui.RemoteKey
+import com.velvet.ui.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var navigator: AppNavigator
+    private var resumeStore: PlaybackResumeStore? = null
+    private var handledDown = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Until the Milestone 2 data layer lands, the app shows the synthetic
+        // catalog. A stream to exercise real playback comes in at launch only:
+        //   am start -n com.velvet.tv/.app.MainActivity --es velvet.demo_stream_url <url>
+        val demoStreamUrl = intent?.getStringExtra(EXTRA_DEMO_STREAM_URL)?.takeIf { it.isNotBlank() }
+        val data = fakeVelvetData(demoStreamUrl)
+        val deps = PlaybackDeps(
+            context = applicationContext,
+            resumeStore = PlaybackResumeStore.create(applicationContext).also { resumeStore = it },
+            serverConfig = { null },
+        )
+        navigator = AppNavigator(data, deps, appScope)
+
+        setContent { VelvetRoot(navigator, data) }
+
+        handleIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
+            // Synthetic titles stay off the launcher unless a test asks for them.
+            appScope.launch { WatchNextPublisher(applicationContext).sync(com.velvet.fake.FakeCatalog.continueWatching) }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        val link = intent?.data?.let(PlayLink::parse) ?: return
+        navigator.openPlayback(link.titleId, link.season, link.episode)
+    }
+
+    /**
+     * The remote goes straight to the screen on top. Focus is state the
+     * screens own, so no key waits on a focus search through the view tree.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val key = remoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                // Holding OK or Back does not repeat; holding a direction does.
+                val repeats = key == RemoteKey.Left || key == RemoteKey.Right || key == RemoteKey.Up || key == RemoteKey.Down
+                if (event.repeatCount > 0 && !repeats) return true
+                handledDown = navigator.onKey(key)
+                return handledDown || super.dispatchKeyEvent(event)
+            }
+            KeyEvent.ACTION_UP -> return handledDown || super.dispatchKeyEvent(event)
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        navigator.onStart()
+    }
+
+    override fun onStop() {
+        navigator.onStop()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        appScope.cancel()
+        resumeStore?.close()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_DEMO_STREAM_URL = "velvet.demo_stream_url"
+        const val EXTRA_PUBLISH_WATCH_NEXT = "velvet.publish_watch_next"
+
+        fun remoteKey(keyCode: Int): RemoteKey? = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> RemoteKey.Left
+            KeyEvent.KEYCODE_DPAD_RIGHT -> RemoteKey.Right
+            KeyEvent.KEYCODE_DPAD_UP -> RemoteKey.Up
+            KeyEvent.KEYCODE_DPAD_DOWN -> RemoteKey.Down
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> RemoteKey.Enter
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> RemoteKey.Back
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> RemoteKey.PlayPause
+            else -> null
+        }
+    }
+}
+
+/** The screen on top of the stack, with the prototype's 220 ms crossfade between screens. */
+@Composable
+private fun VelvetRoot(navigator: AppNavigator, data: com.velvet.feature.api.VelvetData) {
+    Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
+        AnimatedContent(
+            targetState = navigator.top,
+            contentKey = { it?.id },
+            transitionSpec = {
+                val spec = tween<Float>(Motion.PAGE_MS, easing = Motion.Ease)
+                // Forward: the new screen settles in from slightly large. Back: the reverse.
+                val enterFrom = if (navigator.popping) 0.985f else 1.03f
+                val exitTo = if (navigator.popping) 1.03f else 0.985f
+                (fadeIn(tween(Motion.PAGE_MS)) + scaleIn(spec, initialScale = enterFrom)) togetherWith
+                    (fadeOut(tween(Motion.PAGE_MS)) + scaleOut(spec, targetScale = exitTo))
+            },
+            label = "screen",
+        ) { entry ->
+            when (val state = entry?.state) {
+                is HomeState -> HomeScreen(state, data.watchState)
+                is DetailsState -> DetailsScreen(state, data.watchState)
+                is SearchState -> SearchScreen(state)
+                is PlayerState -> PlayerScreen(state)
+                else -> Box(Modifier.fillMaxSize())
+            }
+        }
+        Toast(navigator.toast)
+    }
+}

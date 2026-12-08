@@ -1,0 +1,180 @@
+package com.velvet.feature.details
+
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.velvet.feature.api.Episode
+import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.TitleDetails
+import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.VelvetData
+import com.velvet.ui.KeyTarget
+import com.velvet.ui.MenuHost
+import com.velvet.ui.MenuItem
+import com.velvet.ui.MenuModel
+import com.velvet.ui.RemoteKey
+import com.velvet.ui.Zone
+import com.velvet.ui.ZoneFocus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+
+interface DetailsNavigator {
+    fun openDetails(titleId: String)
+
+    /** [season] and [episode] are null for a movie. */
+    fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int)
+    fun back()
+}
+
+internal const val BUTTONS = "btns"
+internal const val SEASON = "season"
+internal const val EPISODES = "eps"
+internal const val SHEET = "sheet"
+
+/** Title Details as state: the title, its episodes or related titles, the chosen source. */
+class DetailsState(
+    private val titleId: String,
+    private val data: VelvetData,
+    private val nav: DetailsNavigator,
+    private val scope: CoroutineScope,
+) : KeyTarget {
+    var details by mutableStateOf<TitleDetails?>(null)
+        private set
+    var season by mutableIntStateOf(1)
+        private set
+    var episodes by mutableStateOf<List<Episode>>(emptyList())
+        private set
+    var sources by mutableStateOf<List<SourceOption>>(emptyList())
+        private set
+    var sourceIndex by mutableIntStateOf(0)
+        private set
+    var sheetOpen by mutableStateOf(false)
+        private set
+
+    val rowState = LazyListState()
+    val isSeries: Boolean get() = details?.title?.kind == TitleKind.Series
+
+    /** The episode Play starts: the one in progress, or the first. Null for a movie. */
+    val current: Pair<Int, Int>?
+        get() {
+            val d = details ?: return null
+            if (!isSeries) return null
+            val p = d.progress
+            return (p?.season ?: d.seasons.firstOrNull() ?: 1) to (p?.episode ?: 1)
+        }
+    var currentEpisodeName by mutableStateOf<String?>(null)
+        private set
+
+    private val rowCount: Int get() = if (isSeries) episodes.size else details?.related?.size ?: 0
+
+    // Declared before `focus`; it only asks for focus once a menu opens.
+    val menu: MenuHost = MenuHost { focus }
+
+    val focus: ZoneFocus = ZoneFocus(
+        listOf(
+            menu.zone,
+            Zone(
+                BUTTONS, count = { if (details == null) 0 else 4 },
+                neighbors = { if (it == RemoteKey.Down) listOf(SEASON, EPISODES) else emptyList() },
+                onAct = { i ->
+                    val d = details ?: return@Zone
+                    when (i) {
+                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex)
+                        1 -> openSheet()
+                        2 -> data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value)
+                        else -> data.watchState.setWatched(d.title.id, titleId !in data.watchState.watched.value)
+                    }
+                },
+            ),
+            Zone(
+                SEASON, count = { if (isSeries) 1 else 0 },
+                neighbors = { when (it) { RemoteKey.Up -> listOf(BUTTONS); RemoteKey.Down -> listOf(EPISODES); else -> emptyList() } },
+                onAct = { openSeasonMenu() },
+            ),
+            Zone(
+                EPISODES, count = { rowCount },
+                // A series row opens on the episode in progress.
+                enter = { episodeInProgress()?.let { it - 1 } ?: 0 },
+                neighbors = { if (it == RemoteKey.Up) listOf(SEASON, BUTTONS) else emptyList() },
+                onAct = { i ->
+                    if (isSeries) nav.play(titleId, season, i + 1, sourceIndex)
+                    else details?.related?.getOrNull(i)?.let { nav.openDetails(it.id) }
+                },
+            ),
+            Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
+                sourceIndex = i
+                closeSheet()
+            }),
+        ),
+        start = BUTTONS,
+    )
+
+    init {
+        scope.launch {
+            val d = data.titles.details(titleId) ?: return@launch nav.back()
+            details = d
+            val cur = current
+            if (cur != null) {
+                season = cur.first
+                episodes = data.titles.episodes(titleId, season)
+                currentEpisodeName = episodes.getOrNull(cur.second - 1)?.name
+            }
+            sources = data.titles.sources(titleId, cur?.first, cur?.second)
+            focus.focus(BUTTONS, 0)
+        }
+    }
+
+    /** Episode number in progress within the shown season, if any. */
+    fun episodeInProgress(): Int? = details?.progress?.takeIf { isSeries && it.season == season }?.episode
+
+    fun isWatchedEpisode(number: Int): Boolean {
+        val p = details?.progress ?: return false
+        val ps = p.season ?: return false
+        val pe = p.episode ?: return false
+        return season < ps || (season == ps && number < pe)
+    }
+
+    private fun openSheet() {
+        if (sources.isEmpty()) return
+        sheetOpen = true
+        focus.trap = setOf(SHEET)
+        focus.focus(SHEET, sourceIndex)
+    }
+
+    private fun closeSheet() {
+        sheetOpen = false
+        focus.trap = null
+        focus.focus(BUTTONS, 1)
+    }
+
+    private fun openSeasonMenu() {
+        val d = details ?: return
+        scope.launch {
+            val items = d.seasons.map { s -> MenuItem("Season $s", "${data.titles.episodes(titleId, s).size} episodes") }
+            menu.open(
+                MenuModel("Season", items, selected = d.seasons.indexOf(season).coerceAtLeast(0)) { i ->
+                    scope.launch {
+                        season = d.seasons[i]
+                        episodes = data.titles.episodes(titleId, season)
+                        focus.forget(EPISODES)
+                        rowState.scrollToItem(0)
+                    }
+                },
+            )
+        }
+    }
+
+    override fun onRemoteKey(key: RemoteKey): Boolean {
+        if (key == RemoteKey.Back) {
+            when {
+                menu.isOpen -> menu.close()
+                sheetOpen -> closeSheet()
+                else -> return false
+            }
+            return true
+        }
+        return focus.handle(key)
+    }
+}

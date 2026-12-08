@@ -22,4 +22,13 @@ include(
     ":core:storage",
     ":player",
     ":app",
+    ":feature:api",
+    ":fake",
+    ":ui",
+    ":feature:home",
+    ":feature:details",
+    ":feature:search",
+    ":feature:player",
+    ":tv",
+    ":baselineprofile",
 )
