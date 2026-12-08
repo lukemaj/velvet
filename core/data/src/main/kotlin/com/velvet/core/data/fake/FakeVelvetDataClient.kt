@@ -192,6 +192,7 @@ class FakeVelvetDataClient(
             LibrarySyncOutcome(syncedRemoteCount = 0, pushedLocalCount = 0)
 
         private val fakeLastPositions = mutableMapOf<String, Long>()
+        private val fakeExplicitlyMarkedWatched = mutableSetOf<String>()
 
         override suspend fun recordPlaybackProgress(
             item: MetaPreview,
@@ -207,6 +208,9 @@ class FakeVelvetDataClient(
             val targetVideoId = videoId ?: existing?.state?.videoId ?: item.id
             val orderedIds = metaById[item.id]?.videos?.map { it.id }.orEmpty()
             val posKey = "${item.id}|$targetVideoId"
+            if (isNewPlaySession || (existing?.state?.videoId != null && existing.state.videoId != targetVideoId)) {
+                fakeExplicitlyMarkedWatched.remove(posKey)
+            }
             val prevPos = if (isNewPlaySession) null else fakeLastPositions[posKey]
             val result = LibraryProgressCalculator.applyProgress(
                 prevState = existing?.state ?: LibraryItemState(),
@@ -246,12 +250,15 @@ class FakeVelvetDataClient(
             val existing = current[item.id] ?: return
             val now = existing.mtimeEpochMs + 1000L
             val targetVideoId = videoId ?: existing.state.videoId ?: item.id
-            fakeLastPositions.remove("${item.id}|$targetVideoId")
+            val posKey = "${item.id}|$targetVideoId"
+            fakeLastPositions.remove(posKey)
+            val explicitMark = fakeExplicitlyMarkedWatched.remove(posKey)
             val ended = LibraryProgressCalculator.applyPlaybackEnded(
                 prevState = existing.state,
                 positionMs = positionMs,
                 durationMs = durationMs,
                 nowEpochMs = now,
+                explicitlyMarkedWatchedInPlay = explicitMark,
             )
             current[item.id] = existing.copy(mtimeEpochMs = now, state = ended)
             fakeLibrary.value = current
@@ -270,6 +277,8 @@ class FakeVelvetDataClient(
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
+            val targetVideoId = videoId ?: existing?.state?.videoId ?: item.id
+            if (watched) fakeExplicitlyMarkedWatched.add("${item.id}|$targetVideoId") else fakeExplicitlyMarkedWatched.remove("${item.id}|$targetVideoId")
             current[item.id] = (existing ?: StremioLibraryItem(
                 id = item.id,
                 name = item.name,

@@ -27,6 +27,8 @@ import androidx.room.migration.Migration
         PersonalListItemEntity::class,
         OfflineMutationEntity::class,
         CompletedScrobbleEntity::class,
+        ConsumedTraktHistoryEntity::class,
+        PendingEpisodeWatchIntentEntity::class,
         SyncMetadataEntity::class,
     ],
     version = 1,
@@ -41,6 +43,8 @@ abstract class VelvetDataDatabase : RoomDatabase() {
     abstract fun personalListDao(): PersonalListDao
     abstract fun offlineMutationDao(): OfflineMutationDao
     abstract fun completedScrobbleDao(): CompletedScrobbleDao
+    abstract fun consumedTraktHistoryDao(): ConsumedTraktHistoryDao
+    abstract fun pendingEpisodeWatchIntentDao(): PendingEpisodeWatchIntentDao
     abstract fun syncMetadataDao(): SyncMetadataDao
 
     companion object {

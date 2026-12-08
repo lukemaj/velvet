@@ -215,6 +215,7 @@ class TraktClient(
                     progressPercent = progress,
                     historyEntryRecorded = actionStr.equals("scrobble", ignoreCase = true) || request.completesHistoryEntry,
                     alreadyRecorded = false,
+                    historyId = obj.long("id"),
                 )
             }
         } catch (e: TraktApiException) {
