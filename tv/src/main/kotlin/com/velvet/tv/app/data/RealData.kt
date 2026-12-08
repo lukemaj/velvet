@@ -118,7 +118,7 @@ class RealData(private val client: VelvetDataClient, private val scope: Coroutin
                             val row = HomeRow.Posters(
                                 id = "${ref.addonId}|${ref.type}|${ref.catalogId}",
                                 heading = if (withType) "${ref.name} · ${typeLabel(ref.type)}" else ref.name,
-                                items = items.take(ROW_ITEMS).map(::seen),
+                                items = items.map(::seen).uniqueTitles().take(ROW_ITEMS),
                             )
                             send(synchronized(slots) { slots[i] = row; slots.filterNotNull() })
                         }
@@ -129,7 +129,7 @@ class RealData(private val client: VelvetDataClient, private val scope: Coroutin
             .flowOn(Dispatchers.IO)
 
     private val continueRow: Flow<HomeRow?> = client.library.observeContinueWatching().map { items ->
-        items.filter { it.progressFraction > 0f }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
+        items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
             list.forEach { previews.putIfAbsent(ContentKey(it.type, it.id).titleId, it.toPreview()) }
             HomeRow.ContinueWatching("continue", "Continue Watching", list.map(StremioLibraryItem::toContinueItem))
         }
@@ -137,25 +137,25 @@ class RealData(private val client: VelvetDataClient, private val scope: Coroutin
 
     /** Continue Watching as the launcher's Watch Next row needs it. */
     val continueWatching: Flow<List<ContinueItem>> = client.library.observeContinueWatching()
-        .map { items -> items.filter { it.progressFraction > 0f }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
+        .map { items -> items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
         .distinctUntilChanged().flowOn(Dispatchers.IO)
 
     private val watchlistRow: Flow<HomeRow?> = client.watchlist.observeWatchlist().map { items ->
-        items.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview()) }) }
+        items.takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
     }
 
     private val personalListRows: Flow<List<HomeRow>> = client.watchlist.observeHomePersonalLists().flatMapLatest { lists ->
         if (lists.isEmpty()) flowOf(emptyList())
         else combine(lists.map { list ->
             client.watchlist.observePersonalListItems(list.id).map { items ->
-                items.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { HomeRow.Posters("list:${list.id}", list.name, it.map { i -> seen(i.toPreview()) }) }
+                items.takeIf { it.isNotEmpty() }?.let { HomeRow.Posters("list:${list.id}", list.name, it.map { i -> seen(i.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
             }
         }) { rows -> rows.filterNotNull() }
     }
 
     private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = client.library.observeLibrary().map { items ->
         items.filter { it.isInLibrary && it.type == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
-            ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview()) }) }
+            ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview()) }.uniqueTitles()) }
     }
 
     private val homeCatalogs = catalogRows(limit = 10, withType = true) { true }
@@ -263,14 +263,14 @@ class RealData(private val client: VelvetDataClient, private val scope: Coroutin
 
     private val search = object : SearchRepository {
         override suspend fun trending(): SearchResults {
-            val items = homeCatalogs.first { it.isNotEmpty() }.first().items
+            val items = homeCatalogs.first { it.isNotEmpty() }.first().items.uniqueTitles()
             return SearchResults("", items.take(4), items.drop(4).take(16))
         }
 
         override suspend fun search(query: String): SearchResults {
             val found = withContext(Dispatchers.IO) {
                 runCatching { client.search.search(query).items }.getOrNull().orEmpty()
-            }.distinctBy { it.type to it.id }.map(::seen)
+            }.map(::seen).uniqueTitles()
             return SearchResults(query, found.take(4), found.drop(4).take(24))
         }
     }

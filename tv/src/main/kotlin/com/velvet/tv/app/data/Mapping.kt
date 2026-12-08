@@ -64,6 +64,12 @@ internal fun WatchlistItem.toPreview() = MetaPreview(id = id, type = type, name 
 internal fun PersonalListItem.toPreview() = MetaPreview(id = id, type = type, name = title, poster = poster, releaseInfo = year?.toString())
 internal fun StremioLibraryItem.toPreview() = MetaPreview(id = id, type = type, name = name, poster = poster, posterShape = posterShape)
 
+/**
+ * A row never shows one title twice. Catalogs and merged lists do repeat
+ * entries, and a row's cards are keyed by title id, so a repeat would crash it.
+ */
+fun List<Title>.uniqueTitles(): List<Title> = distinctBy { it.id }
+
 /** "52 min", "2h 4min", "1 h 58 min", "124" all become minutes. Null when there is no number. */
 fun parseRuntimeMinutes(text: String?): Int? {
     if (text.isNullOrBlank()) return null

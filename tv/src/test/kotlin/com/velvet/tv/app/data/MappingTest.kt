@@ -108,4 +108,15 @@ class MappingTest {
         assertEquals("", none.audio)
         assertEquals("", none.size)
     }
+
+    @Test
+    fun aRowKeepsTheFirstOfARepeatedTitle() {
+        val a = MetaPreview(id = "tt0000001", type = "movie", name = "First").toTitle()
+        val again = MetaPreview(id = "tt0000001", type = "movie", name = "Repeat").toTitle()
+        val b = MetaPreview(id = "tt0000002", type = "movie", name = "Second").toTitle()
+        assertEquals(listOf("First", "Second"), listOf(a, again, b).uniqueTitles().map { it.name })
+        // The same id under another type is a different title.
+        val series = MetaPreview(id = "tt0000001", type = "series", name = "Series").toTitle()
+        assertEquals(2, listOf(a, series).uniqueTitles().size)
+    }
 }
