@@ -46,7 +46,8 @@ class TextEntryState(val spec: TextEntrySpec, private val nav: AccountNavigator)
     var value by mutableStateOf(TextFieldValue(spec.initial, TextRange(spec.initial.length)))
 
     fun submit() {
-        val text = value.text.trim()
+        // A password or secret is taken exactly as typed: a space in it is part of it.
+        val text = if (spec.kind == TextEntrySpec.Kind.Password) value.text else value.text.trim()
         if (text.isEmpty()) return
         nav.close(this)
         spec.onDone(text)

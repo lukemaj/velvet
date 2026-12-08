@@ -22,6 +22,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import coil3.compose.AsyncImage
 import com.velvet.core.data.AccountRepository
+import com.velvet.core.stremio.StremioAccountException
+import java.io.IOException
 import com.velvet.ui.GlassButton
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.RemoteKey
@@ -90,12 +92,15 @@ class SignInState(
                 delay(QR_POLL_MS)
                 val linked = try {
                     account.pollStremioQrLogin(link.code)
-                } catch (e: Exception) {
-                    // The code expired or was rejected. Say so and stop asking.
+                } catch (e: StremioAccountException) {
+                    // The service answered that the code expired or was rejected. Stop asking.
                     status = "This code is no longer valid. Choose New code."
                     code = null
                     qr = null
                     return@launch
+                } catch (e: IOException) {
+                    // The network dropped. The code is still good; keep asking.
+                    false
                 }
                 if (linked) return@launch nav.signedIn()
             }

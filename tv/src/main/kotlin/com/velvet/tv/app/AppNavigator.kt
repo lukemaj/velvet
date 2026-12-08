@@ -5,6 +5,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.data.AccountRepository
+import com.velvet.core.data.WatchlistRepository
+import com.velvet.feature.account.TraktListsState
 import com.velvet.feature.account.AboutState
 import com.velvet.feature.account.AccountNavigator
 import com.velvet.feature.account.AddonsState
@@ -55,6 +57,9 @@ class AppNavigator(
     private val account: AccountRepository? = null,
     private val real: RealData? = null,
     private val version: String = "",
+    /** Whether a link's title id can be looked up at all. A link that fails this never opens a player. */
+    private val knowsTitle: (String) -> Boolean = { true },
+    private val watchlist: WatchlistRepository? = null,
 ) : HomeNavigator, DetailsNavigator, SearchNavigator, PlayerNavigator, AccountNavigator {
     private val appScope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main.immediate)
     val stack = mutableStateListOf<Entry>()
@@ -98,7 +103,9 @@ class AppNavigator(
     }
 
     private fun push(build: (CoroutineScope) -> KeyTarget) {
-        val scope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main.immediate)
+        // Not the immediate dispatcher: what a screen starts in its constructor runs after the
+        // screen is on the stack, so a screen that gives up at once can still be closed.
+        val scope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main)
         popping = false
         stack.add(Entry(nextId++, build(scope), scope))
     }
@@ -173,7 +180,17 @@ class AppNavigator(
 
     override fun signedOut() {
         val accountRepo = account ?: return
+        real?.forgetAccount()
         resetTo { SignInState(accountRepo, this, it) }
+    }
+
+    override fun accountChanged() {
+        real?.sync()
+    }
+
+    override fun openTraktLists() {
+        val lists = watchlist ?: return notAvailable("Trakt lists in demo mode")
+        push { TraktListsState(lists, this, it) }
     }
 
     override fun serverChanged() {
@@ -212,6 +229,11 @@ class AppNavigator(
         }
         pendingLink = null
         if (stack.firstOrNull()?.state !is HomeState) return
+        if (!knowsTitle(titleId)) {
+            // A card from an older build, or a link that was never ours.
+            toast.show("This title is no longer available")
+            return
+        }
         while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
         play(titleId, season, episode, null)
     }

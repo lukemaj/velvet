@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import com.velvet.fake.FakeCatalog
+import com.velvet.tv.app.data.ContentKey
 import com.velvet.feature.account.AboutScreen
 import com.velvet.feature.account.AboutState
 import com.velvet.feature.account.AddonsScreen
@@ -33,6 +34,8 @@ import com.velvet.feature.account.TextEntryScreen
 import com.velvet.feature.account.TextEntryState
 import com.velvet.feature.account.TraktConnectScreen
 import com.velvet.feature.account.TraktConnectState
+import com.velvet.feature.account.TraktListsScreen
+import com.velvet.feature.account.TraktListsState
 import com.velvet.fake.fakeVelvetData
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.details.DetailsScreen
@@ -76,7 +79,10 @@ class MainActivity : ComponentActivity() {
                 // Debuggable builds log playback moments (never titles) so the hook can be checked by hand.
                 if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
             }
-            navigator = AppNavigator(data, PlaybackDeps(applicationContext, graph.resumeStore) { null }, activityJob)
+            navigator = AppNavigator(
+                data, PlaybackDeps(applicationContext, graph.resumeStore, serverConfig = { null }, accountScope = { "demo" }, background = graph.background),
+                activityJob, knowsTitle = { FakeCatalog.title(it) != null },
+            )
             if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
                 // Synthetic titles stay off the launcher unless a test asks for them.
                 activityScope.launch { WatchNextPublisher(applicationContext).sync(FakeCatalog.continueWatching) }
@@ -86,7 +92,12 @@ class MainActivity : ComponentActivity() {
             val real = graph.real
             data = real.data
             navigator = AppNavigator(
-                data, PlaybackDeps(applicationContext, graph.resumeStore) { real.serverConfig }, activityJob,
+                data,
+                PlaybackDeps(
+                    applicationContext, graph.resumeStore, serverConfig = { real.serverConfig },
+                    accountScope = { real.accountScope }, background = graph.background,
+                ),
+                activityJob, knowsTitle = { ContentKey.parse(it) != null }, watchlist = graph.client.watchlist,
                 account = graph.client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
             )
         }
@@ -200,6 +211,7 @@ private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
                 is TraktConnectState -> TraktConnectScreen(state)
                 is TextEntryState -> TextEntryScreen(state)
                 is AboutState -> AboutScreen(state)
+                is TraktListsState -> TraktListsScreen(state)
                 else -> Box(Modifier.fillMaxSize())
             }
         }

@@ -113,6 +113,8 @@ data class PlaybackItem(
     val episode: Episode?,
     val durationMs: Long,
     val startPositionMs: Long,
+    /** When [startPositionMs] was recorded. Zero when unknown, which makes any local position newer. */
+    val startPositionAtMs: Long = 0L,
     val sources: List<SourceOption>,
     val audioTracks: List<TrackOption>,
     val subtitleTracks: List<TrackOption>,

@@ -51,7 +51,8 @@ class MappingTest {
     @Test
     fun seasonAndEpisodeComeFromTheEndOfAVideoId() {
         assertEquals(2 to 4, seasonEpisodeOf("tt0000001:2:4"))
-        assertEquals(1 to 12, seasonEpisodeOf("kitsu:55:1:12"))
+        // Other id schemes are not season and episode: kitsu:55:12 is title 55, episode 12.
+        assertNull(seasonEpisodeOf("kitsu:55:12"))
         assertNull(seasonEpisodeOf("tt0000001"))
         assertNull(seasonEpisodeOf(null))
     }
@@ -118,5 +119,19 @@ class MappingTest {
         // The same id under another type is a different title.
         val series = MetaPreview(id = "tt0000001", type = "series", name = "Series").toTitle()
         assertEquals(2, listOf(a, series).uniqueTitles().size)
+    }
+
+    @Test
+    fun anEpisodeInProgressIsNamedByTheTitlesOwnEpisodeList() {
+        val item = StremioLibraryItem(
+            id = "kitsu:55", name = "Fixture", type = "series", mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 1_440_000L, videoId = "kitsu:55:12"),
+        )
+        // Without the list nothing is guessed.
+        assertNull(item.toProgress().season)
+        val videos = listOf(VideoEpisode(id = "kitsu:55:11", season = 1, episode = 11), VideoEpisode(id = "kitsu:55:12", season = 1, episode = 12))
+        val p = item.toProgress(videos)
+        assertEquals(1, p.season)
+        assertEquals(12, p.episode)
     }
 }

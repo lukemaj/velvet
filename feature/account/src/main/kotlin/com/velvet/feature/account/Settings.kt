@@ -72,6 +72,11 @@ class SettingsState(
                 state.traktCredentialsConfigured -> SettingRow("Trakt", "App keys saved. Not connected yet", "Connect") { nav.openTraktConnect() }
                 else -> SettingRow("Trakt", "Needs the client ID and secret of your own Trakt API app", "Set up") { enterTraktKeys() }
             },
+        ) + listOfNotNull(
+            // Saved keys can be wrong; they stay changeable whether or not a connection worked.
+            SettingRow("Trakt app keys", "Replace the client ID and secret", "Change") { enterTraktKeys() }.takeIf { state.traktCredentialsConfigured },
+            SettingRow("Trakt lists on Home", "Choose which of your personal lists become rows", "Choose") { nav.openTraktLists() }.takeIf { state.traktConnected },
+        ) + listOf(
             SettingRow("Addons", "${state.installedAddonsCount} from your Stremio account", "View") { nav.openAddons() },
             SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
         )
@@ -90,7 +95,7 @@ class SettingsState(
 
     init {
         scope.launch { account.observeAccountState().collect { state = it } }
-        scope.launch { serverUrl = account.getRemoteServerConfig()?.baseUrl }
+        scope.launch { serverUrl = runCatching { account.getRemoteServerConfig()?.baseUrl }.getOrNull() }
     }
 
     /** Signing out removes the account's data from this TV, so it asks first. Cancel is the default. */
@@ -122,7 +127,9 @@ class SettingsState(
                     nav.message("That is not a valid http or https address")
                 } else {
                     scope.launch {
-                        account.setRemoteServerConfig(config)
+                        if (runCatching { account.setRemoteServerConfig(config) }.isFailure) {
+                            return@launch nav.message("The server address could not be saved")
+                        }
                         serverUrl = config.baseUrl
                         nav.serverChanged()
                         testServer()
@@ -134,7 +141,10 @@ class SettingsState(
 
     private fun testServer() {
         scope.launch {
-            val config = account.getRemoteServerConfig()
+            val config = runCatching { account.getRemoteServerConfig() }.getOrElse {
+                serverStatus = "The saved address could not be read"
+                return@launch
+            }
             if (config == null) {
                 serverStatus = "Set the server address first"
                 return@launch

@@ -3,6 +3,7 @@ package com.velvet.feature.account
 import com.velvet.core.model.AddonDescriptor
 import com.velvet.core.model.AddonManifest
 import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.PersonalList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -35,5 +36,12 @@ class AccountTextTest {
     fun theLinkHostIsWhatTheViewerTypesOnTheirPhone() {
         assertEquals("link.stremio.com", linkHost("https://link.stremio.com/?code=ABCD"))
         assertEquals("link.stremio.com", linkHost("https://link.stremio.com"))
+    }
+
+    @Test
+    fun aTraktListRowSaysHowManyTitlesAndWhetherItIsOnHome() {
+        val list = PersonalList(id = "1", slug = "weekend", name = "Weekend", itemCount = 1, enabledOnHome = true)
+        assertEquals("1 title · Shown on Home", listSummary(list))
+        assertEquals("12 titles · Not on Home", listSummary(list.copy(itemCount = 12, enabledOnHome = false)))
     }
 }

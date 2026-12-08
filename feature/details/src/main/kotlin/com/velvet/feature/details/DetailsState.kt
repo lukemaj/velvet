@@ -11,6 +11,7 @@ import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.chooseSource
+import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.pickKey
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
@@ -64,13 +65,8 @@ class DetailsState(
     val isSeries: Boolean get() = details?.title?.kind == TitleKind.Series
 
     /** The episode Play starts: the one in progress, or the first. Null for a movie. */
-    val current: Pair<Int, Int>?
-        get() {
-            val d = details ?: return null
-            if (!isSeries) return null
-            val p = d.progress
-            return (p?.season ?: d.seasons.firstOrNull() ?: 1) to (p?.episode ?: 1)
-        }
+    var current by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
     var currentEpisodeName by mutableStateOf<String?>(null)
         private set
 
@@ -124,12 +120,18 @@ class DetailsState(
         scope.launch {
             val d = data.titles.details(titleId) ?: return@launch nav.close(this@DetailsState)
             details = d
-            val cur = current
-            if (cur != null) {
-                season = cur.first
+            if (d.title.kind == TitleKind.Series && d.seasons.isNotEmpty()) {
+                season = d.progress?.season ?: d.seasons.first()
                 episodes = data.titles.episodes(titleId, season)
-                currentEpisodeName = episodes.firstOrNull { it.number == cur.second }?.name
+                // An unstarted series starts at the first episode its first season really has,
+                // which is not always number 1.
+                val episode = d.progress?.episode ?: firstEpisodeOf(season, episodes.map { it.number })?.episode
+                if (episode != null) {
+                    current = season to episode
+                    currentEpisodeName = episodes.firstOrNull { it.number == episode }?.name
+                }
             }
+            val cur = current
             focus.focus(BUTTONS, 0)
             // Sources come from every addon and can take seconds; the page does not wait for them.
             val found = data.titles.sources(titleId, cur?.first, cur?.second)

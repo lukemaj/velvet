@@ -24,6 +24,10 @@ interface AccountNavigator {
     fun openTraktConnect()
     fun openAddons()
     fun openAbout()
+    fun openTraktLists()
+
+    /** Something about the account changed (Trakt connected): pull its data again. */
+    fun accountChanged()
 
     /** Signed in: leave the sign-in screen for Home and load the account. */
     fun signedIn()

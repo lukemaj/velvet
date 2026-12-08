@@ -2,7 +2,12 @@ package com.velvet.feature.player
 
 import com.velvet.feature.api.SkipSegment
 import com.velvet.feature.api.SourceOption
+import com.velvet.core.model.RemoteServerConfig
+import com.velvet.core.model.StreamSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -42,22 +47,73 @@ class PlayerLogicTest {
         assertEquals("0:00", clock(-5L))
     }
 
+    private val film = 8_760_000L
+
     @Test
     fun aFreshTvResumesWhereTheAccountLeftOff() {
-        assertEquals(5_310_000L, resumeTarget(localPositionMs = 0L, accountPositionMs = 5_310_000L, durationMs = 8_760_000L))
+        assertEquals(5_310_000L, startPosition(local = null, requested = SavedPosition(5_310_000L, 1_000L), durationMs = film))
     }
 
     @Test
-    fun aPositionOnThisTvIsNotOverriddenByTheAccount() {
-        assertNull(resumeTarget(localPositionMs = 600_000L, accountPositionMs = 5_310_000L, durationMs = 8_760_000L))
+    fun theNewerRecordWinsWhicheverSideItIsOn() {
+        val local = SavedPosition(600_000L, updatedAtMs = 2_000L)
+        // Watched further on another device since: the account is newer.
+        assertEquals(5_310_000L, startPosition(local, SavedPosition(5_310_000L, updatedAtMs = 3_000L), film))
+        // This TV played last: its own record stands.
+        assertEquals(600_000L, startPosition(local, SavedPosition(5_310_000L, updatedAtMs = 1_000L), film))
+        // A rewind on another device is also newer, and is respected.
+        assertEquals(120_000L, startPosition(local, SavedPosition(120_000L, updatedAtMs = 3_000L), film))
     }
 
     @Test
-    fun anAccountPositionAtTheVeryStartOrEndIsNotAResumePoint() {
-        assertNull(resumeTarget(0L, 2_000L, 8_760_000L))
-        assertNull(resumeTarget(0L, 8_758_000L, 8_760_000L))
-        // Duration not known yet: the account position is still used.
-        assertEquals(60_000L, resumeTarget(0L, 60_000L, 0L))
+    fun aPositionAtTheVeryStartOrEndIsNotAResumePoint() {
+        assertEquals(0L, startPosition(null, SavedPosition(2_000L, 1L), film))
+        assertEquals(0L, startPosition(null, SavedPosition(film - 2_000L, 1L), film))
+        assertEquals(0L, startPosition(null, null, film))
+        // Duration not known yet: the position is still used.
+        assertEquals(60_000L, startPosition(null, SavedPosition(60_000L, 1L), 0L))
+    }
+
+    @Test
+    fun aResumeRecordBelongsToOneAccountOneSourceAndOneServer() {
+        val a = StreamSource.RemoteTorrent(infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", fileIdx = 0)
+        val b = StreamSource.RemoteTorrent(infoHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", fileIdx = 0)
+        val server1 = RemoteServerConfig.requireValid("http://server-one.invalid:11470")
+        val server2 = RemoteServerConfig.requireValid("http://server-two.invalid:11470")
+        val key = resumeKey("acct1", "movie:x", a, server1)
+        assertEquals(key, resumeKey("acct1", "movie:x", a, server1))
+        assertNotEquals(key, resumeKey("acct1", "movie:x", b, server1))
+        assertNotEquals(key, resumeKey("acct1", "movie:x", a, server2))
+        assertNotEquals(key, resumeKey("acct2", "movie:x", a, server1))
+        assertNotEquals(key, resumeKey("acct1", "movie:y", a, server1))
+        // The key itself gives away neither the torrent nor the server.
+        assertFalse("aaaaaaaa" in key)
+        assertFalse("server-one" in key)
+    }
+
+    @Test
+    fun aStoredSourceKeepsNoAddressHeadersOrTrackers() {
+        val direct = withoutCredentials(
+            StreamSource.DirectHttp(url = "https://media.invalid/file?token=secret", requestHeaders = mapOf("Authorization" to "Bearer secret")),
+        ) as StreamSource.DirectHttp
+        assertFalse("secret" in direct.url)
+        assertTrue(direct.requestHeaders.isEmpty())
+        val torrent = withoutCredentials(
+            StreamSource.RemoteTorrent(infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", fileIdx = 2, sources = listOf("tracker:https://t.invalid/announce?passkey=secret")),
+        ) as StreamSource.RemoteTorrent
+        assertTrue(torrent.sources.isEmpty())
+        assertEquals(2, torrent.fileIdx)
+    }
+
+    @Test
+    fun pauseWhileLoadingSendsNothingAndIsAppliedOnceReady() {
+        // Loading, viewer pressed Pause: nothing goes to the player yet.
+        assertFalse(needsToggle(ready = false, wantPlaying = false, actuallyPlaying = true))
+        // Ready: now the pause is sent, once.
+        assertTrue(needsToggle(ready = true, wantPlaying = false, actuallyPlaying = true))
+        assertFalse(needsToggle(ready = true, wantPlaying = false, actuallyPlaying = false))
+        // Paused and Play pressed.
+        assertTrue(needsToggle(ready = true, wantPlaying = true, actuallyPlaying = false))
     }
 
     @Test

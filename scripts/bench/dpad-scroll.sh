@@ -86,8 +86,12 @@ score() {
     /^missedFrames = / && !seen_missed { missed = $3; seen_missed = 1 }
     END {
       if (seen_total && seen_missed) printf "sf_total_frames=%d sf_missed_frames=%d", total, missed
-      else printf "sf_total_frames=unavailable sf_missed_frames=unavailable"
     }')"
+  if [[ -z "$sf_line" ]]; then
+    # The second witness is part of the measurement. Without it the run is not scored.
+    echo "DPAD_SCROLL $run ERROR: SurfaceFlinger frame counters unavailable (dumpsys SurfaceFlinger --timestats)."
+    return 2
+  fi
 
   echo "$gfx" | awk -v emulator="$IS_EMULATOR" -v run="$run" -v detail="$detail" -v sf="$sf_line" '
     /Total frames rendered:/ { total = $4; have_total = 1 }

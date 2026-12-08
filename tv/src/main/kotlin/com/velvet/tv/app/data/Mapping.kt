@@ -79,17 +79,24 @@ fun parseRuntimeMinutes(text: String?): Int? {
     return text.trim().toIntOrNull()?.takeIf { it > 0 }
 }
 
-/** Season and episode from a Stremio video id such as `tt123:2:4`. Null for a movie id. */
+/**
+ * Season and episode from an IMDb-style video id, `tt123:2:4`. Null for a
+ * movie id, and null for any other id scheme: `kitsu:55:12` is title 55,
+ * episode 12, not season 55, so only the title's own episode list can say.
+ */
 fun seasonEpisodeOf(videoId: String?): Pair<Int, Int>? {
-    val parts = videoId?.split(':') ?: return null
-    if (parts.size < 3) return null
+    if (videoId == null || !videoId.startsWith("tt")) return null
+    val parts = videoId.split(':')
+    if (parts.size != 3) return null
     val season = parts[parts.size - 2].toIntOrNull() ?: return null
     val episode = parts[parts.size - 1].toIntOrNull() ?: return null
     return season to episode
 }
 
-internal fun StremioLibraryItem.toProgress(): WatchProgress {
-    val se = if (type == "series") seasonEpisodeOf(state.videoId) else null
+/** [videos], the title's episode list when it is known, names the episode in progress exactly. */
+internal fun StremioLibraryItem.toProgress(videos: List<VideoEpisode>? = null): WatchProgress {
+    val listed = videos?.firstOrNull { it.id == state.videoId }?.let { v -> if (v.season != null && v.episode != null) v.season!! to v.episode!! else null }
+    val se = if (type == "series") listed ?: seasonEpisodeOf(state.videoId) else null
     val leftMs = (state.durationMs - state.timeOffsetMs).coerceAtLeast(0L)
     return WatchProgress(
         season = se?.first, episode = se?.second, fraction = progressFraction,
@@ -120,8 +127,27 @@ internal fun videoIdOf(meta: MetaItem?, key: ContentKey, season: Int?, episode: 
 /** What a stream's free-text name and description say about it. */
 data class StreamLabels(val quality: String, val dynamicRange: String, val audio: String, val size: String, val decodesToPcm: Boolean)
 
-private fun Regex.inText(text: String) = containsMatchIn(text)
 private val I = RegexOption.IGNORE_CASE
+private fun Regex.inText(text: String) = containsMatchIn(text)
+
+// Built once: a title can come with a hundred sources, each read with all of these.
+private val UHD = Regex("\\b(2160p|4k|uhd)\\b", I)
+private val P1080 = Regex("\\b1080[pi]\\b", I)
+private val P720 = Regex("\\b720p\\b", I)
+private val P480 = Regex("\\b480p\\b", I)
+private val DOLBY_VISION = Regex("\\b(dv|dovi|dolby[ .]?vision)\\b", I)
+private val HDR10_PLUS = Regex("hdr10\\+|hdr10plus", I)
+private val HDR = Regex("\\bhdr(10)?\\b", I)
+private val ATMOS = Regex("\\batmos\\b", I)
+private val TRUEHD = Regex("true[ .-]?hd", I)
+private val DTS_X = Regex("dts[ .:-]?x\\b", I)
+private val DTS_HD = Regex("dts[ .-]?hd", I)
+private val EAC3 = Regex("\\b(ddp|dd\\+|e-?ac-?3|dolby digital plus)", I)
+private val AC3 = Regex("\\b(ac-?3|dd|dolby digital)(?![a-z+])", I)
+private val DTS = Regex("\\bdts\\b", I)
+private val AAC = Regex("\\baac\\b", I)
+private val CHANNELS = Regex("(?<!\\d)([257])[ .]([01])(?!\\d)")
+private val SIZE = Regex("(\\d+(?:[.,]\\d+)?)\\s?(GB|GiB|MB|MiB)", I)
 
 /**
  * Addons describe a stream in free text ("4K DV | TrueHD 7.1 Atmos | 61.2 GB").
@@ -130,35 +156,34 @@ private val I = RegexOption.IGNORE_CASE
  */
 fun streamLabels(text: String, sizeBytes: Long? = null): StreamLabels {
     val quality = when {
-        Regex("\\b(2160p|4k|uhd)\\b", I).inText(text) -> "4K"
-        Regex("\\b1080[pi]\\b", I).inText(text) -> "1080p"
-        Regex("\\b720p\\b", I).inText(text) -> "720p"
-        Regex("\\b480p\\b", I).inText(text) -> "480p"
+        UHD.inText(text) -> "4K"
+        P1080.inText(text) -> "1080p"
+        P720.inText(text) -> "720p"
+        P480.inText(text) -> "480p"
         else -> ""
     }
     val range = when {
-        Regex("\\b(dv|dovi|dolby[ .]?vision)\\b", I).inText(text) -> "Dolby Vision"
-        Regex("hdr10\\+|hdr10plus", I).inText(text) -> "HDR10+"
-        Regex("\\bhdr(10)?\\b", I).inText(text) -> "HDR10"
+        DOLBY_VISION.inText(text) -> "Dolby Vision"
+        HDR10_PLUS.inText(text) -> "HDR10+"
+        HDR.inText(text) -> "HDR10"
         else -> ""
     }
-    val atmos = Regex("\\batmos\\b", I).inText(text)
+    val atmos = ATMOS.inText(text)
     val codec = when {
-        Regex("true[ .-]?hd", I).inText(text) -> "TrueHD"
-        Regex("dts[ .:-]?x\\b", I).inText(text) -> "DTS:X"
-        Regex("dts[ .-]?hd", I).inText(text) -> "DTS-HD MA"
-        Regex("\\b(ddp|dd\\+|e-?ac-?3|dolby digital plus)", I).inText(text) -> "E-AC-3"
-        Regex("\\b(ac-?3|dd|dolby digital)(?![a-z+])", I).inText(text) -> "AC-3"
-        Regex("\\bdts\\b", I).inText(text) -> "DTS"
-        Regex("\\baac\\b", I).inText(text) -> "AAC"
+        TRUEHD.inText(text) -> "TrueHD"
+        DTS_X.inText(text) -> "DTS:X"
+        DTS_HD.inText(text) -> "DTS-HD MA"
+        EAC3.inText(text) -> "E-AC-3"
+        AC3.inText(text) -> "AC-3"
+        DTS.inText(text) -> "DTS"
+        AAC.inText(text) -> "AAC"
         else -> ""
     }
-    val channels = Regex("(?<!\\d)([257])[ .]([01])(?!\\d)").find(text)?.let { "${it.groupValues[1]}.${it.groupValues[2]}" }.orEmpty()
+    val channels = CHANNELS.find(text)?.let { "${it.groupValues[1]}.${it.groupValues[2]}" }.orEmpty()
     val audio = listOf(codec, channels.takeIf { codec.isNotEmpty() }.orEmpty(), if (atmos) "Atmos" else "").filter { it.isNotEmpty() }.joinToString(" ")
     val size = when {
         sizeBytes != null && sizeBytes > 0 -> formatBytes(sizeBytes)
-        else -> Regex("(\\d+(?:[.,]\\d+)?)\\s?(GB|GiB|MB|MiB)", I).find(text)
-            ?.let { "${it.groupValues[1].replace(',', '.')} ${it.groupValues[2].uppercase().replace("IB", "B")}" }.orEmpty()
+        else -> SIZE.find(text)?.let { "${it.groupValues[1].replace(',', '.')} ${it.groupValues[2].uppercase().replace("IB", "B")}" }.orEmpty()
     }
     // The reference TV passes Dolby Digital Plus through and decodes these itself.
     val pcm = codec == "TrueHD" || codec == "DTS-HD MA" || codec == "DTS:X"

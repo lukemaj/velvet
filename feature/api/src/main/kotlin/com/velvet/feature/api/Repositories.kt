@@ -62,6 +62,8 @@ data class PlaybackReport(
     val moment: PlaybackMoment,
     val positionMs: Long,
     val durationMs: Long,
+    /** This position was reached by a jump (seek, skip), not by playing up to it. */
+    val seeked: Boolean = false,
 )
 
 /**

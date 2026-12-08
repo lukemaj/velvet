@@ -11,12 +11,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.Player
 import androidx.media3.ui.SubtitleView
+import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.player.PlaybackRequest
 import com.velvet.player.VelvetPlayerController
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -117,27 +120,31 @@ class PlaybackDeps(
     val context: Context,
     val resumeStore: PlaybackResumeStore,
     val serverConfig: () -> RemoteServerConfig?,
+    /** Identifies the signed-in account without naming it. Part of every resume key. */
+    val accountScope: () -> String = { "none" },
+    /** Outlives a screen: used for the short clean-up after a player closes. */
+    val background: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 )
 
 /** Real playback: Milestone 1's [VelvetPlayerController], SurfaceView under the UI. */
 class ControllerEngine(
-    deps: PlaybackDeps,
-    contentKey: String,
-    stream: StreamSource,
+    private val deps: PlaybackDeps,
+    titleKey: String,
+    private val stream: StreamSource,
     private val fallbackDurationMs: Long,
     subtitlesEnabled: Boolean,
     scope: CoroutineScope,
-    /**
-     * Where the account says this title was left. The controller resumes from
-     * its own store; when that has nothing, playback jumps here once.
-     */
-    private val accountPositionMs: Long = 0L,
+    /** A position from outside this TV's store: the account's, or where the viewer is when switching source. */
+    private val requested: SavedPosition? = null,
 ) : PlayerEngine, VideoOutput {
     private val controller = VelvetPlayerController(
         context = deps.context,
         resumeStore = deps.resumeStore,
         supportedDisplayModesCount = displayModeCount(deps.context),
     )
+    private val contentKey = resumeKey(deps.accountScope(), titleKey, stream, deps.serverConfig())
+
+    /** What the viewer wants. The player is brought in line once it is ready. */
     override var playing by mutableStateOf(true)
         private set
     override var ended by mutableStateOf(false)
@@ -148,39 +155,62 @@ class ControllerEngine(
         private set
     override var error by mutableStateOf<String?>(null)
         private set
-    private var accountResumePending = accountPositionMs > 0L
     private var reportedDurationMs by mutableLongStateOf(0L)
     override val durationMs: Long get() = reportedDurationMs.takeIf { it > 0L } ?: fallbackDurationMs
     override val video: VideoOutput get() = this
 
     // The controller reports position every few seconds; between reports the
     // engine advances it by the clock.
-    private var anchorPositionMs = 0L
+    private var anchorPositionMs = requested?.positionMs ?: 0L
     private var anchorClockMs = SystemClock.elapsedRealtime()
-    private var advancing = false
+    private var ready = false
+    private var actuallyPlaying = true
     private var everPlayed = false
+    private var released = false
     private val job: Job
     private val startTimeout: Job
 
     init {
         job = scope.launch {
+            // Decide where to start and leave that, without any address or header, as this
+            // source's record. The controller resumes from it and resolves the source afresh.
+            val local = runCatching { deps.resumeStore.get(contentKey) }.getOrNull()
+            val start = startPosition(local?.let { SavedPosition(it.positionMs, it.updatedAtMs) }, requested, fallbackDurationMs)
+            anchorPositionMs = start
+            runCatching {
+                deps.resumeStore.save(
+                    PlaybackResumeRecord(
+                        contentKey = contentKey, source = withoutCredentials(stream), positionMs = start,
+                        durationMs = local?.durationMs ?: fallbackDurationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
+                    ),
+                )
+            }
+            if (released) return@launch
+            controller.start(
+                PlaybackRequest(
+                    fixtureId = "app",
+                    contentKey = contentKey,
+                    source = stream,
+                    serverConfig = deps.serverConfig(),
+                    subtitlesEnabled = subtitlesEnabled,
+                    telemetryEnabled = false,
+                ),
+            )
             controller.uiState.collect { ui ->
                 if (ui.durationMs > 0L) reportedDurationMs = ui.durationMs
-                anchorPositionMs = ui.positionMs
+                if (ui.positionMs > 0L || ready) anchorPositionMs = ui.positionMs
                 anchorClockMs = SystemClock.elapsedRealtime()
-                advancing = ui.playbackState == Player.STATE_READY
-                if (advancing) everPlayed = true
-                buffering = !advancing && ui.status != "ENDED" && ui.status != "ERROR"
+                ready = ui.playbackState == Player.STATE_READY
+                if (ready) everPlayed = true
+                buffering = !ready && ui.status != "ENDED" && ui.status != "ERROR"
                 if (ui.status == "ERROR") error = ui.lastError ?: "Playback failed"
-                if (advancing && accountResumePending) {
-                    accountResumePending = false
-                    resumeTarget(ui.positionMs, accountPositionMs, durationMs)?.let(::seekTo)
-                }
                 if (ui.status == "ENDED") {
                     ended = true
                     playing = false
+                    actuallyPlaying = false
                 }
                 if (ui.audioState.mode != com.velvet.core.model.AudioPlaybackMode.UNKNOWN) decodingToPcm = ui.audioState.showPcmBadge
+                applyIntent()
             }
         }
         // A source with nothing behind it (a dead torrent) would load forever. Say so instead.
@@ -192,21 +222,20 @@ class ControllerEngine(
                 controller.onStop()
             }
         }
-        controller.start(
-            PlaybackRequest(
-                fixtureId = "app",
-                contentKey = contentKey,
-                source = stream,
-                serverConfig = deps.serverConfig(),
-                subtitlesEnabled = subtitlesEnabled,
-                telemetryEnabled = false,
-            ),
-        )
+    }
+
+    /** Sends the one toggle the controller offers, only when the player is ready and out of line with the viewer. */
+    private fun applyIntent() {
+        if (!ended && needsToggle(ready, wantPlaying = playing, actuallyPlaying = actuallyPlaying)) {
+            controller.togglePlayPause()
+            actuallyPlaying = playing
+        }
     }
 
     override fun positionMs(): Long {
-        val pos = if (playing && advancing) anchorPositionMs + (SystemClock.elapsedRealtime() - anchorClockMs) else anchorPositionMs
-        return pos.coerceIn(0L, durationMs.coerceAtLeast(0L))
+        val advancing = ready && actuallyPlaying
+        val pos = if (advancing) anchorPositionMs + (SystemClock.elapsedRealtime() - anchorClockMs) else anchorPositionMs
+        return pos.coerceIn(0L, durationMs.coerceAtLeast(0L).takeIf { it > 0L } ?: Long.MAX_VALUE)
     }
 
     override fun bufferedMs(): Long? = null
@@ -214,12 +243,12 @@ class ControllerEngine(
     override fun togglePlay() {
         anchorPositionMs = positionMs()
         anchorClockMs = SystemClock.elapsedRealtime()
-        controller.togglePlayPause()
         playing = !playing
+        applyIntent()
     }
 
     override fun seekTo(positionMs: Long) {
-        anchorPositionMs = positionMs.coerceIn(0L, durationMs)
+        anchorPositionMs = positionMs.coerceAtLeast(0L).let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
         anchorClockMs = SystemClock.elapsedRealtime()
         ended = false
         controller.seekTo(anchorPositionMs)
@@ -231,14 +260,34 @@ class ControllerEngine(
     override fun onStop() {
         playing = false
         controller.onStop()
+        scrubStoredRecord()
     }
+
     override fun release() {
+        released = true
         job.cancel()
         startTimeout.cancel()
         controller.release()
+        scrubStoredRecord()
+    }
+
+    /**
+     * While it plays, the controller keeps the source and its resolved address
+     * in the resume record. Once playback is over only the position may stay.
+     */
+    private fun scrubStoredRecord() {
+        val key = contentKey
+        val clean = withoutCredentials(stream)
+        val store = deps.resumeStore
+        deps.background.launch {
+            // After the controller's own last write.
+            delay(SCRUB_DELAY_MS)
+            runCatching { store.get(key)?.let { store.save(it.copy(source = clean, lastResolvedUrl = null)) } }
+        }
     }
 
     private companion object {
         const val START_TIMEOUT_MS = 45_000L
+        const val SCRUB_DELAY_MS = 750L
     }
 }

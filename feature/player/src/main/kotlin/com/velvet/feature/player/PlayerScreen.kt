@@ -68,9 +68,9 @@ fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
             VText("Loading…", 30, Modifier.padding(start = 80.px, top = 60.px), weight = 700, color = VelvetColors.Dim)
             return@Box
         }
-        val problem = state.problem ?: state.engine?.error?.let { "This source could not be played. Choose another source.\n$it" }
-        if (problem != null) {
-            Message(item.title.name, problem)
+        val failure = state.failure
+        if (failure != null) {
+            Failure(state, item.title.name, failure)
             return@Box
         }
         val engine = state.engine ?: return@Box
@@ -96,12 +96,28 @@ fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
     }
 }
 
-/** Playback cannot start or has failed: say why. Back leaves. */
+/**
+ * Playback cannot start or has failed: say why, and offer the other sources
+ * where there are any. Everything the remote can act on here is on screen.
+ */
 @Composable
-private fun Message(title: String, text: String) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 80.px), verticalArrangement = Arrangement.Center) {
-        VText(title, 36, weight = 700, maxLines = 1)
-        VText(text, 28, Modifier.padding(top = 16.px), color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 4)
+private fun Failure(state: PlayerState, title: String, text: String) {
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 80.px), verticalArrangement = Arrangement.Center) {
+            VText(title, 36, weight = 700, maxLines = 1)
+            VText(text, 28, Modifier.padding(top = 16.px), color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 4)
+            if (state.canChooseSource) {
+                Row(Modifier.padding(top = 36.px)) {
+                    // The one action here, so it always shows as focused.
+                    GlassButton(focused = !state.menu.isOpen, modifier = Modifier.zoneItem(state.focus, OPTIONS, 2, "Choose another source")) { ink ->
+                        VelvetIcon(VIcon.Source, 32, tint = ink)
+                        VText("Choose another source", 26, weight = 600, color = ink, maxLines = 1)
+                    }
+                }
+            }
+            VText("Back returns to the title", 24, Modifier.padding(top = 28.px), color = VelvetColors.Dim, maxLines = 1)
+        }
+        PopupMenu(state.menu, state.focus, width = 620, Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 120.px))
     }
 }
 

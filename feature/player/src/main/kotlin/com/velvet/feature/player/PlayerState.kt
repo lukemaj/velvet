@@ -130,11 +130,18 @@ class PlayerState(
     private var advancing = false
     private var lastProgressReportMs = 0L
 
-    private fun report(moment: PlaybackMoment) {
+    private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
         lastProgressReportMs = e.positionMs()
-        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs))
+        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs, seeked))
     }
+
+    /** False between the app leaving the screen and coming back. Nothing starts playing then. */
+    private var started = true
+    private var startWhenVisible: SavedPosition? = null
+
+    /** Why nothing is playing, whichever side it came from: the data, the server setting, or the player. */
+    val failure: String? get() = problem ?: engine?.error?.let { "This source could not be played.\n$it" }
 
     /** Progress goes out every [PROGRESS_REPORT_MS] of playback, from whichever poll is running. */
     private fun reportProgressIfDue(positionMs: Long) {
@@ -163,16 +170,27 @@ class PlayerState(
                 .coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
             if (problem != null) return@launch
-            startEngine(loaded, loaded.startPositionMs)
-            if (problem != null) return@launch
-            report(PlaybackMoment.Started)
-            refresh()
-            focus.focus(restZone())
-            armHide()
+            val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs)
+            if (!started) {
+                // The lookup finished after the viewer left for the launcher. Playing now
+                // would be sound from a screen nobody sees; wait until the app is back.
+                startWhenVisible = from
+                return@launch
+            }
+            begin(loaded, from)
         }
     }
 
-    private fun startEngine(loaded: PlaybackItem, positionMs: Long) {
+    private fun begin(loaded: PlaybackItem, from: SavedPosition) {
+        startEngine(loaded, from)
+        if (problem != null) return
+        report(PlaybackMoment.Started)
+        refresh()
+        focus.focus(restZone())
+        armHide()
+    }
+
+    private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
         engine?.release()
         val stream = loaded.sources.getOrNull(sourceIndex)?.stream
         if (stream is StreamSource.RemoteTorrent && deps != null && deps.serverConfig() == null) {
@@ -184,9 +202,9 @@ class PlayerState(
         problem = null
         engine = if (stream != null && deps != null) {
             val key = listOfNotNull(titleId, season, episode).joinToString(":")
-            ControllerEngine(deps, key, stream, loaded.durationMs, subtitlesEnabled = subtitleIndex > 0, scope = scope, accountPositionMs = positionMs)
+            ControllerEngine(deps, key, stream, loaded.durationMs, subtitlesEnabled = subtitleIndex > 0, scope = scope, requested = from)
         } else {
-            PreviewEngine(loaded.durationMs, positionMs)
+            PreviewEngine(loaded.durationMs, from.positionMs)
         }
     }
 
@@ -278,12 +296,14 @@ class PlayerState(
     private fun seekBy(deltaMs: Long) {
         val e = engine ?: return
         e.seekTo((e.positionMs() + deltaMs).coerceIn(0L, e.durationMs))
+        report(PlaybackMoment.Progress, seeked = true)
         refresh()
     }
 
     private fun skipSegment() {
         val s = segment ?: return
         engine?.seekTo(s.endMs)
+        report(PlaybackMoment.Progress, seeked = true)
         refresh()
         focus.focus(TIMELINE)
     }
@@ -300,7 +320,7 @@ class PlayerState(
                 engine?.setSubtitlesEnabled(it > 0)
             })
             2 -> menu.open(MenuModel("Source", loaded.sources.map { s ->
-                MenuItem("${s.quality} · ${s.dynamicRange}", "${s.audio} · ${s.sizeLabel} · ${s.addonName}", if (s.decodesToPcm) pcmBadge(s).first else null)
+                MenuItem(joined(s.quality, s.dynamicRange), joined(s.audio, s.sizeLabel, s.addonName), if (s.decodesToPcm) pcmBadge(s).first else null)
             }, sourceIndex) { pickSource(it) })
             else -> nav.notAvailable("Cast")
         }
@@ -313,11 +333,25 @@ class PlayerState(
         sourceIndex = i
         loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pickKey) }
         audioIndex = 0
-        startEngine(loaded, at)
+        // The spot the viewer is at now is newer than anything stored for the other source.
+        startEngine(loaded, SavedPosition(at, System.currentTimeMillis()))
+        if (problem == null) report(PlaybackMoment.Started)
         refresh()
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
+        if (failure != null || item == null) {
+            // Nothing is playing. The only things on screen are the message and, when there
+            // are other sources, the button that lists them: OK opens that list, Back leaves.
+            if (key == RemoteKey.Back) {
+                if (!menu.isOpen) return false
+                menu.close()
+                return true
+            }
+            if (menu.isOpen) return focus.handle(key)
+            if (key == RemoteKey.Enter && canChooseSource) openOption(2)
+            return true
+        }
         // Play only plays and Pause only pauses; the combined key toggles.
         val playing = engine?.playing == true
         val transport = when (key) {
@@ -351,9 +385,13 @@ class PlayerState(
         return focus.handle(key)
     }
 
+    /** Whether the failure screen can offer another source. */
+    val canChooseSource: Boolean get() = (item?.sources?.size ?: 0) > 1
+
     private var stoppedAtMs: Long? = null
 
     fun onStop() {
+        started = false
         val e = engine ?: return
         stoppedAtMs = e.positionMs()
         if (!advancing) report(PlaybackMoment.Stopped)
@@ -364,11 +402,16 @@ class PlayerState(
 
     /** The app is visible again. A real stream was torn down in [onStop] and starts over where it stopped. */
     fun onStart() {
+        started = true
+        val loaded = item ?: return
+        startWhenVisible?.let { from ->
+            startWhenVisible = null
+            return begin(loaded, from)
+        }
         val at = stoppedAtMs ?: return
         stoppedAtMs = null
-        val loaded = item ?: return
         if (engine is ControllerEngine) {
-            startEngine(loaded, at)
+            startEngine(loaded, SavedPosition(at, System.currentTimeMillis()))
             report(PlaybackMoment.Started)
         }
         refresh()
@@ -384,3 +427,5 @@ class PlayerState(
         engine = null
     }
 }
+
+private fun joined(vararg parts: String): String = parts.filter { it.isNotBlank() }.joinToString(" · ")

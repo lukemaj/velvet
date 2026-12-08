@@ -7,6 +7,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -22,6 +23,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.focused
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
@@ -36,11 +38,14 @@ fun ZoneFocus.focusedState(zone: String, index: Int): State<Boolean> =
  * name, that it is a button, whether the remote is on it, and how to press it.
  * Focus here is plain state, so without this TalkBack would see nothing move.
  */
-fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String, state: String? = null): Modifier =
+fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String, state: String? = null): Modifier = composed {
+    // Read as state here, so the item's semantics are rebuilt the moment focus reaches or leaves it.
+    val isFocused by focus.focusedState(zone, index)
     semantics(mergeDescendants = true) {
         contentDescription = label
         role = Role.Button
-        focused = focus.isFocused(zone, index)
+        focused = isFocused
+        selected = isFocused
         if (state != null) stateDescription = state
         onClick {
             focus.focus(zone, index)
@@ -48,6 +53,7 @@ fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String,
             true
         }
     }
+}
 
 /** 0 to 1 over the focus transition; read it in draw or layer blocks. */
 @Composable

@@ -1,7 +1,10 @@
 package com.velvet.feature.player
 
+import com.velvet.core.model.RemoteServerConfig
+import com.velvet.core.model.StreamSource
 import com.velvet.feature.api.SkipSegment
 import com.velvet.feature.api.SourceOption
+import java.security.MessageDigest
 import kotlin.math.abs
 
 /** The skip segment playing at [positionMs], if any. */
@@ -22,17 +25,55 @@ fun hiddenPollDelayMs(positionMs: Long, segments: List<SkipSegment>): Long {
     return if (near) HIDDEN_POLL_NEAR_SEGMENT_MS else HIDDEN_POLL_MS
 }
 
+/** A place playback was left, and when. */
+data class SavedPosition(val positionMs: Long, val updatedAtMs: Long)
+
 /**
- * Where to jump once a real stream is ready. The controller resumes from its
- * own store on this TV. When that store had nothing, playback starts at the
- * beginning, and the position the account knows (from another device) wins.
- * Null means stay where playback is.
+ * Where playback starts. Two records may exist: the one this TV kept for this
+ * exact source, and the one handed in (the account's, or the spot the viewer
+ * is at when switching source). The newer one wins, so watching further on
+ * another device is not undone by an old local record. A position in the
+ * first or last five seconds is not a resume point: start from the beginning.
  */
-fun resumeTarget(localPositionMs: Long, accountPositionMs: Long, durationMs: Long): Long? {
-    val startedFromTheBeginning = localPositionMs < 5_000L
-    val worthResuming = accountPositionMs >= 5_000L && (durationMs <= 0L || accountPositionMs < durationMs - 5_000L)
-    return if (startedFromTheBeginning && worthResuming) accountPositionMs else null
+fun startPosition(local: SavedPosition?, requested: SavedPosition?, durationMs: Long): Long {
+    val chosen = listOfNotNull(local, requested).maxByOrNull { it.updatedAtMs } ?: return 0L
+    val worthResuming = chosen.positionMs >= 5_000L && (durationMs <= 0L || chosen.positionMs < durationMs - 5_000L)
+    return if (worthResuming) chosen.positionMs else 0L
 }
+
+/**
+ * The key a resume record is stored under: account, title, the exact source
+ * and the streaming server. A record found under it was made by the same
+ * account from the same source through the same server, so its resolved
+ * address is still the right one, and another account never reads it.
+ */
+fun resumeKey(accountScope: String, titleKey: String, source: StreamSource, server: RemoteServerConfig?): String {
+    val identity = when (source) {
+        is StreamSource.DirectHttp -> "http|${source.url}"
+        is StreamSource.RemoteTorrent -> "torrent|${source.infoHash.lowercase()}|${source.fileIdx}|${source.seriesInfo?.season}|${source.seriesInfo?.episode}"
+    }
+    return listOf(accountScope, titleKey, shortHash(identity), shortHash(server?.baseUrl.orEmpty())).joinToString("|")
+}
+
+private fun shortHash(text: String): String =
+    MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+
+/**
+ * What a resume record may keep about its source: enough to tell what kind it
+ * was, never an address, request headers or tracker list that could be reused.
+ */
+fun withoutCredentials(source: StreamSource): StreamSource = when (source) {
+    is StreamSource.DirectHttp -> StreamSource.DirectHttp(url = "https://resume.invalid/")
+    is StreamSource.RemoteTorrent -> StreamSource.RemoteTorrent(infoHash = source.infoHash, fileIdx = source.fileIdx, seriesInfo = source.seriesInfo)
+}
+
+/**
+ * The controller only offers "toggle". This says when to send one: only once
+ * the player is ready, and only when what the viewer wants differs from what
+ * the player is doing. While a stream is still loading nothing is sent, so a
+ * Pause pressed then can never turn into a play.
+ */
+fun needsToggle(ready: Boolean, wantPlaying: Boolean, actuallyPlaying: Boolean): Boolean = ready && wantPlaying != actuallyPlaying
 
 /** "2:14", "1:02:05". */
 fun clock(ms: Long): String {

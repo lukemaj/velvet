@@ -13,10 +13,12 @@ import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.fake.GeneratedArtFetcher
 import com.velvet.feature.api.SourcePicks
+import com.velvet.feature.player.withoutCredentials
 import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -26,14 +28,25 @@ import kotlinx.coroutines.launch
  */
 class AppGraph(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val resumeStore: PlaybackResumeStore by lazy { PlaybackResumeStore.create(context) }
+
+    /** For short clean-up work that must finish after a screen has gone. */
+    val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val resumeStore: PlaybackResumeStore by lazy {
+        PlaybackResumeStore.create(context).also { store ->
+            // A process that died mid-film left its source's address in the newest resume
+            // record. Only the position may stay.
+            background.launch {
+                runCatching { store.getMostRecent()?.let { store.save(it.copy(source = withoutCredentials(it.source), lastResolvedUrl = null)) } }
+            }
+        }
+    }
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
     val real: RealData by lazy {
         RealData(client, scope, StoredSourcePicks(context)).also { real ->
-            // The launcher's Watch Next row follows the account's Continue Watching:
-            // every library change, including the write after playback stops, lands here.
+            // The launcher's Watch Next row is brought up to date when the account has synced
+            // and whenever playback pauses or ends, not on every progress write in between.
             val publisher = WatchNextPublisher(context)
-            scope.launch { real.continueWatching.collect { publisher.sync(it) } }
+            scope.launch { real.watchNextDue.collect { publisher.sync(real.continueWatching.first()) } }
         }
     }
 }
