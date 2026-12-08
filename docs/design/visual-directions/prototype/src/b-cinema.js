@@ -36,6 +36,24 @@
       },
     };
   }
+  // ---------- watchlist and watched ----------
+  // One fact per title, shared by Home and Details. The button names its state
+  // with its icon, and with a label while it has focus.
+  const ACT = {
+    list: { ids: new Set(), icons: ['bookmark', 'bookmarkFilled'], labels: ['Add to Watchlist', 'On Watchlist'] },
+    seen: { ids: new Set(), icons: ['check', 'check'], labels: ['Mark Watched', 'Watched'] },
+  };
+  const actInner = (k, t) => { const a = ACT[k], on = +a.ids.has(t.id); return `${icon(a.icons[on], 34, 2.2)}<span class="lbl">${a.labels[on]}</span>`; };
+  const actBtn = (k, t) => `<div class="circle act act-${k} ${ACT[k].ids.has(t.id) ? 'on' : ''}" data-act="${k}">${actInner(k, t)}</div>`;
+  function actDraw(el, t) {
+    el.classList.toggle('on', ACT[el.dataset.act].ids.has(t.id));
+    el.innerHTML = actInner(el.dataset.act, t);
+  }
+  function actToggle(el, t) {
+    const set = ACT[el.dataset.act].ids;
+    if (!set.delete(t.id)) set.add(t.id);
+    actDraw(el, t);
+  }
   const logoSize = (t, big, mid, small) => (t.t.length <= 12 ? big : t.t.length <= 18 ? mid : small);
 
   // ---------- Home ----------
@@ -62,7 +80,7 @@
         <div class="bd">${FEAT.map((t, i) => `<div class="hb ${i ? '' : 'on'}">${backdrop(t, { fx: 0.7 })}</div>`).join('')}<div class="bd-scrim"></div></div>
         <section class="hero hero-home">
           <div class="hero-text" style="--logo:${logoSize(FEAT[0], 128, 100, 84)}px">${heroText(FEAT[0])}</div>
-          <div class="hero-btns"><div class="pill">${icon('play', 30)}Play</div><div class="circle">${icon('plus', 34, 2.2)}</div><div class="circle">${icon('info', 34, 2)}</div></div>
+          <div class="hero-btns"><div class="pill">${icon('play', 30)}Play</div>${actBtn('list', FEAT[0])}<div class="circle">${icon('info', 34, 2)}</div></div>
         </section>
         <div class="dots">${FEAT.map((t, i) => `<i class="${i ? '' : 'on'}"></i>`).join('')}</div>
         ${rows.map((r, i) => `<section class="row ${r.cls}" data-row="${i}" style="top:${r.top}px"><h2>${r.title}</h2><div class="cards">${r.list.map((t) => card(r, t)).join('')}</div></section>`).join('')}
@@ -80,6 +98,7 @@
       feat = (feat + d + FEAT.length) % FEAT.length;
       v.el.querySelectorAll('.hb').forEach((e, i) => e.classList.toggle('on', i === feat));
       v.el.querySelectorAll('.dots i').forEach((e, i) => e.classList.toggle('on', i === feat));
+      actDraw(v.el.querySelector('.act'), FEAT[feat]);
       const text = v.el.querySelector('.hero-text');
       text.classList.add('swap');
       setTimeout(() => {
@@ -97,8 +116,7 @@
         act(v, el, i) {
           if (i === 0) return P.push(playerView(FEAT[feat]));
           if (i === 2) return P.push(detailsView(FEAT[feat]));
-          el.classList.toggle('added');
-          el.innerHTML = icon(el.classList.contains('added') ? 'check' : 'plus', 34, 2.2);
+          actToggle(el, FEAT[feat]);
         },
       },
       dots: { sel: '.dots i', act: (v, el, i) => { feature(v, i - feat); P.focus(v, 'hero'); } },
@@ -110,7 +128,7 @@
         act: (v, el) => P.push(detailsView(byId[el.dataset.id])),
       };
     });
-    return { name: 'home', cls: 's-home', html, zones, start: 'hero' };
+    return { name: 'home', cls: 's-home', html, zones, start: 'hero', resume: (v) => actDraw(v.el.querySelector('.act'), FEAT[feat]) };
   }
 
   // ---------- Title Details ----------
@@ -143,7 +161,7 @@
         <div class="hero-btns">
           <div class="pill play">${icon('play', 30)}${playLabel()}</div>
           <div class="pill glass source">${srcLabel()}</div>
-          <div class="circle">${icon('plus', 34, 2.2)}</div><div class="circle">${icon('check', 34, 2.2)}</div>
+          ${actBtn('list', t)}${actBtn('seen', t)}
         </div>
       </section>
       <section class="row row-eps">${rowHtml()}</section>
@@ -169,8 +187,7 @@
         act(v, el, i) {
           if (i === 0) return P.push(playerView(t, cur && cur.s, cur && cur.e));
           if (i === 1) return sheet(v, true);
-          if (i === 2) { el.classList.toggle('added'); el.innerHTML = icon(el.classList.contains('added') ? 'check' : 'plus', 34, 2.2); return; }
-          P.toast('Marked as watched');
+          actToggle(el, t);
         },
       },
       season: {

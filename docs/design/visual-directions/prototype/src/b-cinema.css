@@ -23,6 +23,16 @@
 .pill.focus { transform: scale(1.07); box-shadow: 0 0 0 6px rgba(255, 255, 255, .32), 0 30px 70px rgba(0, 0, 0, .85); }
 .pill.glass.focus, .circle.focus, .opt.focus, .ka.focus, .mic.focus, .season.focus { background: #fff; color: #000; transform: scale(1.08); box-shadow: 0 20px 50px rgba(0, 0, 0, .7); }
 
+/* watchlist and watched: a circle that opens into a labelled pill on focus */
+.hero-btns > * { flex: none; }
+.circle.act { width: auto; min-width: 76px; padding: 0 21px; border-radius: 38px; display: flex; align-items: center; justify-content: center;
+  font-size: 26px; font-weight: 600; white-space: nowrap; }
+.act .lbl { max-width: 0; margin: 0; opacity: 0; overflow: hidden; line-height: 1.4;
+  transition: max-width .2s cubic-bezier(.2, .7, .2, 1), margin .2s cubic-bezier(.2, .7, .2, 1), opacity .18s ease; }
+.act.focus .lbl { max-width: 280px; margin: 0 7px 0 12px; opacity: 1; }
+.act-seen.on .ic { box-sizing: content-box; padding: 6px; margin: -6px; border-radius: 50%; background: #fff; color: #000; }
+.act-seen.on.focus .ic { background: #000; color: #fff; }
+
 /* focus: cards. The card lifts and its neighbours make room. */
 .cw.focus { width: 400px; margin: 0; border-radius: 20px; transform: translateX(4px) scale(1.11); z-index: 3; box-shadow: 0 0 0 4px #fff, 0 26px 44px rgba(0, 0, 0, .85); }
 .cw.focus .cw-info { left: 22px; right: 22px; bottom: 20px; }

@@ -236,6 +236,16 @@ img.art { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: c
 .pill.focus { transform: scale(1.07); box-shadow: 0 0 0 6px rgba(255, 255, 255, .32), 0 30px 70px rgba(0, 0, 0, .85); }
 .pill.glass.focus, .circle.focus, .opt.focus, .ka.focus, .mic.focus, .season.focus { background: #fff; color: #000; transform: scale(1.08); box-shadow: 0 20px 50px rgba(0, 0, 0, .7); }
 
+/* watchlist and watched: a circle that opens into a labelled pill on focus */
+.hero-btns > * { flex: none; }
+.circle.act { width: auto; min-width: 76px; padding: 0 21px; border-radius: 38px; display: flex; align-items: center; justify-content: center;
+  font-size: 26px; font-weight: 600; white-space: nowrap; }
+.act .lbl { max-width: 0; margin: 0; opacity: 0; overflow: hidden; line-height: 1.4;
+  transition: max-width .2s cubic-bezier(.2, .7, .2, 1), margin .2s cubic-bezier(.2, .7, .2, 1), opacity .18s ease; }
+.act.focus .lbl { max-width: 280px; margin: 0 7px 0 12px; opacity: 1; }
+.act-seen.on .ic { box-sizing: content-box; padding: 6px; margin: -6px; border-radius: 50%; background: #fff; color: #000; }
+.act-seen.on.focus .ic { background: #000; color: #fff; }
+
 /* focus: cards. The card lifts and its neighbours make room. */
 .cw.focus { width: 400px; margin: 0; border-radius: 20px; transform: translateX(4px) scale(1.11); z-index: 3; box-shadow: 0 0 0 4px #fff, 0 26px 44px rgba(0, 0, 0, .85); }
 .cw.focus .cw-info { left: 22px; right: 22px; bottom: 20px; }
@@ -588,6 +598,8 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
     pause: '<rect x="6" y="4.5" width="4" height="15" rx="1" fill="currentColor"/><rect x="14" y="4.5" width="4" height="15" rx="1" fill="currentColor"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     check: '<path d="M4.5 12.5l5 5 10-11"/>',
+    bookmark: '<path d="M6.5 4h11v16.5L12 16.5l-5.5 4z"/>',
+    bookmarkFilled: '<path d="M6.5 4h11v16.5L12 16.5l-5.5 4z" fill="currentColor"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
     mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0013 0M12 17.5V21M8.5 21h7"/>',
     audio: '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
@@ -1059,6 +1071,24 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
       },
     };
   }
+  // ---------- watchlist and watched ----------
+  // One fact per title, shared by Home and Details. The button names its state
+  // with its icon, and with a label while it has focus.
+  const ACT = {
+    list: { ids: new Set(), icons: ['bookmark', 'bookmarkFilled'], labels: ['Add to Watchlist', 'On Watchlist'] },
+    seen: { ids: new Set(), icons: ['check', 'check'], labels: ['Mark Watched', 'Watched'] },
+  };
+  const actInner = (k, t) => { const a = ACT[k], on = +a.ids.has(t.id); return `${icon(a.icons[on], 34, 2.2)}<span class="lbl">${a.labels[on]}</span>`; };
+  const actBtn = (k, t) => `<div class="circle act act-${k} ${ACT[k].ids.has(t.id) ? 'on' : ''}" data-act="${k}">${actInner(k, t)}</div>`;
+  function actDraw(el, t) {
+    el.classList.toggle('on', ACT[el.dataset.act].ids.has(t.id));
+    el.innerHTML = actInner(el.dataset.act, t);
+  }
+  function actToggle(el, t) {
+    const set = ACT[el.dataset.act].ids;
+    if (!set.delete(t.id)) set.add(t.id);
+    actDraw(el, t);
+  }
   const logoSize = (t, big, mid, small) => (t.t.length <= 12 ? big : t.t.length <= 18 ? mid : small);
 
   // ---------- Home ----------
@@ -1085,7 +1115,7 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
         <div class="bd">${FEAT.map((t, i) => `<div class="hb ${i ? '' : 'on'}">${backdrop(t, { fx: 0.7 })}</div>`).join('')}<div class="bd-scrim"></div></div>
         <section class="hero hero-home">
           <div class="hero-text" style="--logo:${logoSize(FEAT[0], 128, 100, 84)}px">${heroText(FEAT[0])}</div>
-          <div class="hero-btns"><div class="pill">${icon('play', 30)}Play</div><div class="circle">${icon('plus', 34, 2.2)}</div><div class="circle">${icon('info', 34, 2)}</div></div>
+          <div class="hero-btns"><div class="pill">${icon('play', 30)}Play</div>${actBtn('list', FEAT[0])}<div class="circle">${icon('info', 34, 2)}</div></div>
         </section>
         <div class="dots">${FEAT.map((t, i) => `<i class="${i ? '' : 'on'}"></i>`).join('')}</div>
         ${rows.map((r, i) => `<section class="row ${r.cls}" data-row="${i}" style="top:${r.top}px"><h2>${r.title}</h2><div class="cards">${r.list.map((t) => card(r, t)).join('')}</div></section>`).join('')}
@@ -1103,6 +1133,7 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
       feat = (feat + d + FEAT.length) % FEAT.length;
       v.el.querySelectorAll('.hb').forEach((e, i) => e.classList.toggle('on', i === feat));
       v.el.querySelectorAll('.dots i').forEach((e, i) => e.classList.toggle('on', i === feat));
+      actDraw(v.el.querySelector('.act'), FEAT[feat]);
       const text = v.el.querySelector('.hero-text');
       text.classList.add('swap');
       setTimeout(() => {
@@ -1120,8 +1151,7 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
         act(v, el, i) {
           if (i === 0) return P.push(playerView(FEAT[feat]));
           if (i === 2) return P.push(detailsView(FEAT[feat]));
-          el.classList.toggle('added');
-          el.innerHTML = icon(el.classList.contains('added') ? 'check' : 'plus', 34, 2.2);
+          actToggle(el, FEAT[feat]);
         },
       },
       dots: { sel: '.dots i', act: (v, el, i) => { feature(v, i - feat); P.focus(v, 'hero'); } },
@@ -1133,7 +1163,7 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
         act: (v, el) => P.push(detailsView(byId[el.dataset.id])),
       };
     });
-    return { name: 'home', cls: 's-home', html, zones, start: 'hero' };
+    return { name: 'home', cls: 's-home', html, zones, start: 'hero', resume: (v) => actDraw(v.el.querySelector('.act'), FEAT[feat]) };
   }
 
   // ---------- Title Details ----------
@@ -1166,7 +1196,7 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
         <div class="hero-btns">
           <div class="pill play">${icon('play', 30)}${playLabel()}</div>
           <div class="pill glass source">${srcLabel()}</div>
-          <div class="circle">${icon('plus', 34, 2.2)}</div><div class="circle">${icon('check', 34, 2.2)}</div>
+          ${actBtn('list', t)}${actBtn('seen', t)}
         </div>
       </section>
       <section class="row row-eps">${rowHtml()}</section>
@@ -1192,8 +1222,7 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
         act(v, el, i) {
           if (i === 0) return P.push(playerView(t, cur && cur.s, cur && cur.e));
           if (i === 1) return sheet(v, true);
-          if (i === 2) { el.classList.toggle('added'); el.innerHTML = icon(el.classList.contains('added') ? 'check' : 'plus', 34, 2.2); return; }
-          P.toast('Marked as watched');
+          actToggle(el, t);
         },
       },
       season: {

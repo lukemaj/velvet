@@ -287,6 +287,8 @@ ${grain ? `<rect width="${w}" height="${h}" filter="url(#${id}n)" opacity=".13" 
     pause: '<rect x="6" y="4.5" width="4" height="15" rx="1" fill="currentColor"/><rect x="14" y="4.5" width="4" height="15" rx="1" fill="currentColor"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     check: '<path d="M4.5 12.5l5 5 10-11"/>',
+    bookmark: '<path d="M6.5 4h11v16.5L12 16.5l-5.5 4z"/>',
+    bookmarkFilled: '<path d="M6.5 4h11v16.5L12 16.5l-5.5 4z" fill="currentColor"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
     mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0013 0M12 17.5V21M8.5 21h7"/>',
     audio: '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
