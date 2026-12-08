@@ -87,7 +87,9 @@ class SecureCredentialsStore(
     prefsName: String = DEFAULT_PREFS_NAME,
 ) {
     val storeIdentity: String = prefsName
-    private val prefs = context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    // Lazy SharedPreferences avoids main-thread disk I/O during cold client construction (StrictMode).
+    private val prefs by lazy { appContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE) }
 
     fun saveStremioAuthKey(authKey: String) {
         putEncrypted(KEY_STREMIO_AUTH_KEY, authKey)
@@ -95,11 +97,24 @@ class SecureCredentialsStore(
 
     fun getStremioAuthKey(): String? = getDecrypted(KEY_STREMIO_AUTH_KEY)
 
+    /**
+     * Atomically persists both Stremio `authKey` and `user` in a single synchronous `commit()`
+     * so a crash or restart can never observe torn Stremio credentials.
+     */
+    fun saveStremioSession(authKey: String, user: StremioUser) {
+        val encKey = cipher.encrypt(authKey)
+        val encUser = cipher.encrypt(json.encodeToString(StremioUser.serializer(), user))
+        prefs.edit()
+            .putString(KEY_STREMIO_AUTH_KEY, encKey)
+            .putString(KEY_STREMIO_USER_JSON, encUser)
+            .commit()
+    }
+
     fun clearStremioSession() {
         prefs.edit()
             .remove(KEY_STREMIO_AUTH_KEY)
             .remove(KEY_STREMIO_USER_JSON)
-            .apply()
+            .commit()
     }
 
     fun saveStremioUser(user: StremioUser) {
@@ -138,11 +153,24 @@ class SecureCredentialsStore(
 
     fun getTraktAccountId(): String? = getDecrypted(KEY_TRAKT_ACCOUNT_ID)
 
+    /**
+     * Atomically persists both Trakt `accountId` (slug) and `token` in a single synchronous `commit()`
+     * so a crash or restart can never observe torn Trakt credentials.
+     */
+    fun saveTraktSession(accountId: String, token: TraktToken) {
+        val encId = cipher.encrypt(accountId)
+        val encToken = cipher.encrypt(json.encodeToString(TraktToken.serializer(), token))
+        prefs.edit()
+            .putString(KEY_TRAKT_ACCOUNT_ID, encId)
+            .putString(KEY_TRAKT_TOKEN, encToken)
+            .commit()
+    }
+
     fun clearTraktToken() {
         prefs.edit()
             .remove(KEY_TRAKT_TOKEN)
             .remove(KEY_TRAKT_ACCOUNT_ID)
-            .apply()
+            .commit()
     }
 
     fun saveRemoteServerConfig(config: RemoteServerConfig) {

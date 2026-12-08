@@ -194,11 +194,19 @@ class TraktClient(
                 val raw = response.body?.string().orEmpty()
                 if (response.code == 409) {
                     // HTTP 409 Conflict indicates Trakt already recorded a recent scrobble for this item.
+                    // Parse `watched_at` and `expires_at` so callers can resolve the exact history ID and
+                    // avoid letting one server entry satisfy two distinct plays.
+                    val conflictObj = runCatching { parseObject(raw) }.getOrNull()
+                    val conflictWatchedAt = conflictObj?.str("watched_at")?.let(::parseIsoEpochMs)
+                    val conflictExpiresAt = conflictObj?.str("expires_at")?.let(::parseIsoEpochMs)
                     return@withContext TraktScrobbleResult(
                         action = "scrobble",
                         progressPercent = request.progressPercent,
                         historyEntryRecorded = true,
                         alreadyRecorded = true,
+                        historyId = null,
+                        conflictWatchedAtEpochMs = conflictWatchedAt,
+                        conflictExpiresAtEpochMs = conflictExpiresAt,
                     )
                 }
                 if (!response.isSuccessful) {
