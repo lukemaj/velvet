@@ -55,7 +55,7 @@ class PlaybackReportingTest {
 
         override suspend fun syncWithRemote(): LibrarySyncOutcome {
             syncGate?.await()
-            return LibrarySyncOutcome(0, 0)
+            return LibrarySyncOutcome(0)
         }
 
         override suspend fun recordPlaybackProgress(

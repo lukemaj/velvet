@@ -41,8 +41,11 @@ enum class WriteOutcome {
     /** Kept on this TV and queued; it reaches Trakt when the connection is back. */
     WillSyncLater,
 
-    /** Not kept anywhere. The screen still shows the state from before. */
+    /** No connection, and nothing was kept. The screen still shows the state from before. */
     NotSaved,
+
+    /** Turned down for another reason, and nothing was kept. */
+    Refused,
 
     /** Trakt has no such title, so its watchlist cannot hold it. */
     NotOnTrakt,
@@ -54,6 +57,7 @@ val WriteOutcome.notice: String?
         WriteOutcome.Saved -> null
         WriteOutcome.WillSyncLater -> "Will sync to Trakt"
         WriteOutcome.NotSaved -> "Not saved, no connection"
+        WriteOutcome.Refused -> "Not saved"
         WriteOutcome.NotOnTrakt -> "Trakt does not list this title"
     }
 

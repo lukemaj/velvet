@@ -118,15 +118,18 @@ fun episodeOfVideo(videos: List<VideoEpisode>, videoId: String): EpisodeRef? =
 
 /** How the data layer answered a change to the library, as the screens put it. */
 fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
-    // Kept on this TV; the missing details are fetched later.
-    LibraryWriteResult.Saved, LibraryWriteResult.MetadataPending -> WriteOutcome.Saved
-    LibraryWriteResult.Offline, LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged -> WriteOutcome.NotSaved
+    LibraryWriteResult.Saved -> WriteOutcome.Saved
+    LibraryWriteResult.Offline -> WriteOutcome.NotSaved
+    // Refused for a reason other than the network: another account took over, or the write was held back.
+    LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged, is LibraryWriteResult.NotSaved -> WriteOutcome.Refused
 }
 
 /** How the data layer answered a watchlist change, as the screens put it. */
 fun watchlistOutcome(result: WatchlistToggleResult): WriteOutcome = when (result) {
     WatchlistToggleResult.Synced -> WriteOutcome.Saved
     WatchlistToggleResult.QueuedOffline -> WriteOutcome.WillSyncLater
+    WatchlistToggleResult.Offline -> WriteOutcome.NotSaved
+    WatchlistToggleResult.SessionChanged, is WatchlistToggleResult.NotSaved -> WriteOutcome.Refused
     is WatchlistToggleResult.UnmappedForTrakt, is WatchlistToggleResult.UnmatchedOnTrakt -> WriteOutcome.NotOnTrakt
 }
 

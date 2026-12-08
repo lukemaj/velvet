@@ -160,7 +160,8 @@ class MappingTest {
     @Test
     fun libraryAnswersBecomeWhatTheScreenSays() {
         assertEquals(WriteOutcome.Saved, libraryOutcome(LibraryWriteResult.Saved))
-        assertEquals(WriteOutcome.Saved, libraryOutcome(LibraryWriteResult.MetadataPending))
+        // Turned down for a reason that is not the network: no claim about the connection.
+        assertEquals("Not saved", libraryOutcome(LibraryWriteResult.NotSaved("credentials")).notice)
         assertEquals(WriteOutcome.NotSaved, libraryOutcome(LibraryWriteResult.Offline))
         assertEquals("Not saved, no connection", libraryOutcome(LibraryWriteResult.Offline).notice)
         assertNull(libraryOutcome(LibraryWriteResult.Saved).notice)
@@ -171,5 +172,7 @@ class MappingTest {
         assertEquals(WriteOutcome.Saved, watchlistOutcome(WatchlistToggleResult.Synced))
         assertEquals("Will sync to Trakt", watchlistOutcome(WatchlistToggleResult.QueuedOffline).notice)
         assertEquals(WriteOutcome.NotOnTrakt, watchlistOutcome(WatchlistToggleResult.UnmappedForTrakt("x")))
+        assertEquals("Not saved, no connection", watchlistOutcome(WatchlistToggleResult.Offline).notice)
+        assertEquals("Not saved", watchlistOutcome(WatchlistToggleResult.NotSaved("credentials")).notice)
     }
 }

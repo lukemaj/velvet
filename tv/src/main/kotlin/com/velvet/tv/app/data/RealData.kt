@@ -286,18 +286,18 @@ class RealData(
         // The sets above follow the data layer, which keeps a change only when it was
         // saved (or, for Trakt, queued). So a failed change leaves the screen as it was.
         override suspend fun setOnWatchlist(titleId: String, on: Boolean): WriteOutcome {
-            val preview = previewFor(titleId) ?: return WriteOutcome.NotSaved
+            val preview = previewFor(titleId) ?: return WriteOutcome.Refused
             return write { watchlistOutcome(client.watchlist.toggleWatchlist(preview, on)) }
         }
 
         override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {
-            val preview = previewFor(titleId) ?: return WriteOutcome.NotSaved
+            val preview = previewFor(titleId) ?: return WriteOutcome.Refused
             return write { libraryOutcome(client.library.markWatched(preview, watched)) }
         }
 
         // In the app's scope: leaving the screen does not abandon a change half made.
         private suspend fun write(change: suspend () -> WriteOutcome): WriteOutcome =
-            scope.async(io) { runCatching { change() }.getOrDefault(WriteOutcome.NotSaved) }.await()
+            scope.async(io) { runCatching { change() }.getOrDefault(WriteOutcome.Refused) }.await()
     }
 
     // ---- titles ----
@@ -446,7 +446,10 @@ class RealData(
                 // episode, or off Continue Watching) from the final position.
                 val result = client.library.finishPlaybackSession(preview, r.positionMs, r.durationMs, videoId)
                 // Progress is otherwise saved without a word. A stop that was lost is worth one.
-                if (result == LibraryWriteResult.Offline && !stale()) messages.tryEmit(PROGRESS_NOT_SAVED)
+                if (!stale()) {
+                    if (result == LibraryWriteResult.Offline) messages.tryEmit(PROGRESS_NOT_SAVED)
+                    if (result is LibraryWriteResult.NotSaved) messages.tryEmit(PROGRESS_REFUSED)
+                }
             }
             PlaybackMoment.Resumed -> Unit
         }
@@ -518,6 +521,7 @@ class RealData(
         const val TRENDING_WAIT_MS = 8_000L
         const val NO_ACCOUNT = "none"
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
+        const val PROGRESS_REFUSED = "Progress not saved"
 
         fun accountScopeOf(userId: String): String =
             MessageDigest.getInstance("SHA-256").digest(userId.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
