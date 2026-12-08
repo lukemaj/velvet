@@ -19,7 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import com.velvet.core.storage.PlaybackResumeStore
+import com.velvet.fake.FakeCatalog
 import com.velvet.fake.fakeVelvetData
+import com.velvet.feature.api.VelvetData
 import com.velvet.feature.details.DetailsScreen
 import com.velvet.feature.details.DetailsState
 import com.velvet.feature.home.HomeScreen
@@ -64,7 +66,7 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
             // Synthetic titles stay off the launcher unless a test asks for them.
-            appScope.launch { WatchNextPublisher(applicationContext).sync(com.velvet.fake.FakeCatalog.continueWatching) }
+            appScope.launch { WatchNextPublisher(applicationContext).sync(FakeCatalog.continueWatching) }
         }
     }
 
@@ -132,7 +134,7 @@ class MainActivity : ComponentActivity() {
 
 /** The screen on top of the stack, with the prototype's 220 ms crossfade between screens. */
 @Composable
-private fun VelvetRoot(navigator: AppNavigator, data: com.velvet.feature.api.VelvetData) {
+private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
     Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         AnimatedContent(
             targetState = navigator.top,

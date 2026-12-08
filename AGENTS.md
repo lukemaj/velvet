@@ -12,6 +12,9 @@ Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 3
 
 - Run unit and contract tests (`:core:model`, `:core:stremio`, `:core:storage`, `:player`) via `./gradlew testDebugUnitTest`.
 - Use the Google TV emulator (`velvet_googletv_34`) for build, install, and UI-flow checks only.
+- Set `ANDROID_SERIAL` to the emulator's serial before any Gradle task that touches a device (`generateBaselineProfile`, `connected*`). Without it Gradle also installs on the reference TV when that TV is connected over ADB.
+- After changing a screen's composables or navigation, regenerate the profile with `ANDROID_SERIAL=<emulator serial> ./gradlew :tv:generateBaselineProfile` and commit `tv/src/release/generated/baselineProfiles/`.
+- Score scrolling with `TV_ADB=<serial> scripts/bench/dpad-scroll.sh` (18 D-pad keys, `dumpsys gfxinfo`). Its gate applies on the reference TV only.
 - Run all 4K Dolby Vision, HDR10+, Dolby Atmos, memory (PSS), and smoothness proofs on the physical reference Google TV.
 
 ## Module boundaries
@@ -22,7 +25,15 @@ Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 3
 | `:core:stremio` | Pure JVM Kotlin remote streaming server and Stremio protocol clients (`RemoteStreamingServerClient` matching `Stremio/stremio-video` `createTorrent.js @cba59fe`). |
 | `:core:storage` | Room SQLite persistence (resume positions, cache) and app-private runtime preferences. |
 | `:player` | Media3 playback engine pinned to match `org.jellyfin.media3:media3-ffmpeg-decoder`, `SurfaceView` rendering, HTTP/1.1 keep-alive `OkHttpDataSource`, bounded `LoadControl`, `OnFrameRenderedListener` freeze and `DecoderCounters` drop telemetry. |
-| `:app` | Google TV application shell. |
+| `:app` | Milestone 1 debug benchmark harness (`com.velvet.tv.debug`). Not the product app. |
+| `:tv` | The product app (`com.velvet.tv`, code in `com.velvet.tv.app`): screen stack, remote-key dispatch, image loader, Watch Next. Chooses what implements the data interfaces. |
+| `:feature:api` | Pure JVM Kotlin data interfaces and models the screens read (`HomeRepository`, `WatchStateRepository`, `TitleRepository`, `SearchRepository`). Screens depend on these, never on `:core:stremio` or `:core:storage`. |
+| `:feature:home`, `:feature:details`, `:feature:search`, `:feature:player` | One screen each, Direction B (Cinema): a state holder that takes remote keys, and its composables. `:feature:player` wraps `:player`'s `VelvetPlayerController`. |
+| `:ui` | Shared Compose kit: fonts, icons, cards, buttons, and `ZoneFocus`, the D-pad focus model every screen uses. |
+| `:fake` | Synthetic catalog and generated artwork behind `:feature:api`. Invented titles only. |
+| `:baselineprofile` | Baseline Profile generator for `:tv`. |
+
+Screens draw focus from `ZoneFocus` state and `MainActivity.dispatchKeyEvent` sends every remote key to the screen on top. Do not add Compose `focusable` or `FocusRequester` navigation to a screen: two focus systems on one screen disagree about where focus is.
 
 Keep Media3 pinned to the exact version matching `org.jellyfin.media3:media3-ffmpeg-decoder` (currently Media3 `1.9.0` with `1.9.0+1`). Keep `android:largeHeap="false"` unless a measured benchmark justifies an experiment.
 

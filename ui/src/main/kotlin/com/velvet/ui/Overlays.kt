@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -25,8 +25,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.CoroutineScope
@@ -128,7 +131,7 @@ fun ListRow(
     scale: Float,
     paddingH: Int,
     modifier: Modifier = Modifier,
-    content: @Composable androidx.compose.foundation.layout.RowScope.(ink: ColorProducer, dim: ColorProducer, progress: () -> Float) -> Unit,
+    content: @Composable RowScope.(ink: ColorProducer, dim: ColorProducer, progress: () -> Float) -> Unit,
 ) {
     val p by focusProgress(focused)
     val ink = remember { ColorProducer { focusInk(p) } }
@@ -154,22 +157,18 @@ fun ListRow(
 
 /** The amber "PCM 7.1" marker; darkens on a white (focused) row. */
 @Composable
-fun AmberTag(label: String, size: Int, progress: () -> Float, modifier: Modifier = Modifier) {
+fun AmberTag(label: String, textSize: Int, progress: () -> Float, modifier: Modifier = Modifier) {
     val color = remember { ColorProducer { lerp(VelvetColors.Amber, VelvetColors.AmberOnWhite, progress()) } }
     Box(
         modifier
             .drawBehind {
                 val w = 2.px.toPx()
                 val r = 8.px.toPx()
-                drawRoundRect(
-                    color(), androidx.compose.ui.geometry.Offset(w / 2, w / 2),
-                    androidx.compose.ui.geometry.Size(size.toFloat().let { this.size.width - w }, this.size.height - w),
-                    CornerRadius(r, r), style = androidx.compose.ui.graphics.drawscope.Stroke(w),
-                )
+                drawRoundRect(color(), Offset(w / 2, w / 2), Size(size.width - w, size.height - w), CornerRadius(r, r), style = Stroke(w))
             }
             .padding(horizontal = 10.px, vertical = 5.px),
     ) {
-        VText(label, size, weight = 700, color = color, letterSpacingEm = 0.03f, maxLines = 1)
+        VText(label, textSize, weight = 700, color = color, letterSpacingEm = 0.03f, maxLines = 1)
     }
 }
 
@@ -180,12 +179,10 @@ class ToastState(private val scope: CoroutineScope) {
     var visible by mutableStateOf(false)
         private set
     private var job: Job? = null
-    private var shows by mutableIntStateOf(0)
 
     fun show(text: String) {
         message = text
         visible = true
-        shows++
         job?.cancel()
         job = scope.launch {
             delay(1700)

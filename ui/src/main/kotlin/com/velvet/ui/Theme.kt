@@ -52,6 +52,13 @@ object VelvetFonts {
             ),
         ),
     )
+    /** Fraunces at its text optical size, for the Velvet wordmark. */
+    val FrauncesWordmark = FontFamily(
+        Font(
+            R.font.fraunces, FontWeight.W600,
+            variationSettings = FontVariation.Settings(FontVariation.weight(600), FontVariation.Setting("opsz", 40f)),
+        ),
+    )
     val BebasNeue = FontFamily(Font(R.font.bebas_neue, FontWeight.W400))
     val Unbounded = FontFamily(
         Font(R.font.unbounded, FontWeight.W700, variationSettings = FontVariation.Settings(FontVariation.weight(700))),

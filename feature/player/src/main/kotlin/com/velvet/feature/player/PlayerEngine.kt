@@ -1,7 +1,9 @@
 package com.velvet.feature.player
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.os.SystemClock
+import android.view.Display
 import android.view.SurfaceView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -95,6 +97,12 @@ class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : Play
     override fun release() = Unit
 }
 
+/** How many modes the TV panel offers; one means frame-rate switching stays off. */
+private fun displayModeCount(context: Context): Int {
+    val displays = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    return displays.getDisplay(Display.DEFAULT_DISPLAY)?.supportedModes?.size ?: 1
+}
+
 /** What the app provides so real streams can play. */
 class PlaybackDeps(
     val context: Context,
@@ -114,7 +122,7 @@ class ControllerEngine(
     private val controller = VelvetPlayerController(
         context = deps.context,
         resumeStore = deps.resumeStore,
-        supportedDisplayModesCount = deps.context.display?.supportedModes?.size ?: 1,
+        supportedDisplayModesCount = displayModeCount(deps.context),
     )
     override var playing by mutableStateOf(true)
         private set

@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -119,12 +121,13 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
         TopLine(state, item, engine)
 
         val segment = state.segment
-        val skipAlpha by animateFloatAsState(if (segment != null && !state.menu.isOpen) 1f else 0f, tween(200), label = "skip")
-        if (segment != null || skipAlpha > 0f) {
+        val skipAlpha = animateFloatAsState(if (segment != null && !state.menu.isOpen) 1f else 0f, tween(200), label = "skip")
+        val skipPresent by remember { derivedStateOf { skipAlpha.value > 0f } }
+        if (segment != null || skipPresent) {
             val skipFocused by focus.focusedState(SKIP, 0)
             WhitePill(
                 segment?.label ?: "Skip", VIcon.Skip, skipFocused,
-                Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 312.px).graphicsLayer { alpha = skipAlpha },
+                Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 312.px).graphicsLayer { alpha = skipAlpha.value },
                 height = 84, textSize = 32, iconSize = 32, padding = PaddingValues(start = 32.px, end = 40.px),
                 scale = 1.08f, origin = TransformOrigin(1f, 0.5f),
             )

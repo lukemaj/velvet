@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,9 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -90,7 +94,11 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
             title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 900.px),
             color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3,
         )
-        Row(Modifier.padding(top = 28.px), horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            // The buttons may run past the text column, so an open label is never squeezed.
+            Modifier.padding(top = 28.px).wrapContentWidth(Alignment.Start, unbounded = true),
+            horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically,
+        ) {
             val play by focus.focusedState(BUTTONS, 0)
             val source by focus.focusedState(BUTTONS, 1)
             val list by focus.focusedState(BUTTONS, 2)
@@ -126,7 +134,7 @@ private fun BottomRow(state: DetailsState) {
                 // The pill is larger than the heading line; it overhangs by its padding.
                 GlassButton(
                     seasonFocused, Modifier.offset(x = (-18).px), height = 56, rest = Color.Transparent, edged = false, gap = 10,
-                    padding = androidx.compose.foundation.layout.PaddingValues(horizontal = 18.px),
+                    padding = PaddingValues(horizontal = 18.px),
                 ) { ink ->
                     VText("Season ${state.season}", 30, weight = 700, color = ink, letterSpacingEm = -0.01f, maxLines = 1)
                     VelvetIcon(VIcon.ChevronDown, 26, stroke = 2.6f, tint = ink)
@@ -184,16 +192,18 @@ private fun BottomRow(state: DetailsState) {
 /** Sources open as a sheet on the right; the backdrop stays full screen behind it. */
 @Composable
 private fun SourceSheet(state: DetailsState, title: Title) {
-    val open by animateFloatAsState(if (state.sheetOpen) 1f else 0f, Motion.page(), label = "sheet")
-    if (open == 0f) return
+    val openState = animateFloatAsState(if (state.sheetOpen) 1f else 0f, Motion.page(), label = "sheet")
+    // Composed only while open or sliding; the slide itself only moves a layer.
+    val present by remember { derivedStateOf { openState.value > 0f } }
+    if (!present && !state.sheetOpen) return
     val focus = state.focus
     Column(
         Modifier
             .offset(x = 1196.px, y = 92.px)
             .width(644.px)
             .graphicsLayer {
-                alpha = open
-                translationX = 70.px.toPx() * (1f - open)
+                alpha = openState.value
+                translationX = 70.px.toPx() * (1f - openState.value)
             }
             .drawBehind {
                 val r = 34.px.toPx()

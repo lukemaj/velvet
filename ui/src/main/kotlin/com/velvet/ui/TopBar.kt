@@ -52,7 +52,7 @@ fun TopBar(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        VText("Velvet", 40, Modifier.width(200.px), weight = 600, family = VelvetFonts.Fraunces, letterSpacingEm = -0.02f)
+        VText("Velvet", 40, Modifier.width(200.px), weight = 600, family = VelvetFonts.FrauncesWordmark, letterSpacingEm = -0.02f)
         Row(
             Modifier
                 .height(76.px)

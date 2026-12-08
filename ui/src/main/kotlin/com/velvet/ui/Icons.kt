@@ -1,10 +1,12 @@
 package com.velvet.ui
 
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.Path
@@ -49,23 +51,21 @@ enum class VIcon(vararg val parts: IconPart) {
 @Composable
 fun VelvetIcon(icon: VIcon, size: Int, modifier: Modifier = Modifier, stroke: Float = 1.9f, tint: ColorProducer = White) {
     val paths = remember(icon) { icon.paths }
-    modifier.size(size.px).let { m ->
-        androidx.compose.foundation.layout.Spacer(
-            m.drawBehind {
-                val color = tint()
-                scale(this.size.width / 24f, this.size.height / 24f, pivot = androidx.compose.ui.geometry.Offset.Zero) {
-                    icon.parts.forEachIndexed { i, part ->
-                        val c = if (part.alpha < 1f) color.copy(alpha = color.alpha * part.alpha) else color
-                        if (part.filled) {
-                            drawPath(paths[i], c)
-                        } else {
-                            drawPath(paths[i], c, style = Stroke(part.strokeWidth ?: stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                        }
+    Spacer(
+        modifier.size(size.px).drawBehind {
+            val color = tint()
+            scale(this.size.width / 24f, this.size.height / 24f, pivot = Offset.Zero) {
+                icon.parts.forEachIndexed { i, part ->
+                    val c = if (part.alpha < 1f) color.copy(alpha = color.alpha * part.alpha) else color
+                    if (part.filled) {
+                        drawPath(paths[i], c)
+                    } else {
+                        drawPath(paths[i], c, style = Stroke(part.strokeWidth ?: stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
                     }
                 }
-            },
-        )
-    }
+            }
+        },
+    )
 }
 
 @Composable

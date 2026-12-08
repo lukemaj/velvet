@@ -1,0 +1,47 @@
+package com.velvet.tv.app
+
+import com.velvet.feature.api.ContinueItem
+import com.velvet.feature.api.LogoStyle
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.WatchProgress
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WatchNextCardTest {
+    private fun title(kind: TitleKind, landscape: String) = Title(
+        id = "fixture", name = "Fixture", kind = kind, year = "2026", genres = listOf("Drama"), runtimeMinutes = 60,
+        ageRating = "12+", synopsis = "A fixture.", badges = emptyList(), poster = "p", landscape = landscape, backdrop = "b",
+        logoStyle = LogoStyle.Serif,
+    )
+
+    @Test
+    fun positionAndDurationFollowFromWhatIsLeft() {
+        // Three quarters watched with 15 minutes left is a 60 minute title at minute 45.
+        val card = watchNextCard(ContinueItem(title(TitleKind.Movie, "x"), WatchProgress(fraction = 0.75f, remainingMinutes = 15)))
+        assertEquals(60 * 60_000L, card.durationMs)
+        assertEquals(45 * 60_000L, card.positionMs)
+        assertFalse(card.isEpisode)
+        assertNull(card.link.season)
+    }
+
+    @Test
+    fun anEpisodeCardResumesThatEpisode() {
+        val card = watchNextCard(ContinueItem(title(TitleKind.Series, "x"), WatchProgress(2, 4, 0.5f, 26)))
+        assertTrue(card.isEpisode)
+        assertEquals(PlayLink("fixture", 2, 4), card.link)
+    }
+
+    @Test
+    fun onlyWebArtworkIsHandedToTheLauncher() {
+        val progress = WatchProgress(fraction = 0.5f, remainingMinutes = 30)
+        assertNull(watchNextCard(ContinueItem(title(TitleKind.Movie, "velvetart://art?scene=sea"), progress)).posterUrl)
+        assertEquals(
+            "https://example.invalid/still.jpg",
+            watchNextCard(ContinueItem(title(TitleKind.Movie, "https://example.invalid/still.jpg"), progress)).posterUrl,
+        )
+    }
+}

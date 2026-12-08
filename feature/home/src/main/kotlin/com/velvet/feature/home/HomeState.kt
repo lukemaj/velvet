@@ -11,6 +11,7 @@ import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.RemoteKey
+import com.velvet.ui.TABS_ZONE
 import com.velvet.ui.Tab
 import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
@@ -71,7 +72,7 @@ class HomeState(
                 HERO, count = { if (featured.isEmpty()) 0 else 3 },
                 neighbors = {
                     when (it) {
-                        RemoteKey.Up -> listOf(com.velvet.ui.TABS_ZONE)
+                        RemoteKey.Up -> listOf(TABS_ZONE)
                         RemoteKey.Down -> rows.firstOrNull()?.let { r -> listOf(rowZone(r.id)) }.orEmpty()
                         else -> emptyList()
                     }

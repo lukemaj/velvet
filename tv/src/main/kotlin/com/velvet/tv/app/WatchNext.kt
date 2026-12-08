@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.tvprovider.media.tv.TvContractCompat
 import androidx.tvprovider.media.tv.WatchNextProgram
 import com.velvet.feature.api.ContinueItem
@@ -67,17 +68,35 @@ fun watchNextCard(item: ContinueItem): WatchNextCard {
  * are added, progress is updated, and anything no longer in the list
  * (finished or removed) is taken off.
  */
+/** What one sync changed on the launcher, and how many writes the provider refused. */
+data class WatchNextResult(val added: Int, val updated: Int, val removed: Int, val failed: Int)
+
 class WatchNextPublisher(private val context: Context) {
-    suspend fun sync(items: List<ContinueItem>): Unit = withContext(Dispatchers.IO) {
+    suspend fun sync(items: List<ContinueItem>): WatchNextResult = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        val watchNext = TvContractCompat.WatchNextPrograms.CONTENT_URI
+        var added = 0
+        var updated = 0
+        var removed = 0
+        var failed = 0
+        fun attempt(what: String, write: () -> Boolean): Boolean = try {
+            write().also { if (!it) failed++ }
+        } catch (e: RuntimeException) {
+            // SecurityException or a provider that is absent on this device. No titles in logs.
+            Log.w(TAG, "watch next $what failed: ${e.javaClass.simpleName}")
+            failed++
+            false
+        }
+
         val existing = HashMap<String, Long>()
-        runCatching {
-            resolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, WatchNextProgram.PROJECTION, null, null, null)?.use { c ->
+        attempt("query") {
+            resolver.query(watchNext, WatchNextProgram.PROJECTION, null, null, null)?.use { c ->
                 while (c.moveToNext()) {
                     val program = WatchNextProgram.fromCursor(c)
                     program.internalProviderId?.let { existing[it] = program.id }
                 }
             }
+            true
         }
         val now = System.currentTimeMillis()
         items.map(::watchNextCard).forEachIndexed { order, card ->
@@ -99,17 +118,22 @@ class WatchNextPublisher(private val context: Context) {
                 }
                 .build()
                 .toContentValues()
-            runCatching {
-                val id = existing.remove(card.key)
-                if (id != null) {
-                    resolver.update(ContentUris.withAppendedId(TvContractCompat.WatchNextPrograms.CONTENT_URI, id), values, null, null)
-                } else {
-                    resolver.insert(TvContractCompat.WatchNextPrograms.CONTENT_URI, values)
-                }
+            val id = existing.remove(card.key)
+            if (id != null) {
+                if (attempt("update") { resolver.update(ContentUris.withAppendedId(watchNext, id), values, null, null) > 0 }) updated++
+            } else {
+                if (attempt("insert") { resolver.insert(watchNext, values) != null }) added++
             }
         }
         existing.values.forEach { id ->
-            runCatching { resolver.delete(ContentUris.withAppendedId(TvContractCompat.WatchNextPrograms.CONTENT_URI, id), null, null) }
+            if (attempt("delete") { resolver.delete(ContentUris.withAppendedId(watchNext, id), null, null) > 0 }) removed++
         }
+        WatchNextResult(added, updated, removed, failed).also {
+            Log.i(TAG, "watch next sync: added=${it.added} updated=${it.updated} removed=${it.removed} failed=${it.failed}")
+        }
+    }
+
+    private companion object {
+        const val TAG = "VelvetWatchNext"
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -73,17 +74,10 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
     // The page slides so the focused row's heading sits under the tab bar.
     // Continue Watching (row 0) shares the first screen with the hero.
     val pageY by animateFloatAsState(if (focusedRow > 0) tops[focusedRow] - 210f else 0f, Motion.page(), label = "page")
-    val heroAlpha by animateFloatAsState(if (focusedRow > 0) 0f else 1f, Motion.fade(), label = "hero")
 
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         Box(Modifier.fillMaxSize().graphicsLayer { translationY = -pageY.px.toPx() }) {
-            // Backdrop and hero leave the tree once they have scrolled away and faded.
-            if (heroAlpha > 0f || focusedRow <= 0) {
-                Box(Modifier.graphicsLayer { alpha = heroAlpha }) {
-                    Backdrop(state)
-                    Hero(state, watchState)
-                }
-            }
+            HeroLayer(state, watchState, scrolled = focusedRow > 0)
             rows.forEachIndexed { i, row ->
                 // Only rows near the focused one are composed.
                 if (i in (focusedRow - 1)..(focusedRow + 3)) {
@@ -92,6 +86,21 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
             }
         }
         TopBar(Tab.Home, state.focus)
+    }
+}
+
+/**
+ * Backdrop and hero. They fade as the page scrolls to the second row and
+ * leave the tree once the fade ends; the fade itself only touches a layer.
+ */
+@Composable
+private fun HeroLayer(state: HomeState, watchState: WatchStateRepository, scrolled: Boolean) {
+    val alpha = animateFloatAsState(if (scrolled) 0f else 1f, Motion.fade(), label = "hero")
+    val present by remember { derivedStateOf { alpha.value > 0f } }
+    if (!present && scrolled) return
+    Box(Modifier.graphicsLayer { this.alpha = alpha.value }) {
+        Backdrop(state)
+        Hero(state, watchState)
     }
 }
 
@@ -133,7 +142,11 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
                     color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3,
                 )
             }
-            Row(Modifier.padding(top = 28.px), horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                // The buttons may run past the text column, so an open label is never squeezed.
+                Modifier.padding(top = 28.px).wrapContentWidth(Alignment.Start, unbounded = true),
+                horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically,
+            ) {
                 val onList by watchState.watchlist.collectAsState()
                 val live = state.currentFeatured ?: title
                 val play by focus.focusedState(HERO, 0)
