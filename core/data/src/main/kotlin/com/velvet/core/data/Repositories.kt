@@ -35,6 +35,18 @@ data class LibrarySyncOutcome(
     val queuedOffline: Boolean = false,
 )
 
+/**
+ * Explicit outcome of an online-only Stremio library write so Milestone 3 UI can surface
+ * "Not saved, no connection" without mutating local library state on offline failures.
+ */
+sealed interface LibraryWriteResult {
+    data object Saved : LibraryWriteResult
+    data object Throttled : LibraryWriteResult
+    data object Offline : LibraryWriteResult
+    data object SessionChanged : LibraryWriteResult
+    data object MetadataPending : LibraryWriteResult
+}
+
 data class WatchlistSyncOutcome(
     val itemCount: Int,
     val personalListsCount: Int,
@@ -103,25 +115,25 @@ interface LibraryRepository {
         videoId: String? = null,
         isSeek: Boolean = false,
         isNewPlaySession: Boolean = false,
-    )
+    ): LibraryWriteResult
     suspend fun finishPlaybackSession(
         item: MetaPreview,
         positionMs: Long,
         durationMs: Long,
         videoId: String? = null,
-    )
+    ): LibraryWriteResult
     suspend fun markWatched(
         item: MetaPreview,
         watched: Boolean,
         videoId: String? = null,
-    )
+    ): LibraryWriteResult
     suspend fun markEpisodeWatched(
         item: MetaPreview,
         videoId: String,
         orderedVideoIds: List<String> = emptyList(),
         watched: Boolean,
-    )
-    suspend fun removeFromLibrary(itemId: String)
+    ): LibraryWriteResult
+    suspend fun removeFromLibrary(itemId: String): LibraryWriteResult
 }
 
 interface WatchlistRepository {
