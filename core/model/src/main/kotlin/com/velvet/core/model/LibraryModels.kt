@@ -171,13 +171,14 @@ data class ProgressUpdateResult(
 
 /**
  * Pure watch-progress and watched-bitfield transitions matching `Stremio/stremio-core`
- * `src/models/player.rs` and `src/constants.rs`:
+ * `src/models/player.rs` (`:912-923`, `:1377-1381`) and `src/constants.rs`:
  * - Tracks last playback position separately from persisted `timeOffsetMs`.
  * - Elapsed watch time is 0 on a seek, video switch, or start of a new play session;
  *   contiguous ticks add only `max(0, positionMs - previousPlaybackPositionMs)`.
  * - Resume `timeOffsetMs` only moves forward during contiguous ticks (never reset to 0 mid-playback),
- *   and resets to 0 on playback unload (`applyPlaybackEnded`) when `flaggedWatched > 0` or
- *   `timeOffsetMs > durationMs * CREDITS_THRESHOLD_COEF` (0.9).
+ *   and resets to 0 on playback unload (`applyPlaybackEnded`) ONLY when the user explicitly marked
+ *   the playing video watched during this play OR `timeOffsetMs > durationMs * CREDITS_THRESHOLD_COEF` (0.9).
+ *   Automatic 70% completion keeps the resume offset on unload below 90%.
  * - Completion triggers once per play when `flaggedWatched == 0` and
  *   `timeWatchedMs > durationMs * WATCHED_THRESHOLD_COEF` (0.7); the guard resets when a new play begins.
  */
@@ -257,22 +258,24 @@ object LibraryProgressCalculator {
     }
 
     /**
-     * Applies Stremio's playback unload rule (`player.rs:1378`): resets `timeOffsetMs = 0`
-     * when the play was marked watched (`flaggedWatched > 0`) or progressed past 90%
-     * (`CREDITS_THRESHOLD_COEF`).
+     * Applies Stremio's playback unload rule (`player.rs:912-923`, `:1377-1381`): resets
+     * `timeOffsetMs = 0` ONLY when the user explicitly marked the playing video watched during
+     * this play OR playback progressed past 90% (`CREDITS_THRESHOLD_COEF`). Automatic 70%
+     * completion keeps the resume offset when unloading below 90%.
      */
     fun applyPlaybackEnded(
         prevState: LibraryItemState,
         positionMs: Long,
         durationMs: Long,
         nowEpochMs: Long,
+        explicitlyMarkedWatchedInPlay: Boolean = false,
     ): LibraryItemState {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
         val effectiveOffset = maxOf(prevState.timeOffsetMs, clampedPos)
         val pastCredits = clampedDur > 0L &&
             effectiveOffset.toDouble() > clampedDur.toDouble() * CREDITS_THRESHOLD_COEF
-        val shouldClearContinueWatching = prevState.flaggedWatched > 0 || pastCredits
+        val shouldClearContinueWatching = explicitlyMarkedWatchedInPlay || pastCredits
         return prevState.copy(
             lastWatchedEpochMs = nowEpochMs,
             timeOffsetMs = if (shouldClearContinueWatching) 0L else effectiveOffset,

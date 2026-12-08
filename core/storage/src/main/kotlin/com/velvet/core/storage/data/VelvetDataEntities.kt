@@ -50,6 +50,8 @@ data class LibraryItemEntity(
     val timesWatched: Int,
     val velvetAddedMirror: Boolean,
     val itemJson: String,
+    val mirrorTraktAccountScope: String? = null,
+    val mirrorMatchedIdsJson: String? = null,
 )
 
 @Entity(tableName = "watchlist_items")
@@ -111,6 +113,32 @@ data class OfflineMutationEntity(
 data class CompletedScrobbleEntity(
     @PrimaryKey val idempotencyKey: String,
     val completedAtMs: Long,
+)
+
+@Entity(
+    tableName = "consumed_trakt_history",
+    indices = [Index(value = ["accountScope"])],
+)
+data class ConsumedTraktHistoryEntity(
+    @PrimaryKey val historyKey: String,
+    val accountScope: String,
+    val playId: String,
+    val consumedAtMs: Long,
+)
+
+@Entity(
+    tableName = "pending_episode_watch_intents",
+    indices = [Index(value = ["accountScope", "itemId"])],
+)
+data class PendingEpisodeWatchIntentEntity(
+    @PrimaryKey val compositeKey: String,
+    val accountScope: String,
+    val itemId: String,
+    val itemType: String,
+    val itemName: String,
+    val videoId: String,
+    val watched: Boolean,
+    val updatedAtMs: Long,
 )
 
 @Entity(tableName = "sync_metadata")

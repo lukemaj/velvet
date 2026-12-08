@@ -71,14 +71,22 @@ interface LibraryItemDao {
     @Query("SELECT id FROM library_items WHERE velvetAddedMirror = 1")
     suspend fun getVelvetAddedMirrorIds(): List<String>
 
+    @Query("SELECT * FROM library_items WHERE velvetAddedMirror = 1 AND mirrorTraktAccountScope = :traktAccountScope")
+    suspend fun getVelvetAddedMirrorsForAccount(traktAccountScope: String): List<LibraryItemEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: LibraryItemEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entities: List<LibraryItemEntity>)
 
-    @Query("UPDATE library_items SET velvetAddedMirror = :isMirror WHERE id = :id")
-    suspend fun setVelvetAddedMirror(id: String, isMirror: Boolean)
+    @Query("UPDATE library_items SET velvetAddedMirror = :isMirror, mirrorTraktAccountScope = :traktAccountScope, mirrorMatchedIdsJson = :matchedIdsJson WHERE id = :id")
+    suspend fun setVelvetAddedMirror(
+        id: String,
+        isMirror: Boolean,
+        traktAccountScope: String? = null,
+        matchedIdsJson: String? = null,
+    )
 
     @Query("DELETE FROM library_items")
     suspend fun deleteAll()
@@ -238,6 +246,45 @@ interface CompletedScrobbleDao {
     suspend fun insert(entity: CompletedScrobbleEntity)
 
     @Query("DELETE FROM completed_scrobbles")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface ConsumedTraktHistoryDao {
+    @Query("SELECT historyKey FROM consumed_trakt_history WHERE accountScope = :accountScope")
+    suspend fun getKeysForAccount(accountScope: String): List<String>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM consumed_trakt_history WHERE historyKey = :historyKey)")
+    suspend fun exists(historyKey: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(entity: ConsumedTraktHistoryEntity)
+
+    @Query("DELETE FROM consumed_trakt_history")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface PendingEpisodeWatchIntentDao {
+    @Query("SELECT * FROM pending_episode_watch_intents WHERE accountScope = :accountScope AND itemId = :itemId ORDER BY updatedAtMs ASC")
+    suspend fun getForItem(accountScope: String, itemId: String): List<PendingEpisodeWatchIntentEntity>
+
+    @Query("SELECT * FROM pending_episode_watch_intents WHERE accountScope = :accountScope ORDER BY updatedAtMs ASC")
+    suspend fun getForAccount(accountScope: String): List<PendingEpisodeWatchIntentEntity>
+
+    @Query("SELECT * FROM pending_episode_watch_intents ORDER BY updatedAtMs ASC")
+    suspend fun getAll(): List<PendingEpisodeWatchIntentEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: PendingEpisodeWatchIntentEntity)
+
+    @Query("DELETE FROM pending_episode_watch_intents WHERE compositeKey = :compositeKey")
+    suspend fun deleteByKey(compositeKey: String)
+
+    @Query("DELETE FROM pending_episode_watch_intents WHERE accountScope = :accountScope AND itemId = :itemId")
+    suspend fun deleteForItem(accountScope: String, itemId: String)
+
+    @Query("DELETE FROM pending_episode_watch_intents")
     suspend fun deleteAll()
 }
 

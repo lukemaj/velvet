@@ -112,6 +112,10 @@ class M2DomainLogicTest {
         assertNotNull(state.watchedBitfield)
         assertTrue(StremioWatchedBitfield.constructAndResize(state.watchedBitfield, ordered).getVideo("tt100:1:1"))
 
+        // Reviewer probe: unloading at 75% after automatic 70% completion KEEPS resume offset 75_000L!
+        val unloadAt75 = LibraryProgressCalculator.applyPlaybackEnded(state, 75_000L, duration, 76_000L)
+        assertEquals(75_000L, unloadAt75.timeOffsetMs)
+
         // Reviewer probe: tick at 86s then 87s -> adds only 11s + 1s (87s total, NOT 173s!), timesWatched stays 1.
         val r86 = LibraryProgressCalculator.applyProgress(state, lastPos, 86_000L, duration, "tt100:1:1", 86_000L, ordered)
         val r87 = LibraryProgressCalculator.applyProgress(r86.state, r86.lastPlaybackPositionMs, 87_000L, duration, "tt100:1:1", 87_000L, ordered)
@@ -119,8 +123,20 @@ class M2DomainLogicTest {
         assertEquals(87_000L, r87.state.timeOffsetMs)
         assertEquals(1, r87.state.timesWatched)
 
-        // Unload after completion resets timeOffsetMs to 0 (leaves Continue Watching).
-        val ended = LibraryProgressCalculator.applyPlaybackEnded(r87.state, 87_000L, duration, 90_000L)
+        // Unloading at 87% (still <= 0.9) keeps 87_000L; unloading past 90% (> 0.9) OR when explicitly marked watched clears to 0.
+        val unloadAt87 = LibraryProgressCalculator.applyPlaybackEnded(r87.state, 87_000L, duration, 88_000L)
+        assertEquals(87_000L, unloadAt87.timeOffsetMs)
+
+        val unloadExplicitMark = LibraryProgressCalculator.applyPlaybackEnded(
+            prevState = r87.state,
+            positionMs = 87_000L,
+            durationMs = duration,
+            nowEpochMs = 89_000L,
+            explicitlyMarkedWatchedInPlay = true,
+        )
+        assertEquals(0L, unloadExplicitMark.timeOffsetMs)
+
+        val ended = LibraryProgressCalculator.applyPlaybackEnded(r87.state, 92_000L, duration, 92_000L)
         assertEquals(0L, ended.timeOffsetMs)
 
         // Reviewer probe: switching to next episode resuming at 40:00 (2_400_000ms) adds 0ms elapsed time!

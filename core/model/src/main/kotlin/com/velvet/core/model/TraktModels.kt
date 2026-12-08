@@ -152,6 +152,7 @@ data class TraktScrobbleResult(
     val progressPercent: Double,
     val historyEntryRecorded: Boolean,
     val alreadyRecorded: Boolean = false,
+    val historyId: Long? = null,
 )
 
 @Serializable
@@ -340,18 +341,21 @@ object WatchlistSyncEngine {
         velvetAddedMirrorIds: Set<String>,
         nowEpochMs: Long,
         pendingTraktAddIds: Set<String> = emptySet(),
+        velvetMirrorMatchedIds: Map<String, TraktMediaIds> = emptyMap(),
     ): ExternalTraktReconciliation {
         val mirrorRemovals = mutableListOf<StremioLibraryItem>()
         val remainingMirrors = LinkedHashSet<String>()
 
         fun isPresentInTraktWatchlist(mirrorId: String, libraryItem: StremioLibraryItem?): Boolean {
-            val mirrorIds = TraktMediaIds.fromContentId(mirrorId)
+            val storedIds = velvetMirrorMatchedIds[mirrorId]
+            val parsedIds = TraktMediaIds.fromContentId(mirrorId)
             val mirrorType = normalizeMediaType(libraryItem?.type)
             return traktWatchlist.any { traktItem ->
                 val sameType = mirrorType == null || mirrorType == normalizeMediaType(traktItem.type)
                 sameType && (
                     traktItem.id == mirrorId ||
-                        (mirrorIds.hasAnyTraktMappableId() && mirrorIds.matches(traktItem.ids))
+                        (storedIds != null && storedIds.hasAnyTraktMappableId() && storedIds.matches(traktItem.ids)) ||
+                        (parsedIds.hasAnyTraktMappableId() && parsedIds.matches(traktItem.ids))
                     )
             }
         }
