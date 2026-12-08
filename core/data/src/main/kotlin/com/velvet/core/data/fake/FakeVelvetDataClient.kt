@@ -190,7 +190,7 @@ class FakeVelvetDataClient(
             fakeLibrary.map { it[id] }
 
         override suspend fun syncWithRemote(): LibrarySyncOutcome =
-            LibrarySyncOutcome(syncedRemoteCount = 0, pushedLocalCount = 0)
+            LibrarySyncOutcome(syncedRemoteCount = 0)
 
         private val fakeLastPositions = mutableMapOf<String, Long>()
         private val fakeExplicitlyMarkedWatched = mutableSetOf<String>()
@@ -261,6 +261,7 @@ class FakeVelvetDataClient(
                 durationMs = durationMs,
                 nowEpochMs = now,
                 explicitlyMarkedWatchedInPlay = explicitMark,
+                videoId = targetVideoId,
             )
             current[item.id] = existing.copy(mtimeEpochMs = now, state = ended)
             fakeLibrary.value = current
@@ -296,6 +297,7 @@ class FakeVelvetDataClient(
                     timesWatched = if (watched) 1 else 0,
                     flaggedWatched = if (watched) 1 else 0,
                     timeOffsetMs = if (watched) 0L else existing?.state?.timeOffsetMs ?: 0L,
+                    watchedBitfield = if (!watched && videoId == null) null else existing?.state?.watchedBitfield,
                     lastWatchedEpochMs = now,
                     videoId = videoId ?: item.id,
                 ),

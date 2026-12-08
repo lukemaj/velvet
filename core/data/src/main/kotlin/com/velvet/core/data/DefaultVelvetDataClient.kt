@@ -21,6 +21,7 @@ import com.velvet.core.model.StreamSource
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioQrLinkCode
 import com.velvet.core.model.StremioUser
+import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.SubtitleParseResult
 import com.velvet.core.model.SubtitleSelectionResult
 import com.velvet.core.model.SubtitleTrackDescriptor
@@ -47,7 +48,6 @@ import com.velvet.core.storage.data.LibraryItemEntity
 import com.velvet.core.storage.data.MetaCacheEntity
 import com.velvet.core.storage.data.OfflineMutationEntity
 import com.velvet.core.storage.data.OfflineMutationTypes
-import com.velvet.core.storage.data.PendingEpisodeWatchIntentEntity
 import com.velvet.core.storage.data.PersonalListEntity
 import com.velvet.core.storage.data.PersonalListItemEntity
 import com.velvet.core.storage.data.SecretReadResult
@@ -103,9 +103,13 @@ import kotlinx.serialization.json.Json
  *   Network calls execute outside the actor with an immutable session snapshot and re-validate the
  *   session inside the actor before committing; gate claim/release steps run under [NonCancellable]
  *   so caller cancellation (e.g., `viewModelScope`) never strands waiters.
- * - Online-only Stremio library writes (no offline Stremio library write queue in Velvet v1): on a
- *   local cache miss, fetches the remote row first, applies the exact operation, PUTs with brief
- *   in-memory retry, commits on ack, or returns [LibraryWriteResult.Offline] leaving local state unchanged.
+ * - Online-only Stremio library writes (no offline Stremio library write queue in Velvet v1): every
+ *   signed-in Stremio library write fetches the current remote row first (cache hit or miss), applies
+ *   the exact operation, PUTs with brief in-memory retry, commits on ack, or returns an explicit
+ *   [LibraryWriteResult] leaving local state unchanged.
+ * - Three-state credential session reads (`SignedIn`/`Connected`, `SignedOut`/`Disconnected`,
+ *   `Unreadable`): transient Keystore read errors preserve Room and Trakt queues untouched, refuse
+ *   writes, and withhold account-owned data until ownership validation succeeds.
  * - Durable Trakt STOP scrobble queue and ordered Trakt watchlist queue.
  */
 class DefaultVelvetDataClient private constructor(
@@ -145,6 +149,8 @@ class DefaultVelvetDataClient private constructor(
     private var watchlistMutationEpoch: Long = 0L
     private val recentWatchlistMutations = mutableMapOf<String, Long>()
     private val lastPlaybackPositions = mutableMapOf<String, Long>()
+    private val pendingElapsedWatchedMs = mutableMapOf<String, Long>()
+    private val lastActiveVideoIdByItem = mutableMapOf<String, String>()
     private val explicitlyMarkedWatchedInPlay = mutableSetOf<String>()
     private val lastProgressPushAttemptMs = mutableMapOf<String, Long>()
     private val inFlightLibraryWrites = mutableMapOf<String, CompletableDeferred<Unit>>()
@@ -234,13 +240,28 @@ class DefaultVelvetDataClient private constructor(
         val accountScope: String? get() = userId?.takeIf { it.isNotBlank() }?.let { "stremio:$it" }
     }
 
-    private data class StremioSessionSnapshot(
-        val key: StremioSessionKey,
-        val authKey: String?,
-    ) {
-        val userId: String? get() = key.userId
-        val accountScope: String? get() = key.accountScope
-        val isSignedIn: Boolean get() = !authKey.isNullOrBlank() && !userId.isNullOrBlank()
+    private sealed interface StremioSessionState {
+        val key: StremioSessionKey?
+        val isSignedIn: Boolean get() = this is SignedIn
+        val isUnreadable: Boolean get() = this is Unreadable
+        val accountScope: String? get() = (this as? SignedIn)?.accountScope
+
+        data class SignedIn(
+            override val key: StremioSessionKey,
+            val authKey: String,
+            val user: StremioUser,
+        ) : StremioSessionState {
+            val userId: String get() = user.id
+            override val accountScope: String get() = "stremio:${user.id}"
+        }
+
+        data class SignedOut(
+            override val key: StremioSessionKey,
+        ) : StremioSessionState
+
+        data object Unreadable : StremioSessionState {
+            override val key: StremioSessionKey? = null
+        }
     }
 
     private data class TraktSessionKey(
@@ -250,14 +271,29 @@ class DefaultVelvetDataClient private constructor(
         val accountScope: String? get() = accountSlug?.takeIf { it.isNotBlank() }?.let { "trakt:$it" }
     }
 
-    private data class TraktSessionSnapshot(
-        val key: TraktSessionKey,
-        val credentials: TraktClientCredentials?,
-        val token: TraktToken?,
-    ) {
-        val accountSlug: String? get() = key.accountSlug
-        val accountScope: String? get() = key.accountScope
-        val isConnected: Boolean get() = credentials != null && token != null && !accountSlug.isNullOrBlank()
+    private sealed interface TraktSessionState {
+        val key: TraktSessionKey?
+        val isConnected: Boolean get() = this is Connected
+        val isUnreadable: Boolean get() = this is Unreadable
+        val accountScope: String? get() = (this as? Connected)?.accountScope
+
+        data class Connected(
+            override val key: TraktSessionKey,
+            val credentials: TraktClientCredentials,
+            val token: TraktToken,
+            val accountSlug: String,
+        ) : TraktSessionState {
+            override val accountScope: String get() = "trakt:$accountSlug"
+        }
+
+        data class Disconnected(
+            override val key: TraktSessionKey,
+            val credentials: TraktClientCredentials?,
+        ) : TraktSessionState
+
+        data object Unreadable : TraktSessionState {
+            override val key: TraktSessionKey? = null
+        }
     }
 
     @Serializable
@@ -266,6 +302,9 @@ class DefaultVelvetDataClient private constructor(
         val request: TraktScrobbleRequest,
         val originalAttemptEpochMs: Long,
         val attemptTimestampsEpochMs: List<Long> = emptyList(),
+        val unresolvedConflict: Boolean = false,
+        val conflictWatchedAtEpochMs: Long? = null,
+        val conflictExpiresAtEpochMs: Long? = null,
     ) {
         fun allAttemptTimestamps(): List<Long> =
             (attemptTimestampsEpochMs + listOf(originalAttemptEpochMs, request.occurredAtEpochMs))
@@ -274,17 +313,17 @@ class DefaultVelvetDataClient private constructor(
     }
 
     private sealed interface TraktRefreshOutcome {
-        data class Succeeded(val session: TraktSessionSnapshot) : TraktRefreshOutcome
+        data class Succeeded(val session: TraktSessionState.Connected) : TraktRefreshOutcome
         data object Cancelled : TraktRefreshOutcome
         data object Failed : TraktRefreshOutcome
     }
 
     private sealed interface TraktRefreshPlan {
-        data class Ready(val session: TraktSessionSnapshot) : TraktRefreshPlan
+        data class Ready(val session: TraktSessionState.Connected) : TraktRefreshPlan
         data object Unavailable : TraktRefreshPlan
         data class WaitOn(val deferred: CompletableDeferred<TraktRefreshOutcome>) : TraktRefreshPlan
         data class PerformRefresh(
-            val session: TraktSessionSnapshot,
+            val session: TraktSessionState.Connected,
             val deferred: CompletableDeferred<TraktRefreshOutcome>,
         ) : TraktRefreshPlan
     }
@@ -292,11 +331,12 @@ class DefaultVelvetDataClient private constructor(
     private sealed interface TraktWatchlistClaim {
         data object DoneNothingToSend : TraktWatchlistClaim
         data object SessionMismatch : TraktWatchlistClaim
+        data object CredentialsUnreadable : TraktWatchlistClaim
         data class WaitOn(val deferred: CompletableDeferred<Unit>) : TraktWatchlistClaim
         data class Claimed(
             val gateKey: String,
             val gate: CompletableDeferred<Unit>,
-            val session: TraktSessionSnapshot,
+            val session: TraktSessionState.Connected,
             val row: OfflineMutationEntity,
             val mutation: TraktWatchlistMutation,
         ) : TraktWatchlistClaim
@@ -311,11 +351,12 @@ class DefaultVelvetDataClient private constructor(
 
     private sealed interface ScrobbleClaim {
         data class SkipNow(val reason: String) : ScrobbleClaim
+        data class KeepPending(val playId: String) : ScrobbleClaim
         data class WaitOn(val deferred: CompletableDeferred<Unit>) : ScrobbleClaim
         data class Claimed(
             val gateKey: String,
             val gate: CompletableDeferred<Unit>,
-            val session: TraktSessionSnapshot,
+            val session: TraktSessionState.Connected,
             val playId: String,
             val durableRowId: Long?,
             val priorAttemptExists: Boolean,
@@ -324,11 +365,12 @@ class DefaultVelvetDataClient private constructor(
     }
 
     private sealed interface LibraryWriteGateClaim {
+        data class Abort(val result: LibraryWriteResult) : LibraryWriteGateClaim
         data class WaitOn(val deferred: CompletableDeferred<Unit>) : LibraryWriteGateClaim
         data class Claimed(
             val gateKey: String,
             val gate: CompletableDeferred<Unit>,
-            val session: StremioSessionSnapshot,
+            val session: StremioSessionState,
             val existingEntity: LibraryItemEntity?,
         ) : LibraryWriteGateClaim
     }
@@ -345,6 +387,12 @@ class DefaultVelvetDataClient private constructor(
         val onCommitInActor: (suspend () -> Unit)? = null,
     )
 
+    private sealed interface OnlineLibraryTransformResult {
+        data class Write(val outcome: OnlineLibraryTransformOutcome) : OnlineLibraryTransformResult
+        data object NoOp : OnlineLibraryTransformResult
+        data class Abort(val result: LibraryWriteResult) : OnlineLibraryTransformResult
+    }
+
     /**
      * Validates credential pairs and Room ownership metadata on startup before exposing data or
      * replaying Trakt queues. Distinguishes [SecretReadResult.Missing] from [SecretReadResult.Unreadable]:
@@ -356,11 +404,13 @@ class DefaultVelvetDataClient private constructor(
 
         val stremioKeyRes = credentialsStore.readStremioAuthKeyResult()
         val stremioUserRes = credentialsStore.readStremioUserResult()
+        val traktCredsRes = credentialsStore.readTraktCredentialsResult()
         val traktTokenRes = credentialsStore.readTraktTokenResult()
         val traktAccountRes = credentialsStore.readTraktAccountIdResult()
 
         if (stremioKeyRes is SecretReadResult.Unreadable ||
             stremioUserRes is SecretReadResult.Unreadable ||
+            traktCredsRes is SecretReadResult.Unreadable ||
             traktTokenRes is SecretReadResult.Unreadable ||
             traktAccountRes is SecretReadResult.Unreadable
         ) {
@@ -414,28 +464,55 @@ class DefaultVelvetDataClient private constructor(
         startupValidated = true
     }
 
-    private fun readStremioSessionInActor(): StremioSessionSnapshot {
-        val authKey = credentialsStore.getStremioAuthKey()
-        val userId = credentialsStore.getStremioUser()?.id
-        return StremioSessionSnapshot(
-            key = StremioSessionKey(userId = userId, generation = stremioSessionGen),
-            authKey = authKey,
-        )
+    private fun readStremioSessionInActor(): StremioSessionState {
+        if (!startupValidated) return StremioSessionState.Unreadable
+        val authKeyRes = credentialsStore.readStremioAuthKeyResult()
+        val userRes = credentialsStore.readStremioUserResult()
+        if (authKeyRes is SecretReadResult.Unreadable || userRes is SecretReadResult.Unreadable) {
+            return StremioSessionState.Unreadable
+        }
+        val authKey = (authKeyRes as? SecretReadResult.Present)?.value
+        val user = (userRes as? SecretReadResult.Present)?.value
+        return if (!authKey.isNullOrBlank() && user != null && user.id.isNotBlank()) {
+            StremioSessionState.SignedIn(
+                key = StremioSessionKey(userId = user.id, generation = stremioSessionGen),
+                authKey = authKey,
+                user = user,
+            )
+        } else {
+            StremioSessionState.SignedOut(
+                key = StremioSessionKey(userId = null, generation = stremioSessionGen),
+            )
+        }
     }
 
-    private fun readTraktSessionInActor(): TraktSessionSnapshot {
-        val creds = credentialsStore.getTraktCredentials()
-        val token = credentialsStore.getTraktToken()
-        val slug = if (creds != null && token != null) {
-            credentialsStore.getTraktAccountId()?.takeIf { it.isNotBlank() }
-        } else {
-            null
+    private fun readTraktSessionInActor(): TraktSessionState {
+        if (!startupValidated) return TraktSessionState.Unreadable
+        val credsRes = credentialsStore.readTraktCredentialsResult()
+        val tokenRes = credentialsStore.readTraktTokenResult()
+        val slugRes = credentialsStore.readTraktAccountIdResult()
+        if (credsRes is SecretReadResult.Unreadable ||
+            tokenRes is SecretReadResult.Unreadable ||
+            slugRes is SecretReadResult.Unreadable
+        ) {
+            return TraktSessionState.Unreadable
         }
-        return TraktSessionSnapshot(
-            key = TraktSessionKey(accountSlug = slug, generation = traktSessionGen),
-            credentials = creds,
-            token = token,
-        )
+        val creds = (credsRes as? SecretReadResult.Present)?.value
+        val token = (tokenRes as? SecretReadResult.Present)?.value
+        val slug = (slugRes as? SecretReadResult.Present)?.value?.takeIf { it.isNotBlank() }
+        return if (creds != null && token != null && slug != null) {
+            TraktSessionState.Connected(
+                key = TraktSessionKey(accountSlug = slug, generation = traktSessionGen),
+                credentials = creds,
+                token = token,
+                accountSlug = slug,
+            )
+        } else {
+            TraktSessionState.Disconnected(
+                key = TraktSessionKey(accountSlug = null, generation = traktSessionGen),
+                credentials = creds,
+            )
+        }
     }
 
     private fun notifyAccountChangedInActor() {
@@ -467,6 +544,8 @@ class DefaultVelvetDataClient private constructor(
 
     private suspend fun clearStremioLocalDataInActor() {
         lastPlaybackPositions.clear()
+        pendingElapsedWatchedMs.clear()
+        lastActiveVideoIdByItem.clear()
         explicitlyMarkedWatchedInPlay.clear()
         lastProgressPushAttemptMs.clear()
         database.withTransaction {
@@ -474,7 +553,6 @@ class DefaultVelvetDataClient private constructor(
             database.catalogCacheDao().deleteAll()
             database.metaCacheDao().deleteAll()
             database.libraryItemDao().deleteAll()
-            database.pendingEpisodeWatchIntentDao().deleteAll()
             database.syncMetadataDao().deleteByKey(KEY_LAST_SYNC_MS)
             database.syncMetadataDao().deleteByKey(KEY_STREMIO_DATA_OWNER)
         }
@@ -570,33 +648,48 @@ class DefaultVelvetDataClient private constructor(
 
     /**
      * Online-only Stremio library write executor serialized per `itemId` via [inFlightLibraryWrites]:
+     * - Pins the originating [StremioSessionKey] on the first actor turn before ever waiting on a
+     *   busy gate, rejecting any session change on retry.
+     * - Refuses writes with [LibraryWriteResult.NotSaved] when credentials are [StremioSessionState.Unreadable].
      * - Gate claim and cleanup both run under [runActorNonCancellable] so cancellation never strands waiters.
-     * - When signed in: on a local cache miss fetches the remote row first (brief retry), computes the
-     *   exact updated row via [transform], PUTs to Stremio (brief retry), and commits to Room ONLY on
-     *   positive ack after re-verifying the originating [StremioSessionKey]. On network failure returns
-     *   [LibraryWriteResult.Offline] without mutating local Room state.
+     * - When signed in: ALWAYS fetches the current remote row first (cache hit or miss, brief retry),
+     *   computes the exact updated row via [transform], PUTs to Stremio (brief retry), and commits to
+     *   Room ONLY on positive ack after re-verifying the originating [StremioSessionKey]. On network
+     *   failure returns [LibraryWriteResult.Offline] without mutating local Room state.
      * - When signed out: updates local Room directly and returns [LibraryWriteResult.Saved].
      */
     private suspend fun executeOnlineStremioLibraryWrite(
         itemId: String,
         expectedSessionKey: StremioSessionKey? = null,
-        beforeRemoteCheckInActor: (suspend (StremioSessionSnapshot, LibraryItemEntity?) -> LibraryWriteResult?)? = null,
+        beforeRemoteCheckInActor: (suspend (StremioSessionState, LibraryItemEntity?) -> LibraryWriteResult?)? = null,
         transform: suspend (
-            session: StremioSessionSnapshot,
+            session: StremioSessionState,
             existingEntity: LibraryItemEntity?,
             baseItem: StremioLibraryItem?,
             now: Long,
-        ) -> OnlineLibraryTransformOutcome?,
+        ) -> OnlineLibraryTransformResult,
     ): LibraryWriteResult {
+        var pinnedSessionKey: StremioSessionKey? = expectedSessionKey
         var claimed: LibraryWriteGateClaim.Claimed? = null
         try {
             while (claimed == null) {
                 val claim = runActorNonCancellable {
+                    val session = readStremioSessionInActor()
+                    if (session is StremioSessionState.Unreadable) {
+                        return@runActorNonCancellable LibraryWriteGateClaim.Abort(
+                            LibraryWriteResult.NotSaved("credentials_unreadable"),
+                        )
+                    }
+                    val currentKey = session.key!!
+                    if (pinnedSessionKey == null) {
+                        pinnedSessionKey = currentKey
+                    } else if (currentKey != pinnedSessionKey) {
+                        return@runActorNonCancellable LibraryWriteGateClaim.Abort(LibraryWriteResult.SessionChanged)
+                    }
                     val busyGate = inFlightLibraryWrites[itemId]
                     if (busyGate != null) {
                         return@runActorNonCancellable LibraryWriteGateClaim.WaitOn(busyGate)
                     }
-                    val session = readStremioSessionInActor()
                     val existing = database.libraryItemDao().getById(itemId)
                     val gate = CompletableDeferred<Unit>()
                     inFlightLibraryWrites[itemId] = gate
@@ -608,6 +701,7 @@ class DefaultVelvetDataClient private constructor(
                     )
                 }
                 when (claim) {
+                    is LibraryWriteGateClaim.Abort -> return claim.result
                     is LibraryWriteGateClaim.WaitOn -> claim.deferred.await()
                     is LibraryWriteGateClaim.Claimed -> claimed = claim
                 }
@@ -615,22 +709,29 @@ class DefaultVelvetDataClient private constructor(
 
             currentCoroutineContext().ensureActive()
             val active = claimed!!
-            if (expectedSessionKey != null && active.session.key != expectedSessionKey) {
-                return LibraryWriteResult.SessionChanged
-            }
+            val activeKey = active.session.key!!
 
             if (beforeRemoteCheckInActor != null) {
-                val early = runActor { beforeRemoteCheckInActor(active.session, active.existingEntity) }
+                val early = runActor {
+                    val liveSession = readStremioSessionInActor()
+                    if (liveSession is StremioSessionState.Unreadable) {
+                        return@runActor LibraryWriteResult.NotSaved("credentials_unreadable")
+                    }
+                    if (liveSession.key != activeKey) {
+                        return@runActor LibraryWriteResult.SessionChanged
+                    }
+                    beforeRemoteCheckInActor(liveSession, database.libraryItemDao().getById(itemId))
+                }
                 if (early != null) return early
             }
 
-            // On a local cache miss while signed in, fetch the current remote row FIRST so we never
-            // overwrite a remote bookmark, watch count, or episode bitfield.
+            // S-A: Every signed-in Stremio library write fetches the current remote row FIRST
+            // (cache hit or miss) so we never overwrite remote removals, bookmarks, or bitfields.
             var fetchedRemote: StremioLibraryItem? = null
-            if (active.session.isSignedIn && active.existingEntity == null) {
+            if (active.session is StremioSessionState.SignedIn) {
                 fetchedRemote = try {
                     retryBrieflyOnline {
-                        accountClient.getLibraryItems(active.session.authKey!!, ids = listOf(itemId), all = false)
+                        accountClient.getLibraryItems(active.session.authKey, ids = listOf(itemId), all = false)
                             .firstOrNull { it.id == itemId }
                     }
                 } catch (e: CancellationException) {
@@ -642,22 +743,33 @@ class DefaultVelvetDataClient private constructor(
 
             val planned = runActor {
                 val current = readStremioSessionInActor()
-                if (current.key != active.session.key) {
-                    return@runActor null to true
+                if (current is StremioSessionState.Unreadable) {
+                    return@runActor OnlineLibraryTransformResult.Abort(
+                        LibraryWriteResult.NotSaved("credentials_unreadable"),
+                    )
+                }
+                if (current.key != activeKey) {
+                    return@runActor OnlineLibraryTransformResult.Abort(LibraryWriteResult.SessionChanged)
                 }
                 val liveExisting = database.libraryItemDao().getById(itemId)
-                val baseItem = liveExisting?.toDomain() ?: fetchedRemote
+                val baseItem = if (current is StremioSessionState.SignedIn) {
+                    fetchedRemote
+                } else {
+                    liveExisting?.toDomain()
+                }
                 val now = clockMs()
-                val outcome = transform(current, liveExisting, baseItem, now)
-                outcome to false
+                transform(current, liveExisting, baseItem, now)
             }
-            if (planned.second) return LibraryWriteResult.SessionChanged
-            val outcome = planned.first ?: return LibraryWriteResult.Saved
+            val outcome = when (planned) {
+                is OnlineLibraryTransformResult.Abort -> return planned.result
+                OnlineLibraryTransformResult.NoOp -> return LibraryWriteResult.Saved
+                is OnlineLibraryTransformResult.Write -> planned.outcome
+            }
 
-            if (active.session.isSignedIn) {
+            if (active.session is StremioSessionState.SignedIn) {
                 val ack = try {
                     retryBrieflyOnline {
-                        val ok = accountClient.putLibraryItems(active.session.authKey!!, listOf(outcome.updatedItem))
+                        val ok = accountClient.putLibraryItems(active.session.authKey, listOf(outcome.updatedItem))
                         if (!ok) throw StremioAccountException("datastore_put_unacknowledged")
                         true
                     }
@@ -672,7 +784,10 @@ class DefaultVelvetDataClient private constructor(
 
             return runActorNonCancellable {
                 val current = readStremioSessionInActor()
-                if (current.key != active.session.key) {
+                if (current is StremioSessionState.Unreadable) {
+                    return@runActorNonCancellable LibraryWriteResult.NotSaved("credentials_unreadable")
+                }
+                if (current.key != activeKey) {
                     return@runActorNonCancellable LibraryWriteResult.SessionChanged
                 }
                 database.withTransaction {
@@ -700,79 +815,23 @@ class DefaultVelvetDataClient private constructor(
         }
     }
 
-    /**
-     * Applies any pending episode watch intents for [itemId] whose `videoId` is in [orderedVideoIds],
-     * pushing online if signed in, and deleting ONLY the applied intent keys.
-     */
-    private suspend fun applyPendingEpisodeIntentsForOrder(
-        expectedSession: StremioSessionSnapshot,
-        itemId: String,
-        orderedVideoIds: List<String>,
-    ): LibraryWriteResult {
-        if (orderedVideoIds.isEmpty()) return LibraryWriteResult.Saved
-        val scope = expectedSession.accountScope ?: LOCAL_ACCOUNT_SCOPE
-        val applicable = runActor {
-            if (readStremioSessionInActor().key != expectedSession.key) return@runActor emptyList()
-            database.pendingEpisodeWatchIntentDao()
-                .getForItem(scope, itemId)
-                .filter { orderedVideoIds.contains(it.videoId) }
-        }
-        if (applicable.isEmpty()) return LibraryWriteResult.Saved
-
-        return executeOnlineStremioLibraryWrite(
-            itemId = itemId,
-            expectedSessionKey = expectedSession.key,
-        ) { _, existingEntity, baseItem, now ->
-            var item = baseItem ?: StremioLibraryItem(
-                id = itemId,
-                name = applicable.last().itemName,
-                type = applicable.last().itemType,
-                removed = true,
-                temp = true,
-                ctimeEpochMs = now,
-                mtimeEpochMs = now,
-            )
-            for (intent in applicable) {
-                val nextState = LibraryProgressCalculator.applyMarkEpisodeWatched(
-                    prevState = item.state,
-                    videoId = intent.videoId,
-                    orderedVideoIds = orderedVideoIds,
-                    watched = intent.watched,
-                    nowEpochMs = maxOf(now, intent.updatedAtMs),
-                )
-                item = item.copy(
-                    mtimeEpochMs = maxOf(now, item.mtimeEpochMs + 1L),
-                    state = nextState,
-                )
-            }
-            OnlineLibraryTransformOutcome(
-                updatedItem = item,
-                mirror = MirrorMetadata(
-                    isMirror = existingEntity?.velvetAddedMirror ?: false,
-                    traktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                    matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
-                ),
-                onCommitInActor = {
-                    for (appliedIntent in applicable) {
-                        database.pendingEpisodeWatchIntentDao().deleteByKey(appliedIntent.compositeKey)
-                    }
-                },
-            )
-        }
-    }
-
     // --- Cancellation-safe Trakt token refresh ---
 
     private suspend fun requireValidTraktSession(
         expectedKey: TraktSessionKey? = null,
-    ): TraktSessionSnapshot? {
+    ): TraktSessionState.Connected? {
+        var pinnedKey: TraktSessionKey? = expectedKey
         while (true) {
             val plan: TraktRefreshPlan = runActorNonCancellable {
                 val current = readTraktSessionInActor()
-                if (!current.isConnected) return@runActorNonCancellable TraktRefreshPlan.Unavailable
-                if (expectedKey != null && current.key != expectedKey) return@runActorNonCancellable TraktRefreshPlan.Unavailable
+                if (current !is TraktSessionState.Connected) return@runActorNonCancellable TraktRefreshPlan.Unavailable
+                if (pinnedKey == null) {
+                    pinnedKey = current.key
+                } else if (current.key != pinnedKey) {
+                    return@runActorNonCancellable TraktRefreshPlan.Unavailable
+                }
                 val nowSec = clockMs() / 1000L
-                if (!current.token!!.isExpired(nowSec)) {
+                if (!current.token.isExpired(nowSec)) {
                     return@runActorNonCancellable TraktRefreshPlan.Ready(current)
                 }
                 val existing = inFlightTraktRefresh
@@ -790,25 +849,28 @@ class DefaultVelvetDataClient private constructor(
                 is TraktRefreshPlan.WaitOn -> {
                     when (val awaited = plan.deferred.await()) {
                         is TraktRefreshOutcome.Succeeded -> {
-                            return if (expectedKey != null && awaited.session.key != expectedKey) null else awaited.session
+                            return if (pinnedKey != null && awaited.session.key != pinnedKey) null else awaited.session
                         }
                         TraktRefreshOutcome.Cancelled -> continue
                         TraktRefreshOutcome.Failed -> return null
                     }
                 }
                 is TraktRefreshPlan.PerformRefresh -> {
-                    val oldToken = plan.session.token!!
-                    val creds = plan.session.credentials!!
+                    val oldToken = plan.session.token
+                    val creds = plan.session.credentials
                     var outcome: TraktRefreshOutcome = TraktRefreshOutcome.Failed
                     try {
                         currentCoroutineContext().ensureActive()
                         val refreshed = traktClient.refreshToken(creds, oldToken.refreshToken)
                         val committed = runActorNonCancellable {
                             val latest = readTraktSessionInActor()
-                            if (latest.key != plan.session.key || latest.token?.refreshToken != oldToken.refreshToken) {
+                            if (latest !is TraktSessionState.Connected ||
+                                latest.key != plan.session.key ||
+                                latest.token.refreshToken != oldToken.refreshToken
+                            ) {
                                 return@runActorNonCancellable null
                             }
-                            credentialsStore.saveTraktSession(latest.accountSlug!!, refreshed)
+                            credentialsStore.saveTraktSession(latest.accountSlug, refreshed)
                             notifyAccountChangedInActor()
                             latest.copy(token = refreshed)
                         }
@@ -886,10 +948,13 @@ class DefaultVelvetDataClient private constructor(
             while (claimed == null) {
                 val claim = runActorNonCancellable {
                     val current = readTraktSessionInActor()
-                    if (!current.isConnected || current.key != expectedTraktKey) {
+                    if (current is TraktSessionState.Unreadable) {
+                        return@runActorNonCancellable TraktWatchlistClaim.CredentialsUnreadable
+                    }
+                    if (current !is TraktSessionState.Connected || current.key != expectedTraktKey) {
                         return@runActorNonCancellable TraktWatchlistClaim.SessionMismatch
                     }
-                    val activeScope = current.accountScope!!
+                    val activeScope = current.accountScope
                     val gateKey = "$activeScope:$itemId"
                     val busyGate = inFlightTraktWatchlistOps[gateKey]
                     if (busyGate != null) {
@@ -923,6 +988,7 @@ class DefaultVelvetDataClient private constructor(
                 when (claim) {
                     TraktWatchlistClaim.DoneNothingToSend -> return TraktMutationSendResult.SKIPPED_STALE
                     TraktWatchlistClaim.SessionMismatch -> return TraktMutationSendResult.SKIPPED_STALE
+                    TraktWatchlistClaim.CredentialsUnreadable -> return TraktMutationSendResult.QUEUED_OFFLINE
                     is TraktWatchlistClaim.WaitOn -> claim.deferred.await()
                     is TraktWatchlistClaim.Claimed -> claimed = claim
                 }
@@ -935,9 +1001,9 @@ class DefaultVelvetDataClient private constructor(
 
             return try {
                 val counts = if (active.mutation.add) {
-                    traktClient.addToWatchlist(validTrakt.credentials!!, validTrakt.token!!.accessToken, active.mutation)
+                    traktClient.addToWatchlist(validTrakt.credentials, validTrakt.token.accessToken, active.mutation)
                 } else {
-                    traktClient.removeFromWatchlist(validTrakt.credentials!!, validTrakt.token!!.accessToken, active.mutation)
+                    traktClient.removeFromWatchlist(validTrakt.credentials, validTrakt.token.accessToken, active.mutation)
                 }
                 val unmatched = isTraktMutationUnmatched(active.mutation.add, counts)
                 runActorNonCancellable {
@@ -945,7 +1011,7 @@ class DefaultVelvetDataClient private constructor(
                         return@runActorNonCancellable TraktMutationSendResult.SKIPPED_STALE
                     }
                     val liveRow = database.offlineMutationDao().findLatestForDedupeKey(
-                        accountScope = active.session.accountScope!!,
+                        accountScope = active.session.accountScope,
                         mutationTypes = OfflineMutationTypes.TRAKT_WATCHLIST_TYPES,
                         dedupeKey = itemId,
                     )
@@ -998,13 +1064,12 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultCatalogRepository : CatalogRepository {
         override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
-            database.installedAddonDao().observeAll()
-                .onStart { runActor { } }
-                .map { entities ->
-                    entities.flatMap { entity ->
-                        val addon = runCatching {
-                            json.decodeFromString(AddonDescriptor.serializer(), entity.descriptorJson)
-                        }.getOrNull() ?: return@flatMap emptyList()
+            combine(accountRevision, database.installedAddonDao().observeAll()) { _, _ ->
+                runActor {
+                    if (readStremioSessionInActor().isUnreadable) {
+                        return@runActor emptyList()
+                    }
+                    getInstalledAddonsInActor().flatMap { addon ->
                         addon.manifest.catalogs
                             .filterNot { it.requiresSearch() }
                             .map { catalog ->
@@ -1021,6 +1086,9 @@ class DefaultVelvetDataClient private constructor(
                             }
                     }
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override suspend fun loadCatalogPage(
             ref: CatalogRef,
@@ -1032,7 +1100,7 @@ class DefaultVelvetDataClient private constructor(
             val cacheKey = "$instanceHash|${ref.addonId}|${ref.type}|${ref.catalogId}|$extraKey"
 
             data class CatalogPlan(
-                val startSession: StremioSessionSnapshot,
+                val startSession: StremioSessionState,
                 val cachedPage: CatalogPage?,
                 val cachedEntity: CatalogCacheEntity?,
                 val addon: AddonDescriptor?,
@@ -1042,6 +1110,9 @@ class DefaultVelvetDataClient private constructor(
             val plan = runActor {
                 val now = clockMs()
                 val session = readStremioSessionInActor()
+                if (session.isUnreadable) {
+                    return@runActor CatalogPlan(session, null, null, null, now)
+                }
                 // Validate transport URL ownership against the current account's installed addon set!
                 val ownedAddon = getInstalledAddonsInActor().firstOrNull {
                     it.transportUrl.trim() == ref.transportUrl.trim()
@@ -1142,7 +1213,7 @@ class DefaultVelvetDataClient private constructor(
             val cacheKey = "$type|$id"
 
             data class MetaPlan(
-                val startSession: StremioSessionSnapshot,
+                val startSession: StremioSessionState,
                 val freshCached: MetaItem?,
                 val fallbackCached: MetaItem?,
                 val addons: List<AddonDescriptor>,
@@ -1152,6 +1223,9 @@ class DefaultVelvetDataClient private constructor(
             val plan = runActor {
                 val now = clockMs()
                 val session = readStremioSessionInActor()
+                if (session.isUnreadable) {
+                    return@runActor MetaPlan(session, null, null, emptyList(), now)
+                }
                 val cached = database.metaCacheDao().get(cacheKey)
                 val parsed = cached?.let {
                     runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
@@ -1163,21 +1237,16 @@ class DefaultVelvetDataClient private constructor(
                 }
                 MetaPlan(session, freshCached, parsed, getInstalledAddonsInActor(), now)
             }
+            if (plan.startSession.isUnreadable) return null
             if (plan.freshCached != null) {
-                val ordered = sortVideosToOrderedIds(plan.freshCached.videos)
-                if (ordered.isNotEmpty()) {
-                    applyPendingEpisodeIntentsForOrder(plan.startSession, id, ordered)
-                }
-                val stillValid = runActor { readStremioSessionInActor().key == plan.startSession.key }
-                return if (stillValid) plan.freshCached else null
+                return plan.freshCached
             }
 
             val fresh = addonClient.fetchMetaParallel(plan.addons, type, id)
             if (fresh != null) {
-                val ordered = sortVideosToOrderedIds(fresh.videos)
                 val cachedOk = runActor {
                     val current = readStremioSessionInActor()
-                    if (current.key != plan.startSession.key) {
+                    if (current.isUnreadable || current.key != plan.startSession.key) {
                         return@runActor false
                     }
                     database.metaCacheDao().upsert(
@@ -1191,15 +1260,12 @@ class DefaultVelvetDataClient private constructor(
                     )
                     true
                 }
-                if (!cachedOk) return null
-                if (ordered.isNotEmpty()) {
-                    applyPendingEpisodeIntentsForOrder(plan.startSession, id, ordered)
-                }
-                // Re-validate originating session AFTER any pending-episode PUT before returning!
-                val stillValidAfterPut = runActor { readStremioSessionInActor().key == plan.startSession.key }
-                return if (stillValidAfterPut) fresh else null
+                return if (cachedOk) fresh else null
             }
-            val stillValid = runActor { readStremioSessionInActor().key == plan.startSession.key }
+            val stillValid = runActor {
+                val current = readStremioSessionInActor()
+                !current.isUnreadable && current.key == plan.startSession.key
+            }
             return if (stillValid) plan.fallbackCached else null
         }
     }
@@ -1208,9 +1274,16 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultStreamRepository : StreamRepository {
         override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
-            val (startSession, addons) = runActor { readStremioSessionInActor() to getInstalledAddonsInActor() }
+            val (startSession, addons) = runActor {
+                val s = readStremioSessionInActor()
+                if (s.isUnreadable) s to emptyList() else s to getInstalledAddonsInActor()
+            }
+            if (startSession.isUnreadable) return AddonFanOutResult(emptyList())
             val result = addonClient.fetchStreamsParallel(addons, type, id)
-            val stillValid = runActor { readStremioSessionInActor().key == startSession.key }
+            val stillValid = runActor {
+                val current = readStremioSessionInActor()
+                !current.isUnreadable && current.key == startSession.key
+            }
             return if (stillValid) result else AddonFanOutResult(emptyList())
         }
 
@@ -1231,64 +1304,90 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultLibraryRepository : LibraryRepository {
         override fun observeLibrary(): Flow<List<StremioLibraryItem>> =
-            database.libraryItemDao().observeAll()
-                .onStart { runActor { } }
-                .map { entities ->
-                    LibrarySyncMerger.activeLibrary(entities.mapNotNull { it.toDomain() })
+            combine(accountRevision, database.libraryItemDao().observeAll()) { _, _ ->
+                runActor {
+                    if (readStremioSessionInActor().isUnreadable) return@runActor emptyList()
+                    LibrarySyncMerger.activeLibrary(
+                        database.libraryItemDao().getAll().mapNotNull { it.toDomain() },
+                    )
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> =
-            database.libraryItemDao().observeAll()
-                .onStart { runActor { } }
-                .map { entities ->
-                    LibrarySyncMerger.continueWatching(entities.mapNotNull { it.toDomain() })
+            combine(accountRevision, database.libraryItemDao().observeAll()) { _, _ ->
+                runActor {
+                    if (readStremioSessionInActor().isUnreadable) return@runActor emptyList()
+                    LibrarySyncMerger.continueWatching(
+                        database.libraryItemDao().getAll().mapNotNull { it.toDomain() },
+                    )
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override fun observeItem(id: String): Flow<StremioLibraryItem?> =
-            database.libraryItemDao().observeAll()
-                .onStart { runActor { } }
-                .map { entities ->
-                    entities.firstOrNull { it.id == id }?.toDomain()
+            combine(accountRevision, database.libraryItemDao().observeAll()) { _, _ ->
+                runActor {
+                    if (readStremioSessionInActor().isUnreadable) return@runActor null
+                    database.libraryItemDao().getById(id)?.toDomain()
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override suspend fun syncWithRemote(): LibrarySyncOutcome {
             val startSession = runActor { readStremioSessionInActor() }
-            if (!startSession.isSignedIn) {
-                return LibrarySyncOutcome(syncedRemoteCount = 0, pushedLocalCount = 0, queuedOffline = false)
+            if (startSession !is StremioSessionState.SignedIn) {
+                return LibrarySyncOutcome(syncedRemoteCount = 0)
             }
 
-            val remoteItems = accountClient.getLibraryItems(startSession.authKey!!, all = true)
+            val remoteItems = accountClient.getLibraryItems(startSession.authKey, all = true)
             val syncedCount = runActor {
                 val current = readStremioSessionInActor()
-                if (current.key != startSession.key || !current.isSignedIn) {
+                if (current !is StremioSessionState.SignedIn || current.key != startSession.key) {
                     return@runActor 0
                 }
                 val existingMap = database.libraryItemDao().getAll().associateBy { it.id }
-                val entities = remoteItems.map { remote ->
+                val entitiesToUpsert = mutableListOf<LibraryItemEntity>()
+                for (remote in remoteItems) {
+                    // Never overwrite an item that has an active in-flight write gate.
+                    if (remote.id in inFlightLibraryWrites) {
+                        continue
+                    }
                     val prev = existingMap[remote.id]
-                    remote.toEntity(
-                        velvetAddedMirror = if (remote.removed) false else (prev?.velvetAddedMirror ?: false),
-                        mirrorTraktAccountScope = if (remote.removed) null else prev?.mirrorTraktAccountScope,
-                        mirrorMatchedIdsJson = if (remote.removed) null else prev?.mirrorMatchedIdsJson,
+                    // Never roll back a local row whose mtime is newer than what sync fetched
+                    // (and on equal mtime, keep an acknowledged tombstone over an active row).
+                    if (prev != null) {
+                        if (prev.mtimeEpochMs > remote.mtimeEpochMs) {
+                            continue
+                        }
+                        if (prev.mtimeEpochMs == remote.mtimeEpochMs && prev.removed && !remote.removed) {
+                            continue
+                        }
+                    }
+                    entitiesToUpsert.add(
+                        remote.toEntity(
+                            velvetAddedMirror = if (remote.removed) false else (prev?.velvetAddedMirror ?: false),
+                            mirrorTraktAccountScope = if (remote.removed) null else prev?.mirrorTraktAccountScope,
+                            mirrorMatchedIdsJson = if (remote.removed) null else prev?.mirrorMatchedIdsJson,
+                        ),
                     )
                 }
                 database.withTransaction {
-                    if (entities.isNotEmpty()) {
-                        database.libraryItemDao().upsertAll(entities)
+                    if (entitiesToUpsert.isNotEmpty()) {
+                        database.libraryItemDao().upsertAll(entitiesToUpsert)
                     }
                     database.syncMetadataDao().upsert(
                         SyncMetadataEntity(KEY_LAST_SYNC_MS, clockMs().toString(), clockMs()),
                     )
                 }
                 notifyAccountChangedInActor()
-                remoteItems.size
+                entitiesToUpsert.size
             }
 
-            return LibrarySyncOutcome(
-                syncedRemoteCount = syncedCount,
-                pushedLocalCount = 0,
-                queuedOffline = false,
-            )
+            return LibrarySyncOutcome(syncedRemoteCount = syncedCount)
         }
 
         override suspend fun recordPlaybackProgress(
@@ -1298,101 +1397,148 @@ class DefaultVelvetDataClient private constructor(
             videoId: String?,
             isSeek: Boolean,
             isNewPlaySession: Boolean,
-        ): LibraryWriteResult = executeOnlineStremioLibraryWrite(
-            itemId = item.id,
-            beforeRemoteCheckInActor = { session, existingEntity ->
-                if (!session.isSignedIn) return@executeOnlineStremioLibraryWrite null
-                val now = clockMs()
-                val existing = existingEntity?.toDomain()
-                val targetVideoId = videoId ?: existing?.state?.videoId ?: item.id
+        ): LibraryWriteResult {
+            var tickPosKey: String? = null
+            return executeOnlineStremioLibraryWrite(
+                itemId = item.id,
+                beforeRemoteCheckInActor = { session, existingEntity ->
+                    val now = clockMs()
+                    val clampedPos = positionMs.coerceAtLeast(0L)
+                    val existing = existingEntity?.toDomain()
+                    val targetVideoId = videoId ?: existing?.state?.videoId ?: item.id
+                    val posKey = "${item.id}|$targetVideoId"
+                    tickPosKey = posKey
+
+                    val prevActiveVideo = lastActiveVideoIdByItem[item.id]
+                    val switchedLocalVideo = prevActiveVideo != null && prevActiveVideo != targetVideoId
+                    if (switchedLocalVideo) {
+                        val oldKey = "${item.id}|$prevActiveVideo"
+                        pendingElapsedWatchedMs.remove(oldKey)
+                        lastPlaybackPositions.remove(oldKey)
+                        explicitlyMarkedWatchedInPlay.remove(oldKey)
+                    }
+                    if (isNewPlaySession) {
+                        pendingElapsedWatchedMs.remove(posKey)
+                        lastPlaybackPositions.remove(posKey)
+                        explicitlyMarkedWatchedInPlay.remove(posKey)
+                    }
+
+                    val prevPos = if (isNewPlaySession || switchedLocalVideo) null else lastPlaybackPositions[posKey]
+                    val tickDeltaMs = if (isNewPlaySession || switchedLocalVideo || isSeek || prevPos == null) {
+                        0L
+                    } else {
+                        (clampedPos - prevPos).coerceAtLeast(0L)
+                    }
+                    val accumulatedMs = (pendingElapsedWatchedMs[posKey] ?: 0L) + tickDeltaMs
+                    pendingElapsedWatchedMs[posKey] = accumulatedMs
+                    lastPlaybackPositions[posKey] = clampedPos
+                    lastActiveVideoIdByItem[item.id] = targetVideoId
+
+                    if (session !is StremioSessionState.SignedIn) {
+                        return@executeOnlineStremioLibraryWrite null
+                    }
+
+                    val preview = LibraryProgressCalculator.applyProgress(
+                        prevState = existing?.state ?: LibraryItemState(),
+                        previousPlaybackPositionMs = prevPos,
+                        positionMs = clampedPos,
+                        durationMs = durationMs,
+                        videoId = targetVideoId,
+                        nowEpochMs = now,
+                        orderedVideoIds = emptyList(),
+                        isSeek = isSeek,
+                        isNewPlaySession = isNewPlaySession,
+                        explicitElapsedMs = accumulatedMs,
+                    )
+                    val lastAttempt = lastProgressPushAttemptMs[item.id]
+                    val shouldPushNow = preview.newlyCompleted ||
+                        isSeek ||
+                        isNewPlaySession ||
+                        switchedLocalVideo ||
+                        lastAttempt == null ||
+                        (now - lastAttempt) >= progressSyncIntervalMs
+                    if (!shouldPushNow) {
+                        // Throttled transmission only: elapsed watch time stays accumulated in memory.
+                        LibraryWriteResult.Throttled
+                    } else {
+                        // Throttle on last ATTEMPT so a 503 outage sends at most 1 GET+PUT per interval.
+                        lastProgressPushAttemptMs[item.id] = now
+                        null
+                    }
+                },
+            ) { _, existingEntity, baseItem, now ->
+                val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
+                val orderedVideoIds = if (item.type == "series") {
+                    getOrderedVideoIdsFromCacheInActor(item.type, item.id)
+                } else {
+                    emptyList()
+                }
                 val posKey = "${item.id}|$targetVideoId"
+                val accumulatorKey = if (pendingElapsedWatchedMs.containsKey(posKey)) posKey else (tickPosKey ?: posKey)
+                val elapsedToApply = pendingElapsedWatchedMs[accumulatorKey] ?: 0L
+                val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
                 val prevPos = if (isNewPlaySession) null else lastPlaybackPositions[posKey]
-                val preview = LibraryProgressCalculator.applyProgress(
-                    prevState = existing?.state ?: LibraryItemState(),
+
+                val progressResult = LibraryProgressCalculator.applyProgress(
+                    prevState = baseItem?.state ?: LibraryItemState(),
                     previousPlaybackPositionMs = prevPos,
                     positionMs = positionMs,
                     durationMs = durationMs,
                     videoId = targetVideoId,
                     nowEpochMs = now,
-                    orderedVideoIds = emptyList(),
+                    orderedVideoIds = orderedVideoIds,
                     isSeek = isSeek,
                     isNewPlaySession = isNewPlaySession,
+                    explicitElapsedMs = elapsedToApply,
                 )
-                val lastAttempt = lastProgressPushAttemptMs[item.id]
-                val shouldPushNow = preview.newlyCompleted ||
-                    isSeek ||
-                    isNewPlaySession ||
-                    lastAttempt == null ||
-                    (now - lastAttempt) >= progressSyncIntervalMs
-                if (!shouldPushNow) {
-                    // Throttled tick: keep in-memory playback position updated, skip remote PUT.
-                    lastPlaybackPositions[posKey] = preview.lastPlaybackPositionMs
-                    LibraryWriteResult.Throttled
+
+                val updated = if (baseItem != null) {
+                    baseItem.copy(
+                        name = item.name.ifBlank { baseItem.name },
+                        poster = item.poster ?: baseItem.poster,
+                        mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
+                        state = progressResult.state,
+                    )
                 } else {
-                    // Throttle on last ATTEMPT so a 503 outage sends at most 1 PUT per 30s interval.
-                    lastProgressPushAttemptMs[item.id] = now
-                    null
+                    StremioLibraryItem(
+                        id = item.id,
+                        name = item.name,
+                        type = item.type,
+                        poster = item.poster,
+                        posterShape = item.posterShape,
+                        removed = true,
+                        temp = true,
+                        ctimeEpochMs = now,
+                        mtimeEpochMs = now,
+                        state = progressResult.state,
+                    )
                 }
-            },
-        ) { _, existingEntity, baseItem, now ->
-            val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
-            val orderedVideoIds = if (item.type == "series") {
-                getOrderedVideoIdsFromCacheInActor(item.type, item.id)
-            } else {
-                emptyList()
-            }
-            val posKey = "${item.id}|$targetVideoId"
-            val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
-            val prevPos = if (isNewPlaySession) null else lastPlaybackPositions[posKey]
 
-            val progressResult = LibraryProgressCalculator.applyProgress(
-                prevState = baseItem?.state ?: LibraryItemState(),
-                previousPlaybackPositionMs = prevPos,
-                positionMs = positionMs,
-                durationMs = durationMs,
-                videoId = targetVideoId,
-                nowEpochMs = now,
-                orderedVideoIds = orderedVideoIds,
-                isSeek = isSeek,
-                isNewPlaySession = isNewPlaySession,
-            )
-
-            val updated = if (baseItem != null) {
-                baseItem.copy(
-                    name = item.name.ifBlank { baseItem.name },
-                    poster = item.poster ?: baseItem.poster,
-                    mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
-                    state = progressResult.state,
-                )
-            } else {
-                StremioLibraryItem(
-                    id = item.id,
-                    name = item.name,
-                    type = item.type,
-                    poster = item.poster,
-                    posterShape = item.posterShape,
-                    removed = true,
-                    temp = true,
-                    ctimeEpochMs = now,
-                    mtimeEpochMs = now,
-                    state = progressResult.state,
+                OnlineLibraryTransformResult.Write(
+                    OnlineLibraryTransformOutcome(
+                        updatedItem = updated,
+                        mirror = MirrorMetadata(
+                            isMirror = existingEntity?.velvetAddedMirror ?: false,
+                            traktAccountScope = existingEntity?.mirrorTraktAccountScope,
+                            matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                        ),
+                        onCommitInActor = {
+                            if (isNewPlaySession || switchedVideo) {
+                                explicitlyMarkedWatchedInPlay.remove(posKey)
+                            }
+                            val remaining = (pendingElapsedWatchedMs[accumulatorKey] ?: 0L) - elapsedToApply
+                            if (remaining <= 0L) {
+                                pendingElapsedWatchedMs.remove(accumulatorKey)
+                                if (accumulatorKey != posKey) pendingElapsedWatchedMs.remove(posKey)
+                            } else {
+                                pendingElapsedWatchedMs[accumulatorKey] = remaining
+                            }
+                            lastPlaybackPositions[posKey] = progressResult.lastPlaybackPositionMs
+                            lastActiveVideoIdByItem[item.id] = targetVideoId
+                        },
+                    ),
                 )
             }
-
-            OnlineLibraryTransformOutcome(
-                updatedItem = updated,
-                mirror = MirrorMetadata(
-                    isMirror = existingEntity?.velvetAddedMirror ?: false,
-                    traktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                    matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
-                ),
-                onCommitInActor = {
-                    if (isNewPlaySession || switchedVideo) {
-                        explicitlyMarkedWatchedInPlay.remove(posKey)
-                    }
-                    lastPlaybackPositions[posKey] = progressResult.lastPlaybackPositionMs
-                },
-            )
         }
 
         override suspend fun finishPlaybackSession(
@@ -1403,22 +1549,34 @@ class DefaultVelvetDataClient private constructor(
         ): LibraryWriteResult = executeOnlineStremioLibraryWrite(
             itemId = item.id,
             beforeRemoteCheckInActor = { session, _ ->
-                if (session.isSignedIn) {
+                if (session is StremioSessionState.SignedIn) {
                     lastProgressPushAttemptMs[item.id] = clockMs()
                 }
                 null
             },
         ) { _, existingEntity, baseItem, now ->
             val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
+            val orderedVideoIds = if (item.type == "series") {
+                getOrderedVideoIdsFromCacheInActor(item.type, item.id)
+            } else {
+                emptyList()
+            }
             val posKey = "${item.id}|$targetVideoId"
             val explicitMark = posKey in explicitlyMarkedWatchedInPlay
+            val clampedPos = positionMs.coerceAtLeast(0L)
+            val prevPos = lastPlaybackPositions[posKey]
+            val trailingDeltaMs = if (prevPos != null) (clampedPos - prevPos).coerceAtLeast(0L) else 0L
+            val accumulatedMs = (pendingElapsedWatchedMs[posKey] ?: 0L) + trailingDeltaMs
 
             val endedState = LibraryProgressCalculator.applyPlaybackEnded(
                 prevState = baseItem?.state ?: LibraryItemState(videoId = targetVideoId),
-                positionMs = positionMs,
+                positionMs = clampedPos,
                 durationMs = durationMs,
                 nowEpochMs = now,
                 explicitlyMarkedWatchedInPlay = explicitMark,
+                videoId = targetVideoId,
+                additionalElapsedMs = accumulatedMs,
+                orderedVideoIds = orderedVideoIds,
             )
 
             val updated = if (baseItem != null) {
@@ -1443,17 +1601,23 @@ class DefaultVelvetDataClient private constructor(
                 )
             }
 
-            OnlineLibraryTransformOutcome(
-                updatedItem = updated,
-                mirror = MirrorMetadata(
-                    isMirror = existingEntity?.velvetAddedMirror ?: false,
-                    traktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                    matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+            OnlineLibraryTransformResult.Write(
+                OnlineLibraryTransformOutcome(
+                    updatedItem = updated,
+                    mirror = MirrorMetadata(
+                        isMirror = existingEntity?.velvetAddedMirror ?: false,
+                        traktAccountScope = existingEntity?.mirrorTraktAccountScope,
+                        matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                    ),
+                    onCommitInActor = {
+                        lastPlaybackPositions.remove(posKey)
+                        pendingElapsedWatchedMs.remove(posKey)
+                        explicitlyMarkedWatchedInPlay.remove(posKey)
+                        if (lastActiveVideoIdByItem[item.id] == targetVideoId) {
+                            lastActiveVideoIdByItem.remove(item.id)
+                        }
+                    },
                 ),
-                onCommitInActor = {
-                    lastPlaybackPositions.remove(posKey)
-                    explicitlyMarkedWatchedInPlay.remove(posKey)
-                },
             )
         }
 
@@ -1483,6 +1647,8 @@ class DefaultVelvetDataClient private constructor(
                     prevState.copy(
                         timesWatched = 0,
                         flaggedWatched = 0,
+                        // Marking a series unwatched without a videoId clears the whole watched bitfield.
+                        watchedBitfield = if (videoId == null) null else prevState.watchedBitfield,
                         videoId = videoId ?: prevState.videoId,
                     )
                 }
@@ -1509,20 +1675,23 @@ class DefaultVelvetDataClient private constructor(
                     )
                 }
 
-                OnlineLibraryTransformOutcome(
-                    updatedItem = updated,
-                    mirror = MirrorMetadata(
-                        isMirror = existingEntity?.velvetAddedMirror ?: false,
-                        traktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                        matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                OnlineLibraryTransformResult.Write(
+                    OnlineLibraryTransformOutcome(
+                        updatedItem = updated,
+                        mirror = MirrorMetadata(
+                            isMirror = existingEntity?.velvetAddedMirror ?: false,
+                            traktAccountScope = existingEntity?.mirrorTraktAccountScope,
+                            matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                        ),
+                        onCommitInActor = {
+                            pendingElapsedWatchedMs.remove(posKey)
+                            if (watched) {
+                                explicitlyMarkedWatchedInPlay.add(posKey)
+                            } else {
+                                explicitlyMarkedWatchedInPlay.remove(posKey)
+                            }
+                        },
                     ),
-                    onCommitInActor = {
-                        if (watched) {
-                            explicitlyMarkedWatchedInPlay.add(posKey)
-                        } else {
-                            explicitlyMarkedWatchedInPlay.remove(posKey)
-                        }
-                    },
                 )
             }
         }
@@ -1535,10 +1704,19 @@ class DefaultVelvetDataClient private constructor(
         ): LibraryWriteResult {
             val (startSession, cachedOrder) = runActor {
                 val s = readStremioSessionInActor()
-                val order = orderedVideoIds.ifEmpty { getOrderedVideoIdsFromCacheInActor(item.type, item.id) }
-                s to order
+                if (s.isUnreadable) {
+                    s to emptyList()
+                } else {
+                    val order = orderedVideoIds.ifEmpty { getOrderedVideoIdsFromCacheInActor(item.type, item.id) }
+                    s to order
+                }
             }
+            if (startSession.isUnreadable) {
+                return LibraryWriteResult.NotSaved("credentials_unreadable")
+            }
+            val startKey = startSession.key!!
 
+            var metaFetchFailed = false
             val resolvedOrder = if (cachedOrder.isNotEmpty() && cachedOrder.contains(videoId)) {
                 cachedOrder
             } else {
@@ -1547,11 +1725,12 @@ class DefaultVelvetDataClient private constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
+                    metaFetchFailed = true
                     emptyList()
                 }
                 fetched.ifEmpty {
                     runActor {
-                        if (readStremioSessionInActor().key == startSession.key) {
+                        if (readStremioSessionInActor().key == startKey) {
                             getOrderedVideoIdsFromCacheInActor(item.type, item.id)
                         } else {
                             emptyList()
@@ -1560,37 +1739,27 @@ class DefaultVelvetDataClient private constructor(
                 }
             }
 
+            // S-B: Online-only; no pending episode watch intents. If episode order cannot be resolved,
+            // leave Room completely unchanged and return an explicit failure result.
             if (resolvedOrder.isEmpty() || !resolvedOrder.contains(videoId)) {
-                val persisted = runActor {
-                    val current = readStremioSessionInActor()
-                    if (current.key != startSession.key) return@runActor false
-                    val scope = current.accountScope ?: LOCAL_ACCOUNT_SCOPE
-                    val posKey = "${item.id}|$videoId"
-                    if (watched) explicitlyMarkedWatchedInPlay.add(posKey) else explicitlyMarkedWatchedInPlay.remove(posKey)
-                    database.pendingEpisodeWatchIntentDao().upsert(
-                        PendingEpisodeWatchIntentEntity(
-                            compositeKey = "$scope|${item.id}|$videoId",
-                            accountScope = scope,
-                            itemId = item.id,
-                            itemType = item.type,
-                            itemName = item.name,
-                            videoId = videoId,
-                            watched = watched,
-                            updatedAtMs = clockMs(),
-                        ),
-                    )
-                    true
+                val sessionStillValid = runActor {
+                    val live = readStremioSessionInActor()
+                    !live.isUnreadable && live.key == startKey
                 }
-                return if (persisted) LibraryWriteResult.MetadataPending else LibraryWriteResult.SessionChanged
+                if (!sessionStillValid) return LibraryWriteResult.SessionChanged
+                return if (metaFetchFailed || resolvedOrder.isEmpty()) {
+                    LibraryWriteResult.Offline
+                } else {
+                    LibraryWriteResult.NotSaved("episode_order_unavailable")
+                }
             }
 
             return executeOnlineStremioLibraryWrite(
                 itemId = item.id,
-                expectedSessionKey = startSession.key,
-            ) { session, existingEntity, baseItem, now ->
-                val scope = session.accountScope ?: LOCAL_ACCOUNT_SCOPE
+                expectedSessionKey = startKey,
+            ) { _, existingEntity, baseItem, now ->
                 val posKey = "${item.id}|$videoId"
-                var currentItem = baseItem ?: StremioLibraryItem(
+                val currentItem = baseItem ?: StremioLibraryItem(
                     id = item.id,
                     name = item.name,
                     type = item.type,
@@ -1602,28 +1771,16 @@ class DefaultVelvetDataClient private constructor(
                     mtimeEpochMs = now,
                 )
 
-                val pending = database.pendingEpisodeWatchIntentDao().getForItem(scope, item.id)
-                val appliedPendingKeys = mutableListOf<String>()
-                for (intent in pending) {
-                    if (intent.videoId == videoId) {
-                        appliedPendingKeys.add(intent.compositeKey)
-                        continue
-                    }
-                    if (!resolvedOrder.contains(intent.videoId)) {
-                        continue
-                    }
-                    val state = LibraryProgressCalculator.applyMarkEpisodeWatched(
-                        prevState = currentItem.state,
-                        videoId = intent.videoId,
-                        orderedVideoIds = resolvedOrder,
-                        watched = intent.watched,
-                        nowEpochMs = maxOf(now, intent.updatedAtMs),
+                // Fix #6: Require a compatible (full) episode order whenever an existing bitfield is
+                // present; refuse a partial order that would erase previously watched episode bits.
+                val compatible = StremioWatchedBitfield.tryConstructAndResize(
+                    serialized = currentItem.state.watchedBitfield,
+                    videoIds = resolvedOrder,
+                )
+                if (compatible == null) {
+                    return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.Abort(
+                        LibraryWriteResult.NotSaved("incompatible_episode_order"),
                     )
-                    currentItem = currentItem.copy(
-                        mtimeEpochMs = maxOf(now, currentItem.mtimeEpochMs + 1L),
-                        state = state,
-                    )
-                    appliedPendingKeys.add(intent.compositeKey)
                 }
 
                 val nextState = LibraryProgressCalculator.applyMarkEpisodeWatched(
@@ -1640,34 +1797,42 @@ class DefaultVelvetDataClient private constructor(
                     state = nextState,
                 )
 
-                OnlineLibraryTransformOutcome(
-                    updatedItem = updated,
-                    mirror = MirrorMetadata(
-                        isMirror = existingEntity?.velvetAddedMirror ?: false,
-                        traktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                        matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                OnlineLibraryTransformResult.Write(
+                    OnlineLibraryTransformOutcome(
+                        updatedItem = updated,
+                        mirror = MirrorMetadata(
+                            isMirror = existingEntity?.velvetAddedMirror ?: false,
+                            traktAccountScope = existingEntity?.mirrorTraktAccountScope,
+                            matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                        ),
+                        onCommitInActor = {
+                            if (watched) explicitlyMarkedWatchedInPlay.add(posKey) else explicitlyMarkedWatchedInPlay.remove(posKey)
+                        },
                     ),
-                    onCommitInActor = {
-                        if (watched) explicitlyMarkedWatchedInPlay.add(posKey) else explicitlyMarkedWatchedInPlay.remove(posKey)
-                        for (key in appliedPendingKeys) {
-                            database.pendingEpisodeWatchIntentDao().deleteByKey(key)
-                        }
-                    },
                 )
             }
         }
 
         override suspend fun removeFromLibrary(itemId: String): LibraryWriteResult =
             executeOnlineStremioLibraryWrite(itemId = itemId) { _, _, baseItem, now ->
-                val existing = baseItem ?: return@executeOnlineStremioLibraryWrite null
+                val existing = baseItem ?: return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
                 val tombstone = existing.copy(
                     removed = true,
                     temp = false,
                     mtimeEpochMs = maxOf(now, existing.mtimeEpochMs + 1L),
                 )
-                OnlineLibraryTransformOutcome(
-                    updatedItem = tombstone,
-                    mirror = MirrorMetadata(isMirror = false, traktAccountScope = null, matchedIdsJson = null),
+                OnlineLibraryTransformResult.Write(
+                    OnlineLibraryTransformOutcome(
+                        updatedItem = tombstone,
+                        mirror = MirrorMetadata(isMirror = false, traktAccountScope = null, matchedIdsJson = null),
+                        onCommitInActor = {
+                            val prefix = "$itemId|"
+                            pendingElapsedWatchedMs.keys.removeAll { it.startsWith(prefix) }
+                            lastPlaybackPositions.keys.removeAll { it.startsWith(prefix) }
+                            explicitlyMarkedWatchedInPlay.removeAll { it.startsWith(prefix) }
+                            lastActiveVideoIdByItem.remove(itemId)
+                        },
+                    ),
                 )
             }
     }
@@ -1683,7 +1848,12 @@ class DefaultVelvetDataClient private constructor(
             ) { _, _, _ ->
                 // Read credentials & rows atomically inside the actor AFTER startup owner validation!
                 runActor {
-                    if (readTraktSessionInActor().isConnected) {
+                    val trakt = readTraktSessionInActor()
+                    val stremio = readStremioSessionInActor()
+                    if (trakt.isUnreadable || stremio.isUnreadable) {
+                        return@runActor emptyList()
+                    }
+                    if (trakt is TraktSessionState.Connected) {
                         database.watchlistDao().getAll().mapNotNull { it.toDomain() }
                     } else {
                         WatchlistSyncEngine.fallbackWatchlistFromStremioLibrary(
@@ -1699,10 +1869,10 @@ class DefaultVelvetDataClient private constructor(
             observeWatchlist().map { list -> list.any { it.id == id } }
 
         override fun observePersonalLists(): Flow<List<PersonalList>> =
-            database.personalListDao().observeLists()
-                .onStart { runActor { } }
-                .map { list ->
-                    list.map {
+            combine(accountRevision, database.personalListDao().observeLists()) { _, _ ->
+                runActor {
+                    if (readTraktSessionInActor().isUnreadable) return@runActor emptyList()
+                    database.personalListDao().getLists().map {
                         PersonalList(
                             id = it.id,
                             slug = it.slug,
@@ -1714,32 +1884,43 @@ class DefaultVelvetDataClient private constructor(
                         )
                     }
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override fun observeHomePersonalLists(): Flow<List<PersonalList>> =
-            database.personalListDao().observeHomeLists()
-                .onStart { runActor { } }
-                .map { list ->
-                    list.map {
-                        PersonalList(
-                            id = it.id,
-                            slug = it.slug,
-                            name = it.name,
-                            description = it.description,
-                            itemCount = it.itemCount,
-                            updatedAtEpochMs = it.updatedAtEpochMs,
-                            enabledOnHome = it.enabledOnHome,
-                        )
-                    }
+            combine(accountRevision, database.personalListDao().observeHomeLists()) { _, _ ->
+                runActor {
+                    if (readTraktSessionInActor().isUnreadable) return@runActor emptyList()
+                    database.personalListDao().getLists()
+                        .filter { it.enabledOnHome }
+                        .map {
+                            PersonalList(
+                                id = it.id,
+                                slug = it.slug,
+                                name = it.name,
+                                description = it.description,
+                                itemCount = it.itemCount,
+                                updatedAtEpochMs = it.updatedAtEpochMs,
+                                enabledOnHome = it.enabledOnHome,
+                            )
+                        }
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>> =
-            database.personalListDao().observeItems(listId)
-                .onStart { runActor { } }
-                .map { entities ->
+            combine(accountRevision, database.personalListDao().observeItems(listId)) { _, entities ->
+                runActor {
+                    if (readTraktSessionInActor().isUnreadable) return@runActor emptyList()
                     entities.mapNotNull { entity ->
                         runCatching { json.decodeFromString(PersonalListItem.serializer(), entity.itemJson) }.getOrNull()
                     }
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override suspend fun toggleWatchlist(
             item: MetaPreview,
@@ -1747,9 +1928,10 @@ class DefaultVelvetDataClient private constructor(
             explicitIds: TraktMediaIds?,
         ): WatchlistToggleResult {
             data class TraktTogglePlan(
-                val unmappedForTrakt: Boolean,
-                val stremioSession: StremioSessionSnapshot,
-                val traktSession: TraktSessionSnapshot,
+                val credentialsUnreadable: Boolean = false,
+                val unmappedForTrakt: Boolean = false,
+                val stremioSession: StremioSessionState,
+                val traktSession: TraktSessionState,
                 val traktRowId: Long?,
                 val traktMutationIds: TraktMediaIds?,
             )
@@ -1759,12 +1941,21 @@ class DefaultVelvetDataClient private constructor(
                 val now = clockMs()
                 val stremioSession = readStremioSessionInActor()
                 val traktSession = readTraktSessionInActor()
+                if (stremioSession.isUnreadable || traktSession.isUnreadable) {
+                    return@runActor TraktTogglePlan(
+                        credentialsUnreadable = true,
+                        stremioSession = stremioSession,
+                        traktSession = traktSession,
+                        traktRowId = null,
+                        traktMutationIds = null,
+                    )
+                }
                 val existingLibrary = database.libraryItemDao().getById(item.id)?.toDomain()
 
                 val togglePlan = WatchlistSyncEngine.buildTogglePlan(
                     item = item,
                     addToWatchlist = add,
-                    traktConnected = traktSession.isConnected,
+                    traktConnected = traktSession is TraktSessionState.Connected,
                     existingLibraryItem = existingLibrary,
                     nowEpochMs = now,
                     explicitIds = explicitIds,
@@ -1784,8 +1975,8 @@ class DefaultVelvetDataClient private constructor(
 
                 var traktRowId: Long? = null
                 val traktMutation = togglePlan.traktMutation
-                if (traktMutation != null && traktSession.isConnected) {
-                    val traktScope = traktSession.accountScope!!
+                if (traktMutation != null && traktSession is TraktSessionState.Connected) {
+                    val traktScope = traktSession.accountScope
                     database.withTransaction {
                         if (add) {
                             database.watchlistDao().upsert(
@@ -1829,7 +2020,6 @@ class DefaultVelvetDataClient private constructor(
                 }
 
                 TraktTogglePlan(
-                    unmappedForTrakt = false,
                     stremioSession = stremioSession,
                     traktSession = traktSession,
                     traktRowId = traktRowId,
@@ -1837,11 +2027,14 @@ class DefaultVelvetDataClient private constructor(
                 )
             }
 
+            if (plan.credentialsUnreadable) {
+                return WatchlistToggleResult.NotSaved("credentials_unreadable")
+            }
             if (plan.unmappedForTrakt) {
                 return WatchlistToggleResult.UnmappedForTrakt(item.id)
             }
 
-            // 2. Online-only Stremio library bookmark/mirror write (fetches remote row on cache miss, PUTs online).
+            // 2. Online-only Stremio library bookmark/mirror write (always fetches remote row first when signed in).
             val stremioResult = executeOnlineStremioLibraryWrite(
                 itemId = item.id,
                 expectedSessionKey = plan.stremioSession.key,
@@ -1849,13 +2042,13 @@ class DefaultVelvetDataClient private constructor(
                 val subPlan = WatchlistSyncEngine.buildTogglePlan(
                     item = item,
                     addToWatchlist = add,
-                    traktConnected = plan.traktSession.isConnected,
+                    traktConnected = plan.traktSession is TraktSessionState.Connected,
                     existingLibraryItem = baseItem,
                     nowEpochMs = now,
                     explicitIds = explicitIds,
                 )
                 val mirror = when {
-                    subPlan.markAsVelvetAddedMirror && plan.traktSession.isConnected -> MirrorMetadata(
+                    subPlan.markAsVelvetAddedMirror && plan.traktSession is TraktSessionState.Connected -> MirrorMetadata(
                         isMirror = true,
                         traktAccountScope = plan.traktSession.accountScope,
                         matchedIdsJson = plan.traktMutationIds?.let {
@@ -1869,40 +2062,45 @@ class DefaultVelvetDataClient private constructor(
                         matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                     )
                 }
-                OnlineLibraryTransformOutcome(
-                    updatedItem = subPlan.stremioLibraryMutation,
-                    mirror = mirror,
+                OnlineLibraryTransformResult.Write(
+                    OnlineLibraryTransformOutcome(
+                        updatedItem = subPlan.stremioLibraryMutation,
+                        mirror = mirror,
+                    ),
                 )
             }
 
-            // 3. Send ordered Trakt watchlist mutation (if Trakt connected).
-            val traktSendResult = if (plan.traktRowId != null) {
-                sendTraktWatchlistMutationForItem(
-                    expectedTraktKey = plan.traktSession.key,
-                    itemId = item.id,
-                    expectedRowId = plan.traktRowId,
-                )
-            } else {
-                TraktMutationSendResult.SUCCEEDED
+            // 3. Trakt disconnected -> Stremio is authoritative (online-only, NEVER falsely QueuedOffline!).
+            val traktRowId = plan.traktRowId
+            if (traktRowId == null || plan.traktSession !is TraktSessionState.Connected) {
+                return when (stremioResult) {
+                    LibraryWriteResult.Saved,
+                    LibraryWriteResult.Throttled,
+                    -> WatchlistToggleResult.Synced
+                    LibraryWriteResult.Offline -> WatchlistToggleResult.Offline
+                    LibraryWriteResult.SessionChanged -> WatchlistToggleResult.SessionChanged
+                    is LibraryWriteResult.NotSaved -> WatchlistToggleResult.NotSaved(stremioResult.reason)
+                }
             }
+
+            // 4. Trakt connected -> send ordered durable Trakt mutation; QueuedOffline is reserved for this row!
+            val traktSendResult = sendTraktWatchlistMutationForItem(
+                expectedTraktKey = plan.traktSession.key,
+                itemId = item.id,
+                expectedRowId = traktRowId,
+            )
 
             return when (traktSendResult) {
                 TraktMutationSendResult.UNMATCHED -> WatchlistToggleResult.UnmatchedOnTrakt(item.id)
                 TraktMutationSendResult.QUEUED_OFFLINE -> WatchlistToggleResult.QueuedOffline
-                TraktMutationSendResult.SUCCEEDED,
-                TraktMutationSendResult.SKIPPED_STALE,
-                -> {
-                    if (stremioResult is LibraryWriteResult.Offline) {
-                        WatchlistToggleResult.QueuedOffline
-                    } else {
-                        WatchlistToggleResult.Synced
-                    }
-                }
+                TraktMutationSendResult.SKIPPED_STALE -> WatchlistToggleResult.SessionChanged
+                TraktMutationSendResult.SUCCEEDED -> WatchlistToggleResult.Synced
             }
         }
 
         override suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean) {
             runActor {
+                if (readTraktSessionInActor().isUnreadable) return@runActor
                 database.personalListDao().setEnabledOnHome(listId, enabled)
             }
         }
@@ -1911,8 +2109,8 @@ class DefaultVelvetDataClient private constructor(
             flushTraktWatchlistMutationsForCurrentAccount()
 
             data class SyncStartSnapshot(
-                val traktSession: TraktSessionSnapshot,
-                val stremioSession: StremioSessionSnapshot,
+                val traktSession: TraktSessionState,
+                val stremioSession: StremioSessionState,
                 val startWatchlistEpoch: Long,
                 val savedFingerprint: String?,
                 val ownedMirrorMtimes: Map<String, Long>,
@@ -1921,9 +2119,9 @@ class DefaultVelvetDataClient private constructor(
             val startSnap = runActor {
                 val trakt = readTraktSessionInActor()
                 val stremio = readStremioSessionInActor()
-                val mirrors = if (trakt.isConnected) {
+                val mirrors = if (trakt is TraktSessionState.Connected) {
                     database.libraryItemDao()
-                        .getVelvetAddedMirrorsForAccount(trakt.accountScope!!)
+                        .getVelvetAddedMirrorsForAccount(trakt.accountScope)
                         .associate { it.id to it.mtimeEpochMs }
                 } else {
                     emptyMap()
@@ -1937,15 +2135,14 @@ class DefaultVelvetDataClient private constructor(
                 )
             }
 
-            if (!startSnap.traktSession.isConnected) {
-                return WatchlistSyncOutcome(itemCount = 0, personalListsCount = 0)
-            }
-
-            val validTrakt = requireValidTraktSession(expectedKey = startSnap.traktSession.key)
+            val startTrakt = startSnap.traktSession as? TraktSessionState.Connected
                 ?: return WatchlistSyncOutcome(itemCount = 0, personalListsCount = 0)
 
-            val creds = validTrakt.credentials!!
-            val accessToken = validTrakt.token!!.accessToken
+            val validTrakt = requireValidTraktSession(expectedKey = startTrakt.key)
+                ?: return WatchlistSyncOutcome(itemCount = 0, personalListsCount = 0)
+
+            val creds = validTrakt.credentials
+            val accessToken = validTrakt.token.accessToken
 
             val activities = try {
                 traktClient.getLastActivities(creds, accessToken)
@@ -1980,16 +2177,16 @@ class DefaultVelvetDataClient private constructor(
             data class SyncCommitOutcome(
                 val itemCount: Int,
                 val personalListsCount: Int,
-                val stremioSession: StremioSessionSnapshot,
+                val stremioSession: StremioSessionState,
                 val mirrorRemovalCandidates: List<Pair<String, Long>>,
             )
 
             val committed = runActor {
                 val currentTrakt = readTraktSessionInActor()
-                if (currentTrakt.key != startSnap.traktSession.key || !currentTrakt.isConnected) {
+                if (currentTrakt !is TraktSessionState.Connected || currentTrakt.key != startTrakt.key) {
                     return@runActor SyncCommitOutcome(0, 0, startSnap.stremioSession, emptyList())
                 }
-                val activeTraktScope = currentTrakt.accountScope!!
+                val activeTraktScope = currentTrakt.accountScope
                 val currentStremio = readStremioSessionInActor()
                 val now = clockMs()
 
@@ -2097,7 +2294,7 @@ class DefaultVelvetDataClient private constructor(
                     }
                 }
 
-                val mirrorRemovals = if (currentStremio.key == startSnap.stremioSession.key) {
+                val mirrorRemovals = if (!currentStremio.isUnreadable && currentStremio.key == startSnap.stremioSession.key) {
                     reconciliation.stremioMirrorRemovals.mapNotNull { rem ->
                         val expectedMtime = startSnap.ownedMirrorMtimes[rem.id] ?: return@mapNotNull null
                         rem.id to expectedMtime
@@ -2124,22 +2321,24 @@ class DefaultVelvetDataClient private constructor(
                 ) { _, existingEntity, baseItem, now ->
                     if (existingEntity == null ||
                         !existingEntity.velvetAddedMirror ||
-                        existingEntity.mirrorTraktAccountScope != startSnap.traktSession.accountScope ||
+                        existingEntity.mirrorTraktAccountScope != startTrakt.accountScope ||
                         existingEntity.mtimeEpochMs != expectedMtime ||
                         baseItem == null ||
                         baseItem.removed ||
                         baseItem.hasWatchProgressOrHistory
                     ) {
-                        return@executeOnlineStremioLibraryWrite null
+                        return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
                     }
                     didRemove = true
-                    OnlineLibraryTransformOutcome(
-                        updatedItem = baseItem.copy(
-                            removed = true,
-                            temp = false,
-                            mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
+                    OnlineLibraryTransformResult.Write(
+                        OnlineLibraryTransformOutcome(
+                            updatedItem = baseItem.copy(
+                                removed = true,
+                                temp = false,
+                                mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
+                            ),
+                            mirror = MirrorMetadata(isMirror = false, traktAccountScope = null, matchedIdsJson = null),
                         ),
-                        mirror = MirrorMetadata(isMirror = false, traktAccountScope = null, matchedIdsJson = null),
                     )
                 }
                 if (didRemove && res is LibraryWriteResult.Saved) {
@@ -2158,9 +2357,9 @@ class DefaultVelvetDataClient private constructor(
         private suspend fun flushTraktWatchlistMutationsForCurrentAccount() {
             val plan = runActor {
                 val trakt = readTraktSessionInActor()
-                if (!trakt.isConnected) return@runActor null
+                if (trakt !is TraktSessionState.Connected) return@runActor null
                 val pending = database.offlineMutationDao()
-                    .getPendingForAccount(trakt.accountScope!!)
+                    .getPendingForAccount(trakt.accountScope)
                     .filter { it.mutationType in OfflineMutationTypes.TRAKT_WATCHLIST_TYPES }
                 trakt to pending
             } ?: return
@@ -2187,9 +2386,16 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultSearchRepository : SearchRepository {
         override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> {
-            val (startSession, addons) = runActor { readStremioSessionInActor() to getInstalledAddonsInActor() }
+            val (startSession, addons) = runActor {
+                val s = readStremioSessionInActor()
+                if (s.isUnreadable) s to emptyList() else s to getInstalledAddonsInActor()
+            }
+            if (startSession.isUnreadable) return AddonFanOutResult(emptyList())
             val result = addonClient.searchCatalogsParallel(addons, query, typeFilter)
-            val stillValid = runActor { readStremioSessionInActor().key == startSession.key }
+            val stillValid = runActor {
+                val live = readStremioSessionInActor()
+                !live.isUnreadable && live.key == startSession.key
+            }
             return if (stillValid) result else AddonFanOutResult(emptyList())
         }
     }
@@ -2202,9 +2408,16 @@ class DefaultVelvetDataClient private constructor(
             id: String,
             extra: Map<String, String>,
         ): AddonFanOutResult<ExternalSubtitle> {
-            val (startSession, addons) = runActor { readStremioSessionInActor() to getInstalledAddonsInActor() }
+            val (startSession, addons) = runActor {
+                val s = readStremioSessionInActor()
+                if (s.isUnreadable) s to emptyList() else s to getInstalledAddonsInActor()
+            }
+            if (startSession.isUnreadable) return AddonFanOutResult(emptyList())
             val result = addonClient.fetchSubtitlesParallel(addons, type, id, extra)
-            val stillValid = runActor { readStremioSessionInActor().key == startSession.key }
+            val stillValid = runActor {
+                val live = readStremioSessionInActor()
+                !live.isUnreadable && live.key == startSession.key
+            }
             return if (stillValid) result else AddonFanOutResult(emptyList())
         }
 
@@ -2237,18 +2450,33 @@ class DefaultVelvetDataClient private constructor(
             expectedAccountScope: String?,
             existingDurableRowId: Long?,
         ): ScrobbleExecutionResult {
+            var pinnedTraktKey: TraktSessionKey? = null
             var claimed: ScrobbleClaim.Claimed? = null
             try {
                 while (claimed == null) {
                     val claim = runActorNonCancellable {
                         val current = readTraktSessionInActor()
-                        if (!current.isConnected) {
+                        if (current is TraktSessionState.Unreadable) {
+                            // Never delete durable rows on transient Keystore unavailability!
+                            return@runActorNonCancellable if (existingDurableRowId != null) {
+                                ScrobbleClaim.KeepPending(request.idempotencyKey)
+                            } else {
+                                ScrobbleClaim.SkipNow("credentials_unreadable")
+                            }
+                        }
+                        if (current !is TraktSessionState.Connected) {
                             if (existingDurableRowId != null && expectedAccountScope != null) {
                                 database.offlineMutationDao().deleteById(existingDurableRowId)
                             }
                             return@runActorNonCancellable ScrobbleClaim.SkipNow("trakt_disconnected")
                         }
-                        val activeScope = current.accountScope!!
+                        // Fix #5: Pin the originating Trakt session on the first actor turn before waiting!
+                        if (pinnedTraktKey == null) {
+                            pinnedTraktKey = current.key
+                        } else if (current.key != pinnedTraktKey) {
+                            return@runActorNonCancellable ScrobbleClaim.SkipNow("account_scope_mismatch")
+                        }
+                        val activeScope = current.accountScope
                         if (expectedAccountScope != null && activeScope != expectedAccountScope) {
                             if (existingDurableRowId != null) {
                                 database.offlineMutationDao().deleteById(existingDurableRowId)
@@ -2336,6 +2564,7 @@ class DefaultVelvetDataClient private constructor(
 
                     when (claim) {
                         is ScrobbleClaim.SkipNow -> return ScrobbleExecutionResult.Skipped(claim.reason)
+                        is ScrobbleClaim.KeepPending -> return ScrobbleExecutionResult.QueuedOffline(claim.playId)
                         is ScrobbleClaim.WaitOn -> claim.deferred.await()
                         is ScrobbleClaim.Claimed -> claimed = claim
                     }
@@ -2343,7 +2572,7 @@ class DefaultVelvetDataClient private constructor(
 
                 currentCoroutineContext().ensureActive()
                 val plan = claimed!!
-                val activeScope = plan.session.accountScope!!
+                val activeScope = plan.session.accountScope
                 val scopedCompletionKey = "$activeScope:${plan.playId}"
 
                 try {
@@ -2353,47 +2582,102 @@ class DefaultVelvetDataClient private constructor(
                         } else {
                             ScrobbleExecutionResult.Skipped("trakt_session_changed")
                         }
-                    val creds = validSession.credentials!!
-                    val accessToken = validSession.token!!.accessToken
+                    val creds = validSession.credentials
+                    val accessToken = validSession.token.accessToken
 
-                    // 1. Reconcile ALL unresolved prior attempt windows before posting again, falling back
-                    //    across all matching candidates sorted by distance if a closer candidate is already consumed!
+                    // 1. Prior-attempt reconciliation before posting again:
+                    //    - If the prior attempt ended in an unresolved HTTP 409 conflict (Fix #4), apply ONLY
+                    //      the strict unique-exact-match rule (stay pending on ties, off-timestamp, or missing
+                    //      conflict timestamp). Re-POST ONLY if the single exact match is already owned by another
+                    //      play AND the conflict window has expired.
+                    //    - If the prior attempt had an uncertain transport outcome (timeout/5xx/IO error), use
+                    //      multi-window reconciliation with next-unconsumed candidate fallback.
                     if (request.completesHistoryEntry && plan.priorAttemptExists && plan.attempt != null) {
-                        val candidateTimestamps = plan.attempt.allAttemptTimestamps()
-                        val candidates = findMatchingHistoryCandidates(
-                            creds = creds,
-                            accessToken = accessToken,
-                            request = request,
-                            timestamps = candidateTimestamps,
-                        )
-                        if (candidates.isNotEmpty()) {
-                            val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
-                                expectedKey = plan.session.key,
-                                activeScope = activeScope,
-                                playId = plan.playId,
-                                scopedCompletionKey = scopedCompletionKey,
-                                candidates = candidates,
-                                durableRowId = plan.durableRowId,
+                        if (plan.attempt.unresolvedConflict) {
+                            val conflictWatchedAt = plan.attempt.conflictWatchedAtEpochMs
+                            if (conflictWatchedAt == null) {
+                                return ScrobbleExecutionResult.QueuedOffline(plan.playId)
+                            }
+                            val exactMatches = findExactConflictMatches(
+                                creds = creds,
+                                accessToken = accessToken,
+                                request = request,
+                                conflictWatchedAt = conflictWatchedAt,
                             )
-                            if (claimedEntry != null) {
-                                return ScrobbleExecutionResult.Sent(
-                                    TraktScrobbleResult(
-                                        action = "scrobble",
-                                        progressPercent = request.progressPercent,
-                                        historyEntryRecorded = true,
-                                        alreadyRecorded = true,
-                                        historyId = claimedEntry.historyId,
-                                    ),
+                            if (exactMatches.size == 1) {
+                                val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
+                                    expectedKey = plan.session.key,
+                                    activeScope = activeScope,
+                                    playId = plan.playId,
+                                    scopedCompletionKey = scopedCompletionKey,
+                                    candidates = exactMatches,
+                                    durableRowId = plan.durableRowId,
                                 )
+                                if (claimedEntry != null) {
+                                    return ScrobbleExecutionResult.Sent(
+                                        TraktScrobbleResult(
+                                            action = "scrobble",
+                                            progressPercent = request.progressPercent,
+                                            historyEntryRecorded = true,
+                                            alreadyRecorded = true,
+                                            historyId = claimedEntry.historyId,
+                                        ),
+                                    )
+                                }
+                                // Unique exact match is ALREADY owned by another play: stay pending until
+                                // conflict window expires, then allow a fresh POST for this distinct play.
+                                val expiresAt = plan.attempt.conflictExpiresAtEpochMs
+                                if (expiresAt != null && clockMs() < expiresAt) {
+                                    return ScrobbleExecutionResult.QueuedOffline(plan.playId)
+                                }
+                            } else {
+                                // 0 matches (off-timestamp) or >1 matches (ambiguous tie): stay pending!
+                                return ScrobbleExecutionResult.QueuedOffline(plan.playId)
+                            }
+                        } else {
+                            val candidateTimestamps = plan.attempt.allAttemptTimestamps()
+                            val candidates = findMatchingHistoryCandidates(
+                                creds = creds,
+                                accessToken = accessToken,
+                                request = request,
+                                timestamps = candidateTimestamps,
+                            )
+                            if (candidates.isNotEmpty()) {
+                                val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
+                                    expectedKey = plan.session.key,
+                                    activeScope = activeScope,
+                                    playId = plan.playId,
+                                    scopedCompletionKey = scopedCompletionKey,
+                                    candidates = candidates,
+                                    durableRowId = plan.durableRowId,
+                                )
+                                if (claimedEntry != null) {
+                                    return ScrobbleExecutionResult.Sent(
+                                        TraktScrobbleResult(
+                                            action = "scrobble",
+                                            progressPercent = request.progressPercent,
+                                            historyEntryRecorded = true,
+                                            alreadyRecorded = true,
+                                            historyId = claimedEntry.historyId,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
 
                     // 2. Persist this attempt's send timestamp BEFORE POSTing.
                     val sendTimeMs = clockMs()
-                    if (request.completesHistoryEntry && plan.durableRowId != null && plan.attempt != null) {
-                        val updatedTimestamps = (plan.attempt.allAttemptTimestamps() + sendTimeMs).distinct().sorted()
-                        val updatedAttempt = plan.attempt.copy(attemptTimestampsEpochMs = updatedTimestamps)
+                    var currentAttempt = plan.attempt
+                    if (request.completesHistoryEntry && plan.durableRowId != null && currentAttempt != null) {
+                        val updatedTimestamps = (currentAttempt.allAttemptTimestamps() + sendTimeMs).distinct().sorted()
+                        val updatedAttempt = currentAttempt.copy(
+                            attemptTimestampsEpochMs = updatedTimestamps,
+                            unresolvedConflict = false,
+                            conflictWatchedAtEpochMs = null,
+                            conflictExpiresAtEpochMs = null,
+                        )
+                        currentAttempt = updatedAttempt
                         runActorNonCancellable {
                             if (readTraktSessionInActor().key == plan.session.key) {
                                 val existing = database.offlineMutationDao().findById(plan.durableRowId)
@@ -2418,25 +2702,17 @@ class DefaultVelvetDataClient private constructor(
                     // 4. Strict HTTP 409 Conflict resolution:
                     //    Claim ONLY when there is a UNIQUE history entry matching the conflict's exact
                     //    `watched_at` timestamp AND it is not already owned by another play.
-                    //    If missing, ambiguous (>1), or already owned, keep the play pending!
+                    //    Otherwise persist `unresolvedConflict = true` + `conflictWatchedAtEpochMs` so
+                    //    replay enforces the exact same rule and never resolves ties via closest-match!
                     if (result.alreadyRecorded && result.historyId == null) {
                         val conflictWatchedAt = result.conflictWatchedAtEpochMs
                         if (conflictWatchedAt != null) {
-                            val entries = traktClient.getHistory(
-                                credentials = creds,
+                            val exactMatches = findExactConflictMatches(
+                                creds = creds,
                                 accessToken = accessToken,
-                                mediaType = request.mediaType,
-                                itemIds = request.ids,
-                                startAtEpochMs = conflictWatchedAt - CONFLICT_HISTORY_QUERY_PAD_MS,
-                                endAtEpochMs = conflictWatchedAt + CONFLICT_HISTORY_QUERY_PAD_MS,
-                                limit = 100,
+                                request = request,
+                                conflictWatchedAt = conflictWatchedAt,
                             )
-                            val exactMatches = entries
-                                .distinctBy { it.historyId }
-                                .filter { entry ->
-                                    matchesHistoryEntry(request, entry) &&
-                                        entry.watchedAtEpochMs == conflictWatchedAt
-                                }
                             if (exactMatches.size == 1) {
                                 val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
                                     expectedKey = plan.session.key,
@@ -2451,12 +2727,30 @@ class DefaultVelvetDataClient private constructor(
                                 }
                             }
                         }
+                        val persistedConflict = (currentAttempt ?: DurableScrobbleAttempt(
+                            playId = plan.playId,
+                            request = request,
+                            originalAttemptEpochMs = request.occurredAtEpochMs,
+                            attemptTimestampsEpochMs = listOf(sendTimeMs),
+                        )).copy(
+                            unresolvedConflict = true,
+                            conflictWatchedAtEpochMs = conflictWatchedAt,
+                            conflictExpiresAtEpochMs = result.conflictExpiresAtEpochMs,
+                        )
                         runActorNonCancellable {
                             if (readTraktSessionInActor().key == plan.session.key && plan.durableRowId != null) {
-                                database.offlineMutationDao().recordFailure(
-                                    plan.durableRowId,
-                                    "scrobble_conflict_unresolved_or_owned",
-                                )
+                                val existing = database.offlineMutationDao().findById(plan.durableRowId)
+                                if (existing != null) {
+                                    database.offlineMutationDao().updatePayloadAndAttempt(
+                                        id = plan.durableRowId,
+                                        payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), persistedConflict),
+                                        attemptCount = existing.attemptCount,
+                                    )
+                                    database.offlineMutationDao().recordFailure(
+                                        plan.durableRowId,
+                                        "scrobble_conflict_unresolved_or_owned",
+                                    )
+                                }
                             }
                         }
                         return ScrobbleExecutionResult.QueuedOffline(plan.playId)
@@ -2520,6 +2814,29 @@ class DefaultVelvetDataClient private constructor(
                     done.gate.complete(Unit)
                 }
             }
+        }
+
+        private suspend fun findExactConflictMatches(
+            creds: TraktClientCredentials,
+            accessToken: String,
+            request: TraktScrobbleRequest,
+            conflictWatchedAt: Long,
+        ): List<TraktHistoryEntry> {
+            val entries = traktClient.getHistory(
+                credentials = creds,
+                accessToken = accessToken,
+                mediaType = request.mediaType,
+                itemIds = request.ids,
+                startAtEpochMs = conflictWatchedAt - CONFLICT_HISTORY_QUERY_PAD_MS,
+                endAtEpochMs = conflictWatchedAt + CONFLICT_HISTORY_QUERY_PAD_MS,
+                limit = 100,
+            )
+            return entries
+                .distinctBy { it.historyId }
+                .filter { entry ->
+                    matchesHistoryEntry(request, entry) &&
+                        entry.watchedAtEpochMs == conflictWatchedAt
+                }
         }
 
         private suspend fun findMatchingHistoryCandidates(
@@ -2634,19 +2951,37 @@ class DefaultVelvetDataClient private constructor(
             ) { _, _, _ ->
                 runActor {
                     val stremio = readStremioSessionInActor()
-                    val stremioUser = credentialsStore.getStremioUser()
                     val trakt = readTraktSessionInActor()
-                    val traktCreds = credentialsStore.getTraktCredentials()
                     val remoteServer = credentialsStore.getRemoteServerConfig()
+                    if (stremio.isUnreadable || trakt.isUnreadable) {
+                        // Withhold account-owned metadata & counts until ownership validation succeeds!
+                        return@runActor AccountState(
+                            stremioSignedIn = false,
+                            stremioUser = null,
+                            installedAddonsCount = 0,
+                            traktConnected = false,
+                            traktCredentialsConfigured = false,
+                            stremioTraktLinked = false,
+                            remoteServerConfigured = remoteServer != null,
+                            pendingOfflineMutationsCount = 0,
+                            lastSyncEpochMs = null,
+                        )
+                    }
+                    val stremioUser = (stremio as? StremioSessionState.SignedIn)?.user
+                    val traktCredsConfigured = when (trakt) {
+                        is TraktSessionState.Connected -> true
+                        is TraktSessionState.Disconnected -> trakt.credentials != null
+                        TraktSessionState.Unreadable -> false
+                    }
                     val lastSyncMs = database.syncMetadataDao().get(KEY_LAST_SYNC_MS)?.value?.toLongOrNull()
                     val addonsCount = database.installedAddonDao().getAll().size
                     val pendingCount = database.offlineMutationDao().getPendingCount()
                     AccountState(
-                        stremioSignedIn = stremio.isSignedIn,
+                        stremioSignedIn = stremio is StremioSessionState.SignedIn,
                         stremioUser = stremioUser,
                         installedAddonsCount = addonsCount,
-                        traktConnected = trakt.isConnected,
-                        traktCredentialsConfigured = traktCreds != null,
+                        traktConnected = trakt is TraktSessionState.Connected,
+                        traktCredentialsConfigured = traktCredsConfigured,
                         stremioTraktLinked = stremioUser?.traktLinked == true,
                         remoteServerConfigured = remoteServer != null,
                         pendingOfflineMutationsCount = pendingCount,
@@ -2658,13 +2993,14 @@ class DefaultVelvetDataClient private constructor(
                 .flowOn(Dispatchers.IO)
 
         override fun observeInstalledAddons(): Flow<List<AddonDescriptor>> =
-            database.installedAddonDao().observeAll()
-                .onStart { runActor { } }
-                .map { entities ->
-                    entities.mapNotNull { entity ->
-                        runCatching { json.decodeFromString(AddonDescriptor.serializer(), entity.descriptorJson) }.getOrNull()
-                    }
+            combine(accountRevision, database.installedAddonDao().observeAll()) { _, _ ->
+                runActor {
+                    if (readStremioSessionInActor().isUnreadable) return@runActor emptyList()
+                    getInstalledAddonsInActor()
                 }
+            }
+                .onStart { runActor { } }
+                .flowOn(Dispatchers.IO)
 
         override suspend fun startStremioQrLogin(): StremioQrLinkCode =
             accountClient.createQrLink()
@@ -2754,10 +3090,13 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun refreshAddons(): List<AddonDescriptor> {
             val startSession = runActor { readStremioSessionInActor() }
-            if (!startSession.isSignedIn) {
-                return runActor { getInstalledAddonsInActor() }
+            if (startSession.isUnreadable) return emptyList()
+            if (startSession !is StremioSessionState.SignedIn) {
+                return runActor {
+                    if (readStremioSessionInActor().isUnreadable) emptyList() else getInstalledAddonsInActor()
+                }
             }
-            val addons = accountClient.getAddonCollection(startSession.authKey!!)
+            val addons = accountClient.getAddonCollection(startSession.authKey)
             val now = clockMs()
             val entities = addons.mapIndexed { idx, addon ->
                 InstalledAddonEntity(
@@ -2854,35 +3193,26 @@ class DefaultVelvetDataClient private constructor(
             remoteServerClient.probeHealth(config)
 
         override suspend fun flushOfflineQueue(): OfflineQueueFlushResult {
-            // 0. Resolve any pending episode watch intents if episode metadata is now reachable.
-            val pendingEpisodeItems = runActor {
-                val session = readStremioSessionInActor()
-                val scope = session.accountScope ?: LOCAL_ACCOUNT_SCOPE
-                database.pendingEpisodeWatchIntentDao()
-                    .getForAccount(scope)
-                    .map { it.itemType to it.itemId }
-                    .distinct()
-            }
-            for ((itemType, itemId) in pendingEpisodeItems) {
-                try {
-                    meta.getMeta(itemType, itemId, forceRefresh = true)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // Metadata still unavailable; keep pending intent intact.
-                }
-            }
-
-            // 1. Replay durable Trakt STOP scrobbles & Trakt watchlist mutations scoped to active Trakt account.
+            // Replay durable Trakt STOP scrobbles & Trakt watchlist mutations scoped to active Trakt account.
+            // If credentials are Unreadable, preserve ALL queued rows untouched!
             data class TraktFlushSnapshot(
-                val traktSession: TraktSessionSnapshot,
+                val traktSession: TraktSessionState,
                 val ownedTrakt: List<OfflineMutationEntity>,
                 val initialDropped: Int,
+                val initialSkippedUnreadable: Int,
             )
 
             val snap = runActor {
                 val trakt = readTraktSessionInActor()
                 val allPending = database.offlineMutationDao().getAllPending()
+                if (trakt is TraktSessionState.Unreadable) {
+                    return@runActor TraktFlushSnapshot(
+                        traktSession = trakt,
+                        ownedTrakt = emptyList(),
+                        initialDropped = 0,
+                        initialSkippedUnreadable = allPending.size,
+                    )
+                }
                 val ownedTrakt = mutableListOf<OfflineMutationEntity>()
                 var dropped = 0
 
@@ -2892,14 +3222,23 @@ class DefaultVelvetDataClient private constructor(
                         dropped++
                         continue
                     }
-                    if (trakt.accountScope == null || entity.accountScope != trakt.accountScope) {
+                    if (trakt !is TraktSessionState.Connected || entity.accountScope != trakt.accountScope) {
                         database.offlineMutationDao().deleteById(entity.id)
                         dropped++
                         continue
                     }
                     ownedTrakt.add(entity)
                 }
-                TraktFlushSnapshot(trakt, ownedTrakt, dropped)
+                TraktFlushSnapshot(trakt, ownedTrakt, dropped, 0)
+            }
+
+            if (snap.traktSession is TraktSessionState.Unreadable) {
+                return OfflineQueueFlushResult(
+                    succeeded = 0,
+                    failed = 0,
+                    droppedAsStale = 0,
+                    skippedByGuard = snap.initialSkippedUnreadable,
+                )
             }
 
             var succeeded = 0
@@ -2907,6 +3246,7 @@ class DefaultVelvetDataClient private constructor(
             var droppedAsStale = snap.initialDropped
             var skipped = 0
 
+            val connectedKey = (snap.traktSession as? TraktSessionState.Connected)?.key
             val scrobbleRepo = scrobble as DefaultTraktScrobbleRepository
             for (entity in snap.ownedTrakt) {
                 when (entity.mutationType) {
@@ -2933,9 +3273,13 @@ class DefaultVelvetDataClient private constructor(
                     OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
                     OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE,
                     -> {
+                        if (connectedKey == null) {
+                            droppedAsStale++
+                            continue
+                        }
                         when (
                             sendTraktWatchlistMutationForItem(
-                                expectedTraktKey = snap.traktSession.key,
+                                expectedTraktKey = connectedKey,
                                 itemId = entity.dedupeKey,
                                 expectedRowId = entity.id,
                             )
@@ -2970,7 +3314,6 @@ class DefaultVelvetDataClient private constructor(
         private const val KEY_STREMIO_DATA_OWNER = "stremio_data_owner"
         private const val KEY_TRAKT_DATA_OWNER = "trakt_data_owner"
         private const val KEY_TRAKT_ACTIVITIES = "trakt_last_activities_fp"
-        private const val LOCAL_ACCOUNT_SCOPE = "stremio:local"
 
         private val processInstances = ConcurrentHashMap<String, DefaultVelvetDataClient>()
 

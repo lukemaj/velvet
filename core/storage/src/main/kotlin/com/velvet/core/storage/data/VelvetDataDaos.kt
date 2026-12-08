@@ -280,30 +280,6 @@ interface ConsumedTraktHistoryDao {
 }
 
 @Dao
-interface PendingEpisodeWatchIntentDao {
-    @Query("SELECT * FROM pending_episode_watch_intents WHERE accountScope = :accountScope AND itemId = :itemId ORDER BY updatedAtMs ASC")
-    suspend fun getForItem(accountScope: String, itemId: String): List<PendingEpisodeWatchIntentEntity>
-
-    @Query("SELECT * FROM pending_episode_watch_intents WHERE accountScope = :accountScope ORDER BY updatedAtMs ASC")
-    suspend fun getForAccount(accountScope: String): List<PendingEpisodeWatchIntentEntity>
-
-    @Query("SELECT * FROM pending_episode_watch_intents ORDER BY updatedAtMs ASC")
-    suspend fun getAll(): List<PendingEpisodeWatchIntentEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: PendingEpisodeWatchIntentEntity)
-
-    @Query("DELETE FROM pending_episode_watch_intents WHERE compositeKey = :compositeKey")
-    suspend fun deleteByKey(compositeKey: String)
-
-    @Query("DELETE FROM pending_episode_watch_intents WHERE accountScope = :accountScope AND itemId = :itemId")
-    suspend fun deleteForItem(accountScope: String, itemId: String)
-
-    @Query("DELETE FROM pending_episode_watch_intents")
-    suspend fun deleteAll()
-}
-
-@Dao
 interface SyncMetadataDao {
     @Query("SELECT * FROM sync_metadata WHERE `key` = :key LIMIT 1")
     suspend fun get(key: String): SyncMetadataEntity?

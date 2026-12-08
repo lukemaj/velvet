@@ -31,8 +31,6 @@ import kotlinx.coroutines.flow.Flow
 
 data class LibrarySyncOutcome(
     val syncedRemoteCount: Int,
-    val pushedLocalCount: Int,
-    val queuedOffline: Boolean = false,
 )
 
 /**
@@ -44,7 +42,7 @@ sealed interface LibraryWriteResult {
     data object Throttled : LibraryWriteResult
     data object Offline : LibraryWriteResult
     data object SessionChanged : LibraryWriteResult
-    data object MetadataPending : LibraryWriteResult
+    data class NotSaved(val reason: String) : LibraryWriteResult
 }
 
 data class WatchlistSyncOutcome(
@@ -54,9 +52,20 @@ data class WatchlistSyncOutcome(
     val stremioMirrorsRemoved: Int = 0,
 )
 
+/**
+ * Explicit outcome of a watchlist toggle:
+ * - [Synced]: acknowledged on the active authority (Trakt when connected, Stremio when disconnected).
+ * - [QueuedOffline]: returned ONLY when a durable Trakt offline mutation row was enqueued in Room.
+ * - [Offline]: online-only Stremio watchlist write failed (nothing queued; Room unchanged).
+ * - [SessionChanged]: active Stremio or Trakt account changed mid-operation.
+ * - [NotSaved]: operation refused without mutating local state (e.g. unreadable credentials).
+ */
 sealed interface WatchlistToggleResult {
     data object Synced : WatchlistToggleResult
     data object QueuedOffline : WatchlistToggleResult
+    data object Offline : WatchlistToggleResult
+    data object SessionChanged : WatchlistToggleResult
+    data class NotSaved(val reason: String) : WatchlistToggleResult
     data class UnmappedForTrakt(val itemId: String) : WatchlistToggleResult
     data class UnmatchedOnTrakt(val itemId: String) : WatchlistToggleResult
 }
