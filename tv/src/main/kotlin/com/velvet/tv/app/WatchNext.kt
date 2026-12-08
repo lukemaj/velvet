@@ -58,7 +58,7 @@ fun watchNextCard(item: ContinueItem): WatchNextCard {
         positionMs = durationMs - remainingMs,
         durationMs = durationMs,
         // The launcher loads artwork itself, so only web artwork can be handed over.
-        posterUrl = item.title.landscape.takeIf { it.startsWith("http://") || it.startsWith("https://") },
+        posterUrl = item.title.landscape?.takeIf { it.startsWith("http://") || it.startsWith("https://") },
         link = PlayLink(item.title.id, p.season, p.episode),
     )
 }

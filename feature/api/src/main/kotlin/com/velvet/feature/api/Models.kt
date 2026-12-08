@@ -8,25 +8,39 @@ enum class TitleKind(val label: String) { Movie("Movie"), Series("Series") }
 enum class LogoStyle { Serif, Condensed, Wide, Spaced, Geometric }
 
 /**
- * A movie or series as browsing screens show it. Artwork fields are image
- * models for the image loader: an http(s) URL from an addon, or any other
- * scheme a registered fetcher understands.
+ * A movie or series as browsing screens show it.
+ *
+ * [id] is opaque to screens and travels through navigation and Watch Next
+ * links unchanged. The data layer chooses its format and must be able to find
+ * the title from it alone, for example `<type>:<addon id>`.
+ *
+ * Addons often send only a name and a poster, so everything else is optional
+ * and screens leave out what is missing. Artwork fields are image models for
+ * the image loader: an http(s) URL, or any scheme a registered fetcher reads.
  */
 data class Title(
     val id: String,
     val name: String,
     val kind: TitleKind,
-    val year: String,
-    val genres: List<String>,
-    val runtimeMinutes: Int,
-    val ageRating: String,
-    val synopsis: String,
-    val badges: List<String>,
-    val poster: String,
-    val landscape: String,
-    val backdrop: String,
+    val year: String? = null,
+    val genres: List<String> = emptyList(),
+    val runtimeMinutes: Int? = null,
+    val ageRating: String? = null,
+    val synopsis: String = "",
+    /** Facts shown as chips: "4K", "Dolby Vision". Empty when unknown. */
+    val badges: List<String> = emptyList(),
+    val poster: String? = null,
+    /** A 16:9 picture for wide cards. */
+    val landscape: String? = null,
+    val backdrop: String? = null,
+    /** A transparent wordmark image. Without one the name is set in [logoStyle]. */
+    val logoUrl: String? = null,
     val logoStyle: LogoStyle = LogoStyle.Serif,
-)
+) {
+    /** "Movie · Sci-Fi · Adventure · 2 h 24 min": kind, genres, then [tail] when present. */
+    fun metaLine(tail: String?): String =
+        (listOf(kind.label) + genres + listOfNotNull(tail?.takeIf { it.isNotBlank() })).joinToString(" · ")
+}
 
 data class WatchProgress(
     val season: Int? = null,
@@ -59,8 +73,8 @@ data class Episode(
     val season: Int,
     val number: Int,
     val name: String,
-    val runtimeMinutes: Int,
-    val still: String,
+    val runtimeMinutes: Int? = null,
+    val still: String? = null,
 )
 
 data class SourceOption(

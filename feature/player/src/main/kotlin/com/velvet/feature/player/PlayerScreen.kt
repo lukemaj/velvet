@@ -167,7 +167,7 @@ private fun TopLine(state: PlayerState, item: PlaybackItem, engine: PlayerEngine
             VText(item.title.name, 36, weight = 700, maxLines = 1)
             val ep = item.episode
             VText(
-                if (ep != null) "S${ep.season}, E${ep.number} · ${ep.name}" else "${item.title.year} · ${formatRuntime(item.title.runtimeMinutes)}",
+                if (ep != null) "S${ep.season}, E${ep.number} · ${ep.name}" else listOfNotNull(item.title.year, item.title.runtimeMinutes?.let(::formatRuntime)).joinToString(" · "),
                 26, Modifier.padding(top = 6.px), color = VelvetColors.white(0.76f), maxLines = 1,
             )
         }

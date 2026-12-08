@@ -135,8 +135,8 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
     Box(Modifier.padding(start = 80.px).width(900.px).height(535.px), contentAlignment = Alignment.BottomStart) {
         Column {
             Column(Modifier.graphicsLayer { alpha = textAlpha.value }) {
-                TitleLogo(title.name, title.logoStyle, logoSize(title))
-                MetaLine(heroMeta(title, formatRuntime(title.runtimeMinutes)), title, Modifier.padding(top = 26.px))
+                TitleLogo(title, logoSize(title))
+                MetaLine(title.metaLine(title.runtimeMinutes?.let(::formatRuntime)), title, Modifier.padding(top = 26.px))
                 VText(
                     title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 760.px),
                     color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3,
@@ -166,7 +166,7 @@ internal fun MetaLine(text: String, title: Title, modifier: Modifier = Modifier)
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
         VText(text, 26, Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1)
         title.badges.forEach { Chip(it) }
-        Chip(title.ageRating)
+        title.ageRating?.let { Chip(it) }
     }
 }
 

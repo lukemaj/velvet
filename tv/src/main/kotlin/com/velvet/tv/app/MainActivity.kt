@@ -1,7 +1,9 @@
 package com.velvet.tv.app
 
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.os.Bundle
+import android.util.Log
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -53,7 +55,11 @@ class MainActivity : ComponentActivity() {
         // catalog. A stream to exercise real playback comes in at launch only:
         //   am start -n com.velvet.tv/.app.MainActivity --es velvet.demo_stream_url <url>
         val demoStreamUrl = intent?.getStringExtra(EXTRA_DEMO_STREAM_URL)?.takeIf { it.isNotBlank() }
-        val data = fakeVelvetData(demoStreamUrl)
+        // Debuggable builds log playback moments (never titles) so the hook can be checked by hand.
+        val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+        val data = fakeVelvetData(demoStreamUrl) { report ->
+            if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
+        }
         val deps = PlaybackDeps(
             context = applicationContext,
             resumeStore = PlaybackResumeStore.create(applicationContext).also { resumeStore = it },

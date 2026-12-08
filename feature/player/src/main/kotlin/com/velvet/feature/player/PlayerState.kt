@@ -7,6 +7,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.PlaybackMoment
+import com.velvet.feature.api.PlaybackReport
 import com.velvet.feature.api.SkipSegment
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.VelvetData
@@ -36,6 +38,7 @@ internal const val SKIP = "skip"
 internal const val OPTIONS = "opts"
 internal const val TIMELINE = "time"
 const val HUD_HIDE_MS = 4_000L
+const val PROGRESS_REPORT_MS = 10_000L
 private const val SEEK_STEP_MS = 10_000L
 
 /** The player as state: an engine, the HUD's visibility, and focus inside the HUD. */
@@ -105,6 +108,18 @@ class PlayerState(
     private var hideJob: Job? = null
     private var wasInSegment = false
     private var advancing = false
+    private var lastProgressReportMs = 0L
+
+    private fun report(moment: PlaybackMoment) {
+        val e = engine ?: return
+        lastProgressReportMs = e.positionMs()
+        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs))
+    }
+
+    /** Progress goes out every [PROGRESS_REPORT_MS] of playback, from whichever poll is running. */
+    private fun reportProgressIfDue(positionMs: Long) {
+        if (kotlin.math.abs(positionMs - lastProgressReportMs) >= PROGRESS_REPORT_MS) report(PlaybackMoment.Progress)
+    }
 
     init {
         scope.launch {
@@ -112,6 +127,7 @@ class PlayerState(
             item = loaded
             sourceIndex = sourceIndex.coerceIn(0, maxOf(0, loaded.sources.size - 1))
             startEngine(loaded, loaded.startPositionMs)
+            report(PlaybackMoment.Started)
             refresh()
             focus.focus(restZone())
             armHide()
@@ -142,7 +158,7 @@ class PlayerState(
             if (now == null && focus.zoneId == SKIP) focus.focus(TIMELINE)
         }
         wasInSegment = now != null
-        if (e.ended) onEnded()
+        if (e.ended) onEnded() else if (e.playing) reportProgressIfDue(pos)
     }
 
     /**
@@ -157,6 +173,7 @@ class PlayerState(
             onEnded()
             return HIDDEN_POLL_MS
         }
+        reportProgressIfDue(pos)
         val inSegment = activeSegment(pos, segments) != null
         if (inSegment && !wasInSegment) wake()
         wasInSegment = inSegment
@@ -166,6 +183,7 @@ class PlayerState(
     private fun onEnded() {
         if (advancing) return
         advancing = true
+        report(PlaybackMoment.Finished)
         val loaded = item
         val played = source
         val s = season
@@ -201,7 +219,9 @@ class PlayerState(
     }
 
     private fun togglePlay() {
-        engine?.togglePlay()
+        val e = engine ?: return
+        e.togglePlay()
+        report(if (e.playing) PlaybackMoment.Resumed else PlaybackMoment.Paused)
         refresh()
         armHide()
     }
@@ -249,7 +269,8 @@ class PlayerState(
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.PlayPause) {
-            if (hudVisible) togglePlay() else { engine?.togglePlay(); wake() }
+            togglePlay()
+            if (!hudVisible) wake()
             return true
         }
         if (!hudVisible) {
@@ -271,6 +292,7 @@ class PlayerState(
     fun onStop() {
         val e = engine ?: return
         stoppedAtMs = e.positionMs()
+        if (!advancing) report(PlaybackMoment.Stopped)
         e.onStop()
         hudVisible = true
         hideJob?.cancel()
@@ -287,6 +309,8 @@ class PlayerState(
 
     fun release() {
         hideJob?.cancel()
+        // Leaving the player. A finished title already said so, and a stopped app already reported.
+        if (!advancing && stoppedAtMs == null) report(PlaybackMoment.Stopped)
         engine?.release()
         engine = null
     }

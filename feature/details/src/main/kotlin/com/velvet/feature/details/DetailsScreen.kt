@@ -81,14 +81,14 @@ fun DetailsScreen(state: DetailsState, watchState: WatchStateRepository, modifie
 private fun Hero(state: DetailsState, title: Title, watchState: WatchStateRepository) {
     val focus = state.focus
     Column(Modifier.padding(start = 80.px, top = 132.px).width(1040.px)) {
-        TitleLogo(title.name, title.logoStyle, 120f, maxLines = 2)
+        TitleLogo(title, 120f, maxWidth = 1040, maxLines = 2)
         Row(Modifier.padding(top = 26.px), horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
             VText(
-                (listOf(title.kind.label) + title.genres + title.year).joinToString(" · "), 26,
+                title.metaLine(title.year), 26,
                 Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1,
             )
             title.badges.forEach { Chip(it) }
-            Chip(title.ageRating)
+            title.ageRating?.let { Chip(it) }
         }
         VText(
             title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 900.px),
@@ -166,7 +166,7 @@ private fun BottomRow(state: DetailsState) {
                     },
                 ) {
                     VText(
-                        "EPISODE ${ep.number} · ${formatRuntime(ep.runtimeMinutes).uppercase()}", 22, Modifier.padding(top = 14.px),
+                        listOfNotNull("EPISODE ${ep.number}", ep.runtimeMinutes?.let { formatRuntime(it).uppercase() }).joinToString(" · "), 22, Modifier.padding(top = 14.px),
                         weight = 600, color = VelvetColors.Dim, letterSpacingEm = 0.05f, maxLines = 1,
                     )
                     VText(ep.name, 27, Modifier.padding(top = 4.px), weight = 700, maxLines = 1)
@@ -179,7 +179,7 @@ private fun BottomRow(state: DetailsState) {
             ) { t, _, focused, _ ->
                 WideCard(t.landscape, 316, 16, focused) {
                     VText(
-                        "${t.year} · ${t.kind.label}".uppercase(), 22, Modifier.padding(top = 14.px),
+                        listOfNotNull(t.year, t.kind.label).joinToString(" · ").uppercase(), 22, Modifier.padding(top = 14.px),
                         weight = 600, color = VelvetColors.Dim, letterSpacingEm = 0.05f, maxLines = 1,
                     )
                     VText(t.name, 27, Modifier.padding(top = 4.px), weight = 700, maxLines = 1)
@@ -217,7 +217,7 @@ private fun SourceSheet(state: DetailsState, title: Title) {
         val sub = if (cur != null) {
             listOfNotNull("Season ${cur.first}", "Episode ${cur.second}", state.currentEpisodeName).joinToString(" · ")
         } else {
-            "${title.year} · ${formatRuntime(title.runtimeMinutes)}"
+            listOfNotNull(title.year, title.runtimeMinutes?.let(::formatRuntime)).joinToString(" · ")
         }
         VText(sub, 23, Modifier.padding(start = 20.px, end = 20.px, top = 6.px, bottom = 18.px), color = VelvetColors.Dim, maxLines = 1)
         state.sources.forEachIndexed { i, s ->

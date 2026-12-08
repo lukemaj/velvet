@@ -47,10 +47,32 @@ interface SearchRepository {
     suspend fun search(query: String): SearchResults
 }
 
+/** A moment in playback the data layer may sync or scrobble. */
+enum class PlaybackMoment { Started, Paused, Resumed, Progress, Stopped, Finished }
+
+data class PlaybackReport(
+    val titleId: String,
+    val season: Int?,
+    val episode: Int?,
+    val moment: PlaybackMoment,
+    val positionMs: Long,
+    val durationMs: Long,
+)
+
+/**
+ * Where the player tells the data layer what is being watched: resume
+ * position, Continue Watching, scrobbling. Called on the main thread; an
+ * implementation hands the work off and returns at once.
+ */
+fun interface PlaybackReporter {
+    fun report(report: PlaybackReport)
+}
+
 /** The set a feature screen is handed. */
 class VelvetData(
     val home: HomeRepository,
     val watchState: WatchStateRepository,
     val titles: TitleRepository,
     val search: SearchRepository,
+    val playback: PlaybackReporter = PlaybackReporter { },
 )

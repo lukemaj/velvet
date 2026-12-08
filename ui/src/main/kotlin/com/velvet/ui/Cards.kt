@@ -115,8 +115,8 @@ fun PosterCard(title: Title, focused: Boolean, after: Boolean, modifier: Modifie
         Box(Modifier.fillMaxSize().clip(RoundedCornerShape(16.px)).drawBehind { drawRect(VelvetColors.Placeholder) }) {
             Art(title.poster, 190, 285, Modifier.fillMaxSize().bottomScrim(0.45f, 0.78f))
             TitleLogo(
-                title.name, title.logoStyle, 25.65f,
-                Modifier.align(Alignment.BottomStart).padding(start = 15.px, end = 15.px, bottom = 17.px), compact = true,
+                title, 25.65f, Modifier.align(Alignment.BottomStart).padding(start = 15.px, end = 15.px, bottom = 17.px),
+                maxWidth = 160, compact = true,
             )
         }
     }
@@ -129,7 +129,7 @@ fun ContinueCard(item: ContinueItem, focused: Boolean, after: Boolean, modifier:
         Box(Modifier.fillMaxSize().clip(RoundedCornerShape(20.px)).drawBehind { drawRect(VelvetColors.Placeholder) }) {
             Art(item.title.landscape, 400, 225, Modifier.fillMaxSize().bottomScrim(0.3f, 0.86f))
             Column(Modifier.align(Alignment.BottomStart).padding(start = 22.px, end = 22.px, bottom = 20.px)) {
-                TitleLogo(item.title.name, item.title.logoStyle, 32f, maxLines = 2)
+                TitleLogo(item.title, 32f, maxWidth = 300, maxLines = 2)
                 val p = item.progress
                 val left = formatRemaining(p.remainingMinutes)
                 VText(
@@ -148,7 +148,7 @@ fun ContinueCard(item: ContinueItem, focused: Boolean, after: Boolean, modifier:
  */
 @Composable
 fun WideCard(
-    image: String,
+    image: String?,
     width: Int,
     corner: Int,
     focused: Boolean,

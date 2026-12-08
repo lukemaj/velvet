@@ -2,6 +2,7 @@ package com.velvet.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -15,7 +16,9 @@ import coil3.request.ImageRequest
  * screen shows.
  */
 @Composable
-fun Art(model: String, width: Int, height: Int, modifier: Modifier = Modifier) {
+fun Art(model: String?, width: Int, height: Int, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop, alignment: Alignment = Alignment.Center) {
+    // No picture known: the caller's placeholder fill shows instead.
+    if (model == null) return
     val context = LocalContext.current
     val density = LocalDensity.current
     val request = remember(model, width, height, density) {
@@ -23,5 +26,5 @@ fun Art(model: String, width: Int, height: Int, modifier: Modifier = Modifier) {
         val h = with(density) { height.px.roundToPx() }
         ImageRequest.Builder(context).data(model).size(w, h).build()
     }
-    AsyncImage(model = request, contentDescription = null, modifier = modifier, contentScale = ContentScale.Crop)
+    AsyncImage(model = request, contentDescription = null, modifier = modifier, contentScale = contentScale, alignment = alignment)
 }

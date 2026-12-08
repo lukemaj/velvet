@@ -200,7 +200,7 @@ object FakeCatalog {
     fun playback(titleId: String, season: Int?, episode: Int?, demoStreamUrl: String? = null): PlaybackItem? {
         val t = byId[titleId] ?: return null
         val ep = if (season != null && episode != null) episodes(titleId, season).getOrNull(episode - 1) ?: return null else null
-        val durationMs = (ep?.runtimeMinutes ?: t.runtimeMinutes) * 60_000L
+        val durationMs = (ep?.runtimeMinutes ?: t.runtimeMinutes ?: 0) * 60_000L
         val p = progress[titleId]?.takeIf { it.season == season && it.episode == episode }
         val all = sources(demoStreamUrl)
         return PlaybackItem(

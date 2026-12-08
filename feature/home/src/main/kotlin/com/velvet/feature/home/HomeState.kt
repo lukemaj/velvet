@@ -155,7 +155,4 @@ internal fun logoSize(title: Title): Float = when {
     else -> 84f
 }
 
-internal fun heroMeta(title: Title, tail: String): String =
-    (listOf(title.kind.label) + title.genres + tail).joinToString(" · ")
-
 internal val Title.isSeries: Boolean get() = kind == TitleKind.Series

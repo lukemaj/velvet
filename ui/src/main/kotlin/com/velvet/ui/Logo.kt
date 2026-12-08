@@ -1,8 +1,28 @@
 package com.velvet.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import com.velvet.feature.api.LogoStyle
+import com.velvet.feature.api.Title
+
+/**
+ * A title's logo: its wordmark image when the data has one, otherwise its
+ * name set in the title's style. [maxWidth] bounds an image logo.
+ */
+@Composable
+fun TitleLogo(title: Title, size: Float, modifier: Modifier = Modifier, maxWidth: Int = 900, maxLines: Int = 3, compact: Boolean = false) {
+    val url = title.logoUrl
+    if (url != null) {
+        // An image logo takes about the height two lines of the wordmark would.
+        val height = (size * 1.6f).toInt()
+        Art(url, maxWidth, height, modifier.size(maxWidth.px, height.px), ContentScale.Fit, Alignment.BottomStart)
+    } else {
+        TitleLogo(title.name, title.logoStyle, size, modifier, maxLines, compact)
+    }
+}
 
 /**
  * A title as a wordmark. [size] is the design's nominal size; each style

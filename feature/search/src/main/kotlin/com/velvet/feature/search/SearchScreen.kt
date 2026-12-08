@@ -222,7 +222,7 @@ private fun Results(state: SearchState) {
                 WideCard(t.landscape, 419, 20, focused) {
                     VText(t.name, 28, Modifier.padding(top = 14.px), weight = 700, maxLines = 1)
                     VText(
-                        "${t.year} · ${t.kind.label} · ${t.genres.firstOrNull().orEmpty()}", 23, Modifier.padding(top = 4.px),
+                        listOfNotNull(t.year, t.kind.label, t.genres.firstOrNull()).joinToString(" · "), 23, Modifier.padding(top = 4.px),
                         color = VelvetColors.Dim, maxLines = 1,
                     )
                 }

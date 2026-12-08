@@ -4,6 +4,7 @@ import com.velvet.feature.api.Episode
 import com.velvet.feature.api.HomeRepository
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.PlaybackReporter
 import com.velvet.feature.api.SearchRepository
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.SourceOption
@@ -60,7 +61,7 @@ class FakeSearch : SearchRepository {
 }
 
 /** [demoStreamUrl] gives every fake source one real stream, to exercise the player. */
-fun fakeVelvetData(demoStreamUrl: String? = null): VelvetData {
+fun fakeVelvetData(demoStreamUrl: String? = null, playback: PlaybackReporter = PlaybackReporter { }): VelvetData {
     val watchState = FakeWatchState()
-    return VelvetData(home = FakeHome(watchState), watchState = watchState, titles = FakeTitles(demoStreamUrl), search = FakeSearch())
+    return VelvetData(home = FakeHome(watchState), watchState = watchState, titles = FakeTitles(demoStreamUrl), search = FakeSearch(), playback = playback)
 }

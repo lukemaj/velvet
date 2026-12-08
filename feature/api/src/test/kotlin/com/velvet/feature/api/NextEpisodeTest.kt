@@ -46,4 +46,13 @@ class NextEpisodeTest {
         assertEquals("1 h 40 min left", formatRemaining(100))
         assertEquals("9 min left", formatRemaining(9))
     }
+
+    @Test
+    fun metaLineLeavesOutWhatATitleDoesNotHave() {
+        val bare = Title(id = "movie:x", name = "Fixture", kind = TitleKind.Movie)
+        assertEquals("Movie", bare.metaLine(null))
+        assertEquals("Movie", bare.metaLine("  "))
+        val full = bare.copy(genres = listOf("Sci-Fi", "Adventure"))
+        assertEquals("Movie · Sci-Fi · Adventure · 2 h 24 min", full.metaLine(formatRuntime(144)))
+    }
 }
