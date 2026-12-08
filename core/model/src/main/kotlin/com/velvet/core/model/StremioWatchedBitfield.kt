@@ -67,52 +67,62 @@ class StremioWatchedBitfield private constructor(
             return StremioWatchedBitfield(videoIds, ByteArray(nBytes))
         }
 
-        fun constructAndResize(
+        /**
+         * Parses [serialized] against [videoIds] ONLY if the order is compatible with the existing
+         * bitfield without erasing any previously watched episode bit:
+         * - Empty/blank [serialized] is compatible with any non-empty [videoIds].
+         * - Non-empty [serialized] requires [videoIds] to contain its anchor video ID AND cover
+         *   every previously-set bit index after anchor alignment; otherwise returns `null` so
+         *   callers can preserve the remote bitfield and refuse a lossy partial write.
+         */
+        fun tryConstructAndResize(
             serialized: String?,
             videoIds: List<String>,
-        ): StremioWatchedBitfield {
-            if (serialized.isNullOrBlank() || videoIds.isEmpty()) {
-                return constructEmpty(videoIds)
-            }
+        ): StremioWatchedBitfield? {
+            if (videoIds.isEmpty()) return null
+            if (serialized.isNullOrBlank()) return constructEmpty(videoIds)
+
             val components = serialized.split(':')
-            if (components.size < 3) return constructEmpty(videoIds)
+            if (components.size < 3) return null
 
             val serializedBuf = components.last()
-            val anchorLength = components[components.size - 2].toIntOrNull() ?: return constructEmpty(videoIds)
-            if (anchorLength <= 0) return constructEmpty(videoIds)
+            val anchorLength = components[components.size - 2].toIntOrNull() ?: return null
+            if (anchorLength <= 0) return null
             val anchorVideoId = components.subList(0, components.size - 2).joinToString(":")
             val anchorVideoIdx = videoIds.indexOf(anchorVideoId)
-            if (anchorVideoIdx < 0) return constructEmpty(videoIds)
+            if (anchorVideoIdx < 0) return null
 
             val inflated = runCatching {
                 val compressed = Base64.getDecoder().decode(serializedBuf)
                 zlibInflate(compressed)
-            }.getOrNull() ?: return constructEmpty(videoIds)
+            }.getOrNull() ?: return null
 
             val prevBytesSize = maxOf(inflated.size, ceil(anchorLength / 8.0).toInt())
             val prevBytes = ByteArray(prevBytesSize)
             System.arraycopy(inflated, 0, prevBytes, 0, inflated.size)
 
             val offset = (anchorLength - 1) - anchorVideoIdx
-            val targetBytesSize = ceil(videoIds.size / 8.0).toInt()
-            if (offset == 0) {
-                val resized = ByteArray(targetBytesSize)
-                System.arraycopy(prevBytes, 0, resized, 0, minOf(prevBytes.size, resized.size))
-                return StremioWatchedBitfield(videoIds, resized)
-            }
-
             val result = constructEmpty(videoIds)
-            for (i in videoIds.indices) {
-                val idxInPrev = i + offset
-                if (idxInPrev in 0 until anchorLength) {
-                    val bIdx = idxInPrev ushr 3
-                    val mask = 1 shl (idxInPrev and 7)
-                    val wasSet = bIdx < prevBytes.size && (prevBytes[bIdx].toInt() and mask) != 0
-                    if (wasSet) result.setBit(i, true)
+            for (idxInPrev in 0 until anchorLength) {
+                val bIdx = idxInPrev ushr 3
+                val mask = 1 shl (idxInPrev and 7)
+                val wasSet = bIdx < prevBytes.size && (prevBytes[bIdx].toInt() and mask) != 0
+                if (!wasSet) continue
+                val targetIdx = idxInPrev - offset
+                if (targetIdx !in videoIds.indices) {
+                    // Partial episode list would drop an already-watched bit!
+                    return null
                 }
+                result.setBit(targetIdx, true)
             }
             return result
         }
+
+        fun constructAndResize(
+            serialized: String?,
+            videoIds: List<String>,
+        ): StremioWatchedBitfield =
+            tryConstructAndResize(serialized, videoIds) ?: constructEmpty(videoIds)
 
         private fun zlibDeflate(input: ByteArray): ByteArray {
             val deflater = Deflater()

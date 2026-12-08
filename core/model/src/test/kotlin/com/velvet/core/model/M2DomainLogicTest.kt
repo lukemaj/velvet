@@ -213,6 +213,41 @@ class M2DomainLogicTest {
         assertFalse(shifted.getVideo("tt500:1:2"))
         assertTrue(shifted.getVideo("tt500:1:3"))
         assertFalse(shifted.getVideo("tt500:1:4"))
+
+        // Fix #6: Partial episode order missing anchor OR dropping an already-set bit returns null!
+        val ep1OnlyWire = StremioWatchedBitfield.constructEmpty(originalEpisodes).apply {
+            setVideo("tt500:1:1", true)
+        }.serialize()!!
+        assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(ep1OnlyWire, listOf("tt500:1:2", "tt500:1:3")))
+        // Even if anchor (tt500:1:3) IS present, omitting tt500:1:1 when its bit is set must also return null!
+        assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(wire, listOf("tt500:1:2", "tt500:1:3")))
+        assertNotNull(StremioWatchedBitfield.tryConstructAndResize(ep1OnlyWire, originalEpisodes))
+    }
+
+    @Test
+    fun libraryProgressCalculator_applyPlaybackEndedSwitchesEpisodeAndResetsPriorOffset() {
+        val remoteEp1 = LibraryItemState(
+            videoId = "tt999:1:1",
+            timeOffsetMs = 60_000L,
+            timeWatchedMs = 60_000L,
+            overallTimeWatchedMs = 60_000L,
+            durationMs = 3_600_000L,
+            flaggedWatched = 1,
+            timesWatched = 1,
+        )
+        val finishedEp2 = LibraryProgressCalculator.applyPlaybackEnded(
+            prevState = remoteEp1,
+            positionMs = 20_000L,
+            durationMs = 3_600_000L,
+            nowEpochMs = 500_000L,
+            videoId = "tt999:1:2",
+            additionalElapsedMs = 20_000L,
+        )
+        assertEquals("tt999:1:2", finishedEp2.videoId)
+        assertEquals(20_000L, finishedEp2.timeOffsetMs)
+        assertEquals(20_000L, finishedEp2.timeWatchedMs)
+        assertEquals(80_000L, finishedEp2.overallTimeWatchedMs)
+        assertEquals(0, finishedEp2.flaggedWatched)
     }
 
     @Test

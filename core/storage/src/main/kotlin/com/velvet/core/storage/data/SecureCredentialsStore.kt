@@ -151,10 +151,17 @@ class SecureCredentialsStore(
         )
     }
 
-    fun getTraktCredentials(): TraktClientCredentials? {
-        val raw = getDecrypted(KEY_TRAKT_CREDENTIALS) ?: return null
-        return runCatching { json.decodeFromString(TraktClientCredentials.serializer(), raw) }.getOrNull()
-    }
+    fun getTraktCredentials(): TraktClientCredentials? =
+        (readTraktCredentialsResult() as? SecretReadResult.Present)?.value
+
+    fun readTraktCredentialsResult(): SecretReadResult<TraktClientCredentials> =
+        when (val res = getDecryptedResult(KEY_TRAKT_CREDENTIALS)) {
+            is SecretReadResult.Present -> runCatching {
+                SecretReadResult.Present(json.decodeFromString(TraktClientCredentials.serializer(), res.value))
+            }.getOrElse { SecretReadResult.Unreadable("corrupt_trakt_credentials") }
+            SecretReadResult.Missing -> SecretReadResult.Missing
+            is SecretReadResult.Unreadable -> res
+        }
 
     fun saveTraktToken(token: TraktToken) {
         putEncrypted(KEY_TRAKT_TOKEN, json.encodeToString(TraktToken.serializer(), token))

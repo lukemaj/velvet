@@ -126,21 +126,6 @@ data class ConsumedTraktHistoryEntity(
     val consumedAtMs: Long,
 )
 
-@Entity(
-    tableName = "pending_episode_watch_intents",
-    indices = [Index(value = ["accountScope", "itemId"])],
-)
-data class PendingEpisodeWatchIntentEntity(
-    @PrimaryKey val compositeKey: String,
-    val accountScope: String,
-    val itemId: String,
-    val itemType: String,
-    val itemName: String,
-    val videoId: String,
-    val watched: Boolean,
-    val updatedAtMs: Long,
-)
-
 @Entity(tableName = "sync_metadata")
 data class SyncMetadataEntity(
     @PrimaryKey val key: String,

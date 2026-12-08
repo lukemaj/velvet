@@ -10,6 +10,7 @@ import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.LibraryItemState
 import com.velvet.core.model.ManifestCatalog
 import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StremioLibraryItem
@@ -21,10 +22,12 @@ import com.velvet.core.model.TraktMediaType
 import com.velvet.core.model.TraktScrobbleAction
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktToken
+import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistSource
 import com.velvet.core.storage.data.InstalledAddonEntity
 import com.velvet.core.storage.data.LibraryItemEntity
+import com.velvet.core.storage.data.MetaCacheEntity
 import com.velvet.core.storage.data.OfflineMutationEntity
 import com.velvet.core.storage.data.OfflineMutationTypes
 import com.velvet.core.storage.data.SecretCipher
@@ -61,6 +64,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -192,6 +197,28 @@ class VelvetDataIntegrationTest {
         val initialBf = StremioWatchedBitfield.constructEmpty(episodes).apply {
             setVideo("tt_tbl:1:1", true)
         }.serialize()!!
+        // Seed authoritative full series metadata for tt_tbl_ep so Blocker #3 complete-order check passes!
+        db.metaCacheDao().upsert(
+            MetaCacheEntity(
+                cacheKey = "series|tt_tbl_ep",
+                type = "series",
+                id = "tt_tbl_ep",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt_tbl_ep",
+                        type = "series",
+                        name = "Remote Title",
+                        videos = listOf(
+                            VideoEpisode("tt_tbl:1:1", season = 1, episode = 1),
+                            VideoEpisode("tt_tbl:1:2", season = 1, episode = 2),
+                            VideoEpisode("tt_tbl:1:3", season = 1, episode = 3),
+                        ),
+                    ),
+                ),
+                fetchedAtMs = clock.get(),
+            ),
+        )
 
         val remoteStore = Collections.synchronizedMap(mutableMapOf<String, String>())
         val lastPutBodies = CopyOnWriteArrayList<String>()
@@ -222,7 +249,7 @@ class VelvetDataIntegrationTest {
             val id: String,
             val type: String,
             val action: suspend () -> LibraryWriteResult,
-            val verify: (StremioLibraryItem) -> Unit,
+            val verify: (StremioLibraryItem, String) -> Unit,
         )
 
         val cases = listOf(
@@ -238,33 +265,46 @@ class VelvetDataIntegrationTest {
                         isNewPlaySession = true,
                     )
                 },
-                verify = { saved ->
+                verify = { saved, putBody ->
                     assertFalse("Progress must preserve remote bookmark removed=false", saved.removed)
                     assertEquals(3, saved.state.timesWatched)
                     assertEquals(42_000L, saved.state.timeOffsetMs)
                     assertEquals(initialBf, saved.state.watchedBitfield)
                     assertTrue(saved.rawWireJson.orEmpty().contains("featuredVideoId"))
+                    // S-A: Assert outgoing PUT payload directly!
+                    assertTrue(putBody.contains("\"removed\":false"))
+                    assertTrue(putBody.contains("\"timesWatched\":3"))
+                    assertTrue(putBody.contains("\"timeOffset\":42000"))
+                    assertTrue(putBody.contains(initialBf))
+                    assertTrue(putBody.contains("featuredVideoId"))
                 },
             ),
             OperationCase(
                 id = "tt_tbl_watch",
                 type = "movie",
                 action = { client.library.markWatched(MetaPreview("tt_tbl_watch", "movie", "Remote Title"), watched = true) },
-                verify = { saved ->
+                verify = { saved, putBody ->
                     assertFalse(saved.removed)
                     assertEquals(4, saved.state.timesWatched)
                     assertEquals(1, saved.state.flaggedWatched)
                     assertEquals(0L, saved.state.timeOffsetMs)
+                    assertTrue(putBody.contains("\"removed\":false"))
+                    assertTrue(putBody.contains("\"timesWatched\":4"))
+                    assertTrue(putBody.contains("\"flaggedWatched\":1"))
+                    assertTrue(putBody.contains("\"timeOffset\":0"))
                 },
             ),
             OperationCase(
                 id = "tt_tbl_unwatch",
                 type = "movie",
                 action = { client.library.markWatched(MetaPreview("tt_tbl_unwatch", "movie", "Remote Title"), watched = false) },
-                verify = { saved ->
+                verify = { saved, putBody ->
                     assertFalse(saved.removed)
                     assertEquals(0, saved.state.timesWatched)
                     assertEquals(0, saved.state.flaggedWatched)
+                    assertTrue(putBody.contains("\"removed\":false"))
+                    assertTrue(putBody.contains("\"timesWatched\":0"))
+                    assertTrue(putBody.contains("\"flaggedWatched\":0"))
                 },
             ),
             OperationCase(
@@ -278,34 +318,73 @@ class VelvetDataIntegrationTest {
                         watched = true,
                     )
                 },
-                verify = { saved ->
+                verify = { saved, putBody ->
                     assertFalse(saved.removed)
                     assertEquals(4, saved.state.timesWatched)
                     val bf = StremioWatchedBitfield.constructAndResize(saved.state.watchedBitfield, episodes)
                     assertTrue("Existing episode 1 bit must be preserved", bf.getVideo("tt_tbl:1:1"))
                     assertTrue("New episode 2 bit must be merged", bf.getVideo("tt_tbl:1:2"))
                     assertFalse(bf.getVideo("tt_tbl:1:3"))
+                    assertTrue(putBody.contains("\"removed\":false"))
+                    assertTrue(putBody.contains("\"timesWatched\":4"))
+                    assertTrue(putBody.contains(saved.state.watchedBitfield!!))
                 },
             ),
             OperationCase(
                 id = "tt_tbl_remove",
                 type = "movie",
                 action = { client.library.removeFromLibrary("tt_tbl_remove") },
-                verify = { saved ->
+                verify = { saved, putBody ->
                     assertTrue(saved.removed)
                     assertFalse(saved.temp)
                     assertEquals(3, saved.state.timesWatched)
+                    assertTrue(putBody.contains("\"removed\":true"))
+                    assertTrue(putBody.contains("\"temp\":false"))
+                    assertTrue(putBody.contains("\"timesWatched\":3"))
                 },
             ),
         )
 
         for (tc in cases) {
             seedRemoteRow(tc.id, type = tc.type, watchedBf = if (tc.type == "series") initialBf else null)
+            val beforePuts = lastPutBodies.size
             val result = tc.action()
             assertEquals("Expected Saved for ${tc.id}", LibraryWriteResult.Saved, result)
+            assertEquals("Expected 1 outgoing PUT for ${tc.id}", beforePuts + 1, lastPutBodies.size)
             val stored = client.library.observeItem(tc.id).first()!!
-            tc.verify(stored)
+            tc.verify(stored, lastPutBodies.last())
         }
+
+        // S-A on CACHE HIT: cached Room says removed=false, while another device removed the title remotely (removed=true).
+        // Progress write MUST fetch remote first even on cache hit and NOT resurrect removed=false!
+        val staleLocal = StremioLibraryItem(
+            id = "tt_cache_hit_rem",
+            name = "Stale Cached",
+            type = "movie",
+            removed = false,
+            temp = false,
+            mtimeEpochMs = clock.get() - 10_000L,
+            state = LibraryItemState(timesWatched = 1, timeOffsetMs = 5_000L, durationMs = 100_000L),
+        )
+        db.libraryItemDao().upsert(
+            LibraryItemEntity(
+                id = staleLocal.id, type = staleLocal.type, name = staleLocal.name, poster = null,
+                removed = false, temp = false, mtimeEpochMs = staleLocal.mtimeEpochMs, lastWatchedEpochMs = null,
+                timeOffsetMs = 5_000L, durationMs = 100_000L, timesWatched = 1, velvetAddedMirror = false,
+                itemJson = json.encodeToString(StremioLibraryItem.serializer(), staleLocal),
+            ),
+        )
+        seedRemoteRow("tt_cache_hit_rem", type = "movie", removed = true, timesWatched = 5, watchedBf = null)
+        val beforeCacheHitPuts = lastPutBodies.size
+        assertEquals(
+            LibraryWriteResult.Saved,
+            client.library.recordPlaybackProgress(MetaPreview("tt_cache_hit_rem", "movie", "Stale Cached"), 25_000L, 100_000L, isSeek = true),
+        )
+        assertEquals(beforeCacheHitPuts + 1, lastPutBodies.size)
+        val cacheHitPut = lastPutBodies.last()
+        assertTrue("Cache-hit progress must preserve remote removed=true (no resurrection)", cacheHitPut.contains("\"removed\":true"))
+        assertTrue("Cache-hit progress must preserve remote timesWatched=5", cacheHitPut.contains("\"timesWatched\":5"))
+        assertTrue(client.library.observeItem("tt_cache_hit_rem").first()!!.removed)
 
         // Also test bookmark toggle preserving remote state (timesWatched + bitfield).
         seedRemoteRow("tt_tbl_bm", type = "series", removed = true, timesWatched = 3, watchedBf = initialBf)
@@ -313,6 +392,10 @@ class VelvetDataIntegrationTest {
             WatchlistToggleResult.Synced,
             client.watchlist.toggleWatchlist(MetaPreview("tt_tbl_bm", "series", "Remote Title"), add = true),
         )
+        val bmPut = lastPutBodies.last()
+        assertTrue(bmPut.contains("\"removed\":false"))
+        assertTrue(bmPut.contains("\"timesWatched\":3"))
+        assertTrue(bmPut.contains(initialBf))
         val bmSaved = client.library.observeItem("tt_tbl_bm").first()!!
         assertFalse(bmSaved.removed)
         assertEquals(3, bmSaved.state.timesWatched)
@@ -432,17 +515,32 @@ class VelvetDataIntegrationTest {
             }
         }
 
-        // Case 1: 409 watched_at does NOT match entry's watched_at exactly -> stays pending!
+        // Case 1: 409 watched_at does NOT match entry's watched_at exactly -> stays pending on direct AND replay!
         mode.set(1)
+        stopPosts.set(0)
         val req1 = TraktScrobbleRequest(TraktScrobbleAction.STOP, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt7100001"), progressPercent = 95.0, sessionId = "s-off", occurredAtEpochMs = t0)
         assertTrue(client.scrobble.scrobble(req1) is ScrobbleExecutionResult.QueuedOffline)
         assertEquals(1, db.offlineMutationDao().getPendingCount())
+        val replayOff = client.account.flushOfflineQueue()
+        assertEquals(0, replayOff.succeeded)
+        assertEquals(1, replayOff.failed)
+        assertEquals("Off-by-5s 409 replay must NOT re-POST or claim 9201", 1, stopPosts.get())
+        assertFalse(db.consumedTraktHistoryDao().exists("trakt:alice:9201"))
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
         db.offlineMutationDao().deleteAll()
 
-        // Case 2: 409 has 2 ambiguous entries at exact watched_at -> stays pending!
+        // Case 2 (Round 6 Fix #4): 409 has 2 ambiguous entries tied at exact watched_at -> stays pending on direct AND replay!
         mode.set(2)
+        stopPosts.set(0)
         val req2 = req1.copy(ids = TraktMediaIds(imdb = "tt7100002"), sessionId = "s-ambig")
         assertTrue(client.scrobble.scrobble(req2) is ScrobbleExecutionResult.QueuedOffline)
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+        val replayTie = client.account.flushOfflineQueue()
+        assertEquals("Ambiguous 409 tie must NOT claim on replay", 0, replayTie.succeeded)
+        assertEquals(1, replayTie.failed)
+        assertEquals("Ambiguous 409 tie must NOT re-POST on replay", 1, stopPosts.get())
+        assertFalse(db.consumedTraktHistoryDao().exists("trakt:alice:9202"))
+        assertFalse(db.consumedTraktHistoryDao().exists("trakt:alice:9203"))
         assertEquals(1, db.offlineMutationDao().getPendingCount())
         db.offlineMutationDao().deleteAll()
 
@@ -480,25 +578,34 @@ class VelvetDataIntegrationTest {
         assertEquals(0, db.offlineMutationDao().getPendingCount())
     }
 
-    // --- Round 5 Fix #2: Unreadable credentials preserve Room & Trakt queues and retry startup validation ---
+    // --- Round 6 Fix #1: Three-state unreadable credentials preserve queues, refuse writes, withhold data, and reconcile mismatched owners on recovery ---
 
     @Test
-    fun unreadableCredentials_preserveRoomAndTraktQueuesAndRetryValidationOnRecovery() = runTest {
+    fun unreadableCredentials_preserveRoomAndTraktQueuesRefuseWritesWithholdDataAndReconcileMismatchedOwnerOnRecovery() = runTest {
         val testPrefs = "velvet_unreadable_${System.nanoTime()}"
         val testCipher = IntegrationTestCipher()
         val testStore = SecureCredentialsStore(context, cipher = testCipher, prefsName = testPrefs)
         val testDb = VelvetDataDatabase.createInMemory(context)
+        val stremioPuts = AtomicInteger(0)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/api/datastorePut") stremioPuts.incrementAndGet()
+                return MockResponse().setBody("""{"result":{"success":true}}""")
+            }
+        }
         try {
-            testStore.saveStremioSession("auth_a", StremioUser(id = "user_a"))
+            // Encrypted store holds NEW owners (user_new / bob), while Room holds MISMATCHED old owners (user_old / alice).
+            testStore.saveStremioSession("auth_new", StremioUser(id = "user_new"))
             testStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
-            testStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
-            testDb.syncMetadataDao().upsert(SyncMetadataEntity("stremio_data_owner", "user_a", clock.get()))
+            testStore.saveTraktSession("bob", TraktToken("tok_bob", "ref_bob", 7_776_000L, clock.get() / 1000L))
+
+            testDb.syncMetadataDao().upsert(SyncMetadataEntity("stremio_data_owner", "user_old", clock.get()))
             testDb.syncMetadataDao().upsert(SyncMetadataEntity("trakt_data_owner", "alice", clock.get()))
             testDb.libraryItemDao().upsert(
                 LibraryItemEntity(
-                    id = "tt_keep_me",
+                    id = "tt_old_owner",
                     type = "movie",
-                    name = "Keep Me",
+                    name = "Old Owner Movie",
                     poster = null,
                     removed = false,
                     temp = false,
@@ -510,15 +617,27 @@ class VelvetDataIntegrationTest {
                     velvetAddedMirror = false,
                     itemJson = json.encodeToString(
                         StremioLibraryItem.serializer(),
-                        StremioLibraryItem("tt_keep_me", "Keep Me", "movie", mtimeEpochMs = clock.get()),
+                        StremioLibraryItem("tt_old_owner", "Old Owner Movie", "movie", mtimeEpochMs = clock.get()),
                     ),
+                ),
+            )
+            testDb.watchlistDao().upsert(
+                WatchlistItemEntity(
+                    id = "tt_alice_wl",
+                    type = "movie",
+                    title = "Alice Watchlist",
+                    year = 2025,
+                    poster = null,
+                    listedAtEpochMs = clock.get(),
+                    source = WatchlistSource.TRAKT.name,
+                    itemJson = json.encodeToString(WatchlistItem.serializer(), WatchlistItem("tt_alice_wl", "movie", "Alice Watchlist")),
                 ),
             )
             testDb.offlineMutationDao().enqueueReplacingDedupe(
                 OfflineMutationEntity(
                     accountScope = "trakt:alice",
                     mutationType = OfflineMutationTypes.TRAKT_SCROBBLE,
-                    dedupeKey = "STOP:MOVIE:tt_keep_me:s1",
+                    dedupeKey = "STOP:MOVIE:tt_alice_q:s1",
                     payloadJson = "{}",
                     createdAtMs = clock.get(),
                 ),
@@ -526,21 +645,62 @@ class VelvetDataIntegrationTest {
 
             // Simulate transient Keystore read failure across restart!
             testCipher.failDecrypt.set(true)
-            val restarted = DefaultVelvetDataClient.createForTesting(database = testDb, credentialsStore = testStore)
+            val restarted = DefaultVelvetDataClient.createForTesting(
+                database = testDb,
+                credentialsStore = testStore,
+                accountClient = StremioAccountClient(apiBaseUrl = stremioServer.url("/").toString().trimEnd('/')),
+            )
             try {
-                // Observe account state while Keystore is unreadable -> MUST preserve Room & Trakt queue!
-                restarted.account.observeAccountState().first()
-                assertNotNull("Room library must be preserved on unreadable creds", testDb.libraryItemDao().getById("tt_keep_me"))
-                assertEquals("Trakt queue must be preserved on unreadable creds", 1, testDb.offlineMutationDao().getPendingCount())
+                // 1. Account-owned observers MUST withhold old-owner data while unreadable (yet keep Room intact on disk!).
+                val unreadableAcct = restarted.account.observeAccountState().first()
+                assertFalse(unreadableAcct.stremioSignedIn)
+                assertFalse(unreadableAcct.traktConnected)
+                assertEquals(0, unreadableAcct.pendingOfflineMutationsCount)
+                assertTrue(restarted.library.observeLibrary().first().isEmpty())
+                assertNull(restarted.library.observeItem("tt_old_owner").first())
+                assertTrue(restarted.watchlist.observeWatchlist().first().isEmpty())
+                assertTrue(restarted.account.observeInstalledAddons().first().isEmpty())
 
-                // Keystore recovers -> startup validation retries (was NOT permanently marked true!) and sees valid session!
+                // 2. flushOfflineQueue while unreadable MUST preserve the Trakt queue (1 -> 1, NEVER delete!).
+                val flushWhileUnreadable = restarted.account.flushOfflineQueue()
+                assertEquals(0, flushWhileUnreadable.droppedAsStale)
+                assertEquals(1, flushWhileUnreadable.skippedByGuard)
+                assertEquals("Trakt queue must stay intact while unreadable", 1, testDb.offlineMutationDao().getPendingCount())
+
+                // 3. Stremio write & watchlist toggle while unreadable MUST return NotSaved with 0 PUTs and 0 Room mutations!
+                val writeRes = restarted.library.recordPlaybackProgress(
+                    MetaPreview("tt_unreadable_write", "movie", "Should Not Write"),
+                    positionMs = 10_000L,
+                    durationMs = 100_000L,
+                    isNewPlaySession = true,
+                )
+                assertEquals(LibraryWriteResult.NotSaved("credentials_unreadable"), writeRes)
+                assertEquals(0, stremioPuts.get())
+                assertNull(testDb.libraryItemDao().getById("tt_unreadable_write"))
+
+                val toggleRes = restarted.watchlist.toggleWatchlist(
+                    MetaPreview("tt_unreadable_wl", "movie", "Should Not Toggle"),
+                    add = true,
+                )
+                assertEquals(WatchlistToggleResult.NotSaved("credentials_unreadable"), toggleRes)
+
+                // Room rows on disk MUST still be untouched before Keystore recovers.
+                assertNotNull(testDb.libraryItemDao().getById("tt_old_owner"))
+                assertEquals(1, testDb.watchlistDao().getAll().size)
+                assertEquals(1, testDb.offlineMutationDao().getPendingCount())
+
+                // 4. Keystore recovers -> startup validation MUST retry (proving startupValidated stayed false!)
+                //    and reconcile the mismatched old owners (wiping user_old & alice rows, exposing user_new & bob)!
                 testCipher.failDecrypt.set(false)
                 val recoveredState = restarted.account.observeAccountState().first()
                 assertTrue(recoveredState.stremioSignedIn)
                 assertTrue(recoveredState.traktConnected)
-                assertEquals("user_a", recoveredState.stremioUser?.id)
-                assertNotNull(testDb.libraryItemDao().getById("tt_keep_me"))
-                assertEquals(1, testDb.offlineMutationDao().getPendingCount())
+                assertEquals("user_new", recoveredState.stremioUser?.id)
+                assertNull("Mismatched user_old library must be cleaned upon startup validation recovery", testDb.libraryItemDao().getById("tt_old_owner"))
+                assertTrue("Mismatched alice watchlist must be cleaned upon startup validation recovery", testDb.watchlistDao().getAll().isEmpty())
+                assertEquals("Mismatched alice Trakt queue must be cleaned upon startup validation recovery", 0, testDb.offlineMutationDao().getPendingCount())
+                assertEquals("user_new", testDb.syncMetadataDao().get("stremio_data_owner")?.value)
+                assertEquals("bob", testDb.syncMetadataDao().get("trakt_data_owner")?.value)
             } finally {
                 restarted.closeActor()
             }
@@ -620,48 +780,7 @@ class VelvetDataIntegrationTest {
             assertEquals(LibraryWriteResult.SessionChanged, cachedWriteJob.await())
             assertNull(client.library.observeItem("tt_cached_sw").first())
 
-            // 3c. getMeta() with pending episode PUT paused during sign-out MUST return null (never Account A's MetaItem)!
-            val putPaused2 = CountDownLatch(1)
-            val releasePut2 = CountDownLatch(1)
-            stremioServer.dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                    "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
-                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                    "/api/datastorePut" -> {
-                        putPaused2.countDown()
-                        releasePut2.await(5, TimeUnit.SECONDS)
-                        MockResponse().setBody("""{"result":{"success":true}}""")
-                    }
-                    else -> MockResponse().setResponseCode(404)
-                }
-            }
-            credsStore.saveStremioSession("auth_a", StremioUser(id = "user_a"))
-            val metaAddon = AddonDescriptor(
-                transportUrl = metaServer.url("/manifest.json").toString(),
-                manifest = AddonManifest("meta.a", "1.0.0", "Meta A", types = listOf("series"), resources = listOf(ManifestResource("meta"))),
-            )
-            db.installedAddonDao().insertAll(
-                listOf(InstalledAddonEntity(metaAddon.transportUrl, "meta.a", 0, json.encodeToString(AddonDescriptor.serializer(), metaAddon), clock.get())),
-            )
-            db.pendingEpisodeWatchIntentDao().upsert(
-                com.velvet.core.storage.data.PendingEpisodeWatchIntentEntity(
-                    compositeKey = "stremio:user_a|tt_meta_put|tt_meta_put:1:1",
-                    accountScope = "stremio:user_a",
-                    itemId = "tt_meta_put",
-                    itemType = "series",
-                    itemName = "Series A",
-                    videoId = "tt_meta_put:1:1",
-                    watched = true,
-                    updatedAtMs = clock.get(),
-                ),
-            )
-            val metaJob = async(Dispatchers.IO) { client.meta.getMeta("series", "tt_meta_put", forceRefresh = true) }
-            assertTrue(putPaused2.await(5, TimeUnit.SECONDS))
-            client.account.signOutStremio()
-            releasePut2.countDown()
-            assertNull("getMeta must return null if session changed during pending-intent PUT", metaJob.await())
-
-            // 3d. observeWatchlist() reads rows AFTER startup owner validation (mismatched Room watchlist rows never emitted)!
+            // 3c. observeWatchlist() reads rows AFTER startup owner validation (mismatched Room watchlist rows never emitted)!
             val wlDb = VelvetDataDatabase.createInMemory(context)
             val wlStore = SecureCredentialsStore(context, cipher = IntegrationTestCipher(), prefsName = "wl_val_${System.nanoTime()}")
             try {
@@ -1020,10 +1139,25 @@ class VelvetDataIntegrationTest {
         val releaseSyncGetWatchlist = CountDownLatch(1)
         val failNextPost = AtomicBoolean(false)
 
+        val remoteStremioItems = Collections.synchronizedMap(mutableMapOf<String, String>())
         stremioServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                else -> MockResponse().setBody("""{"result":{"success":true}}""")
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val matched = remoteStremioItems.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                        MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val changes = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray.orEmpty()
+                        for (el in changes) {
+                            val id = el.jsonObject["_id"]?.toString()?.trim('"') ?: continue
+                            remoteStremioItems[id] = el.toString()
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setBody("""{"result":{"success":true}}""")
+                }
             }
         }
         traktServer.dispatcher = object : Dispatcher() {
@@ -1069,10 +1203,25 @@ class VelvetDataIntegrationTest {
         credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
         credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
 
+        val remoteStremioItems = Collections.synchronizedMap(mutableMapOf<String, String>())
         stremioServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                else -> MockResponse().setBody("""{"result":{"success":true}}""")
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val matched = remoteStremioItems.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                        MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val changes = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray.orEmpty()
+                        for (el in changes) {
+                            val id = el.jsonObject["_id"]?.toString()?.trim('"') ?: continue
+                            remoteStremioItems[id] = el.toString()
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setBody("""{"result":{"success":true}}""")
+                }
             }
         }
         traktServer.dispatcher = object : Dispatcher() {
@@ -1108,10 +1257,25 @@ class VelvetDataIntegrationTest {
         val failPosts = AtomicBoolean(true)
         val traktOps = CopyOnWriteArrayList<String>()
 
+        val remoteStremioItems = Collections.synchronizedMap(mutableMapOf<String, String>())
         stremioServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                else -> MockResponse().setBody("""{"result":{"success":true}}""")
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val matched = remoteStremioItems.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                        MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val changes = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray.orEmpty()
+                        for (el in changes) {
+                            val id = el.jsonObject["_id"]?.toString()?.trim('"') ?: continue
+                            remoteStremioItems[id] = el.toString()
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setBody("""{"result":{"success":true}}""")
+                }
             }
         }
         traktServer.dispatcher = object : Dispatcher() {
@@ -1327,10 +1491,25 @@ class VelvetDataIntegrationTest {
         val releaseSyncGet = CountDownLatch(1)
         val pauseNextWatchlistGet = AtomicBoolean(false)
 
+        val remoteStremioItems = Collections.synchronizedMap(mutableMapOf<String, String>())
         stremioServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                else -> MockResponse().setBody("""{"result":{"success":true}}""")
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val matched = remoteStremioItems.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                        MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val changes = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray.orEmpty()
+                        for (el in changes) {
+                            val id = el.jsonObject["_id"]?.toString()?.trim('"') ?: continue
+                            remoteStremioItems[id] = el.toString()
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setBody("""{"result":{"success":true}}""")
+                }
             }
         }
         traktServer.dispatcher = object : Dispatcher() {
@@ -1401,8 +1580,30 @@ class VelvetDataIntegrationTest {
         assertEquals(0L, client.library.observeItem(movieExplicit.id).first()!!.state.timeOffsetMs)
     }
 
+    // --- Round 6 S-B & Fix #6: Online-only episode watch + compatible episode order protection ---
+
     @Test
-    fun partialEpisodeMetadataToggle_preservesUnappliedPendingIntentsUntilFullMetadataArrives() = runTest {
+    fun markEpisodeWatched_offlineReturnsOfflineAndPartialOrderRefusesWithoutErasingRemoteBits() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val allEpisodes = listOf("tt6600001:1:1", "tt6600001:1:2", "tt6600001:1:3")
+        val remoteBf = StremioWatchedBitfield.constructEmpty(allEpisodes).apply {
+            setVideo("tt6600001:1:1", true)
+        }.serialize()!!
+        val putBodies = CopyOnWriteArrayList<String>()
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody(
+                    """{"result":[{"_id":"tt6600001","name":"Partial Meta Series","type":"series","removed":false,"temp":false,"_ctime":"2025-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"timesWatched":1,"flaggedWatched":0,"timeOffset":0,"duration":100000,"watched":"$remoteBf"}}]}""",
+                )
+                "/api/datastorePut" -> {
+                    putBodies.add(request.body.readUtf8())
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
         val metaServer = MockWebServer().apply { start() }
         val metaOnline = AtomicBoolean(false)
         metaServer.dispatcher = object : Dispatcher() {
@@ -1418,27 +1619,800 @@ class VelvetDataIntegrationTest {
             db.installedAddonDao().insertAll(listOf(InstalledAddonEntity(addon.transportUrl, "meta.addon", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())))
 
             val series = MetaPreview("tt6600001", "series", "Partial Meta Series")
-            assertEquals(LibraryWriteResult.MetadataPending, client.library.markEpisodeWatched(series, videoId = "tt6600001:1:1", watched = true))
-            assertEquals(1, db.pendingEpisodeWatchIntentDao().getAll().size)
 
+            // S-B: Episode order unavailable (meta 503) -> Offline, 0 PUTs, Room unchanged!
+            assertEquals(LibraryWriteResult.Offline, client.library.markEpisodeWatched(series, videoId = "tt6600001:1:2", watched = true))
+            assertEquals(0, putBodies.size)
+            assertNull(client.library.observeItem(series.id).first())
+
+            // Fix #6: Partial order [ep2, ep3] missing anchor ep1 -> NotSaved("incompatible_episode_order"), 0 PUTs!
             assertEquals(
-                LibraryWriteResult.Saved,
+                LibraryWriteResult.NotSaved("incompatible_episode_order"),
                 client.library.markEpisodeWatched(series, videoId = "tt6600001:1:2", orderedVideoIds = listOf("tt6600001:1:2", "tt6600001:1:3"), watched = true),
             )
-            assertEquals(listOf("tt6600001:1:1"), db.pendingEpisodeWatchIntentDao().getAll().map { it.videoId })
+            assertEquals("Partial order must NEVER PUT and erase ep1", 0, putBodies.size)
+            assertNull(client.library.observeItem(series.id).first())
 
+            // Compatible full order [ep1, ep2, ep3] verified against metadata -> Saved, preserves ep1 AND sets ep2!
             metaOnline.set(true)
-            assertNotNull(client.meta.getMeta("series", series.id))
-            assertEquals(0, db.pendingEpisodeWatchIntentDao().getAll().size)
-
-            val allEpisodes = listOf("tt6600001:1:1", "tt6600001:1:2", "tt6600001:1:3")
-            val bf = StremioWatchedBitfield.constructAndResize(client.library.observeItem(series.id).first()!!.state.watchedBitfield, allEpisodes)
-            assertTrue(bf.getVideo("tt6600001:1:1"))
-            assertTrue(bf.getVideo("tt6600001:1:2"))
+            assertEquals(
+                LibraryWriteResult.Saved,
+                client.library.markEpisodeWatched(series, videoId = "tt6600001:1:2", orderedVideoIds = allEpisodes, watched = true),
+            )
+            assertEquals(1, putBodies.size)
+            val saved = client.library.observeItem(series.id).first()!!
+            val bf = StremioWatchedBitfield.constructAndResize(saved.state.watchedBitfield, allEpisodes)
+            assertTrue("Remote ep1 bit must be preserved", bf.getVideo("tt6600001:1:1"))
+            assertTrue("Newly marked ep2 bit must be set", bf.getVideo("tt6600001:1:2"))
             assertFalse(bf.getVideo("tt6600001:1:3"))
         } finally {
             metaServer.shutdown()
         }
+    }
+
+    // --- Round 7 Blocker #1: toggleWatchlist with Trakt connected + Stremio 503 returns Offline for add and remove ---
+
+    @Test
+    fun toggleWatchlist_traktConnectedWithStremio503ReturnsOfflineForAddAndRemove() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setResponseCode(503)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                "/sync/watchlist/remove" -> MockResponse().setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val movie = MetaPreview("tt_r7_b1", "movie", "Dual Write Failure")
+        assertEquals(
+            "Trakt OK + Stremio 503 on add must return Offline, not Synced",
+            WatchlistToggleResult.Offline,
+            client.watchlist.toggleWatchlist(movie, add = true),
+        )
+        assertNull(client.library.observeItem(movie.id).first())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+        // Seed remote row for remove test so Stremio PUT runs and returns 503.
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody(
+                    """{"result":[{"_id":"tt_r7_b1","name":"Dual Write Failure","type":"movie","removed":false,"temp":false,"_ctime":"2025-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"timesWatched":0,"flaggedWatched":0,"timeOffset":0,"duration":100000}}]}""",
+                )
+                "/api/datastorePut" -> MockResponse().setResponseCode(503)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        assertEquals(
+            "Trakt OK + Stremio 503 on remove must return Offline, not Synced",
+            WatchlistToggleResult.Offline,
+            client.watchlist.toggleWatchlist(movie, add = false),
+        )
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+    }
+
+    // --- Round 7 Blocker #2 & Should Fix #8: 409 then history 503 persists conflict across replay and parks after expiry ---
+
+    @Test
+    fun trakt409ThenHistory503_persistsConflictAcrossReplayAndParksAfterExpiry() = runTest {
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val t0 = clock.get()
+        val expiresAt = t0 + 3_600_000L
+        val historyCalls = AtomicInteger(0)
+        val stopPosts = AtomicInteger(0)
+        val historyOnline = AtomicBoolean(false)
+
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/scrobble/stop" -> {
+                    stopPosts.incrementAndGet()
+                    MockResponse()
+                        .setResponseCode(409)
+                        .setBody("""{"watched_at":"${Instant.ofEpochMilli(t0)}","expires_at":"${Instant.ofEpochMilli(expiresAt)}"}""")
+                }
+                request.path?.startsWith("/sync/history") == true -> {
+                    historyCalls.incrementAndGet()
+                    if (!historyOnline.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        MockResponse()
+                            .setHeader("X-Pagination-Page-Count", "1")
+                            .setBody(
+                                """[
+                                    {"id":9401,"watched_at":"${Instant.ofEpochMilli(t0)}","type":"movie","movie":{"ids":{"imdb":"tt_r7_409"}}},
+                                    {"id":9402,"watched_at":"${Instant.ofEpochMilli(t0)}","type":"movie","movie":{"ids":{"imdb":"tt_r7_409"}}}
+                                ]""",
+                            )
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val req = TraktScrobbleRequest(TraktScrobbleAction.STOP, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt_r7_409"), progressPercent = 95.0, sessionId = "r7-409-503", occurredAtEpochMs = t0)
+        // Direct 409 followed by history lookup 503 -> MUST persist unresolvedConflict BEFORE lookup!
+        assertTrue(client.scrobble.scrobble(req) is ScrobbleExecutionResult.QueuedOffline)
+        assertEquals(1, stopPosts.get())
+        assertEquals(1, historyCalls.get())
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+        // Replay #1 (before expiresAt): history returns TWO tied entries -> MUST stay pending, NEVER claim!
+        historyOnline.set(true)
+        val flushBeforeExpiry = client.account.flushOfflineQueue()
+        assertEquals(0, flushBeforeExpiry.succeeded)
+        assertEquals(1, flushBeforeExpiry.failed)
+        assertEquals("Must not re-POST on unresolved 409 tie", 1, stopPosts.get())
+        assertEquals(2, historyCalls.get())
+        assertFalse(db.consumedTraktHistoryDao().exists("trakt:alice:9401"))
+        assertFalse(db.consumedTraktHistoryDao().exists("trakt:alice:9402"))
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+        // Replay #2 (after conflictExpiresAt): still ambiguous -> PARKS the conflict (keeps row visible)!
+        clock.set(expiresAt + 1_000L)
+        val flushAtExpiry = client.account.flushOfflineQueue()
+        assertEquals(0, flushAtExpiry.succeeded)
+        assertEquals(0, flushAtExpiry.failed)
+        assertEquals(1, flushAtExpiry.skippedByGuard)
+        assertEquals(3, historyCalls.get())
+        val parkedRow = db.offlineMutationDao().getAllPending().single()
+        assertEquals("scrobble_conflict_parked", parkedRow.lastError)
+
+        // Replay #3: parked conflict makes ZERO history GETs while remaining visible!
+        val flushAfterParked = client.account.flushOfflineQueue()
+        assertEquals(0, flushAfterParked.succeeded)
+        assertEquals(0, flushAfterParked.failed)
+        assertEquals(1, flushAfterParked.skippedByGuard)
+        assertEquals("Parked 409 must NOT issue another history GET on subsequent flushes", 3, historyCalls.get())
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+    }
+
+    // --- Round 7 Blocker #3 & Should Fix #7: Shifted partial order refuses & HTTP 200 videos=[] returns NotSaved ---
+
+    @Test
+    fun markEpisodeWatched_shiftedPartialOrderRefusesWithoutErasingAndEmptyVideosReturnsNotSaved() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val fullOrder = listOf("tt_r7_shift:1:1", "tt_r7_shift:1:2", "tt_r7_shift:1:3", "tt_r7_shift:1:4")
+        val remoteBf = StremioWatchedBitfield.constructEmpty(fullOrder).apply {
+            setVideo("tt_r7_shift:1:2", true)
+            setVideo("tt_r7_shift:1:4", true)
+        }.serialize()!!
+        val putCount = AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody(
+                    """{"result":[{"_id":"tt_r7_shift","name":"Shifted Series","type":"series","removed":false,"temp":false,"_ctime":"2025-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"timesWatched":2,"flaggedWatched":0,"timeOffset":0,"duration":100000,"watched":"$remoteBf"}}]}""",
+                )
+                "/api/datastorePut" -> {
+                    putCount.incrementAndGet()
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val metaServer = MockWebServer().apply { start() }
+        metaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path?.contains("tt_r7_shift") == true -> MockResponse().setBody(
+                    """{"meta":{"id":"tt_r7_shift","type":"series","name":"Shifted Series","videos":[{"id":"tt_r7_shift:1:1","season":1,"episode":1},{"id":"tt_r7_shift:1:2","season":1,"episode":2},{"id":"tt_r7_shift:1:3","season":1,"episode":3},{"id":"tt_r7_shift:1:4","season":1,"episode":4}]}}""",
+                )
+                request.path?.contains("tt_r7_empty_vids") == true -> MockResponse().setBody(
+                    """{"meta":{"id":"tt_r7_empty_vids","type":"series","name":"Empty Videos Series","videos":[]}}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        try {
+            val addon = AddonDescriptor(transportUrl = metaServer.url("/manifest.json").toString(), manifest = AddonManifest("meta.r7", "1.0.0", "Meta R7", types = listOf("series"), resources = listOf(ManifestResource("meta"))))
+            db.installedAddonDao().insertAll(listOf(InstalledAddonEntity(addon.transportUrl, "meta.r7", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())))
+
+            val series = MetaPreview("tt_r7_shift", "series", "Shifted Series")
+            // Blocker #3: Episodes 2 and 4 watched; partial order [1,3,4] unwatching ep1 MUST refuse!
+            assertEquals(
+                LibraryWriteResult.NotSaved("incompatible_episode_order"),
+                client.library.markEpisodeWatched(
+                    series,
+                    videoId = "tt_r7_shift:1:1",
+                    orderedVideoIds = listOf("tt_r7_shift:1:1", "tt_r7_shift:1:3", "tt_r7_shift:1:4"),
+                    watched = false,
+                ),
+            )
+            assertEquals("Shifted partial order [1,3,4] must NEVER PUT and erase ep2", 0, putCount.get())
+
+            // Full metadata order succeeds and preserves ep2 and ep4!
+            assertEquals(
+                LibraryWriteResult.Saved,
+                client.library.markEpisodeWatched(series, videoId = "tt_r7_shift:1:1", watched = false),
+            )
+            assertEquals(1, putCount.get())
+            val bf = StremioWatchedBitfield.constructAndResize(client.library.observeItem(series.id).first()!!.state.watchedBitfield, fullOrder)
+            assertFalse(bf.getVideo("tt_r7_shift:1:1"))
+            assertTrue("Episode 2 must remain watched", bf.getVideo("tt_r7_shift:1:2"))
+            assertTrue("Episode 4 must remain watched", bf.getVideo("tt_r7_shift:1:4"))
+
+            // Should Fix #7: HTTP 200 metadata with videos=[] MUST return NotSaved("episode_order_unavailable"), NOT Offline!
+            assertEquals(
+                LibraryWriteResult.NotSaved("episode_order_unavailable"),
+                client.library.markEpisodeWatched(
+                    MetaPreview("tt_r7_empty_vids", "series", "Empty Videos Series"),
+                    videoId = "tt_r7_empty_vids:1:1",
+                    watched = true,
+                ),
+            )
+        } finally {
+            metaServer.shutdown()
+        }
+    }
+
+    // --- Round 7 Blocker #4: Unacknowledged PUT that landed on server does NOT double-count on next tick ---
+
+    @Test
+    fun unackedProgressPutThatLandedOnServer_doesNotDoubleCountOnNextTick() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        var remoteItemJson: String? = null
+        val putCall = AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val arr = remoteItemJson?.let { "[$it]" } ?: "[]"
+                        MockResponse().setBody("""{"result":$arr}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                        when (putCall.incrementAndGet()) {
+                            2 -> {
+                                // Tick 30 PUT: server STORES 30s, then ACK drops with 502!
+                                if (parsed != null) remoteItemJson = parsed.toString()
+                                MockResponse().setResponseCode(502)
+                            }
+                            4 -> {
+                                // Tick 90 PUT: genuinely fails with 503 WITHOUT storing on server!
+                                MockResponse().setResponseCode(503)
+                            }
+                            else -> {
+                                if (parsed != null) remoteItemJson = parsed.toString()
+                                MockResponse().setBody("""{"result":{"success":true}}""")
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val movie = MetaPreview("tt_r7_unack", "movie", "Unacked Progress")
+        val duration = 3_600_000L
+
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movie, 0L, duration, isNewPlaySession = true))
+        for (sec in 1..29) {
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
+        }
+        // Tick 30: server stores 30s, ACK fails -> Offline!
+        clock.addAndGet(1_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(movie, 30_000L, duration))
+
+        for (sec in 31..59) {
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
+        }
+        // Tick 60: GET sees 30s already stored -> MUST NOT double-count (must be 60_000L, NOT 90_000L!)
+        clock.addAndGet(1_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movie, 60_000L, duration))
+        assertEquals(60_000L, client.library.observeItem(movie.id).first()!!.state.timeWatchedMs)
+
+        // Contrast: Tick 90 genuinely fails without storing -> Tick 120 adds full 60s -> 120_000L!
+        for (sec in 61..89) {
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
+        }
+        clock.addAndGet(1_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(movie, 90_000L, duration))
+        for (sec in 91..119) {
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
+        }
+        clock.addAndGet(1_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movie, 120_000L, duration))
+        assertEquals(120_000L, client.library.observeItem(movie.id).first()!!.state.timeWatchedMs)
+    }
+
+    // --- Round 7 Should Fix #5: removeFromLibrary when remote row is absent deletes stale local active row ---
+
+    @Test
+    fun removeFromLibrary_whenRemoteRowAbsentDeletesStaleLocalActiveRow() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val putCount = AtomicInteger(0)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> {
+                    putCount.incrementAndGet()
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val staleLocal = StremioLibraryItem(
+            id = "tt_r7_stale_rem",
+            name = "Stale Active Local",
+            type = "movie",
+            removed = false,
+            temp = false,
+            mtimeEpochMs = clock.get(),
+        )
+        db.libraryItemDao().upsert(
+            LibraryItemEntity(
+                id = staleLocal.id, type = staleLocal.type, name = staleLocal.name, poster = null,
+                removed = false, temp = false, mtimeEpochMs = staleLocal.mtimeEpochMs, lastWatchedEpochMs = null,
+                timeOffsetMs = 0L, durationMs = 0L, timesWatched = 0, velvetAddedMirror = false,
+                itemJson = json.encodeToString(StremioLibraryItem.serializer(), staleLocal),
+            ),
+        )
+        assertEquals(1, client.library.observeLibrary().first().size)
+
+        assertEquals(LibraryWriteResult.Saved, client.library.removeFromLibrary(staleLocal.id))
+        assertEquals("No PUT needed when remote row is confirmed absent", 0, putCount.get())
+        assertNull("Stale local row must be removed when confirmed absent remotely", client.library.observeItem(staleLocal.id).first())
+        assertTrue(client.library.observeLibrary().first().isEmpty())
+    }
+
+    // --- Round 7 Should Fix #6: Watchlist toggle accuracy on disconnect+503 and concurrent flush ---
+
+    @Test
+    fun toggleWatchlist_traktDisconnectDuring503ReturnsSessionChangedAndConcurrentFlushReturnsSynced(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val traktPostPaused = CountDownLatch(1)
+        val releaseTraktPost = CountDownLatch(1)
+        val stremioPutPaused = CountDownLatch(1)
+        val releaseStremioPut = CountDownLatch(1)
+        val mode = AtomicInteger(1) // 1=disconnect during 503, 2=concurrent flush during Stremio PUT
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> {
+                    if (mode.get() == 2) {
+                        stremioPutPaused.countDown()
+                        releaseStremioPut.await(5, TimeUnit.SECONDS)
+                    }
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> {
+                    if (mode.get() == 1) {
+                        traktPostPaused.countDown()
+                        releaseTraktPost.await(5, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        // 6a: Trakt disconnects while POST /sync/watchlist is in flight, then POST gets 503 -> SessionChanged (NOT QueuedOffline!)
+        mode.set(1)
+        val job6a = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r7_6a", "movie", "Disconnect 503"), add = true)
+        }
+        assertTrue(traktPostPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseTraktPost.countDown()
+        assertEquals(WatchlistToggleResult.SessionChanged, job6a.await())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+        // 6b: Concurrent flushOfflineQueue() sends & deletes the Trakt row while Stremio PUT is in flight -> Synced (NOT SessionChanged!)
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        mode.set(2)
+        val job6b = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r7_6b", "movie", "Concurrent Flush"), add = true)
+        }
+        assertTrue(stremioPutPaused.await(5, TimeUnit.SECONDS))
+        val flushRes = client.account.flushOfflineQueue()
+        assertEquals(1, flushRes.succeeded)
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        releaseStremioPut.countDown()
+        assertEquals(WatchlistToggleResult.Synced, job6b.await())
+    }
+
+    // --- Round 6 Fix #2: toggleWatchlist explicit Offline / SessionChanged / QueuedOffline ---
+
+    @Test
+    fun toggleWatchlist_returnsExplicitOfflineSessionChangedAndReservesQueuedOfflineForTrakt() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val putPaused = CountDownLatch(1)
+        val releasePut = CountDownLatch(1)
+        val mode = AtomicInteger(1) // 1=stremio 503, 2=stremio pause+signout, 3=trakt 503, 4=trakt pause+disconnect
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> when (mode.get()) {
+                    1 -> MockResponse().setResponseCode(503)
+                    2 -> {
+                        putPaused.countDown()
+                        releasePut.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val traktPaused = CountDownLatch(1)
+        val releaseTrakt = CountDownLatch(1)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> when (mode.get()) {
+                    3 -> MockResponse().setResponseCode(503)
+                    4 -> {
+                        traktPaused.countDown()
+                        releaseTrakt.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                    else -> MockResponse().setResponseCode(500)
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        // 2a. Trakt disconnected + Stremio PUT 503 -> Offline (NOT QueuedOffline!), 0 queued rows!
+        mode.set(1)
+        assertEquals(
+            WatchlistToggleResult.Offline,
+            client.watchlist.toggleWatchlist(MetaPreview("tt_wl_off", "movie", "Offline BM"), add = true),
+        )
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        assertNull(client.library.observeItem("tt_wl_off").first())
+
+        // 2b. Trakt disconnected + Stremio sign-out mid-PUT -> SessionChanged (NOT Synced!)
+        mode.set(2)
+        val staleJob = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_wl_sw", "movie", "Switch BM"), add = true)
+        }
+        assertTrue(putPaused.await(5, TimeUnit.SECONDS))
+        client.account.signOutStremio()
+        releasePut.countDown()
+        assertEquals(WatchlistToggleResult.SessionChanged, staleJob.await())
+
+        // 2c. Trakt connected + Trakt 503 -> QueuedOffline WITH 1 durable Trakt row!
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        mode.set(3)
+        assertEquals(
+            WatchlistToggleResult.QueuedOffline,
+            client.watchlist.toggleWatchlist(MetaPreview("tt_wl_trakt_q", "movie", "Trakt Queued"), add = true),
+        )
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+        db.offlineMutationDao().deleteAll()
+
+        // 2d. Trakt connected + disconnect mid-POST -> SessionChanged!
+        mode.set(4)
+        val traktSwitchJob = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_wl_trakt_sw", "movie", "Trakt Switch"), add = true)
+        }
+        assertTrue(traktPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseTrakt.countDown()
+        assertEquals(WatchlistToggleResult.SessionChanged, traktSwitchJob.await())
+    }
+
+    // --- Round 6 Fix #3: syncWithRemote skips in-flight writes and never rolls back newer local mtime ---
+
+    @Test
+    fun syncWithRemote_skipsInFlightWriteAndDoesNotRollBackNewerLocalMtime(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val baseMtime = clock.get()
+        val baseIso = Instant.ofEpochMilli(baseMtime).toString()
+
+        val syncGetEntered = CountDownLatch(1)
+        val releaseSyncGet = CountDownLatch(1)
+        val writePutEntered = CountDownLatch(1)
+        val releaseWritePut = CountDownLatch(1)
+        val holdSyncGet = AtomicBoolean(true)
+        val holdWritePut = AtomicBoolean(false)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        if (body.contains("\"all\":true")) {
+                            if (holdSyncGet.get()) {
+                                syncGetEntered.countDown()
+                                releaseSyncGet.await(5, TimeUnit.SECONDS)
+                            }
+                            MockResponse().setBody(
+                                """{"result":[
+                                    {"_id":"tt_sync_rem","name":"Removed Item","type":"movie","removed":false,"temp":false,"_ctime":"$baseIso","_mtime":"$baseIso","state":{"timesWatched":0,"flaggedWatched":0,"timeOffset":0,"duration":100000}},
+                                    {"_id":"tt_sync_inflight","name":"InFlight Item","type":"movie","removed":false,"temp":false,"_ctime":"$baseIso","_mtime":"$baseIso","state":{"timesWatched":0,"flaggedWatched":0,"timeOffset":1000,"duration":100000}}
+                                ]}""",
+                            )
+                        } else if (body.contains("tt_sync_rem")) {
+                            MockResponse().setBody(
+                                """{"result":[{"_id":"tt_sync_rem","name":"Removed Item","type":"movie","removed":false,"temp":false,"_ctime":"$baseIso","_mtime":"$baseIso","state":{"timesWatched":0,"flaggedWatched":0,"timeOffset":0,"duration":100000}}]}""",
+                            )
+                        } else {
+                            MockResponse().setBody(
+                                """{"result":[{"_id":"tt_sync_inflight","name":"InFlight Item","type":"movie","removed":false,"temp":false,"_ctime":"$baseIso","_mtime":"$baseIso","state":{"timesWatched":0,"flaggedWatched":0,"timeOffset":1000,"duration":100000}}]}""",
+                            )
+                        }
+                    }
+                    "/api/datastorePut" -> {
+                        if (holdWritePut.get() && body.contains("tt_sync_inflight")) {
+                            writePutEntered.countDown()
+                            releaseWritePut.await(5, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // Case A: syncWithRemote pauses after fetching stale removed=false @ baseMtime;
+        // meanwhile removeFromLibrary completes @ baseMtime + 5000 (removed=true);
+        // syncWithRemote resumes -> MUST NOT roll back tt_sync_rem!
+        val syncJob1 = async(Dispatchers.IO) { client.library.syncWithRemote() }
+        assertTrue(syncGetEntered.await(5, TimeUnit.SECONDS))
+        clock.addAndGet(5_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.removeFromLibrary("tt_sync_rem"))
+        releaseSyncGet.countDown()
+        syncJob1.await()
+        val afterSync1 = client.library.observeItem("tt_sync_rem").first()!!
+        assertTrue("Delayed sync must NOT roll back newer acknowledged removal", afterSync1.removed)
+
+        // Case B: seed tt_sync_inflight locally at an OLDER mtime; hold an in-flight write on it while
+        // syncWithRemote runs -> syncWithRemote MUST skip tt_sync_inflight (not overwrite during in-flight gate)!
+        holdSyncGet.set(false)
+        holdWritePut.set(true)
+        db.libraryItemDao().upsert(
+            LibraryItemEntity(
+                id = "tt_sync_inflight", type = "movie", name = "Local Pre-Write", poster = null,
+                removed = false, temp = false, mtimeEpochMs = baseMtime - 1_000L, lastWatchedEpochMs = null,
+                timeOffsetMs = 500L, durationMs = 100_000L, timesWatched = 0, velvetAddedMirror = false,
+                itemJson = json.encodeToString(
+                    StremioLibraryItem.serializer(),
+                    StremioLibraryItem(id = "tt_sync_inflight", name = "Local Pre-Write", type = "movie", removed = false, temp = false, mtimeEpochMs = baseMtime - 1_000L, state = LibraryItemState(timeOffsetMs = 500L, durationMs = 100_000L)),
+                ),
+            ),
+        )
+        val inFlightWrite = async(Dispatchers.IO) {
+            client.library.recordPlaybackProgress(MetaPreview("tt_sync_inflight", "movie", "InFlight Item"), 50_000L, 100_000L, isSeek = true)
+        }
+        assertTrue(writePutEntered.await(5, TimeUnit.SECONDS))
+        val sync2Outcome = client.library.syncWithRemote()
+        assertEquals("Both tt_sync_rem (newer mtime) and tt_sync_inflight (active gate) must be skipped", 0, sync2Outcome.syncedRemoteCount)
+        assertEquals("In-flight item must not be overwritten while gate is held", 500L, db.libraryItemDao().getById("tt_sync_inflight")!!.timeOffsetMs)
+        releaseWritePut.countDown()
+        assertEquals(LibraryWriteResult.Saved, inFlightWrite.await())
+        assertEquals(50_000L, client.library.observeItem("tt_sync_inflight").first()!!.state.timeOffsetMs)
+    }
+
+    // --- Round 6 Fix #5: Session pinned before waiting on busy library write & direct STOP gates ---
+
+    @Test
+    fun sessionPinnedBeforeWaiting_rejectsLibraryWriteAndDirectStopAcrossAccountSwitch(): Unit = runBlocking {
+        // 5a. Library write gate: Account A write 2 waits behind Account A write 1, then user switches to Account B!
+        credsStore.saveStremioSession("auth_a", StremioUser(id = "user_a"))
+        val put1Entered = CountDownLatch(1)
+        val releasePut1 = CountDownLatch(1)
+        val authBPuts = AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    "/api/login" -> MockResponse().setBody("""{"result":{"authKey":"auth_b","user":{"_id":"user_b","email":"b@example.invalid"}}}""")
+                    "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
+                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                    "/api/datastorePut" -> {
+                        if (body.contains("\"authKey\":\"auth_b\"")) authBPuts.incrementAndGet()
+                        if (body.contains("\"authKey\":\"auth_a\"")) {
+                            put1Entered.countDown()
+                            releasePut1.await(5, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val movie = MetaPreview("tt_pin_lib", "movie", "Pinned Movie")
+        val write1 = async(Dispatchers.IO) { client.library.recordPlaybackProgress(movie, 10_000L, 100_000L, isSeek = true) }
+        assertTrue(put1Entered.await(5, TimeUnit.SECONDS))
+        // Write 2 pins Account A on its first actor turn BEFORE waiting on busyGate!
+        val write2 = async(Dispatchers.IO) { client.library.recordPlaybackProgress(movie, 20_000L, 100_000L, isSeek = true) }
+        Thread.sleep(80)
+
+        client.account.signOutStremio()
+        client.account.signInStremioWithPassword("b@example.invalid", "pw")
+        releasePut1.countDown()
+
+        assertEquals(LibraryWriteResult.SessionChanged, write1.await())
+        assertEquals("Waiting write must reject Account B via pinned Account A session", LibraryWriteResult.SessionChanged, write2.await())
+        assertEquals("Zero PUTs may run under Account B", 0, authBPuts.get())
+
+        // 5b. Direct STOP gate: Trakt Account A STOP 2 waits behind STOP 1, then user switches to Trakt Account B!
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_alice", "ref_alice", 7_776_000L, clock.get() / 1000L))
+        val stop1Entered = CountDownLatch(1)
+        val releaseStop1 = CountDownLatch(1)
+        val bobStopPosts = AtomicInteger(0)
+
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/scrobble/stop" -> {
+                    val auth = request.getHeader("Authorization").orEmpty()
+                    if (auth.contains("tok_bob")) bobStopPosts.incrementAndGet()
+                    if (auth.contains("tok_alice")) {
+                        stop1Entered.countDown()
+                        releaseStop1.await(5, TimeUnit.SECONDS)
+                    }
+                    MockResponse().setBody("""{"id":8801,"action":"scrobble","progress":95.0}""")
+                }
+                "/oauth/device/token" -> MockResponse().setBody("""{"access_token":"tok_bob","refresh_token":"ref_bob","expires_in":7776000,"created_at":1760000000}""")
+                "/users/settings" -> MockResponse().setBody("""{"user":{"ids":{"slug":"bob"}}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val req = TraktScrobbleRequest(TraktScrobbleAction.STOP, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt_pin_stop"), progressPercent = 95.0, sessionId = "pin-s1", occurredAtEpochMs = clock.get())
+        val stop1 = async(Dispatchers.IO) { client.scrobble.scrobble(req) }
+        assertTrue(stop1Entered.await(5, TimeUnit.SECONDS))
+        // Direct STOP 2 pins Alice BEFORE waiting on existingGate!
+        val stop2 = async(Dispatchers.IO) { client.scrobble.scrobble(req) }
+        Thread.sleep(80)
+
+        client.account.disconnectTrakt()
+        client.account.pollTraktDeviceAuth("dev_bob")
+        releaseStop1.countDown()
+
+        stop1.await()
+        val stop2Res = stop2.await()
+        assertTrue("Waiting direct STOP must reject Account B via pinned Alice session: $stop2Res", stop2Res is ScrobbleExecutionResult.Skipped && stop2Res.reason == "account_scope_mismatch")
+        assertEquals("Zero STOP POSTs may run under Bob's token", 0, bobStopPosts.get())
+    }
+
+    // --- Round 6 Fix #7: Throttled 1s ticks accumulate full elapsed watched time across 90s ---
+
+    @Test
+    fun throttledProgressTicks_accumulateFullElapsedWatchedTimeAcross90Seconds() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val putBodies = CopyOnWriteArrayList<String>()
+        var remoteItemJson: String? = null
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val arr = remoteItemJson?.let { "[$it]" } ?: "[]"
+                        MockResponse().setBody("""{"result":$arr}""")
+                    }
+                    "/api/datastorePut" -> {
+                        putBodies.add(body)
+                        // Echo back the pushed item as the new remote state for subsequent S-A GETs!
+                        val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                        if (parsed != null) remoteItemJson = parsed.toString()
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val movie = MetaPreview("tt_accum_90", "movie", "Accumulate 90s")
+        val duration = 3_600_000L
+
+        // Initial tick at t=0, pos=0 (pushes immediately).
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movie, 0L, duration, isNewPlaySession = true))
+        var throttledCount = 0
+        for (sec in 1..90) {
+            clock.addAndGet(1_000L)
+            val res = client.library.recordPlaybackProgress(movie, sec * 1_000L, duration)
+            if (res == LibraryWriteResult.Throttled) throttledCount++
+        }
+
+        assertTrue("Most 1s ticks must be throttled (got $throttledCount)", throttledCount >= 80)
+        assertEquals("Only 4 remote PUTs expected across 0..90s at 30s interval", 4, putBodies.size)
+        val stored90 = client.library.observeItem(movie.id).first()!!
+        assertEquals("Full 90s elapsed watched time must accumulate across throttled ticks", 90_000L, stored90.state.timeWatchedMs)
+        assertEquals(90_000L, stored90.state.overallTimeWatchedMs)
+        assertTrue(putBodies.last().contains("\"timeWatched\":90000"))
+
+        // Also verify trailing throttled ticks (91..105s) flush cleanly on finishPlaybackSession!
+        for (sec in 91..105) {
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
+        }
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(movie, 105_000L, duration))
+        val stored105 = client.library.observeItem(movie.id).first()!!
+        assertEquals(105_000L, stored105.state.timeWatchedMs)
+        assertEquals(105_000L, stored105.state.overallTimeWatchedMs)
+    }
+
+    // --- Round 6 Fix #8 & Nit #2: finishPlaybackSession switches episode & markWatched(false) clears series bitfield ---
+
+    @Test
+    fun finishPlaybackSession_switchesEpisodeResettingOffsetAndMarkUnwatchedSeriesClearsBitfield() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val episodes = listOf("tt_ep_sw:1:1", "tt_ep_sw:1:2", "tt_ep_sw:1:3")
+        val initialBf = StremioWatchedBitfield.constructEmpty(episodes).apply {
+            setVideo("tt_ep_sw:1:1", true)
+        }.serialize()!!
+        val putBodies = CopyOnWriteArrayList<String>()
+        var remoteItemJson = """{"_id":"tt_ep_sw","name":"Episode Switch Show","type":"series","removed":false,"temp":false,"_ctime":"2025-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"video_id":"tt_ep_sw:1:1","timesWatched":1,"flaggedWatched":0,"timeOffset":60000,"duration":3600000,"watched":"$initialBf"}}"""
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[$remoteItemJson]}""")
+                    "/api/datastorePut" -> {
+                        putBodies.add(body)
+                        val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                        if (parsed != null) remoteItemJson = parsed.toString()
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val series = MetaPreview("tt_ep_sw", "series", "Episode Switch Show")
+
+        // Fix #8: Finish ep2 at 20s against remote ep1 resume at 60s -> MUST save ep2 at 20s!
+        assertEquals(
+            LibraryWriteResult.Saved,
+            client.library.finishPlaybackSession(series, positionMs = 20_000L, durationMs = 3_600_000L, videoId = "tt_ep_sw:1:2"),
+        )
+        val afterFinish = client.library.observeItem(series.id).first()!!
+        assertEquals("tt_ep_sw:1:2", afterFinish.state.videoId)
+        assertEquals(20_000L, afterFinish.state.timeOffsetMs)
+        assertTrue(putBodies.last().contains("\"video_id\":\"tt_ep_sw:1:2\""))
+        assertTrue(putBodies.last().contains("\"timeOffset\":20000"))
+
+        // Nit #2: markWatched(false) on a series without videoId MUST clear the whole watchedBitfield!
+        assertEquals(
+            LibraryWriteResult.Saved,
+            client.library.markWatched(series, watched = false, videoId = null),
+        )
+        val afterUnwatch = client.library.observeItem(series.id).first()!!
+        assertEquals(0, afterUnwatch.state.timesWatched)
+        assertEquals(0, afterUnwatch.state.flaggedWatched)
+        assertNull("markWatched(false) without videoId must clear series bitfield", afterUnwatch.state.watchedBitfield)
+        assertTrue(putBodies.last().contains("\"watched\":null"))
     }
 
     @Test
@@ -1531,10 +2505,25 @@ class VelvetDataIntegrationTest {
         credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
 
         val watchlistPostOnline = AtomicBoolean(true)
+        val remoteStremioItems = Collections.synchronizedMap(mutableMapOf<String, String>())
         stremioServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                else -> MockResponse().setBody("""{"result":{"success":true}}""")
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val matched = remoteStremioItems.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                        MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val changes = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray.orEmpty()
+                        for (el in changes) {
+                            val id = el.jsonObject["_id"]?.toString()?.trim('"') ?: continue
+                            remoteStremioItems[id] = el.toString()
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setBody("""{"result":{"success":true}}""")
+                }
             }
         }
         traktServer.dispatcher = object : Dispatcher() {

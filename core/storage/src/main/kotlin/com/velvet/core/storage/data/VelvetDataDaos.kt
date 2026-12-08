@@ -88,6 +88,9 @@ interface LibraryItemDao {
         matchedIdsJson: String? = null,
     )
 
+    @Query("DELETE FROM library_items WHERE id = :id")
+    suspend fun deleteById(id: String)
+
     @Query("DELETE FROM library_items")
     suspend fun deleteAll()
 }
@@ -276,30 +279,6 @@ interface ConsumedTraktHistoryDao {
     suspend fun insert(entity: ConsumedTraktHistoryEntity)
 
     @Query("DELETE FROM consumed_trakt_history")
-    suspend fun deleteAll()
-}
-
-@Dao
-interface PendingEpisodeWatchIntentDao {
-    @Query("SELECT * FROM pending_episode_watch_intents WHERE accountScope = :accountScope AND itemId = :itemId ORDER BY updatedAtMs ASC")
-    suspend fun getForItem(accountScope: String, itemId: String): List<PendingEpisodeWatchIntentEntity>
-
-    @Query("SELECT * FROM pending_episode_watch_intents WHERE accountScope = :accountScope ORDER BY updatedAtMs ASC")
-    suspend fun getForAccount(accountScope: String): List<PendingEpisodeWatchIntentEntity>
-
-    @Query("SELECT * FROM pending_episode_watch_intents ORDER BY updatedAtMs ASC")
-    suspend fun getAll(): List<PendingEpisodeWatchIntentEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: PendingEpisodeWatchIntentEntity)
-
-    @Query("DELETE FROM pending_episode_watch_intents WHERE compositeKey = :compositeKey")
-    suspend fun deleteByKey(compositeKey: String)
-
-    @Query("DELETE FROM pending_episode_watch_intents WHERE accountScope = :accountScope AND itemId = :itemId")
-    suspend fun deleteForItem(accountScope: String, itemId: String)
-
-    @Query("DELETE FROM pending_episode_watch_intents")
     suspend fun deleteAll()
 }
 
