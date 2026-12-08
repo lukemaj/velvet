@@ -85,7 +85,9 @@ score() {
     /^totalFrames = /  && !seen_total  { total = $3; seen_total = 1 }
     /^missedFrames = / && !seen_missed { missed = $3; seen_missed = 1 }
     END {
-      if (seen_total && seen_missed) printf "sf_total_frames=%d sf_missed_frames=%d", total, missed
+      # Both must be whole numbers. "unknown" or an empty field is no measurement,
+      # and must not turn into a zero.
+      if (seen_total && seen_missed && total ~ /^[0-9]+$/ && missed ~ /^[0-9]+$/) printf "sf_total_frames=%d sf_missed_frames=%d", total, missed
     }')"
   if [[ -z "$sf_line" ]]; then
     # The second witness is part of the measurement. Without it the run is not scored.
@@ -106,6 +108,7 @@ score() {
       have_hist = 1
       for (i = 2; i <= NF; i++) {
         split($i, kv, "ms=")
+        if (kv[1] !~ /^[0-9]+$/ || kv[2] !~ /^[0-9]+$/) bad_bucket = 1
         frames += kv[2]
         if (kv[1] + 0 <= 16) on_time += kv[2]
       }
@@ -113,7 +116,9 @@ score() {
     END {
       # Every input must be present and non-empty. A missing line is a failed
       # measurement, never a zero that passes.
-      if (!have_total || !have_jank || !have_hist || total + 0 == 0 || frames + 0 == 0 || jank_pct == "") {
+      # Every number scored below must be a number: text such as "unknown" reads as zero in awk.
+      numeric = (total ~ /^[0-9]+$/ && janky ~ /^[0-9]+$/ && jank_pct ~ /^[0-9]+(\.[0-9]+)?$/ && !bad_bucket)
+      if (!have_total || !have_jank || !have_hist || !numeric || total + 0 == 0 || frames + 0 == 0) {
         printf "DPAD_SCROLL %s ERROR: measurement missing (total=%s jank=%s histogram=%s); is the app in the foreground?\n", run, (have_total ? total : "absent"), (have_jank ? jank_pct : "absent"), (have_hist ? frames : "absent")
         exit 2
       }

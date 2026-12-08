@@ -36,6 +36,7 @@ import com.velvet.ui.focusedState
 import com.velvet.ui.px
 import com.velvet.ui.zoneItem
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -90,19 +91,20 @@ class SignInState(
             status = "Waiting for you to approve on your phone"
             while (true) {
                 delay(QR_POLL_MS)
-                val linked = try {
-                    account.pollStremioQrLogin(link.code)
-                } catch (e: StremioAccountException) {
-                    // The service answered that the code expired or was rejected. Stop asking.
-                    status = "This code is no longer valid. Choose New code."
-                    code = null
-                    qr = null
-                    return@launch
-                } catch (e: IOException) {
-                    // The network dropped. The code is still good; keep asking.
-                    false
+                val failure = try {
+                    if (account.pollStremioQrLogin(link.code)) return@launch nav.signedIn()
+                    null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    qrPollFailure(e)
                 }
-                if (linked) return@launch nav.signedIn()
+                // Not approved yet, or the network dropped: the code is still good, keep asking.
+                if (failure == null || failure == QrPollFailure.KeepAsking) continue
+                status = if (failure == QrPollFailure.CodeRejected) "This code is no longer valid. Choose New code." else "Something went wrong. Choose New code."
+                code = null
+                qr = null
+                return@launch
             }
         }
     }
@@ -180,4 +182,20 @@ fun SignInScreen(state: SignInState, modifier: Modifier = Modifier) {
             if (qr != null) AsyncImage(model = qr, contentDescription = null, modifier = Modifier.size(400.px))
         }
     }
+}
+
+/** Why asking whether a sign-in code was approved failed, as far as the screen cares. */
+enum class QrPollFailure { KeepAsking, CodeRejected, Unexpected }
+
+/**
+ * The account client reports every failure as one exception type, itself an
+ * I/O exception, so the type alone says nothing. A dropped or slow network is
+ * the "network_error" code, or a plain I/O failure: the sign-in code is still
+ * good. Any other answer from the service means the code expired or was
+ * refused. Anything else is a fault of ours and must not crash the screen.
+ */
+fun qrPollFailure(e: Exception): QrPollFailure = when {
+    e is StremioAccountException -> if (e.errorCode == "network_error") QrPollFailure.KeepAsking else QrPollFailure.CodeRejected
+    e is IOException -> QrPollFailure.KeepAsking
+    else -> QrPollFailure.Unexpected
 }

@@ -7,6 +7,8 @@ import com.velvet.core.model.PersonalList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
+import java.io.IOException
+import com.velvet.core.stremio.StremioAccountException
 
 class AccountTextTest {
     @Test
@@ -43,5 +45,16 @@ class AccountTextTest {
         val list = PersonalList(id = "1", slug = "weekend", name = "Weekend", itemCount = 1, enabledOnHome = true)
         assertEquals("1 title · Shown on Home", listSummary(list))
         assertEquals("12 titles · Not on Home", listSummary(list.copy(itemCount = 12, enabledOnHome = false)))
+    }
+
+    @Test
+    fun aDroppedNetworkKeepsTheSignInCodeAndARefusalEndsIt() {
+        // The account client reports the network as one of its own errors, which is also an I/O error.
+        assertEquals(QrPollFailure.KeepAsking, qrPollFailure(StremioAccountException("network_error", cause = IOException("reset"))))
+        assertEquals(QrPollFailure.KeepAsking, qrPollFailure(IOException("timeout")))
+        assertEquals(QrPollFailure.CodeRejected, qrPollFailure(StremioAccountException("api_error_3", apiErrorCode = 3)))
+        assertEquals(QrPollFailure.CodeRejected, qrPollFailure(StremioAccountException("http_404", httpStatus = 404)))
+        // Anything unforeseen is reported, never thrown at the screen.
+        assertEquals(QrPollFailure.Unexpected, qrPollFailure(IllegalStateException("bug")))
     }
 }

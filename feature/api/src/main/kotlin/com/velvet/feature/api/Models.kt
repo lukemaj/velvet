@@ -51,6 +51,8 @@ data class WatchProgress(
     val remainingMinutes: Int,
     /** When this title was last played, when the data layer knows. */
     val lastWatchedEpochMs: Long? = null,
+    /** The data layer's own id of the episode in progress, for ids that do not spell out season and episode. */
+    val videoId: String? = null,
 )
 
 data class ContinueItem(val title: Title, val progress: WatchProgress)

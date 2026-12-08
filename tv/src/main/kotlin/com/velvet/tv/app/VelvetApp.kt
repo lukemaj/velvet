@@ -13,12 +13,13 @@ import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.fake.GeneratedArtFetcher
 import com.velvet.feature.api.SourcePicks
-import com.velvet.feature.player.withoutCredentials
+import com.velvet.feature.api.SourcePick
+import com.velvet.tv.app.data.ResumeStorage
 import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -31,34 +32,53 @@ class AppGraph(context: Context) {
 
     /** For short clean-up work that must finish after a screen has gone. */
     val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val resumeStore: PlaybackResumeStore by lazy {
-        PlaybackResumeStore.create(context).also { store ->
-            // A process that died mid-film left its source's address in the newest resume
-            // record. Only the position may stay.
-            background.launch {
-                runCatching { store.getMostRecent()?.let { store.save(it.copy(source = withoutCredentials(it.source), lastResolvedUrl = null)) } }
-            }
-        }
+    private val resume: ResumeStorage by lazy {
+        ResumeStorage(context).also { storage -> background.launch { runCatching { storage.cleanAll() } } }
     }
+
+    /** Keeps positions only: no source address, header or resolved URL is ever written through it. */
+    val resumeStore: PlaybackResumeStore get() = resume.store
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
+    private val sourcePicks = StoredSourcePicks(context) { real.accountScope }
     val real: RealData by lazy {
-        RealData(client, scope, StoredSourcePicks(context)).also { real ->
-            // The launcher's Watch Next row is brought up to date when the account has synced
-            // and whenever playback pauses or ends, not on every progress write in between.
+        RealData(
+            client, scope, sourcePicks,
+            onAccountGone = {
+                // What this TV kept for the account outside the data layer: where it stopped, and which sources it chose.
+                sourcePicks.clear()
+                background.launch { runCatching { resume.deleteAll() } }
+            },
+        ).also { real ->
+            // The launcher's Watch Next row follows the account: emptied when it leaves, and
+            // brought up to date when it has synced and whenever playback pauses or ends. The
+            // latest list always wins; an older one still being written is abandoned.
             val publisher = WatchNextPublisher(context)
-            scope.launch { real.watchNextDue.collect { publisher.sync(real.continueWatching.first()) } }
+            scope.launch { real.watchNext.collectLatest { publisher.sync(it) } }
         }
     }
 }
 
 /**
  * The viewer's manual source choices, kept in app-private storage so they
- * survive a restart. One short entry per title the viewer chose a source for.
+ * survive a restart: one short entry per account and title. An entry holds
+ * two short hashes and labels, never an address.
  */
-class StoredSourcePicks(context: Context) : SourcePicks {
+class StoredSourcePicks(context: Context, private val accountScope: () -> String) : SourcePicks {
     private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
-    override fun pickFor(titleId: String): String? = prefs.getString(titleId, null)
-    override fun remember(titleId: String, pickKey: String) = prefs.edit().putString(titleId, pickKey).apply()
+    private fun key(titleId: String) = "${accountScope()}|$titleId"
+    override fun pickFor(titleId: String): SourcePick? = decodePick(prefs.getString(key(titleId), null))
+    override fun remember(titleId: String, pick: SourcePick) = prefs.edit().putString(key(titleId), encodePick(pick)).apply()
+    fun clear() = prefs.edit().clear().apply()
+}
+
+/** A pick as one stored line: the exact stream's fingerprint, a tab, the group. */
+fun encodePick(pick: SourcePick): String = "${pick.exact.orEmpty()}\t${pick.group}"
+
+/** Null for nothing stored and for an entry from before picks named the exact stream. */
+fun decodePick(stored: String?): SourcePick? {
+    val cut = stored?.indexOf('\t') ?: return null
+    if (cut < 0) return null
+    return SourcePick(stored.substring(0, cut).takeIf { it.isNotEmpty() }, stored.substring(cut + 1))
 }
 
 class VelvetApp : Application(), SingletonImageLoader.Factory {

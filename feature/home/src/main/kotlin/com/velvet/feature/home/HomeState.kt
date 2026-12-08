@@ -10,6 +10,7 @@ import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.notice
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.TABS_ZONE
@@ -24,6 +25,7 @@ interface HomeNavigator {
     fun openDetails(titleId: String)
     fun play(title: Title)
     fun openTab(tab: Tab)
+    fun message(text: String)
 }
 
 internal const val HERO = "hero"
@@ -33,7 +35,7 @@ internal fun rowZone(rowId: String) = "row:$rowId"
 class HomeState(
     private val data: VelvetData,
     private val nav: HomeNavigator,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     /** Home has the hero; the other sections are rows only. */
     val section: Section = Section.Home,
 ) : KeyTarget {
@@ -128,8 +130,10 @@ class HomeState(
                     val t = currentFeatured ?: return@Zone
                     when (i) {
                         0 -> nav.play(t)
-                        1 -> data.watchState.setOnWatchlist(t.id, t.id !in data.watchState.watchlist.value)
-                        2 -> data.watchState.setWatched(t.id, t.id !in data.watchState.watched.value)
+                        // The buttons show what the data layer holds, so a change that was not
+                        // kept leaves them as they were; the viewer is told why.
+                        1 -> scope.launch { data.watchState.setOnWatchlist(t.id, t.id !in data.watchState.watchlist.value).notice?.let(nav::message) }
+                        2 -> scope.launch { data.watchState.setWatched(t.id, t.id !in data.watchState.watched.value).notice?.let(nav::message) }
                         else -> nav.openDetails(t.id)
                     }
                 },

@@ -15,7 +15,7 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.autoplaySource
 import com.velvet.feature.api.chooseSource
-import com.velvet.feature.api.pickKey
+import com.velvet.feature.api.pick
 import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.nextInSeason
 import com.velvet.feature.api.seasonAfter
@@ -130,8 +130,16 @@ class PlayerState(
     private var advancing = false
     private var lastProgressReportMs = 0L
 
+    /** True between a Started report and the Stopped or Finished that ends it. */
+    private var sessionOpen = false
+
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
+        when (moment) {
+            PlaybackMoment.Started -> sessionOpen = true
+            PlaybackMoment.Stopped, PlaybackMoment.Finished -> sessionOpen = false
+            else -> Unit
+        }
         lastProgressReportMs = e.positionMs()
         data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs, seeked))
     }
@@ -139,6 +147,22 @@ class PlayerState(
     /** False between the app leaving the screen and coming back. Nothing starts playing then. */
     private var started = true
     private var startWhenVisible: SavedPosition? = null
+
+    /** The position the title was opened with: the account's, and when it was saved. */
+    private var opened = SavedPosition(0L, 0L)
+
+    /** Where the engine that replaces the current one starts. */
+    private fun carried(): SavedPosition =
+        carriedPosition(engine?.positionMs(), engine?.hasPlayed == true, opened, System.currentTimeMillis())
+
+    /**
+     * Tells the data layer a new engine is playing. A source switch stays inside
+     * the play that is already open, as a jump; only the first engine, or the
+     * one after a stop, opens a new play.
+     */
+    private fun reportEngineStarted() {
+        if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
+    }
 
     /** Why nothing is playing, whichever side it came from: the data, the server setting, or the player. */
     val failure: String? get() = problem ?: engine?.error?.let { "This source could not be played.\n$it" }
@@ -171,6 +195,7 @@ class PlayerState(
             problem = loaded.problem
             if (problem != null) return@launch
             val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs)
+            opened = from
             if (!started) {
                 // The lookup finished after the viewer left for the launcher. Playing now
                 // would be sound from a screen nobody sees; wait until the app is back.
@@ -184,7 +209,7 @@ class PlayerState(
     private fun begin(loaded: PlaybackItem, from: SavedPosition) {
         startEngine(loaded, from)
         if (problem != null) return
-        report(PlaybackMoment.Started)
+        reportEngineStarted()
         refresh()
         focus.focus(restZone())
         armHide()
@@ -329,13 +354,14 @@ class PlayerState(
     private fun pickSource(i: Int) {
         if (i == sourceIndex) return
         val loaded = item ?: return
-        val at = engine?.positionMs() ?: 0L
-        sourceIndex = i
-        loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pickKey) }
-        audioIndex = 0
         // The spot the viewer is at now is newer than anything stored for the other source.
-        startEngine(loaded, SavedPosition(at, System.currentTimeMillis()))
-        if (problem == null) report(PlaybackMoment.Started)
+        // A source that never started has no such spot: the saved position still stands.
+        val from = carried()
+        sourceIndex = i
+        loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
+        audioIndex = 0
+        startEngine(loaded, from)
+        if (problem == null) reportEngineStarted()
         refresh()
     }
 
@@ -388,13 +414,13 @@ class PlayerState(
     /** Whether the failure screen can offer another source. */
     val canChooseSource: Boolean get() = (item?.sources?.size ?: 0) > 1
 
-    private var stoppedAtMs: Long? = null
+    private var stoppedAt: SavedPosition? = null
 
     fun onStop() {
         started = false
         val e = engine ?: return
-        stoppedAtMs = e.positionMs()
-        if (!advancing) report(PlaybackMoment.Stopped)
+        stoppedAt = carried()
+        if (sessionOpen) report(PlaybackMoment.Stopped)
         e.onStop()
         hudVisible = true
         hideJob?.cancel()
@@ -408,11 +434,11 @@ class PlayerState(
             startWhenVisible = null
             return begin(loaded, from)
         }
-        val at = stoppedAtMs ?: return
-        stoppedAtMs = null
+        val from = stoppedAt ?: return
+        stoppedAt = null
         if (engine is ControllerEngine) {
-            startEngine(loaded, SavedPosition(at, System.currentTimeMillis()))
-            report(PlaybackMoment.Started)
+            startEngine(loaded, from)
+            if (problem == null) reportEngineStarted()
         }
         refresh()
         // The HUD came back up while the app was away; let it fade again.
@@ -422,7 +448,7 @@ class PlayerState(
     fun release() {
         hideJob?.cancel()
         // Leaving the player. A finished title already said so, and a stopped app already reported.
-        if (!advancing && stoppedAtMs == null) report(PlaybackMoment.Stopped)
+        if (sessionOpen) report(PlaybackMoment.Stopped)
         engine?.release()
         engine = null
     }

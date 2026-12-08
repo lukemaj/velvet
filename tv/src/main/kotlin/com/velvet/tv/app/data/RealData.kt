@@ -1,6 +1,14 @@
 package com.velvet.tv.app.data
 
 import com.velvet.core.data.VelvetDataClient
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.async
+import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
@@ -73,6 +81,8 @@ class RealData(
     private val sourcePicks: SourcePicks = InMemorySourcePicks(),
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val work: CoroutineDispatcher = Dispatchers.Default,
+    /** Called when an account leaves this TV: what the app stored for it outside this class goes too. */
+    private val onAccountGone: () -> Unit = {},
 ) {
     // What screens have been shown, kept so a later toggle or progress report
     // can hand the data layer the full item it asks for.
@@ -92,15 +102,39 @@ class RealData(
     var accountScope: String = NO_ACCOUNT
         private set
 
-    /** Fires when the launcher's Watch Next row should be brought up to date: after a sync, and when playback pauses or ends. */
-    val watchNextDue = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /**
+     * One stay of one account on this TV, or of none. [number] grows with every
+     * change, so work begun for an earlier stay can tell it is no longer wanted.
+     */
+    private data class AccountSession(val number: Int, val scope: String, val replacedAnother: Boolean)
 
-    /** Drops everything cached for the signed-in account: titles seen, their details, their sources, open play sessions. */
+    private val session = MutableStateFlow<AccountSession?>(null)
+
+    // Counts account changes. Work carries the number it started under and is dropped when it differs.
+    @Volatile
+    private var epoch = 0
+
+    // Says the launcher's Watch Next row should be brought up to date: after a sync, and when
+    // playback pauses or ends. Carries the epoch of the work that asked.
+    private val watchNextDue = MutableSharedFlow<Int>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** Short notes for the viewer about something that could not be saved. */
+    val messages = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * Drops everything held for the signed-in account: titles seen, their details,
+     * their sources, open play sessions, and playback reports still waiting. The
+     * launcher's row is emptied, and nothing begun before this call can fill it again.
+     */
     fun forgetAccount() {
+        val next = ++epoch
         previews.clear()
         metas.clear()
         sourceCache.clear()
         sessions.clear()
+        accountScope = NO_ACCOUNT
+        session.value = AccountSession(next, NO_ACCOUNT, replacedAnother = true)
+        onAccountGone()
     }
 
     private fun seen(preview: MetaPreview): Title {
@@ -117,11 +151,13 @@ class RealData(
         scope.launch(io) {
             serverConfig = runCatching { client.account.getRemoteServerConfig() }.getOrNull()
             if (!client.account.observeAccountState().first().stremioSignedIn) return@launch
+            // The account this sync is for, once this class has taken note of it.
+            val startedIn = session.filterNotNull().first { it.scope != NO_ACCOUNT }.number
             runCatching { client.account.refreshAddons() }
             runCatching { client.library.syncWithRemote() }
             runCatching { client.watchlist.syncWatchlistAndLists() }
             runCatching { client.account.flushOfflineQueue() }
-            watchNextDue.tryEmit(Unit)
+            watchNextDue.tryEmit(startedIn)
         }
     }
 
@@ -170,10 +206,29 @@ class RealData(
         }
     }
 
-    /** Continue Watching as the launcher's Watch Next row needs it. */
-    val continueWatching: Flow<List<ContinueItem>> = client.library.observeContinueWatching()
+    private val continueWatching: Flow<List<ContinueItem>> = client.library.observeContinueWatching()
         .map { items -> items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
         .distinctUntilChanged().flowOn(io)
+
+    /**
+     * What the launcher's Watch Next row should hold, each time it should change.
+     * Signed out, or right after one account replaced another, that is nothing.
+     * While an account is signed in it is that account's Continue Watching, sent
+     * when a sync or a play that began under the same account has settled. Work
+     * begun under an earlier account is ignored, so it cannot put its titles back.
+     * Collect with `collectLatest`, so a newer list always replaces an older one.
+     */
+    val watchNext: Flow<List<ContinueItem>> = session.filterNotNull().flatMapLatest { current ->
+        flow {
+            if (current.replacedAnother || current.scope == NO_ACCOUNT) emit(emptyList())
+            if (current.scope != NO_ACCOUNT) {
+                watchNextDue.filter { it == current.number }.collect {
+                    val items = continueWatching.first()
+                    if (epoch == current.number) emit(items)
+                }
+            }
+        }
+    }
 
     private val watchlistRow: Flow<HomeRow?> = client.watchlist.observeWatchlist().map { items ->
         items.takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
@@ -194,9 +249,11 @@ class RealData(
     }
 
     // One load of the Home catalogs serves the hero, the rows and Search's first page. It
-    // stops five seconds after the last of them stops listening.
+    // stops five seconds after the last of them stops listening and then forgets what it
+    // held. Another account starts it over, from an empty list.
     private val homeCatalogs: Flow<List<HomeRow.Posters>> =
-        catalogRows(limit = 10, withType = true) { true }.shareIn(scope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        session.filterNotNull().flatMapLatest { catalogRows(limit = 10, withType = true) { true } }
+            .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L), replay = 1)
 
     private val home = object : HomeRepository {
         // The hero shows the first loaded catalog's leading titles.
@@ -226,15 +283,21 @@ class RealData(
             .map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
             .flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
-        override fun setOnWatchlist(titleId: String, on: Boolean) {
-            val preview = previewFor(titleId) ?: return
-            scope.launch(io) { runCatching { client.watchlist.toggleWatchlist(preview, on) } }
+        // The sets above follow the data layer, which keeps a change only when it was
+        // saved (or, for Trakt, queued). So a failed change leaves the screen as it was.
+        override suspend fun setOnWatchlist(titleId: String, on: Boolean): WriteOutcome {
+            val preview = previewFor(titleId) ?: return WriteOutcome.NotSaved
+            return write { watchlistOutcome(client.watchlist.toggleWatchlist(preview, on)) }
         }
 
-        override fun setWatched(titleId: String, watched: Boolean) {
-            val preview = previewFor(titleId) ?: return
-            scope.launch(io) { runCatching { client.library.markWatched(preview, watched) } }
+        override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {
+            val preview = previewFor(titleId) ?: return WriteOutcome.NotSaved
+            return write { libraryOutcome(client.library.markWatched(preview, watched)) }
         }
+
+        // In the app's scope: leaving the screen does not abandon a change half made.
+        private suspend fun write(change: suspend () -> WriteOutcome): WriteOutcome =
+            scope.async(io) { runCatching { change() }.getOrDefault(WriteOutcome.NotSaved) }.await()
     }
 
     // ---- titles ----
@@ -316,45 +379,76 @@ class RealData(
         }
     }
 
+    /** The season and episode an addon's own video id stands for, read from the title's episode list. */
+    suspend fun episodeFor(titleId: String, videoId: String): EpisodeRef? {
+        val key = ContentKey.parse(titleId) ?: return null
+        return episodeOfVideo(meta(key)?.videos.orEmpty(), videoId)
+    }
+
     // ---- playback reporting ----
 
     private class Session(val id: String, var lastLibraryWritePositionMs: Long, var wroteLibrary: Boolean = false)
     private val sessions = ConcurrentHashMap<String, Session>()
 
+    /** A report and the account epoch it was made under. */
+    private class Queued(val report: PlaybackReport, val epoch: Int)
+
     // Reports are handled one at a time, in the order the player sent them. A pause can
     // never overtake the progress before it, and a finish is always the last word.
-    private val reports = Channel<PlaybackReport>(Channel.UNLIMITED)
-    private val reporter = PlaybackReporter { r -> reports.trySend(r) }
+    private val reports = Channel<Queued>(Channel.UNLIMITED)
+    private val reporter = PlaybackReporter { r -> reports.trySend(Queued(r, epoch)) }
 
-
-    private suspend fun handle(r: PlaybackReport) {
+    private suspend fun handle(queued: Queued) {
+        val r = queued.report
+        // Made under an account that has since left: it must reach neither the library nor Trakt.
+        fun stale() = queued.epoch != epoch
+        if (stale()) return
         val key = ContentKey.parse(r.titleId) ?: return
         val preview = previewFor(r.titleId) ?: return
         val videoId = videoIdOf(metas[r.titleId], key, r.season, r.episode).takeIf { r.season != null }
         val sessionKey = "${r.titleId}|${r.season}|${r.episode}"
+        val ending = r.moment == PlaybackMoment.Stopped || r.moment == PlaybackMoment.Finished
         val session = if (r.moment == PlaybackMoment.Started) Session(UUID.randomUUID().toString(), r.positionMs).also { sessions[sessionKey] = it }
         else sessions[sessionKey] ?: return
+        if (ending) sessions.remove(sessionKey)
         if (r.durationMs <= 0L) return
 
+        // One library write. The first of a play opens it there, under this episode's own id.
+        // The bookkeeping moves only when the write was saved, so a failed one is tried again.
+        suspend fun record(): LibraryWriteResult? {
+            if (stale()) return null
+            val result = client.library.recordPlaybackProgress(
+                preview, r.positionMs, r.durationMs, videoId,
+                isSeek = r.seeked && session.wroteLibrary, isNewPlaySession = !session.wroteLibrary,
+            )
+            if (result == LibraryWriteResult.Saved) {
+                session.wroteLibrary = true
+                session.lastLibraryWritePositionMs = r.positionMs
+            }
+            return result
+        }
+
         when (r.moment) {
+            // Written at once, at the position playback starts from, so the title and episode
+            // being watched are known from the first second and a short play still counts.
+            PlaybackMoment.Started -> record()
+            PlaybackMoment.Paused, PlaybackMoment.Progress -> {
+                // A write every LIBRARY_WRITE_MS of playback, at once after a jump (to the very
+                // start included), and on pause.
+                val due = kotlin.math.abs(r.positionMs - session.lastLibraryWritePositionMs) >= LIBRARY_WRITE_MS
+                if (!session.wroteLibrary || r.seeked || due || (r.moment == PlaybackMoment.Paused && r.positionMs > 0L)) record()
+            }
             PlaybackMoment.Stopped, PlaybackMoment.Finished -> {
+                // The data layer must know which episode this was before it settles it.
+                if (!session.wroteLibrary) record()
+                if (stale()) return
                 // The end of this play: the data layer settles the title (watched, next
                 // episode, or off Continue Watching) from the final position.
-                client.library.finishPlaybackSession(preview, r.positionMs, r.durationMs, videoId)
-                sessions.remove(sessionKey)
+                val result = client.library.finishPlaybackSession(preview, r.positionMs, r.durationMs, videoId)
+                // Progress is otherwise saved without a word. A stop that was lost is worth one.
+                if (result == LibraryWriteResult.Offline && !stale()) messages.tryEmit(PROGRESS_NOT_SAVED)
             }
-            PlaybackMoment.Paused, PlaybackMoment.Progress -> {
-                // A write every LIBRARY_WRITE_MS of playback, at once after a jump, and on pause.
-                val due = kotlin.math.abs(r.positionMs - session.lastLibraryWritePositionMs) >= LIBRARY_WRITE_MS
-                if (r.positionMs > 0L && (r.moment == PlaybackMoment.Paused || r.seeked || due)) {
-                    session.lastLibraryWritePositionMs = r.positionMs
-                    client.library.recordPlaybackProgress(
-                        preview, r.positionMs, r.durationMs, videoId, isSeek = r.seeked, isNewPlaySession = !session.wroteLibrary,
-                    )
-                    session.wroteLibrary = true
-                }
-            }
-            PlaybackMoment.Started, PlaybackMoment.Resumed -> Unit
+            PlaybackMoment.Resumed -> Unit
         }
 
         // Trakt: start, pause and stop only. The data layer decides whether to send.
@@ -364,7 +458,7 @@ class RealData(
             PlaybackMoment.Stopped, PlaybackMoment.Finished -> TraktScrobbleAction.STOP
             PlaybackMoment.Progress -> null
         }
-        if (action != null) {
+        if (action != null && !stale()) {
             runCatching {
                 client.scrobble.scrobble(
                     TraktScrobbleRequest(
@@ -381,7 +475,7 @@ class RealData(
             }
         }
         // The launcher's row changes when playback settles, not on every progress write.
-        if (r.moment != PlaybackMoment.Progress && r.moment != PlaybackMoment.Started && r.moment != PlaybackMoment.Resumed) watchNextDue.tryEmit(Unit)
+        if (r.moment == PlaybackMoment.Paused || ending) watchNextDue.tryEmit(queued.epoch)
     }
 
     val data = VelvetData(home = home, watchState = watchState, titles = titles, search = search, playback = reporter, sourcePicks = sourcePicks)
@@ -390,12 +484,20 @@ class RealData(
     // declared above, and must not run before every one of them exists.
     init {
         scope.launch(io) {
+            var first = true
             client.account.observeAccountState().collect { state ->
                 val now = state.stremioUser?.id?.takeIf { state.stremioSignedIn }?.let(::accountScopeOf) ?: NO_ACCOUNT
-                if (now != accountScope) {
+                if (first) {
+                    // The account this TV already had when the app started. Nothing was held for
+                    // another one, so nothing is dropped: Home may have loaded its rows already.
+                    first = false
+                    accountScope = now
+                    session.value = AccountSession(epoch, now, replacedAnother = session.value != null)
+                } else if (now != accountScope) {
                     // Another account, or none: nothing looked up for the previous one may be shown or played.
                     forgetAccount()
                     accountScope = now
+                    session.value = AccountSession(epoch, now, replacedAnother = true)
                 }
             }
         }
@@ -415,6 +517,7 @@ class RealData(
         const val LIBRARY_WRITE_MS = 30_000L
         const val TRENDING_WAIT_MS = 8_000L
         const val NO_ACCOUNT = "none"
+        const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
 
         fun accountScopeOf(userId: String): String =
             MessageDigest.getInstance("SHA-256").digest(userId.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }

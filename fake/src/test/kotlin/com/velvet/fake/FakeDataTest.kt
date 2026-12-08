@@ -41,7 +41,7 @@ class FakeDataTest {
     }
 
     @Test
-    fun watchlistAndWatchedAreIndependentFacts() {
+    fun watchlistAndWatchedAreIndependentFacts() = runTest {
         val watch = FakeWatchState(initialWatchlist = emptySet())
         watch.setWatched("hollow", true)
         assertFalse("hollow" in watch.watchlist.value)

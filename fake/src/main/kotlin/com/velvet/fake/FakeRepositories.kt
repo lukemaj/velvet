@@ -15,6 +15,7 @@ import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleRepository
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.WriteOutcome
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,8 +30,15 @@ class FakeWatchState(initialWatchlist: Set<String> = FakeCatalog.initialWatchlis
     override val watchlist: StateFlow<Set<String>> = _watchlist
     override val watched: StateFlow<Set<String>> = _watched
 
-    override fun setOnWatchlist(titleId: String, on: Boolean) = _watchlist.update { if (on) it + titleId else it - titleId }
-    override fun setWatched(titleId: String, watched: Boolean) = _watched.update { if (watched) it + titleId else it - titleId }
+    override suspend fun setOnWatchlist(titleId: String, on: Boolean): WriteOutcome {
+        _watchlist.update { if (on) it + titleId else it - titleId }
+        return WriteOutcome.Saved
+    }
+
+    override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {
+        _watched.update { if (watched) it + titleId else it - titleId }
+        return WriteOutcome.Saved
+    }
 }
 
 class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {

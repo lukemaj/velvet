@@ -19,8 +19,8 @@ import com.velvet.player.PlaybackRequest
 import com.velvet.player.VelvetPlayerController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -39,6 +39,9 @@ interface PlayerEngine {
 
     /** True while the picture has not started or has stalled. */
     val buffering: Boolean
+
+    /** True once this engine has shown a picture, so its position is where the viewer really is. */
+    val hasPlayed: Boolean
 
     /** Set when playback failed for good. Already redacted; safe to show. */
     val error: String?
@@ -72,6 +75,7 @@ class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : Play
         private set
     override val decodingToPcm: Boolean? = null
     override val buffering: Boolean = false
+    override val hasPlayed: Boolean = true
     override val error: String? = null
     override val video: VideoOutput? = null
 
@@ -122,7 +126,7 @@ class PlaybackDeps(
     val serverConfig: () -> RemoteServerConfig?,
     /** Identifies the signed-in account without naming it. Part of every resume key. */
     val accountScope: () -> String = { "none" },
-    /** Outlives a screen: used for the short clean-up after a player closes. */
+    /** Outlives a screen: the last position is written here after a player has closed. */
     val background: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 )
 
@@ -165,15 +169,17 @@ class ControllerEngine(
     private var anchorClockMs = SystemClock.elapsedRealtime()
     private var ready = false
     private var actuallyPlaying = true
-    private var everPlayed = false
-    private var released = false
+    override var hasPlayed = false
+        private set
+    private var stopped = false
     private val job: Job
     private val startTimeout: Job
 
     init {
         job = scope.launch {
-            // Decide where to start and leave that, without any address or header, as this
-            // source's record. The controller resumes from it and resolves the source afresh.
+            // Decide where to start and leave that as this source's record. The controller
+            // resumes from it. The app's store keeps no address or header, so the controller
+            // resolves the source afresh every time.
             val local = runCatching { deps.resumeStore.get(contentKey) }.getOrNull()
             val start = startPosition(local?.let { SavedPosition(it.positionMs, it.updatedAtMs) }, requested, fallbackDurationMs)
             anchorPositionMs = start
@@ -185,7 +191,7 @@ class ControllerEngine(
                     ),
                 )
             }
-            if (released) return@launch
+            if (stopped) return@launch
             controller.start(
                 PlaybackRequest(
                     fixtureId = "app",
@@ -201,7 +207,7 @@ class ControllerEngine(
                 if (ui.positionMs > 0L || ready) anchorPositionMs = ui.positionMs
                 anchorClockMs = SystemClock.elapsedRealtime()
                 ready = ui.playbackState == Player.STATE_READY
-                if (ready) everPlayed = true
+                if (ready) hasPlayed = true
                 buffering = !ready && ui.status != "ENDED" && ui.status != "ERROR"
                 if (ui.status == "ERROR") error = ui.lastError ?: "Playback failed"
                 if (ui.status == "ENDED") {
@@ -216,10 +222,10 @@ class ControllerEngine(
         // A source with nothing behind it (a dead torrent) would load forever. Say so instead.
         startTimeout = scope.launch {
             delay(START_TIMEOUT_MS)
-            if (!everPlayed && error == null) {
+            if (!hasPlayed && error == null) {
                 error = "The stream did not start within ${START_TIMEOUT_MS / 1000} seconds."
                 playing = false
-                controller.onStop()
+                stop()
             }
         }
     }
@@ -259,35 +265,35 @@ class ControllerEngine(
     override fun detach() = controller.detachViews()
     override fun onStop() {
         playing = false
-        controller.onStop()
-        scrubStoredRecord()
+        stop()
     }
 
-    override fun release() {
-        released = true
-        job.cancel()
-        startTimeout.cancel()
-        controller.release()
-        scrubStoredRecord()
-    }
+    override fun release() = stop()
 
     /**
-     * While it plays, the controller keeps the source and its resolved address
-     * in the resume record. Once playback is over only the position may stay.
+     * Ends this engine for good: the read of the saved position, the wait for
+     * the stream, and inside the controller the resolving of the source, which
+     * only its release cancels. Coming back to the app builds a fresh engine.
      */
-    private fun scrubStoredRecord() {
-        val key = contentKey
-        val clean = withoutCredentials(stream)
-        val store = deps.resumeStore
-        deps.background.launch {
-            // After the controller's own last write.
-            delay(SCRUB_DELAY_MS)
-            runCatching { store.get(key)?.let { store.save(it.copy(source = clean, lastResolvedUrl = null)) } }
+    private fun stop() {
+        if (stopped) return
+        stopped = true
+        job.cancel()
+        startTimeout.cancel()
+        // The controller's own last write is cancelled along with it, so the place the
+        // viewer stopped at is written here.
+        if (hasPlayed) {
+            val record = PlaybackResumeRecord(
+                contentKey = contentKey, source = withoutCredentials(stream), positionMs = positionMs(),
+                durationMs = durationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
+            )
+            val store = deps.resumeStore
+            deps.background.launch { runCatching { store.save(record) } }
         }
+        controller.release()
     }
 
     private companion object {
         const val START_TIMEOUT_MS = 45_000L
-        const val SCRUB_DELAY_MS = 750L
     }
 }

@@ -121,4 +121,17 @@ class PlayerLogicTest {
         val trueHd = SourceOption("s", "4K", "Dolby Vision", "TrueHD 7.1 Atmos", "61.2 GB", "Relay", decodesToPcm = true)
         assertEquals("PCM 7.1" to "TrueHD decoded on TV", pcmBadge(trueHd))
     }
+
+    @Test
+    fun aSourceThatNeverStartedHandsOnTheSavedPositionNotItsOwn() {
+        val opened = SavedPosition(1_800_000L, updatedAtMs = 500L)
+        // The default source failed: its engine sits wherever it was told to start, and
+        // has no claim to be newer than what the account saved.
+        assertEquals(opened, carriedPosition(enginePositionMs = 0L, engineHasPlayed = false, opened = opened, nowMs = 9_000L))
+        assertEquals(opened, carriedPosition(enginePositionMs = null, engineHasPlayed = false, opened = opened, nowMs = 9_000L))
+        // One that played knows where the viewer is, as of now.
+        assertEquals(SavedPosition(1_900_000L, 9_000L), carriedPosition(1_900_000L, engineHasPlayed = true, opened = opened, nowMs = 9_000L))
+        // And the next source then resumes there, even with an older record of its own.
+        assertEquals(1_800_000L, startPosition(local = null, requested = carriedPosition(0L, false, opened, 9_000L), durationMs = 7_200_000L))
+    }
 }

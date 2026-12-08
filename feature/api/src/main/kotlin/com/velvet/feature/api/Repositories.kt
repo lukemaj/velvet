@@ -28,11 +28,34 @@ interface WatchStateRepository {
     val watchlist: StateFlow<Set<String>>
     val watched: StateFlow<Set<String>>
 
-    /** Applies at once to [watchlist]; syncing outward is the implementation's job. */
-    fun setOnWatchlist(titleId: String, on: Boolean)
+    /** [watchlist] changes only when the change was kept; the result says whether it was. */
+    suspend fun setOnWatchlist(titleId: String, on: Boolean): WriteOutcome
 
-    fun setWatched(titleId: String, watched: Boolean)
+    suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome
 }
+
+/** How a change the viewer asked for ended. */
+enum class WriteOutcome {
+    Saved,
+
+    /** Kept on this TV and queued; it reaches Trakt when the connection is back. */
+    WillSyncLater,
+
+    /** Not kept anywhere. The screen still shows the state from before. */
+    NotSaved,
+
+    /** Trakt has no such title, so its watchlist cannot hold it. */
+    NotOnTrakt,
+}
+
+/** What to tell the viewer, or null when the change simply worked. */
+val WriteOutcome.notice: String?
+    get() = when (this) {
+        WriteOutcome.Saved -> null
+        WriteOutcome.WillSyncLater -> "Will sync to Trakt"
+        WriteOutcome.NotSaved -> "Not saved, no connection"
+        WriteOutcome.NotOnTrakt -> "Trakt does not list this title"
+    }
 
 interface TitleRepository {
     suspend fun details(titleId: String): TitleDetails?

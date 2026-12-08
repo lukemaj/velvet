@@ -7,7 +7,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -18,13 +17,18 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.ObserverModifierNode
+import androidx.compose.ui.node.SemanticsModifierNode
+import androidx.compose.ui.node.invalidateSemantics
+import androidx.compose.ui.node.observeReads
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.focused
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 
@@ -38,15 +42,62 @@ fun ZoneFocus.focusedState(zone: String, index: Int): State<Boolean> =
  * name, that it is a button, whether the remote is on it, and how to press it.
  * Focus here is plain state, so without this TalkBack would see nothing move.
  */
-fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String, state: String? = null): Modifier = composed {
-    // Read as state here, so the item's semantics are rebuilt the moment focus reaches or leaves it.
-    val isFocused by focus.focusedState(zone, index)
-    semantics(mergeDescendants = true) {
+fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String, state: String? = null): Modifier =
+    this then ZoneItemElement(focus, zone, index, label, state)
+
+private data class ZoneItemElement(
+    val focus: ZoneFocus,
+    val zone: String,
+    val index: Int,
+    val label: String,
+    val state: String?,
+) : ModifierNodeElement<ZoneItemNode>() {
+    override fun create() = ZoneItemNode(focus, zone, index, label, state)
+
+    override fun update(node: ZoneItemNode) {
+        node.focus = focus
+        node.zone = zone
+        node.index = index
+        node.label = label
+        node.state = state
+        node.watchFocus()
+        node.invalidateSemantics()
+    }
+}
+
+/**
+ * One node per item and nothing composed. It watches whether the remote is on
+ * its item and asks for new semantics only when that changes, so moving focus
+ * touches the two items involved and no others.
+ */
+private class ZoneItemNode(
+    var focus: ZoneFocus,
+    var zone: String,
+    var index: Int,
+    var label: String,
+    var state: String?,
+) : Modifier.Node(), SemanticsModifierNode, ObserverModifierNode {
+    private var isFocused = false
+
+    override val shouldMergeDescendantSemantics: Boolean get() = true
+
+    override fun onAttach() = watchFocus()
+
+    override fun onObservedReadsChanged() = watchFocus()
+
+    fun watchFocus() {
+        if (!isAttached) return
+        val before = isFocused
+        observeReads { isFocused = focus.isFocused(zone, index) }
+        if (before != isFocused) invalidateSemantics()
+    }
+
+    override fun SemanticsPropertyReceiver.applySemantics() {
         contentDescription = label
         role = Role.Button
         focused = isFocused
         selected = isFocused
-        if (state != null) stateDescription = state
+        state?.let { stateDescription = it }
         onClick {
             focus.focus(zone, index)
             focus.act()

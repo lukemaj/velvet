@@ -10,6 +10,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.feature.api.notice
 
 class MappingTest {
     @Test
@@ -133,5 +138,38 @@ class MappingTest {
         val p = item.toProgress(videos)
         assertEquals(1, p.season)
         assertEquals(12, p.episode)
+    }
+
+    @Test
+    fun jocIsAtmosInDolbyDigitalPlus() {
+        assertEquals("E-AC-3 5.1 Atmos", streamLabels("2160p DV DDP 5.1 JOC").audio)
+        // Part of another word is not the marker.
+        assertEquals("E-AC-3 5.1", streamLabels("2160p DDP 5.1 Jocelyn").audio)
+    }
+
+    @Test
+    fun aVideoIdIsLookedUpInTheEpisodeListNotReadAsNumbers() {
+        val videos = listOf(
+            VideoEpisode(id = "kitsu:55:11", season = 1, episode = 11),
+            VideoEpisode(id = "kitsu:55:12", season = 1, episode = 12),
+        )
+        assertEquals(EpisodeRef(1, 12), episodeOfVideo(videos, "kitsu:55:12"))
+        assertNull(episodeOfVideo(videos, "kitsu:55:99"))
+    }
+
+    @Test
+    fun libraryAnswersBecomeWhatTheScreenSays() {
+        assertEquals(WriteOutcome.Saved, libraryOutcome(LibraryWriteResult.Saved))
+        assertEquals(WriteOutcome.Saved, libraryOutcome(LibraryWriteResult.MetadataPending))
+        assertEquals(WriteOutcome.NotSaved, libraryOutcome(LibraryWriteResult.Offline))
+        assertEquals("Not saved, no connection", libraryOutcome(LibraryWriteResult.Offline).notice)
+        assertNull(libraryOutcome(LibraryWriteResult.Saved).notice)
+    }
+
+    @Test
+    fun aQueuedTraktChangeIsToldApartFromOneThatWasLost() {
+        assertEquals(WriteOutcome.Saved, watchlistOutcome(WatchlistToggleResult.Synced))
+        assertEquals("Will sync to Trakt", watchlistOutcome(WatchlistToggleResult.QueuedOffline).notice)
+        assertEquals(WriteOutcome.NotOnTrakt, watchlistOutcome(WatchlistToggleResult.UnmappedForTrakt("x")))
     }
 }

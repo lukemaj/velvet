@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         val link = intent?.data?.let(PlayLink::parse) ?: return
-        navigator.openPlayback(link.titleId, link.season, link.episode)
+        navigator.openPlayback(link)
     }
 
     /**

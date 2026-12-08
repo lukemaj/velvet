@@ -69,11 +69,13 @@ class AppNavigator(
     var popping by mutableStateOf(false)
         private set
     private var nextId = 0
-    private var pendingLink: Triple<String, Int?, Int?>? = null
+    private var pendingLink: PlayLink? = null
 
     val top: Entry? get() = stack.lastOrNull()
 
     init {
+        // Something that could not be saved while the viewer was elsewhere, such as the stop of a play.
+        real?.let { appScope.launch { it.messages.collect(toast::show) } }
         if (account == null) {
             push { HomeState(data, this, it) }
         } else {
@@ -84,7 +86,7 @@ class AppNavigator(
                 if (signedIn) {
                     real?.sync()
                     push { HomeState(data, this@AppNavigator, it) }
-                    pendingLink?.let { (id, s, e) -> openPlayback(id, s, e) }
+                    pendingLink?.let(::openPlayback)
                 } else {
                     push { SignInState(account, this@AppNavigator, it) }
                 }
@@ -220,21 +222,32 @@ class AppNavigator(
 
     override fun notAvailable(what: String) = toast.show("$what is not available yet")
 
-    /** A Watch Next card or another deep link: velvet://play/<title>?s=&e= */
-    fun openPlayback(titleId: String, season: Int?, episode: Int?) {
+    /** A Watch Next card or another deep link. */
+    fun openPlayback(link: PlayLink) {
         // Before the first screen is up the link waits; before sign-in it has nowhere to play from.
         if (stack.isEmpty()) {
-            pendingLink = Triple(titleId, season, episode)
+            pendingLink = link
             return
         }
         pendingLink = null
         if (stack.firstOrNull()?.state !is HomeState) return
-        if (!knowsTitle(titleId)) {
+        if (!knowsTitle(link.titleId)) {
             // A card from an older build, or a link that was never ours.
             toast.show("This title is no longer available")
             return
         }
         while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
-        play(titleId, season, episode, null)
+        val videoId = link.videoId
+        if (link.season != null || videoId == null || real == null) return play(link.titleId, link.season, link.episode, null)
+        // The card names its episode by the addon's own id. The title's episode list says
+        // which season and episode that is; without them the player would not know what to play.
+        linkJob?.cancel()
+        linkJob = appScope.launch {
+            val found = real.episodeFor(link.titleId, videoId)
+            if (stack.size != 1) return@launch
+            if (found == null) toast.show("This episode is no longer available") else play(link.titleId, found.season, found.episode, null)
+        }
     }
+
+    private var linkJob: Job? = null
 }

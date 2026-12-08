@@ -12,18 +12,22 @@ import com.velvet.feature.api.TitleKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** A deep link to playback: velvet://play/<title>?s=<season>&e=<episode>. */
-data class PlayLink(val titleId: String, val season: Int?, val episode: Int?) {
+/**
+ * A deep link to playback: velvet://play/<title>?s=<season>&e=<episode>, or
+ * ?v=<video id> for an episode whose id does not spell out season and episode.
+ */
+data class PlayLink(val titleId: String, val season: Int?, val episode: Int?, val videoId: String? = null) {
     fun toUri(): Uri = Uri.Builder().scheme("velvet").authority("play").appendPath(titleId).apply {
         if (season != null) appendQueryParameter("s", season.toString())
         if (episode != null) appendQueryParameter("e", episode.toString())
+        if (videoId != null) appendQueryParameter("v", videoId)
     }.build()
 
     companion object {
         fun parse(uri: Uri): PlayLink? {
             if (uri.scheme != "velvet" || uri.host != "play") return null
             val id = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
-            return PlayLink(id, uri.getQueryParameter("s")?.toIntOrNull(), uri.getQueryParameter("e")?.toIntOrNull())
+            return PlayLink(id, uri.getQueryParameter("s")?.toIntOrNull(), uri.getQueryParameter("e")?.toIntOrNull(), uri.getQueryParameter("v")?.takeIf { it.isNotBlank() })
         }
     }
 }
@@ -61,7 +65,8 @@ fun watchNextCard(item: ContinueItem): WatchNextCard {
         durationMs = durationMs,
         // The launcher loads artwork itself, so only web artwork can be handed over.
         posterUrl = item.title.landscape?.takeIf { it.startsWith("http://") || it.startsWith("https://") },
-        link = PlayLink(item.title.id, p.season, p.episode),
+        // An episode known only by its id keeps that id, so the link can still find it.
+        link = PlayLink(item.title.id, p.season, p.episode, p.videoId.takeIf { p.season == null || p.episode == null }),
         lastWatchedEpochMs = p.lastWatchedEpochMs,
     )
 }

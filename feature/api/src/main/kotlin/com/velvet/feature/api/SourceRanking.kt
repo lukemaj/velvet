@@ -1,6 +1,7 @@
 package com.velvet.feature.api
 
 import com.velvet.core.model.StreamSource
+import java.security.MessageDigest
 
 /**
  * Which source plays when the viewer has not chosen one. The standing
@@ -9,8 +10,9 @@ import com.velvet.core.model.StreamSource
  *
  * 1. resolution: 4K, then 1080p, 720p, 480p;
  * 2. dynamic range: Dolby Vision, HDR10+, HDR10, then SDR or unstated;
- * 3. audio: E-AC-3 Atmos (passed through), TrueHD Atmos (the TV decodes it to
- *    PCM, so it ranks below), other lossless, multichannel, unstated, stereo;
+ * 3. audio: E-AC-3 Atmos, also written "JOC" (passed through), TrueHD Atmos
+ *    (the TV decodes it to PCM, so it ranks below), DTS:X, TrueHD, DTS-HD,
+ *    multichannel, unstated, stereo;
  * 4. a source served directly over HTTP, such as a home library, before one
  *    that has to be fetched;
  * 5. size: among files of a sane size the larger one, which has the higher
@@ -43,17 +45,25 @@ internal fun dynamicRangeRank(range: String): Int = when {
     else -> 1
 }
 
+private val MULTICHANNEL = Regex("[57]\\.1")
+private val STEREO = Regex("2\\.0")
+private val JOC = Regex("\\bJOC\\b", RegexOption.IGNORE_CASE)
+private val SIZE_LABEL = Regex("(\\d+(?:\\.\\d+)?)\\s*(GB|MB)", RegexOption.IGNORE_CASE)
+
 internal fun audioRank(audio: String): Int {
-    val atmos = audio.contains("Atmos", ignoreCase = true)
+    // "JOC" is how a release names Atmos carried in Dolby Digital Plus.
+    val atmos = audio.contains("Atmos", ignoreCase = true) || JOC.containsMatchIn(audio)
     val trueHd = audio.contains("TrueHD", ignoreCase = true)
-    val lossless = trueHd || audio.contains("DTS-HD", ignoreCase = true) || audio.contains("DTS:X", ignoreCase = true)
+    val eac3 = audio.contains("E-AC-3", ignoreCase = true)
     return when {
-        atmos && !trueHd && audio.contains("E-AC-3", ignoreCase = true) -> 60
+        atmos && eac3 && !trueHd -> 60
         atmos && trueHd -> 50
-        lossless -> 40
-        Regex("[57]\\.1").containsMatchIn(audio) || atmos -> 30
+        audio.contains("DTS:X", ignoreCase = true) -> 45
+        trueHd -> 42
+        audio.contains("DTS-HD", ignoreCase = true) -> 40
+        MULTICHANNEL.containsMatchIn(audio) || atmos -> 30
         audio.isBlank() -> 25
-        Regex("2\\.0").containsMatchIn(audio) || audio.contains("AAC", ignoreCase = true) -> 20
+        STEREO.containsMatchIn(audio) || audio.contains("AAC", ignoreCase = true) -> 20
         // A named codec with no channel count is most often multichannel.
         else -> 30
     }
@@ -70,7 +80,7 @@ internal fun sizeRank(gb: Double?): Double = when {
 }
 
 internal fun sizeGb(label: String): Double? {
-    val match = Regex("(\\d+(?:\\.\\d+)?)\\s*(GB|MB)", RegexOption.IGNORE_CASE).find(label) ?: return null
+    val match = SIZE_LABEL.find(label) ?: return null
     val value = match.groupValues[1].toDoubleOrNull() ?: return null
     return if (match.groupValues[2].equals("MB", ignoreCase = true)) value / 1024.0 else value
 }
@@ -82,26 +92,48 @@ internal fun sizeGb(label: String): Double? {
  */
 val SourceOption.pickKey: String get() = bingeGroup ?: "$addonName|$quality|$dynamicRange|$audio"
 
-/** The source to start with: the viewer's remembered choice for this title when it is still offered, else the default. */
-fun chooseSource(sources: List<SourceOption>, rememberedPickKey: String?): Int {
-    if (rememberedPickKey != null) {
-        val remembered = sources.indexOfFirst { it.pickKey == rememberedPickKey }
-        if (remembered >= 0) return remembered
+/**
+ * Names one exact stream without revealing it: a short hash of what makes it
+ * that stream. Two sources with the same labels still differ here.
+ */
+fun sourceFingerprint(source: StreamSource): String {
+    val identity = when (source) {
+        is StreamSource.DirectHttp -> "http|${source.url}"
+        is StreamSource.RemoteTorrent -> "torrent|${source.infoHash.lowercase()}|${source.fileIdx}|${source.seriesInfo?.season}|${source.seriesInfo?.episode}"
+    }
+    return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+}
+
+/** A viewer's manual choice: the exact stream, and the group that finds its like in another episode. */
+data class SourcePick(val exact: String?, val group: String)
+
+val SourceOption.pick: SourcePick get() = SourcePick(stream?.let(::sourceFingerprint), pickKey)
+
+/**
+ * The source to start with: the very stream the viewer chose when it is still
+ * offered, else one of the same group (the next episode's), else the default.
+ */
+fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?): Int {
+    if (remembered != null) {
+        val same = if (remembered.exact == null) -1 else sources.indexOfFirst { it.stream?.let(::sourceFingerprint) == remembered.exact }
+        if (same >= 0) return same
+        val alike = sources.indexOfFirst { it.pickKey == remembered.group }
+        if (alike >= 0) return alike
     }
     return defaultSourceIndex(sources)
 }
 
-/** Remembers which source the viewer picked by hand, per title. */
+/** Remembers which source the viewer picked by hand, per title. The app's stored one keeps them per account. */
 interface SourcePicks {
-    fun pickFor(titleId: String): String?
-    fun remember(titleId: String, pickKey: String)
+    fun pickFor(titleId: String): SourcePick?
+    fun remember(titleId: String, pick: SourcePick)
 }
 
 /** Remembers for as long as the process lives. The app supplies a stored one. */
 class InMemorySourcePicks : SourcePicks {
-    private val picks = HashMap<String, String>()
-    override fun pickFor(titleId: String): String? = picks[titleId]
-    override fun remember(titleId: String, pickKey: String) {
-        picks[titleId] = pickKey
+    private val picks = HashMap<String, SourcePick>()
+    override fun pickFor(titleId: String): SourcePick? = picks[titleId]
+    override fun remember(titleId: String, pick: SourcePick) {
+        picks[titleId] = pick
     }
 }

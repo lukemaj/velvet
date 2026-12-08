@@ -12,7 +12,8 @@ import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.firstEpisodeOf
-import com.velvet.feature.api.pickKey
+import com.velvet.feature.api.pick
+import com.velvet.feature.api.notice
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
 import com.velvet.ui.MenuItem
@@ -31,6 +32,7 @@ interface DetailsNavigator {
 
     /** Removes that screen from the stack, wherever it sits by now. */
     fun close(screen: KeyTarget)
+    fun message(text: String)
 }
 
 internal const val BUTTONS = "btns"
@@ -86,8 +88,10 @@ class DetailsState(
                     when (i) {
                         0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded })
                         1 -> openSheet()
-                        2 -> data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value)
-                        else -> data.watchState.setWatched(d.title.id, titleId !in data.watchState.watched.value)
+                        // The buttons show what the data layer holds, so a change that was not
+                        // kept leaves them as they were; the viewer is told why.
+                        2 -> scope.launch { data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value).notice?.let(nav::message) }
+                        else -> scope.launch { data.watchState.setWatched(d.title.id, titleId !in data.watchState.watched.value).notice?.let(nav::message) }
                     }
                 },
             ),
@@ -109,7 +113,7 @@ class DetailsState(
             ),
             Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
                 sourceIndex = i
-                sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pickKey) }
+                sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
                 closeSheet()
             }),
         ),

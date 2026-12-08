@@ -73,10 +73,10 @@ class SourceRankingTest {
     fun aRememberedChoiceWinsWhileItIsStillOffered() {
         val low = torrent("1080p", "", "AAC 2.0", "3 GB", group = "relay-1080")
         val high = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "25 GB", group = "relay-4k-dv")
-        assertEquals(0, chooseSource(listOf(low, high), rememberedPickKey = "relay-1080"))
-        assertEquals(1, chooseSource(listOf(low, high), rememberedPickKey = null))
+        assertEquals(0, chooseSource(listOf(low, high), SourcePick(null, "relay-1080")))
+        assertEquals(1, chooseSource(listOf(low, high), null))
         // The remembered source is gone for this episode: fall back to the default.
-        assertEquals(1, chooseSource(listOf(low, high), rememberedPickKey = "harbor-720"))
+        assertEquals(1, chooseSource(listOf(low, high), SourcePick("ffffffffffffffff", "harbor-720")))
     }
 
     @Test
@@ -84,5 +84,57 @@ class SourceRankingTest {
         val picked = torrent("4K", "HDR10", "DTS-HD MA 5.1", "38.4 GB")
         val nextEpisode = picked.copy(id = "other", sizeLabel = "41.0 GB")
         assertEquals(picked.pickKey, nextEpisode.pickKey)
+    }
+
+    private fun hashed(hash: Char, quality: String, range: String, audio: String, size: String) =
+        torrent(quality, range, audio, size).copy(id = "t$hash", stream = StreamSource.RemoteTorrent(infoHash = hash.toString().repeat(40), fileIdx = 0))
+
+    @Test
+    fun ofTwoSourcesThatLookAlikeTheOneTheViewerChoseComesBack() {
+        val first = hashed('a', "4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "24.6 GB")
+        val second = hashed('b', "4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "24.9 GB")
+        // Nothing on screen tells them apart, and their group key is the same.
+        assertEquals(first.pickKey, second.pickKey)
+        assertEquals(1, chooseSource(listOf(first, second), second.pick))
+        assertEquals(0, chooseSource(listOf(first, second), first.pick))
+    }
+
+    @Test
+    fun inAnotherEpisodeTheChoiceIsFoundByItsGroup() {
+        val chosen = hashed('a', "1080p", "", "AAC 2.0", "3 GB").copy(bingeGroup = "relay-1080")
+        val nextLow = hashed('c', "1080p", "", "AAC 2.0", "3.1 GB").copy(bingeGroup = "relay-1080")
+        val nextHigh = hashed('d', "4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "25 GB").copy(bingeGroup = "relay-4k")
+        // The exact stream is not offered for the next episode; its like is.
+        assertEquals(1, chooseSource(listOf(nextHigh, nextLow), chosen.pick))
+    }
+
+    @Test
+    fun theFingerprintNamesAStreamWithoutShowingIt() {
+        val direct = StreamSource.DirectHttp(url = "https://media.invalid/film.mkv?token=SECRET")
+        val mark = sourceFingerprint(direct)
+        assertEquals(16, mark.length)
+        assertEquals(false, mark.contains("SECRET"))
+        assertEquals(mark, sourceFingerprint(direct.copy(requestHeaders = mapOf("a" to "b"))))
+        assertEquals(false, mark == sourceFingerprint(StreamSource.DirectHttp(url = "https://media.invalid/other.mkv")))
+    }
+
+    @Test
+    fun jocIsAtmosThatPassesThroughAndBeatsTrueHd() {
+        // Both written without the word Atmos.
+        val joc = torrent("4K", "Dolby Vision", "E-AC-3 JOC 5.1", "20 GB")
+        val trueHd = torrent("4K", "Dolby Vision", "TrueHD 7.1", "21 GB")
+        assertEquals(0, defaultSourceIndex(listOf(joc, trueHd)))
+        assertEquals(1, defaultSourceIndex(listOf(trueHd, joc)))
+    }
+
+    @Test
+    fun plainTrueHdAndDtsHdAreNotTheSameRank() {
+        val trueHd = torrent("4K", "HDR10", "TrueHD 7.1", "20 GB")
+        val dtsHd = torrent("4K", "HDR10", "DTS-HD MA 7.1", "30 GB")
+        // The larger file would win a tie; the codec decides first.
+        assertEquals(0, defaultSourceIndex(listOf(trueHd, dtsHd)))
+        assertEquals(1, defaultSourceIndex(listOf(dtsHd, trueHd)))
+        val dtsX = torrent("4K", "HDR10", "DTS:X 7.1", "20 GB")
+        assertEquals(0, defaultSourceIndex(listOf(dtsX, trueHd.copy(sizeLabel = "30 GB"))))
     }
 }

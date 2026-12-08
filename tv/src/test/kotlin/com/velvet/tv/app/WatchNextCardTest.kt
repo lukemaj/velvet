@@ -51,4 +51,14 @@ class WatchNextCardTest {
             watchNextCard(ContinueItem(title(TitleKind.Movie, "https://example.invalid/still.jpg"), progress)).posterUrl,
         )
     }
+
+    @Test
+    fun anEpisodeKnownOnlyByItsIdKeepsThatIdInItsLink() {
+        val progress = WatchProgress(fraction = 0.5f, remainingMinutes = 12, videoId = "kitsu:55:12")
+        val card = watchNextCard(ContinueItem(title(TitleKind.Series, "x"), progress))
+        assertEquals(PlayLink("fixture", null, null, "kitsu:55:12"), card.link)
+        // When season and episode are known they are the link, and the id is not repeated.
+        val numbered = watchNextCard(ContinueItem(title(TitleKind.Series, "x"), progress.copy(season = 1, episode = 12)))
+        assertEquals(PlayLink("fixture", 1, 12), numbered.link)
+    }
 }

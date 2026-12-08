@@ -4,6 +4,7 @@ import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
 import com.velvet.feature.api.SkipSegment
 import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.sourceFingerprint
 import java.security.MessageDigest
 import kotlin.math.abs
 
@@ -47,16 +48,21 @@ fun startPosition(local: SavedPosition?, requested: SavedPosition?, durationMs: 
  * account from the same source through the same server, so its resolved
  * address is still the right one, and another account never reads it.
  */
-fun resumeKey(accountScope: String, titleKey: String, source: StreamSource, server: RemoteServerConfig?): String {
-    val identity = when (source) {
-        is StreamSource.DirectHttp -> "http|${source.url}"
-        is StreamSource.RemoteTorrent -> "torrent|${source.infoHash.lowercase()}|${source.fileIdx}|${source.seriesInfo?.season}|${source.seriesInfo?.episode}"
-    }
-    return listOf(accountScope, titleKey, shortHash(identity), shortHash(server?.baseUrl.orEmpty())).joinToString("|")
-}
+fun resumeKey(accountScope: String, titleKey: String, source: StreamSource, server: RemoteServerConfig?): String =
+    listOf(accountScope, titleKey, sourceFingerprint(source), shortHash(server?.baseUrl.orEmpty())).joinToString("|")
 
 private fun shortHash(text: String): String =
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+
+/**
+ * Where a replacement engine starts: after a source switch, or when the app
+ * comes back. An engine that has shown a picture knows where the viewer is.
+ * One that never started (a dead source, a stream still loading) knows
+ * nothing, so the position the title was opened with still stands, with its
+ * own time, and is not mistaken for a fresh one.
+ */
+fun carriedPosition(enginePositionMs: Long?, engineHasPlayed: Boolean, opened: SavedPosition, nowMs: Long): SavedPosition =
+    if (enginePositionMs != null && engineHasPlayed) SavedPosition(enginePositionMs, nowMs) else opened
 
 /**
  * What a resume record may keep about its source: enough to tell what kind it

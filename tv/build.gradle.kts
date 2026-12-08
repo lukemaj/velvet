@@ -75,6 +75,8 @@ dependencies {
     implementation(project(":feature:account"))
     implementation(project(":player"))
     implementation(project(":core:data"))
+    implementation(libs.room.runtime)
+    implementation(libs.kotlinx.serialization.json)
 
     implementation(libs.androidx.activity.compose)
     implementation(libs.coil.compose)

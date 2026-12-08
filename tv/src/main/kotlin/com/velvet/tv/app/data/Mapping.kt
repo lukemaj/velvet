@@ -8,7 +8,11 @@ import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.feature.api.ContinueItem
+import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.feature.api.Episode
+import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.WriteOutcome
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
@@ -102,10 +106,29 @@ internal fun StremioLibraryItem.toProgress(videos: List<VideoEpisode>? = null): 
         season = se?.first, episode = se?.second, fraction = progressFraction,
         remainingMinutes = ((leftMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1),
         lastWatchedEpochMs = state.lastWatchedEpochMs ?: mtimeEpochMs.takeIf { it > 0L },
+        videoId = state.videoId?.takeIf { type == "series" },
     )
 }
 
 internal fun StremioLibraryItem.toContinueItem(): ContinueItem = ContinueItem(toPreview().toTitle(), toProgress())
+
+/** The season and episode a video id stands for in this title's episode list. Null when it is not listed. */
+fun episodeOfVideo(videos: List<VideoEpisode>, videoId: String): EpisodeRef? =
+    videos.firstOrNull { it.id == videoId }?.let { v -> if (v.season != null && v.episode != null) EpisodeRef(v.season!!, v.episode!!) else null }
+
+/** How the data layer answered a change to the library, as the screens put it. */
+fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
+    // Kept on this TV; the missing details are fetched later.
+    LibraryWriteResult.Saved, LibraryWriteResult.MetadataPending -> WriteOutcome.Saved
+    LibraryWriteResult.Offline, LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged -> WriteOutcome.NotSaved
+}
+
+/** How the data layer answered a watchlist change, as the screens put it. */
+fun watchlistOutcome(result: WatchlistToggleResult): WriteOutcome = when (result) {
+    WatchlistToggleResult.Synced -> WriteOutcome.Saved
+    WatchlistToggleResult.QueuedOffline -> WriteOutcome.WillSyncLater
+    is WatchlistToggleResult.UnmappedForTrakt, is WatchlistToggleResult.UnmatchedOnTrakt -> WriteOutcome.NotOnTrakt
+}
 
 /** Seasons in viewing order: 1, 2, 3 and then specials (season 0) last. */
 fun seasonsOf(videos: List<VideoEpisode>): List<Int> {
@@ -138,7 +161,8 @@ private val P480 = Regex("\\b480p\\b", I)
 private val DOLBY_VISION = Regex("\\b(dv|dovi|dolby[ .]?vision)\\b", I)
 private val HDR10_PLUS = Regex("hdr10\\+|hdr10plus", I)
 private val HDR = Regex("\\bhdr(10)?\\b", I)
-private val ATMOS = Regex("\\batmos\\b", I)
+// "JOC" is how a release names Atmos carried in Dolby Digital Plus.
+private val ATMOS = Regex("\\b(atmos|joc)\\b", I)
 private val TRUEHD = Regex("true[ .-]?hd", I)
 private val DTS_X = Regex("dts[ .:-]?x\\b", I)
 private val DTS_HD = Regex("dts[ .-]?hd", I)
