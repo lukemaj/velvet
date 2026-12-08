@@ -163,46 +163,74 @@ object LibrarySyncMerger {
             .toList()
 }
 
+data class ProgressUpdateResult(
+    val state: LibraryItemState,
+    val lastPlaybackPositionMs: Long,
+    val newlyCompleted: Boolean,
+)
+
 /**
  * Pure watch-progress and watched-bitfield transitions matching `Stremio/stremio-core`
- * `src/models/player.rs` (elapsed delta `max(0, pos - prevOffset)`, single completion per play
- * gated on `flaggedWatched == 0`, and Stremio watched bitfield updates).
+ * `src/models/player.rs` and `src/constants.rs`:
+ * - Tracks last playback position separately from persisted `timeOffsetMs`.
+ * - Elapsed watch time is 0 on a seek, video switch, or start of a new play session;
+ *   contiguous ticks add only `max(0, positionMs - previousPlaybackPositionMs)`.
+ * - Resume `timeOffsetMs` only moves forward during contiguous ticks (never reset to 0 mid-playback),
+ *   and resets to 0 on playback unload (`applyPlaybackEnded`) when `flaggedWatched > 0` or
+ *   `timeOffsetMs > durationMs * CREDITS_THRESHOLD_COEF` (0.9).
+ * - Completion triggers once per play when `flaggedWatched == 0` and
+ *   `timeWatchedMs > durationMs * WATCHED_THRESHOLD_COEF` (0.7); the guard resets when a new play begins.
  */
 object LibraryProgressCalculator {
-    const val COMPLETION_THRESHOLD = 0.85
+    const val WATCHED_THRESHOLD_COEF = 0.7
+    const val CREDITS_THRESHOLD_COEF = 0.9
 
     fun applyProgress(
         prevState: LibraryItemState,
+        previousPlaybackPositionMs: Long?,
         positionMs: Long,
         durationMs: Long,
         videoId: String,
         nowEpochMs: Long,
         orderedVideoIds: List<String> = emptyList(),
-    ): LibraryItemState {
+        isSeek: Boolean = false,
+        isNewPlaySession: Boolean = false,
+    ): ProgressUpdateResult {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
 
         val switchedVideo = prevState.videoId != null && prevState.videoId != videoId
-        var timeWatched = if (switchedVideo) 0L else prevState.timeWatchedMs
+        val resetPlay = switchedVideo || isNewPlaySession
+
+        var timeWatched = if (resetPlay) 0L else prevState.timeWatchedMs
         var overallTimeWatched = prevState.overallTimeWatchedMs
-        var flaggedWatched = if (switchedVideo) 0 else prevState.flaggedWatched
+        var flaggedWatched = if (resetPlay) 0 else prevState.flaggedWatched
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield
 
-        val elapsedMs = if (switchedVideo) {
-            clampedPos
-        } else {
-            (clampedPos - prevState.timeOffsetMs).coerceAtLeast(0L)
+        val elapsedMs = when {
+            resetPlay -> 0L
+            isSeek -> 0L
+            previousPlaybackPositionMs == null -> 0L
+            else -> (clampedPos - previousPlaybackPositionMs).coerceAtLeast(0L)
         }
         timeWatched += elapsedMs
         overallTimeWatched += elapsedMs
 
-        val reachedThreshold = clampedDur > 0L && (clampedPos.toDouble() / clampedDur.toDouble()) >= COMPLETION_THRESHOLD
-        val newlyCompleted = reachedThreshold && flaggedWatched == 0
+        val nextOffset = when {
+            resetPlay -> clampedPos
+            isSeek -> clampedPos
+            previousPlaybackPositionMs == null -> clampedPos
+            else -> maxOf(prevState.timeOffsetMs, clampedPos)
+        }
+
+        val newlyCompleted = clampedDur > 0L &&
+            flaggedWatched == 0 &&
+            timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
         if (newlyCompleted) {
             flaggedWatched = 1
             timesWatched += 1
-            if (orderedVideoIds.isNotEmpty()) {
+            if (orderedVideoIds.isNotEmpty() && orderedVideoIds.contains(videoId)) {
                 val bf = StremioWatchedBitfield.constructAndResize(watchedBitfield, orderedVideoIds)
                 if (bf.setVideo(videoId, true)) {
                     watchedBitfield = bf.serialize()
@@ -210,9 +238,7 @@ object LibraryProgressCalculator {
             }
         }
 
-        val nextOffset = if (newlyCompleted) 0L else clampedPos
-
-        return prevState.copy(
+        val nextState = prevState.copy(
             lastWatchedEpochMs = nowEpochMs,
             timeWatchedMs = timeWatched,
             timeOffsetMs = nextOffset,
@@ -223,8 +249,42 @@ object LibraryProgressCalculator {
             videoId = videoId,
             watchedBitfield = watchedBitfield,
         )
+        return ProgressUpdateResult(
+            state = nextState,
+            lastPlaybackPositionMs = clampedPos,
+            newlyCompleted = newlyCompleted,
+        )
     }
 
+    /**
+     * Applies Stremio's playback unload rule (`player.rs:1378`): resets `timeOffsetMs = 0`
+     * when the play was marked watched (`flaggedWatched > 0`) or progressed past 90%
+     * (`CREDITS_THRESHOLD_COEF`).
+     */
+    fun applyPlaybackEnded(
+        prevState: LibraryItemState,
+        positionMs: Long,
+        durationMs: Long,
+        nowEpochMs: Long,
+    ): LibraryItemState {
+        val clampedPos = positionMs.coerceAtLeast(0L)
+        val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
+        val effectiveOffset = maxOf(prevState.timeOffsetMs, clampedPos)
+        val pastCredits = clampedDur > 0L &&
+            effectiveOffset.toDouble() > clampedDur.toDouble() * CREDITS_THRESHOLD_COEF
+        val shouldClearContinueWatching = prevState.flaggedWatched > 0 || pastCredits
+        return prevState.copy(
+            lastWatchedEpochMs = nowEpochMs,
+            timeOffsetMs = if (shouldClearContinueWatching) 0L else effectiveOffset,
+            durationMs = clampedDur,
+        )
+    }
+
+    /**
+     * Marks a single episode watched/unwatched. Only mutates `watchedBitfield` when the full
+     * `orderedVideoIds` list is available; if unavailable, preserves any existing `watchedBitfield`
+     * intact rather than overwriting/erasing prior episode bits with a singleton.
+     */
     fun applyMarkEpisodeWatched(
         prevState: LibraryItemState,
         videoId: String,
@@ -232,12 +292,18 @@ object LibraryProgressCalculator {
         watched: Boolean,
         nowEpochMs: Long,
     ): LibraryItemState {
-        val ids = if (orderedVideoIds.contains(videoId)) {
-            orderedVideoIds
-        } else {
-            orderedVideoIds + videoId
+        if (orderedVideoIds.isEmpty() || !orderedVideoIds.contains(videoId)) {
+            return prevState.copy(
+                lastWatchedEpochMs = if (watched) nowEpochMs else prevState.lastWatchedEpochMs,
+                timesWatched = if (watched) maxOf(1, prevState.timesWatched) else prevState.timesWatched,
+                flaggedWatched = if (watched && prevState.videoId == videoId) 1 else if (!watched && prevState.videoId == videoId) 0 else prevState.flaggedWatched,
+                timeOffsetMs = if (watched && prevState.videoId == videoId) 0L else prevState.timeOffsetMs,
+                videoId = prevState.videoId ?: videoId,
+                watchedBitfield = prevState.watchedBitfield,
+            )
         }
-        val bf = StremioWatchedBitfield.constructAndResize(prevState.watchedBitfield, ids)
+
+        val bf = StremioWatchedBitfield.constructAndResize(prevState.watchedBitfield, orderedVideoIds)
         val wasWatched = bf.getVideo(videoId)
         bf.setVideo(videoId, watched)
         val serialized = bf.serialize()

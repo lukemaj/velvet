@@ -101,6 +101,14 @@ interface LibraryRepository {
         positionMs: Long,
         durationMs: Long,
         videoId: String? = null,
+        isSeek: Boolean = false,
+        isNewPlaySession: Boolean = false,
+    )
+    suspend fun finishPlaybackSession(
+        item: MetaPreview,
+        positionMs: Long,
+        durationMs: Long,
+        videoId: String? = null,
     )
     suspend fun markWatched(
         item: MetaPreview,

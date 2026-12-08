@@ -86,6 +86,7 @@ class SecureCredentialsStore(
     private val json: Json = Json { ignoreUnknownKeys = true },
     prefsName: String = DEFAULT_PREFS_NAME,
 ) {
+    val storeIdentity: String = prefsName
     private val prefs = context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     fun saveStremioAuthKey(authKey: String) {
@@ -131,8 +132,17 @@ class SecureCredentialsStore(
         return runCatching { json.decodeFromString(TraktToken.serializer(), raw) }.getOrNull()
     }
 
+    fun saveTraktAccountId(accountId: String) {
+        putEncrypted(KEY_TRAKT_ACCOUNT_ID, accountId)
+    }
+
+    fun getTraktAccountId(): String? = getDecrypted(KEY_TRAKT_ACCOUNT_ID)
+
     fun clearTraktToken() {
-        prefs.edit().remove(KEY_TRAKT_TOKEN).apply()
+        prefs.edit()
+            .remove(KEY_TRAKT_TOKEN)
+            .remove(KEY_TRAKT_ACCOUNT_ID)
+            .apply()
     }
 
     fun saveRemoteServerConfig(config: RemoteServerConfig) {
@@ -159,6 +169,7 @@ class SecureCredentialsStore(
         private const val KEY_STREMIO_USER_JSON = "stremio_user_enc"
         private const val KEY_TRAKT_CREDENTIALS = "trakt_credentials_enc"
         private const val KEY_TRAKT_TOKEN = "trakt_token_enc"
+        private const val KEY_TRAKT_ACCOUNT_ID = "trakt_account_id_enc"
         private const val KEY_REMOTE_SERVER_URL = "remote_server_url_enc"
     }
 }

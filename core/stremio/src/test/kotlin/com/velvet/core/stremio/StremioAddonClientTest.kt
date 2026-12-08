@@ -98,6 +98,10 @@ class StremioAddonClientTest {
 
     @Test
     fun fetchStreamsParallel_honorsBehaviorHintsPerAddonTimeoutsAndAllowlistedErrorCodes() = runTest {
+        val syntheticInfoHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("velvet-test-remote-torrent-fixture".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(40)
         fastServer.enqueue(
             MockResponse().setBody(
                 """
@@ -127,7 +131,7 @@ class StremioAddonClientTest {
                     },
                     {
                       "name": "Remote Torrent",
-                      "infoHash": "0123456789abcdef0123456789abcdef01234567",
+                      "infoHash": "$syntheticInfoHash",
                       "fileIdx": 2,
                       "sources": ["tracker:udp://tracker.example.invalid:80"],
                       "behaviorHints": {

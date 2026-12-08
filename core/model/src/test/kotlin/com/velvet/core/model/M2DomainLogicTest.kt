@@ -85,60 +85,94 @@ class M2DomainLogicTest {
     }
 
     @Test
-    fun libraryProgressCalculator_accumulatesElapsedDeltaOnlyAndCountsCompletionOnce() {
+    fun libraryProgressCalculator_matchesStremioCoreThresholdsUnloadSeekAndVideoSwitch() {
         val duration = 100_000L
         var state = LibraryItemState()
+        var lastPos: Long? = null
+        val ordered = listOf("tt100:1:1", "tt100:1:2")
 
-        // 5 ticks: 10s, 20s, 30s, 40s, 50s -> total elapsed must be 50s (NOT 150s!).
-        for (pos in listOf(10_000L, 20_000L, 30_000L, 40_000L, 50_000L)) {
-            state = LibraryProgressCalculator.applyProgress(
+        // Play from 0s -> 20s -> 40s -> 60s -> 75s (crosses 0.7 threshold: 75s > 70s).
+        for (pos in listOf(0L, 20_000L, 40_000L, 60_000L, 75_000L)) {
+            val res = LibraryProgressCalculator.applyProgress(
                 prevState = state,
+                previousPlaybackPositionMs = lastPos,
                 positionMs = pos,
                 durationMs = duration,
                 videoId = "tt100:1:1",
                 nowEpochMs = pos,
+                orderedVideoIds = ordered,
             )
+            state = res.state
+            lastPos = res.lastPlaybackPositionMs
         }
-        assertEquals(50_000L, state.timeWatchedMs)
-        assertEquals(50_000L, state.overallTimeWatchedMs)
-        assertEquals(50_000L, state.timeOffsetMs)
-
-        // Rewind to 20s -> offset updates to 20s, elapsed delta = 0.
-        state = LibraryProgressCalculator.applyProgress(
-            prevState = state,
-            positionMs = 20_000L,
-            durationMs = duration,
-            videoId = "tt100:1:1",
-            nowEpochMs = 60_000L,
-        )
-        assertEquals(20_000L, state.timeOffsetMs)
-        assertEquals(50_000L, state.timeWatchedMs)
-
-        // Two callbacks past 85% (86s, 92s) -> completion counted ONCE (flaggedWatched == 1).
-        val ordered = listOf("tt100:1:1", "tt100:1:2")
-        state = LibraryProgressCalculator.applyProgress(
-            prevState = state,
-            positionMs = 86_000L,
-            durationMs = duration,
-            videoId = "tt100:1:1",
-            nowEpochMs = 70_000L,
-            orderedVideoIds = ordered,
-        )
+        assertEquals(75_000L, state.timeWatchedMs)
+        assertEquals(75_000L, state.timeOffsetMs) // NOT reset to 0 mid-playback!
         assertEquals(1, state.timesWatched)
         assertEquals(1, state.flaggedWatched)
-        assertEquals(0L, state.timeOffsetMs)
         assertNotNull(state.watchedBitfield)
         assertTrue(StremioWatchedBitfield.constructAndResize(state.watchedBitfield, ordered).getVideo("tt100:1:1"))
 
-        state = LibraryProgressCalculator.applyProgress(
-            prevState = state,
-            positionMs = 92_000L,
-            durationMs = duration,
-            videoId = "tt100:1:1",
-            nowEpochMs = 75_000L,
+        // Reviewer probe: tick at 86s then 87s -> adds only 11s + 1s (87s total, NOT 173s!), timesWatched stays 1.
+        val r86 = LibraryProgressCalculator.applyProgress(state, lastPos, 86_000L, duration, "tt100:1:1", 86_000L, ordered)
+        val r87 = LibraryProgressCalculator.applyProgress(r86.state, r86.lastPlaybackPositionMs, 87_000L, duration, "tt100:1:1", 87_000L, ordered)
+        assertEquals(87_000L, r87.state.timeWatchedMs)
+        assertEquals(87_000L, r87.state.timeOffsetMs)
+        assertEquals(1, r87.state.timesWatched)
+
+        // Unload after completion resets timeOffsetMs to 0 (leaves Continue Watching).
+        val ended = LibraryProgressCalculator.applyPlaybackEnded(r87.state, 87_000L, duration, 90_000L)
+        assertEquals(0L, ended.timeOffsetMs)
+
+        // Reviewer probe: switching to next episode resuming at 40:00 (2_400_000ms) adds 0ms elapsed time!
+        val ep2Resume = LibraryProgressCalculator.applyProgress(
+            prevState = ended,
+            previousPlaybackPositionMs = null,
+            positionMs = 2_400_000L,
+            durationMs = 3_600_000L,
+            videoId = "tt100:1:2",
+            nowEpochMs = 100_000L,
             orderedVideoIds = ordered,
         )
-        assertEquals(1, state.timesWatched)
+        assertEquals(0L, ep2Resume.state.timeWatchedMs)
+        assertEquals(2_400_000L, ep2Resume.state.timeOffsetMs)
+        assertEquals(0, ep2Resume.state.flaggedWatched)
+
+        // Seek adds 0ms elapsed time.
+        val afterSeek = LibraryProgressCalculator.applyProgress(
+            prevState = ep2Resume.state,
+            previousPlaybackPositionMs = ep2Resume.lastPlaybackPositionMs,
+            positionMs = 3_000_000L,
+            durationMs = 3_600_000L,
+            videoId = "tt100:1:2",
+            nowEpochMs = 105_000L,
+            orderedVideoIds = ordered,
+            isSeek = true,
+        )
+        assertEquals(0L, afterSeek.state.timeWatchedMs)
+        assertEquals(3_000_000L, afterSeek.state.timeOffsetMs)
+
+        // Rewatch in a new play session resets flaggedWatched so completion counts again once.
+        val rewatchStart = LibraryProgressCalculator.applyProgress(
+            prevState = ended,
+            previousPlaybackPositionMs = null,
+            positionMs = 0L,
+            durationMs = duration,
+            videoId = "tt100:1:1",
+            nowEpochMs = 200_000L,
+            orderedVideoIds = ordered,
+            isNewPlaySession = true,
+        )
+        assertEquals(0, rewatchStart.state.flaggedWatched)
+        val rewatchDone = LibraryProgressCalculator.applyProgress(
+            prevState = rewatchStart.state,
+            previousPlaybackPositionMs = rewatchStart.lastPlaybackPositionMs,
+            positionMs = 75_000L,
+            durationMs = duration,
+            videoId = "tt100:1:1",
+            nowEpochMs = 275_000L,
+            orderedVideoIds = ordered,
+        )
+        assertEquals(2, rewatchDone.state.timesWatched)
     }
 
     @Test
