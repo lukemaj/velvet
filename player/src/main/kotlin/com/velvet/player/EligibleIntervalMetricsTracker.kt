@@ -1,0 +1,297 @@
+package com.velvet.player
+
+import com.velvet.core.model.FreezeEvent
+import com.velvet.core.model.FreezeKind
+
+/**
+ * Pure state machine implementing Milestone 1 freeze and drop accounting:
+ * - Freezes (>= 150 ms) measured on MediaCodec.OnFrameRenderedListener timestamps
+ *   over eligible intervals only, including interval-start and interval-end edges.
+ * - Event-anchored exclusions: startup before first rendered frame, post-window tail,
+ *   and every seek or audio/subtitle track switch until first frame rendered after
+ *   STATE_READY plus 2 s.
+ * - Drop rate computed from DecoderCounters snapshots at eligible interval boundaries.
+ */
+class EligibleIntervalMetricsTracker(
+    private val freezeThresholdNs: Long = DEFAULT_FREEZE_THRESHOLD_NS,
+    private val postReadyCooldownNs: Long = DEFAULT_POST_READY_COOLDOWN_NS,
+) {
+    private enum class Phase {
+        EXCLUDED_STARTUP,
+        EXCLUDED_PENDING_READY,
+        EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY,
+        EXCLUDED_POST_READY_COOLDOWN,
+        ELIGIBLE,
+        EXCLUDED_PAUSED,
+        EXCLUDED_POST_WINDOW,
+    }
+
+    private var phase: Phase = Phase.EXCLUDED_STARTUP
+    private var cooldownEndNs: Long = 0L
+
+    private var intervalStartNs: Long = 0L
+    private var lastFrameInIntervalNs: Long = -1L
+    private var intervalStartRendered: Long = 0L
+    private var intervalStartDropped: Long = 0L
+
+    private var totalEligibleDurationNs: Long = 0L
+    private var eligibleRenderedFrames: Long = 0L
+    private var eligibleDroppedFrames: Long = 0L
+    private var onFrameRenderedCallbacks: Long = 0L
+    private var lastKnownRenderedCounters: Long = 0L
+    private var lastKnownDroppedCounters: Long = 0L
+
+    private val freezes = mutableListOf<FreezeEvent>()
+
+    private var seekPendingStartMonoMs: Long? = null
+    private val seekLatenciesMs = mutableListOf<Long>()
+
+    @Synchronized
+    fun isEligible(): Boolean = phase == Phase.ELIGIBLE
+
+    @Synchronized
+    fun isExcluded(): Boolean = phase != Phase.ELIGIBLE
+
+    @Synchronized
+    fun onSeekOrTrackSwitchStarted(
+        nowNs: Long,
+        nowMonoMs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+        recordSeekLatency: Boolean,
+    ) {
+        updateLatestCounters(countersRendered, countersDropped)
+        if (phase == Phase.EXCLUDED_POST_WINDOW) return
+        if (phase == Phase.ELIGIBLE) {
+            closeEligibleInterval(nowNs, countersRendered, countersDropped)
+        }
+        phase = Phase.EXCLUDED_PENDING_READY
+        if (recordSeekLatency) {
+            seekPendingStartMonoMs = nowMonoMs
+        }
+    }
+
+    @Synchronized
+    fun onPlayerReady(nowNs: Long) {
+        if (phase == Phase.EXCLUDED_PENDING_READY) {
+            phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+        }
+    }
+
+    @Synchronized
+    fun onPausedOrStopped(
+        nowNs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        updateLatestCounters(countersRendered, countersDropped)
+        if (phase == Phase.EXCLUDED_POST_WINDOW) return
+        if (phase == Phase.ELIGIBLE) {
+            closeEligibleInterval(nowNs, countersRendered, countersDropped)
+        }
+        if (phase != Phase.EXCLUDED_STARTUP) {
+            phase = Phase.EXCLUDED_PAUSED
+        }
+    }
+
+    @Synchronized
+    fun onResumed(nowNs: Long) {
+        if (phase == Phase.EXCLUDED_PAUSED) {
+            phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+        }
+    }
+
+    /**
+     * Called when the 2 s post-ready cooldown wall-clock boundary elapses, so we snapshot
+     * DecoderCounters right at the eligible interval start boundary and detect start-edge
+     * freezes even if the next frame is delayed >= 150 ms.
+     */
+    @Synchronized
+    fun onCooldownBoundaryReached(
+        boundaryNs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        updateLatestCounters(countersRendered, countersDropped)
+        if (phase == Phase.EXCLUDED_POST_READY_COOLDOWN && boundaryNs >= cooldownEndNs) {
+            openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
+        }
+    }
+
+    @Synchronized
+    fun onFrameRendered(
+        renderTimeNs: Long,
+        nowMonoMs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        onFrameRenderedCallbacks++
+        updateLatestCounters(countersRendered, countersDropped)
+
+        when (phase) {
+            Phase.EXCLUDED_STARTUP -> {
+                // First rendered frame opens the initial eligible interval.
+                openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
+                lastFrameInIntervalNs = renderTimeNs
+            }
+
+            Phase.EXCLUDED_PENDING_READY -> {
+                // Ignore stale pre-STATE_READY frames during seek/switch.
+            }
+
+            Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY -> {
+                // First frame rendered after STATE_READY: record seek latency and start 2 s cooldown.
+                seekPendingStartMonoMs?.let { startMs ->
+                    seekLatenciesMs.add((nowMonoMs - startMs).coerceAtLeast(0L))
+                    seekPendingStartMonoMs = null
+                }
+                cooldownEndNs = renderTimeNs + postReadyCooldownNs
+                phase = Phase.EXCLUDED_POST_READY_COOLDOWN
+            }
+
+            Phase.EXCLUDED_POST_READY_COOLDOWN -> {
+                if (renderTimeNs >= cooldownEndNs) {
+                    openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
+                    checkStartEdgeAndRecordFrame(renderTimeNs)
+                }
+            }
+
+            Phase.ELIGIBLE -> {
+                checkStartEdgeAndRecordFrame(renderTimeNs)
+            }
+
+            Phase.EXCLUDED_PAUSED,
+            Phase.EXCLUDED_POST_WINDOW,
+            -> Unit
+        }
+    }
+
+    @Synchronized
+    fun onScoredWindowClosed(
+        nowNs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        updateLatestCounters(countersRendered, countersDropped)
+        if (phase == Phase.EXCLUDED_POST_READY_COOLDOWN && nowNs >= cooldownEndNs) {
+            openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
+        }
+        if (phase == Phase.ELIGIBLE) {
+            closeEligibleInterval(nowNs, countersRendered, countersDropped)
+        }
+        phase = Phase.EXCLUDED_POST_WINDOW
+    }
+
+    @Synchronized
+    fun snapshot(): Snapshot {
+        val total = eligibleRenderedFrames + eligibleDroppedFrames
+        val dropRatePct = if (total <= 0L) 0.0 else (eligibleDroppedFrames.toDouble() / total.toDouble()) * 100.0
+        val maxFreeze = freezes.maxOfOrNull { it.durationMs } ?: 0.0
+        return Snapshot(
+            eligibleDurationMs = totalEligibleDurationNs / 1_000_000L,
+            onFrameRenderedCallbacks = onFrameRenderedCallbacks,
+            decoderCountersTotalRendered = lastKnownRenderedCounters,
+            decoderCountersTotalDropped = lastKnownDroppedCounters,
+            eligibleRenderedFrames = eligibleRenderedFrames,
+            eligibleDroppedFrames = eligibleDroppedFrames,
+            eligibleDropRatePct = dropRatePct,
+            freezeCount = freezes.size,
+            maxFreezeMs = maxFreeze,
+            freezes = freezes.toList(),
+            seekLatenciesMs = seekLatenciesMs.toList(),
+        )
+    }
+
+    private fun openEligibleInterval(
+        startNs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        phase = Phase.ELIGIBLE
+        intervalStartNs = startNs
+        lastFrameInIntervalNs = -1L
+        intervalStartRendered = countersRendered
+        intervalStartDropped = countersDropped
+    }
+
+    private fun checkStartEdgeAndRecordFrame(renderTimeNs: Long) {
+        if (lastFrameInIntervalNs < 0L) {
+            val startGapNs = renderTimeNs - intervalStartNs
+            if (startGapNs >= freezeThresholdNs) {
+                freezes.add(
+                    FreezeEvent(
+                        startNs = intervalStartNs,
+                        endNs = renderTimeNs,
+                        durationMs = startGapNs / 1_000_000.0,
+                        kind = FreezeKind.INTERVAL_START_EDGE,
+                    ),
+                )
+            }
+        } else {
+            val gapNs = renderTimeNs - lastFrameInIntervalNs
+            if (gapNs >= freezeThresholdNs) {
+                freezes.add(
+                    FreezeEvent(
+                        startNs = lastFrameInIntervalNs,
+                        endNs = renderTimeNs,
+                        durationMs = gapNs / 1_000_000.0,
+                        kind = FreezeKind.INTER_FRAME,
+                    ),
+                )
+            }
+        }
+        lastFrameInIntervalNs = renderTimeNs
+    }
+
+    private fun closeEligibleInterval(
+        endNs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        val clampedEndNs = maxOf(endNs, intervalStartNs)
+        totalEligibleDurationNs += (clampedEndNs - intervalStartNs)
+
+        val anchorNs = if (lastFrameInIntervalNs >= 0L) lastFrameInIntervalNs else intervalStartNs
+        val endGapNs = clampedEndNs - anchorNs
+        if (endGapNs >= freezeThresholdNs) {
+            freezes.add(
+                FreezeEvent(
+                    startNs = anchorNs,
+                    endNs = clampedEndNs,
+                    durationMs = endGapNs / 1_000_000.0,
+                    kind = FreezeKind.INTERVAL_END_EDGE,
+                ),
+            )
+        }
+
+        val deltaRendered = (countersRendered - intervalStartRendered).coerceAtLeast(0L)
+        val deltaDropped = (countersDropped - intervalStartDropped).coerceAtLeast(0L)
+        eligibleRenderedFrames += deltaRendered
+        eligibleDroppedFrames += deltaDropped
+        lastFrameInIntervalNs = -1L
+    }
+
+    private fun updateLatestCounters(rendered: Long, dropped: Long) {
+        if (rendered > lastKnownRenderedCounters) lastKnownRenderedCounters = rendered
+        if (dropped > lastKnownDroppedCounters) lastKnownDroppedCounters = dropped
+    }
+
+    data class Snapshot(
+        val eligibleDurationMs: Long,
+        val onFrameRenderedCallbacks: Long,
+        val decoderCountersTotalRendered: Long,
+        val decoderCountersTotalDropped: Long,
+        val eligibleRenderedFrames: Long,
+        val eligibleDroppedFrames: Long,
+        val eligibleDropRatePct: Double,
+        val freezeCount: Int,
+        val maxFreezeMs: Double,
+        val freezes: List<FreezeEvent>,
+        val seekLatenciesMs: List<Long>,
+    )
+
+    companion object {
+        const val DEFAULT_FREEZE_THRESHOLD_NS = 150_000_000L
+        const val DEFAULT_POST_READY_COOLDOWN_NS = 2_000_000_000L
+    }
+}

@@ -1,0 +1,450 @@
+package com.velvet.tv
+
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.SurfaceView
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import androidx.media3.ui.SubtitleView
+import com.velvet.core.model.RemoteServerConfig
+import com.velvet.core.model.SeriesInfo
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.TelemetryRedactor
+import com.velvet.core.storage.DebugConfigStore
+import com.velvet.core.storage.PlaybackResumeStore
+import com.velvet.player.LoadControlConfig
+import com.velvet.player.PlaybackRequest
+import com.velvet.player.PlayerUiState
+import com.velvet.player.VelvetPlayerController
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+/**
+ * Bare unstyled Milestone 1 debug benchmark harness.
+ * Accepts runtime stream/server config via `adb shell am start --es/--ei/--ez` extras
+ * or app-private storage (zero hardcoded URLs or infoHashes).
+ */
+class MainActivity : AppCompatActivity() {
+    private lateinit var resumeStore: PlaybackResumeStore
+    private lateinit var debugConfigStore: DebugConfigStore
+    private lateinit var controller: VelvetPlayerController
+
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var subtitleView: SubtitleView
+    private lateinit var hudTextView: TextView
+    private lateinit var pcmBadgeView: TextView
+    private lateinit var manualInputContainer: LinearLayout
+    private lateinit var serverUrlInput: EditText
+    private lateinit var streamUrlInput: EditText
+
+    private var hudVisible: Boolean = true
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        resumeStore = PlaybackResumeStore.create(applicationContext)
+        debugConfigStore = DebugConfigStore(applicationContext)
+        controller = VelvetPlayerController(
+            context = applicationContext,
+            resumeStore = resumeStore,
+            supportedDisplayModesCount = querySupportedDisplayModesCount(),
+        )
+
+        setContentView(buildBareHarnessView())
+        controller.attachViews(surfaceView, subtitleView)
+
+        lifecycleScope.launch {
+            controller.uiState.collectLatest { state ->
+                renderState(state)
+            }
+        }
+
+        handleLaunchIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller.onStop()
+    }
+
+    override fun onDestroy() {
+        controller.detachViews()
+        controller.release()
+        resumeStore.close()
+        super.onDestroy()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (manualInputContainer.visibility == View.VISIBLE) {
+            return super.onKeyDown(keyCode, event)
+        }
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            -> {
+                controller.togglePlayPause()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                controller.seekTo(controller.uiState.value.positionMs + 30_000L)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                controller.seekTo((controller.uiState.value.positionMs - 30_000L).coerceAtLeast(0L))
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                controller.setSubtitlesEnabled(!controller.uiState.value.subtitlesEnabled)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                hudVisible = !hudVisible
+                hudTextView.visibility = if (hudVisible) View.VISIBLE else View.GONE
+                true
+            }
+            else -> super.onKeyDown(keyCode, event)
+        }
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        val extras = intent?.extras
+        if (extras != null && hasPlaybackExtras(extras)) {
+            val request = parsePlaybackRequest(extras)
+            if (request != null) {
+                manualInputContainer.visibility = View.GONE
+                request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
+                debugConfigStore.saveLastContentKey(request.contentKey)
+                controller.start(request)
+                return
+            }
+        }
+
+        // Process-death relaunch recovery: if no explicit stream extras were passed, check Room resume.
+        val lastKey = debugConfigStore.getLastContentKey()
+        if (lastKey != null) {
+            lifecycleScope.launch {
+                val saved = resumeStore.get(lastKey)
+                if (saved != null) {
+                    val serverCfg = debugConfigStore.getServerConfig()
+                    val simulateExpired = extras?.getString(EXTRA_SIMULATE_EXPIRED_URL)
+                    val telemetryEnabled = extras?.getBoolean(
+                        EXTRA_TELEMETRY_ENABLED,
+                        debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG),
+                    ) ?: debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG)
+                    manualInputContainer.visibility = View.GONE
+                    controller.start(
+                        PlaybackRequest(
+                            fixtureId = TelemetryRedactor.sanitizeFixtureId(extras?.getString(EXTRA_FIXTURE_ID) ?: lastKey),
+                            contentKey = lastKey,
+                            source = saved.source,
+                            serverConfig = serverCfg,
+                            subtitlesEnabled = extras?.getBoolean(EXTRA_SUBTITLES_ENABLED, false) ?: false,
+                            windowSec = extras?.getInt(EXTRA_WINDOW_SEC, 0) ?: 0,
+                            tailSec = extras?.getInt(EXTRA_TAIL_SEC, 10) ?: 10,
+                            simulateExpiredUrl = simulateExpired,
+                            resumeFromSaved = true,
+                            telemetryEnabled = telemetryEnabled,
+                        ),
+                    )
+                } else {
+                    showManualInput()
+                }
+            }
+        } else {
+            showManualInput()
+        }
+    }
+
+    private fun hasPlaybackExtras(extras: Bundle): Boolean =
+        extras.containsKey(EXTRA_STREAM_URL) ||
+            extras.containsKey(EXTRA_INFO_HASH) ||
+            extras.containsKey(EXTRA_SOURCE_TYPE)
+
+    private fun parsePlaybackRequest(extras: Bundle): PlaybackRequest? {
+        val rawServerUrl = extras.getString(EXTRA_SERVER_URL)
+        val serverConfig = if (!rawServerUrl.isNullOrBlank()) {
+            RemoteServerConfig.parse(rawServerUrl).getOrNull()
+        } else {
+            debugConfigStore.getServerConfig()
+        }
+
+        val sourceType = extras.getString(EXTRA_SOURCE_TYPE)?.lowercase()
+        val infoHash = extras.getString(EXTRA_INFO_HASH)?.trim()
+        val streamUrl = extras.getString(EXTRA_STREAM_URL)?.trim()
+
+        val source: StreamSource = when {
+            sourceType == "remote_torrent" || (!infoHash.isNullOrBlank() && streamUrl.isNullOrBlank()) -> {
+                if (infoHash.isNullOrBlank() || serverConfig == null) return null
+                val rawFileIdx = extras.getInt(EXTRA_FILE_IDX, -1)
+                val fileIdx = if (rawFileIdx >= 0) rawFileIdx else null
+                val rawSources = extras.getString(EXTRA_SOURCES).orEmpty()
+                    .split(",")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                val season = extras.getInt(EXTRA_SEASON, -1).takeIf { it >= 0 }
+                val episode = extras.getInt(EXTRA_EPISODE, -1).takeIf { it >= 0 }
+                val seriesInfo = if (season != null || episode != null) SeriesInfo(season, episode) else null
+                StreamSource.RemoteTorrent(
+                    infoHash = infoHash,
+                    fileIdx = fileIdx,
+                    sources = rawSources,
+                    seriesInfo = seriesInfo,
+                )
+            }
+            !streamUrl.isNullOrBlank() -> {
+                runCatching { StreamSource.DirectHttp(url = streamUrl) }.getOrNull() ?: return null
+            }
+            else -> return null
+        }
+
+        val fixtureId = TelemetryRedactor.sanitizeFixtureId(extras.getString(EXTRA_FIXTURE_ID) ?: "debug_run")
+        val contentKey = TelemetryRedactor.sanitizeFixtureId(extras.getString(EXTRA_CONTENT_KEY) ?: fixtureId)
+        val telemetryDefault = debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG)
+        val telemetryEnabled = extras.getBoolean(EXTRA_TELEMETRY_ENABLED, telemetryDefault)
+        val targetBufferMb = extras.getInt(EXTRA_TARGET_BUFFER_MB, 0)
+        val loadControlConfig = if (targetBufferMb > 0) {
+            LoadControlConfig(targetBufferBytes = targetBufferMb * 1024 * 1024)
+        } else {
+            LoadControlConfig()
+        }
+        hudVisible = extras.getBoolean(EXTRA_SHOW_HUD, true)
+        hudTextView.visibility = if (hudVisible) View.VISIBLE else View.GONE
+
+        return PlaybackRequest(
+            fixtureId = fixtureId,
+            contentKey = contentKey,
+            source = source,
+            serverConfig = serverConfig,
+            subtitlesEnabled = extras.getBoolean(EXTRA_SUBTITLES_ENABLED, false),
+            preferredSubtitleLanguage = extras.getString(EXTRA_SUBTITLE_LANG),
+            preferredAudioMime = extras.getString(EXTRA_PREFERRED_AUDIO_MIME),
+            windowSec = extras.getInt(EXTRA_WINDOW_SEC, 0),
+            tailSec = extras.getInt(EXTRA_TAIL_SEC, 10),
+            seekScheduleSec = parseLongCsv(extras.getString(EXTRA_SEEK_SCHEDULE_SEC)),
+            seekTargetsSec = parseLongCsv(extras.getString(EXTRA_SEEK_TARGETS_SEC)),
+            windowStartsAfterLastSeek = extras.getBoolean(EXTRA_WINDOW_AFTER_LAST_SEEK, false),
+            selfCheckInjectGapMs = extras.getInt(EXTRA_SELF_CHECK_INJECT_GAP_MS, 0),
+            simulateExpiredUrl = extras.getString(EXTRA_SIMULATE_EXPIRED_URL),
+            resumeFromSaved = extras.getBoolean(EXTRA_RESUME_FROM_SAVED, false),
+            telemetryEnabled = telemetryEnabled,
+            loadControlConfig = loadControlConfig,
+        )
+    }
+
+    private fun parseLongCsv(raw: String?): List<Long> =
+        raw.orEmpty()
+            .split(",")
+            .mapNotNull { it.trim().toLongOrNull() }
+            .filter { it >= 0L }
+
+    private fun showManualInput() {
+        manualInputContainer.visibility = View.VISIBLE
+        serverUrlInput.setText(debugConfigStore.getServerConfig()?.baseUrl.orEmpty())
+    }
+
+    private fun renderState(state: PlayerUiState) {
+        pcmBadgeView.visibility = if (state.audioState.showPcmBadge) View.VISIBLE else View.GONE
+        pcmBadgeView.text = if (state.audioState.fallbackReason != null) {
+            "PCM FALLBACK"
+        } else {
+            "PCM"
+        }
+
+        if (!hudVisible) return
+        val lines = buildString {
+            appendLine("Velvet M1 | ${state.fixtureId} | ${state.status}")
+            appendLine("Pos: ${state.positionMs / 1000}s / ${state.durationMs / 1000}s | Subs: ${state.subtitlesEnabled} (cues=${state.subtitleCuesObserved})")
+            appendLine("Video: ${state.videoDecoder ?: "-"} ${state.videoResolution}")
+            appendLine("Audio: ${state.audioState.mode} enc=${state.audioState.encoding} dec=${state.audioState.decoderName ?: "-"}")
+            appendLine(
+                "Freezes: ${state.freezeCount} (max=${"%.1f".format(state.maxFreezeMs)}ms) | " +
+                    "Drops: ${"%.3f".format(state.eligibleDropRatePct)}% | SteadyGETs: ${state.steadyStateHttpOpens}",
+            )
+            state.lastError?.let { appendLine("Err: $it") }
+        }
+        hudTextView.text = lines
+    }
+
+    private fun buildBareHarnessView(): View {
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+
+        surfaceView = SurfaceView(this)
+        root.addView(
+            surfaceView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+
+        subtitleView = SubtitleView(this)
+        root.addView(
+            subtitleView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        hudTextView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x88000000.toInt())
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setPadding(16, 12, 16, 12)
+        }
+        root.addView(
+            hudTextView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ).apply {
+                setMargins(24, 24, 24, 24)
+            },
+        )
+
+        pcmBadgeView = TextView(this).apply {
+            text = "PCM"
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.YELLOW)
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = 14f
+            setPadding(18, 10, 18, 10)
+            visibility = View.GONE
+        }
+        root.addView(
+            pcmBadgeView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END,
+            ).apply {
+                setMargins(24, 24, 24, 24)
+            },
+        )
+
+        manualInputContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xEE111111.toInt())
+            setPadding(48, 48, 48, 48)
+            visibility = View.GONE
+        }
+
+        val heading = TextView(this).apply {
+            text = "Velvet M1 Debug Harness (Runtime Config Only)"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+        }
+        serverUrlInput = EditText(this).apply {
+            hint = "Remote server base URL (http://host:11470)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            isSingleLine = true
+        }
+        streamUrlInput = EditText(this).apply {
+            hint = "Direct HTTP stream URL"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            isSingleLine = true
+        }
+        val playButton = Button(this).apply {
+            text = "Play Stream"
+            setOnClickListener {
+                val rawServer = serverUrlInput.text?.toString().orEmpty().trim()
+                val cfg = RemoteServerConfig.parse(rawServer).getOrNull()
+                if (cfg != null) debugConfigStore.saveServerConfig(cfg)
+                val rawUrl = streamUrlInput.text?.toString().orEmpty().trim()
+                val src = runCatching { StreamSource.DirectHttp(url = rawUrl) }.getOrNull() ?: return@setOnClickListener
+                manualInputContainer.visibility = View.GONE
+                debugConfigStore.saveLastContentKey("manual_debug")
+                controller.start(
+                    PlaybackRequest(
+                        fixtureId = "manual_debug",
+                        contentKey = "manual_debug",
+                        source = src,
+                        serverConfig = cfg,
+                        subtitlesEnabled = false,
+                        resumeFromSaved = false,
+                        telemetryEnabled = true,
+                    ),
+                )
+            }
+        }
+        manualInputContainer.addView(heading)
+        manualInputContainer.addView(serverUrlInput)
+        manualInputContainer.addView(streamUrlInput)
+        manualInputContainer.addView(playButton)
+
+        root.addView(
+            manualInputContainer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            ).apply {
+                setMargins(96, 48, 96, 48)
+            },
+        )
+        return root
+    }
+
+    @Suppress("DEPRECATION")
+    private fun querySupportedDisplayModesCount(): Int {
+        val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            windowManager.defaultDisplay
+        }
+        return currentDisplay?.supportedModes?.size ?: 1
+    }
+
+    companion object {
+        const val EXTRA_SERVER_URL = "server_url"
+        const val EXTRA_SOURCE_TYPE = "source_type"
+        const val EXTRA_STREAM_URL = "stream_url"
+        const val EXTRA_INFO_HASH = "info_hash"
+        const val EXTRA_FILE_IDX = "file_idx"
+        const val EXTRA_SOURCES = "sources"
+        const val EXTRA_SEASON = "season"
+        const val EXTRA_EPISODE = "episode"
+        const val EXTRA_FIXTURE_ID = "fixture_id"
+        const val EXTRA_CONTENT_KEY = "content_key"
+        const val EXTRA_SUBTITLES_ENABLED = "subtitles_enabled"
+        const val EXTRA_SUBTITLE_LANG = "subtitle_lang"
+        const val EXTRA_PREFERRED_AUDIO_MIME = "preferred_audio_mime"
+        const val EXTRA_WINDOW_SEC = "window_sec"
+        const val EXTRA_TAIL_SEC = "tail_sec"
+        const val EXTRA_SEEK_SCHEDULE_SEC = "seek_schedule_sec"
+        const val EXTRA_SEEK_TARGETS_SEC = "seek_targets_sec"
+        const val EXTRA_WINDOW_AFTER_LAST_SEEK = "window_after_last_seek"
+        const val EXTRA_SELF_CHECK_INJECT_GAP_MS = "self_check_inject_gap_ms"
+        const val EXTRA_SIMULATE_EXPIRED_URL = "simulate_expired_url"
+        const val EXTRA_RESUME_FROM_SAVED = "resume_from_saved"
+        const val EXTRA_TELEMETRY_ENABLED = "telemetry_enabled"
+        const val EXTRA_TARGET_BUFFER_MB = "target_buffer_mb"
+        const val EXTRA_SHOW_HUD = "show_hud"
+    }
+}
