@@ -6,7 +6,6 @@ import com.velvet.core.model.LibraryItemState
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioQrLinkCode
 import com.velvet.core.model.StremioUser
-import com.velvet.core.model.TelemetryRedactor
 import java.io.IOException
 import java.net.URLEncoder
 import java.time.Instant
@@ -14,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -37,18 +37,18 @@ data class StremioAuthSession(
 }
 
 class StremioAccountException(
-    message: String,
+    val errorCode: String,
     val apiErrorCode: Long? = null,
     val httpStatus: Int? = null,
     cause: Throwable? = null,
-) : IOException(TelemetryRedactor.redactText(message), cause)
+) : IOException(errorCode, cause)
 
 /**
  * Pure Kotlin Stremio account & datastore client matching `Stremio/stremio-core`:
  * - QR sign-in (`link.stremio.com/api/v2/create|read`)
  * - User & Trakt link inspection (`api.strem.io/api/getUser`, `login`, `logout`)
  * - Addon collection (`api.strem.io/api/addonCollectionGet`)
- * - Library datastore sync (`datastoreMeta`, `datastoreGet`, `datastorePut`)
+ * - Library datastore sync (`datastoreMeta`, `datastoreGet`, `datastorePut`) preserving unknown wire fields.
  */
 class StremioAccountClient(
     private val httpClient: OkHttpClient = OkHttpClient(),
@@ -61,33 +61,34 @@ class StremioAccountClient(
         val url = "${linkApiBaseUrl.trimEnd('/')}/v2/create?type=Create"
         val result = executeGetResult(url)
         val obj = result.jsonObject
-        val code = obj.str("code") ?: throw StremioAccountException("QR link response missing code")
-        val link = obj.str("link") ?: throw StremioAccountException("QR link response missing link")
+        val code = obj.str("code") ?: throw StremioAccountException("qr_missing_code")
+        val link = obj.str("link") ?: throw StremioAccountException("qr_missing_link")
         val qrcode = obj.str("qrcode").orEmpty()
         StremioQrLinkCode(code = code, link = link, qrCodeUrl = qrcode)
     }
 
     /**
      * Polls `link.stremio.com/api/v2/read?type=Read&code=<code>`.
-     * Returns the Stremio `authKey` once linked, or `null` if the user has not completed linking yet.
+     * Returns the Stremio `authKey` once linked, or `null` ONLY on exact pending error code 101.
+     * Expired/invalid/other error codes throw [StremioAccountException] so callers stop polling.
      */
     suspend fun readQrLink(code: String): String? = withContext(Dispatchers.IO) {
         val encoded = URLEncoder.encode(code, Charsets.UTF_8.name())
         val url = "${linkApiBaseUrl.trimEnd('/')}/v2/read?type=Read&code=$encoded"
         val request = Request.Builder().url(url).get().build()
         val body = executeRaw(request)
-        val root = parseRootObject(body, "link_read")
+        val root = parseRootObject(body)
         val errorObj = root["error"] as? JsonObject
         if (errorObj != null) {
             val apiCode = errorObj.long("code")
-            // Stremio link API returns error code 101 / "not found" / pending while waiting for scan.
-            if (apiCode == 101L || apiCode == 102L || errorObj.str("message")?.contains("not", ignoreCase = true) == true) {
+            if (apiCode == QR_CODE_PENDING) {
                 return@withContext null
             }
-            throw StremioAccountException(
-                message = "Stremio QR link error: code=$apiCode",
-                apiErrorCode = apiCode,
-            )
+            val codeName = when (apiCode) {
+                QR_CODE_EXPIRED -> "qr_expired"
+                else -> "qr_api_error_${apiCode ?: "unknown"}"
+            }
+            throw StremioAccountException(errorCode = codeName, apiErrorCode = apiCode)
         }
         val resultObj = root["result"] as? JsonObject ?: return@withContext null
         resultObj.str("authKey")
@@ -105,9 +106,9 @@ class StremioAccountClient(
         }
         val result = executePostResult("login", payload).jsonObject
         val authKey = result.str("authKey")
-            ?: throw StremioAccountException("Login response missing authKey")
+            ?: throw StremioAccountException("login_missing_auth_key")
         val userObj = result["user"] as? JsonObject
-            ?: throw StremioAccountException("Login response missing user")
+            ?: throw StremioAccountException("login_missing_user")
         StremioAuthSession(authKey = authKey, user = parseUser(userObj))
     }
 
@@ -172,6 +173,10 @@ class StremioAccountClient(
         }
     }
 
+    /**
+     * Pushes library changes to `datastorePut`. Requires explicit `{"result":{"success":true}}`
+     * acknowledgement; returns `false` (or throws on transport/API error) if not positively acknowledged.
+     */
     suspend fun putLibraryItems(
         authKey: String,
         changes: List<StremioLibraryItem>,
@@ -182,8 +187,9 @@ class StremioAccountClient(
             put("collection", JsonPrimitive(LIBRARY_COLLECTION))
             put("changes", buildJsonArray { changes.forEach { add(serializeLibraryItem(it)) } })
         }
-        val result = executePostResult("datastorePut", payload).jsonObject
-        result.bool("success") ?: true
+        val result = executePostResult("datastorePut", payload) as? JsonObject
+            ?: throw StremioAccountException("datastore_put_invalid_result")
+        result.bool("success") == true
     }
 
     suspend fun logout(authKey: String): Boolean = withContext(Dispatchers.IO) {
@@ -191,18 +197,18 @@ class StremioAccountClient(
             put("type", JsonPrimitive("Logout"))
             put("authKey", JsonPrimitive(authKey))
         }
-        val result = executePostResult("logout", payload).jsonObject
-        result.bool("success") ?: true
+        val result = executePostResult("logout", payload) as? JsonObject
+        result?.bool("success") == true
     }
 
-    private fun executeGetResult(url: String): kotlinx.serialization.json.JsonElement {
+    private fun executeGetResult(url: String): JsonElement {
         val request = Request.Builder().url(url).get().build()
         val body = executeRaw(request)
-        val root = parseRootObject(body, "get")
+        val root = parseRootObject(body)
         return unwrapApiResult(root)
     }
 
-    private fun executePostResult(path: String, payload: JsonObject): kotlinx.serialization.json.JsonElement {
+    private fun executePostResult(path: String, payload: JsonObject): JsonElement {
         val url = "${apiBaseUrl.trimEnd('/')}/$path"
         val bodyStr = json.encodeToString(JsonObject.serializer(), payload)
         val request = Request.Builder()
@@ -211,7 +217,7 @@ class StremioAccountClient(
             .post(bodyStr.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val raw = executeRaw(request)
-        val root = parseRootObject(raw, path)
+        val root = parseRootObject(raw)
         return unwrapApiResult(root)
     }
 
@@ -221,7 +227,7 @@ class StremioAccountClient(
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw StremioAccountException(
-                        message = "Stremio API failed with HTTP ${response.code}",
+                        errorCode = "http_${response.code}",
                         httpStatus = response.code,
                     )
                 }
@@ -231,30 +237,29 @@ class StremioAccountClient(
             throw e
         } catch (e: IOException) {
             throw StremioAccountException(
-                message = "Stremio API network error: ${e.javaClass.simpleName}",
+                errorCode = "network_error",
                 cause = e,
             )
         }
 
-    private fun parseRootObject(body: String, label: String): JsonObject =
+    private fun parseRootObject(body: String): JsonObject =
         try {
             json.parseToJsonElement(body).jsonObject
         } catch (e: Exception) {
-            throw StremioAccountException("Invalid JSON in Stremio $label response", cause = e)
+            throw StremioAccountException(errorCode = "invalid_json", cause = e)
         }
 
-    private fun unwrapApiResult(root: JsonObject): kotlinx.serialization.json.JsonElement {
+    private fun unwrapApiResult(root: JsonObject): JsonElement {
         val err = root["error"] as? JsonObject
         if (err != null) {
             val code = err.long("code")
-            val msg = err.str("message") ?: "unknown"
             throw StremioAccountException(
-                message = "Stremio API error code=$code message=$msg",
+                errorCode = "api_error_${code ?: "unknown"}",
                 apiErrorCode = code,
             )
         }
         return root["result"]
-            ?: throw StremioAccountException("Stremio API response missing result")
+            ?: throw StremioAccountException(errorCode = "missing_result")
     }
 
     private fun parseUser(obj: JsonObject): StremioUser {
@@ -327,52 +332,52 @@ class StremioAccountClient(
             mtimeEpochMs = mtimeMs,
             state = state,
             defaultVideoId = hintsObj?.str("defaultVideoId"),
+            rawWireJson = json.encodeToString(JsonObject.serializer(), obj),
         )
     }
 
-    internal fun serializeLibraryItem(item: StremioLibraryItem): JsonObject = buildJsonObject {
-        put("_id", JsonPrimitive(item.id))
-        put("name", JsonPrimitive(item.name))
-        put("type", JsonPrimitive(item.type))
-        if (item.poster != null) put("poster", JsonPrimitive(item.poster)) else put("poster", JsonNull)
-        put("posterShape", JsonPrimitive(item.posterShape))
-        put("removed", JsonPrimitive(item.removed))
-        put("temp", JsonPrimitive(item.temp))
-        put("_ctime", item.ctimeEpochMs?.let { JsonPrimitive(Instant.ofEpochMilli(it).toString()) } ?: JsonNull)
-        put("_mtime", JsonPrimitive(Instant.ofEpochMilli(item.mtimeEpochMs).toString()))
-        put(
-            "state",
-            buildJsonObject {
-                put(
-                    "lastWatched",
-                    item.state.lastWatchedEpochMs?.let { JsonPrimitive(Instant.ofEpochMilli(it).toString()) }
-                        ?: JsonNull,
-                )
-                put("timeWatched", JsonPrimitive(item.state.timeWatchedMs))
-                put("timeOffset", JsonPrimitive(item.state.timeOffsetMs))
-                put("overallTimeWatched", JsonPrimitive(item.state.overallTimeWatchedMs))
-                put("timesWatched", JsonPrimitive(item.state.timesWatched))
-                put("flaggedWatched", JsonPrimitive(item.state.flaggedWatched))
-                put("duration", JsonPrimitive(item.state.durationMs))
-                if (item.state.videoId != null) {
-                    put("video_id", JsonPrimitive(item.state.videoId))
-                } else {
-                    put("video_id", JsonNull)
-                }
-                if (item.state.watchedBitfield != null) {
-                    put("watched", JsonPrimitive(item.state.watchedBitfield))
-                } else {
-                    put("watched", JsonNull)
-                }
-                put("noNotif", JsonPrimitive(item.state.noNotif))
-            },
-        )
-        put(
-            "behaviorHints",
-            buildJsonObject {
-                item.defaultVideoId?.let { put("defaultVideoId", JsonPrimitive(it)) }
-            },
-        )
+    /**
+     * Merges known mutated fields onto the item's original wire JSON object (when present)
+     * so unknown top-level and `behaviorHints` fields (`featuredVideoId`, `hasScheduledVideos`,
+     * `isLive`, etc.) survive round-trip writes intact.
+     */
+    internal fun serializeLibraryItem(item: StremioLibraryItem): JsonObject {
+        val baseObj: Map<String, JsonElement> = item.rawWireJson?.let { raw ->
+            runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+        }.orEmpty()
+        val baseState: Map<String, JsonElement> = (baseObj["state"] as? JsonObject).orEmpty()
+        val baseHints: Map<String, JsonElement> = (baseObj["behaviorHints"] as? JsonObject).orEmpty()
+
+        val mergedState = LinkedHashMap<String, JsonElement>(baseState)
+        mergedState["lastWatched"] = item.state.lastWatchedEpochMs
+            ?.let { JsonPrimitive(Instant.ofEpochMilli(it).toString()) } ?: JsonNull
+        mergedState["timeWatched"] = JsonPrimitive(item.state.timeWatchedMs)
+        mergedState["timeOffset"] = JsonPrimitive(item.state.timeOffsetMs)
+        mergedState["overallTimeWatched"] = JsonPrimitive(item.state.overallTimeWatchedMs)
+        mergedState["timesWatched"] = JsonPrimitive(item.state.timesWatched)
+        mergedState["flaggedWatched"] = JsonPrimitive(item.state.flaggedWatched)
+        mergedState["duration"] = JsonPrimitive(item.state.durationMs)
+        mergedState["video_id"] = item.state.videoId?.let(::JsonPrimitive) ?: JsonNull
+        mergedState["watched"] = item.state.watchedBitfield?.let(::JsonPrimitive) ?: JsonNull
+        mergedState["noNotif"] = JsonPrimitive(item.state.noNotif)
+
+        val mergedHints = LinkedHashMap<String, JsonElement>(baseHints)
+        item.defaultVideoId?.let { mergedHints["defaultVideoId"] = JsonPrimitive(it) }
+
+        val mergedRoot = LinkedHashMap<String, JsonElement>(baseObj)
+        mergedRoot["_id"] = JsonPrimitive(item.id)
+        mergedRoot["name"] = JsonPrimitive(item.name)
+        mergedRoot["type"] = JsonPrimitive(item.type)
+        mergedRoot["poster"] = item.poster?.let(::JsonPrimitive) ?: JsonNull
+        mergedRoot["posterShape"] = JsonPrimitive(item.posterShape)
+        mergedRoot["removed"] = JsonPrimitive(item.removed)
+        mergedRoot["temp"] = JsonPrimitive(item.temp)
+        mergedRoot["_ctime"] = item.ctimeEpochMs
+            ?.let { JsonPrimitive(Instant.ofEpochMilli(it).toString()) } ?: JsonNull
+        mergedRoot["_mtime"] = JsonPrimitive(Instant.ofEpochMilli(item.mtimeEpochMs).toString())
+        mergedRoot["state"] = JsonObject(mergedState)
+        mergedRoot["behaviorHints"] = JsonObject(mergedHints)
+        return JsonObject(mergedRoot)
     }
 
     private fun parseIsoOrEpochMs(raw: String): Long? =
@@ -382,6 +387,8 @@ class StremioAccountClient(
         const val DEFAULT_API_BASE_URL = "https://api.strem.io/api"
         const val DEFAULT_LINK_API_BASE_URL = "https://link.stremio.com/api"
         const val LIBRARY_COLLECTION = "libraryItem"
+        private const val QR_CODE_PENDING = 101L
+        private const val QR_CODE_EXPIRED = 102L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

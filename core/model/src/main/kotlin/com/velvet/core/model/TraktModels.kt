@@ -56,15 +56,48 @@ data class TraktMediaIds(
     val tvdb: Long? = null,
     val slug: String? = null,
 ) {
+    fun hasAnyTraktMappableId(): Boolean =
+        !imdb.isNullOrBlank() || trakt != null || tmdb != null || tvdb != null || !slug.isNullOrBlank()
+
+    fun matches(other: TraktMediaIds): Boolean =
+        (!imdb.isNullOrBlank() && imdb.equals(other.imdb, ignoreCase = true)) ||
+            (trakt != null && trakt == other.trakt) ||
+            (tmdb != null && tmdb == other.tmdb) ||
+            (tvdb != null && tvdb == other.tvdb) ||
+            (!slug.isNullOrBlank() && slug == other.slug)
+
     fun primaryContentId(): String =
         imdb?.takeIf { it.isNotBlank() }
             ?: tmdb?.let { "tmdb:$it" }
             ?: trakt?.let { "trakt:$it" }
+            ?: tvdb?.let { "tvdb:$it" }
             ?: slug?.takeIf { it.isNotBlank() }
             ?: "unknown"
 
     override fun toString(): String =
         "TraktMediaIds(primary=${TelemetryRedactor.hashToken(primaryContentId())})"
+
+    companion object {
+        fun fromContentId(rawId: String): TraktMediaIds {
+            val id = rawId.trim()
+            return when {
+                id.startsWith("tt", ignoreCase = true) -> TraktMediaIds(imdb = id.substringBefore(':'))
+                id.startsWith("tmdb:", ignoreCase = true) -> {
+                    val num = id.substringAfter(':').substringBefore(':').toLongOrNull()
+                    TraktMediaIds(tmdb = num)
+                }
+                id.startsWith("trakt:", ignoreCase = true) -> {
+                    val num = id.substringAfter(':').substringBefore(':').toLongOrNull()
+                    TraktMediaIds(trakt = num)
+                }
+                id.startsWith("tvdb:", ignoreCase = true) -> {
+                    val num = id.substringAfter(':').substringBefore(':').toLongOrNull()
+                    TraktMediaIds(tvdb = num)
+                }
+                else -> TraktMediaIds()
+            }
+        }
+    }
 }
 
 @Serializable
@@ -118,6 +151,7 @@ data class TraktScrobbleResult(
     val action: String,
     val progressPercent: Double,
     val historyEntryRecorded: Boolean,
+    val alreadyRecorded: Boolean = false,
 )
 
 @Serializable
@@ -143,7 +177,7 @@ data class WatchlistItem(
     val title: String,
     val year: Int? = null,
     val poster: String? = null,
-    val ids: TraktMediaIds = TraktMediaIds(imdb = id.takeIf { it.startsWith("tt") }),
+    val ids: TraktMediaIds = TraktMediaIds.fromContentId(id),
     val listedAtEpochMs: Long = 0L,
     val source: WatchlistSource = WatchlistSource.TRAKT,
 ) {
@@ -174,7 +208,7 @@ data class PersonalListItem(
     val title: String,
     val year: Int? = null,
     val poster: String? = null,
-    val ids: TraktMediaIds = TraktMediaIds(imdb = id.takeIf { it.startsWith("tt") }),
+    val ids: TraktMediaIds = TraktMediaIds.fromContentId(id),
     val listedAtEpochMs: Long = 0L,
 ) {
     override fun toString(): String =
@@ -187,25 +221,22 @@ sealed interface ScrobbleDecision {
 }
 
 /**
- * Prevents duplicate Trakt history entries by:
- * 1. Disabling direct Trakt scrobbling by default when the connected Stremio account
- *    already has Trakt linked (unless the user explicitly overrides).
- * 2. Tracking completed scrobble session keys so offline queue replay never produces
- *    more than one Trakt history entry for a single play.
+ * Velvet always scrobbles plays made in Velvet directly to Trakt (one entry per Velvet play),
+ * regardless of whether the user's Stremio account has Trakt linked (Stremio's backend only
+ * scrobbles plays made inside Stremio's own apps via `traktPlaying`/`traktPaused` events).
+ * Completed scrobble session keys prevent duplicate Trakt history entries on offline replay.
  */
 object TraktScrobblePolicy {
     fun evaluate(
         traktConnected: Boolean,
-        stremioTraktLinked: Boolean,
-        overrideDirectScrobbleWhenStremioLinked: Boolean,
         request: TraktScrobbleRequest,
         completedSessionKeys: Set<String>,
     ): ScrobbleDecision {
         if (!traktConnected) {
             return ScrobbleDecision.Skip("trakt_disconnected")
         }
-        if (stremioTraktLinked && !overrideDirectScrobbleWhenStremioLinked) {
-            return ScrobbleDecision.Skip("stremio_trakt_linked_guard")
+        if (!request.ids.hasAnyTraktMappableId()) {
+            return ScrobbleDecision.Skip("unmapped_trakt_id")
         }
         if (request.completesHistoryEntry && request.idempotencyKey in completedSessionKeys) {
             return ScrobbleDecision.Skip("duplicate_completion_already_recorded")
@@ -217,6 +248,7 @@ object TraktScrobblePolicy {
 data class WatchlistTogglePlan(
     val addToWatchlist: Boolean,
     val traktMutation: TraktWatchlistMutation?,
+    val unmappedForTrakt: Boolean,
     val stremioLibraryMutation: StremioLibraryItem,
     val markAsVelvetAddedMirror: Boolean,
 )
@@ -253,9 +285,12 @@ object WatchlistSyncEngine {
         traktConnected: Boolean,
         existingLibraryItem: StremioLibraryItem?,
         nowEpochMs: Long,
+        explicitIds: TraktMediaIds? = null,
     ): WatchlistTogglePlan {
-        val ids = TraktMediaIds(imdb = item.id.takeIf { it.startsWith("tt") })
-        val traktMutation = if (traktConnected) {
+        val ids = explicitIds?.takeIf { it.hasAnyTraktMappableId() }
+            ?: TraktMediaIds.fromContentId(item.id)
+        val unmappedForTrakt = traktConnected && !ids.hasAnyTraktMappableId()
+        val traktMutation = if (traktConnected && !unmappedForTrakt) {
             TraktWatchlistMutation(
                 add = addToWatchlist,
                 itemId = item.id,
@@ -292,8 +327,10 @@ object WatchlistSyncEngine {
         return WatchlistTogglePlan(
             addToWatchlist = addToWatchlist,
             traktMutation = traktMutation,
+            unmappedForTrakt = unmappedForTrakt,
             stremioLibraryMutation = updatedLibraryItem,
-            markAsVelvetAddedMirror = addToWatchlist && traktConnected && (existingLibraryItem == null || existingLibraryItem.removed),
+            markAsVelvetAddedMirror = addToWatchlist && traktConnected && !unmappedForTrakt &&
+                (existingLibraryItem == null || existingLibraryItem.removed),
         )
     }
 
@@ -340,7 +377,7 @@ object WatchlistSyncEngine {
                 type = item.type,
                 title = item.name,
                 poster = item.poster,
-                ids = TraktMediaIds(imdb = item.id.takeIf { it.startsWith("tt") }),
+                ids = TraktMediaIds.fromContentId(item.id),
                 listedAtEpochMs = item.ctimeEpochMs ?: item.mtimeEpochMs,
                 source = WatchlistSource.STREMIO_LIBRARY_FALLBACK,
             )

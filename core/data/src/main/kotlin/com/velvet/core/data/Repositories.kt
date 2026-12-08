@@ -20,10 +20,12 @@ import com.velvet.core.model.SubtitleSelectionResult
 import com.velvet.core.model.SubtitleTrackDescriptor
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.model.TraktDeviceCode
+import com.velvet.core.model.TraktMediaIds
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.stremio.AddonFanOutResult
+import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
 import kotlinx.coroutines.flow.Flow
 
@@ -40,9 +42,17 @@ data class WatchlistSyncOutcome(
     val stremioMirrorsRemoved: Int = 0,
 )
 
+sealed interface WatchlistToggleResult {
+    data object Synced : WatchlistToggleResult
+    data object QueuedOffline : WatchlistToggleResult
+    data class UnmappedForTrakt(val itemId: String) : WatchlistToggleResult
+    data class UnmatchedOnTrakt(val itemId: String) : WatchlistToggleResult
+}
+
 data class OfflineQueueFlushResult(
     val succeeded: Int,
     val failed: Int,
+    val droppedAsStale: Int,
     val skippedByGuard: Int,
 )
 
@@ -97,6 +107,12 @@ interface LibraryRepository {
         watched: Boolean,
         videoId: String? = null,
     )
+    suspend fun markEpisodeWatched(
+        item: MetaPreview,
+        videoId: String,
+        orderedVideoIds: List<String> = emptyList(),
+        watched: Boolean,
+    )
     suspend fun removeFromLibrary(itemId: String)
 }
 
@@ -106,7 +122,11 @@ interface WatchlistRepository {
     fun observePersonalLists(): Flow<List<PersonalList>>
     fun observeHomePersonalLists(): Flow<List<PersonalList>>
     fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>>
-    suspend fun toggleWatchlist(item: MetaPreview, add: Boolean)
+    suspend fun toggleWatchlist(
+        item: MetaPreview,
+        add: Boolean,
+        explicitIds: TraktMediaIds? = null,
+    ): WatchlistToggleResult
     suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean)
     suspend fun syncWatchlistAndLists(forceRefresh: Boolean = false): WatchlistSyncOutcome
 }
@@ -152,7 +172,9 @@ interface AccountRepository {
     suspend fun startTraktDeviceAuth(): TraktDeviceCode
     suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult
     suspend fun disconnectTrakt()
-    suspend fun setOverrideDirectScrobbleWhenStremioLinked(enabled: Boolean)
+    suspend fun getRemoteServerConfig(): RemoteServerConfig?
+    suspend fun setRemoteServerConfig(config: RemoteServerConfig)
+    suspend fun probeRemoteServer(config: RemoteServerConfig): ServerHealth
     suspend fun flushOfflineQueue(): OfflineQueueFlushResult
 }
 

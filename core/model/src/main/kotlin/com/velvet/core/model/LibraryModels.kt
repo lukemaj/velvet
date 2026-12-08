@@ -51,6 +51,11 @@ data class StremioLibraryItem(
     val mtimeEpochMs: Long,
     val state: LibraryItemState = LibraryItemState(),
     val defaultVideoId: String? = null,
+    /**
+     * Original wire JSON object retained so unknown top-level and `behaviorHints` fields
+     * (`featuredVideoId`, `hasScheduledVideos`, `isLive`, etc.) survive round-trip writes.
+     */
+    val rawWireJson: String? = null,
 ) {
     val isInLibrary: Boolean
         get() = !removed && !temp
@@ -69,7 +74,10 @@ data class StremioLibraryItem(
         }
 
     val hasWatchProgressOrHistory: Boolean
-        get() = state.timesWatched > 0 || state.timeOffsetMs > 0L || state.overallTimeWatchedMs > 0L || !state.watchedBitfield.isNullOrBlank()
+        get() = state.timesWatched > 0 ||
+            state.timeOffsetMs > 0L ||
+            state.overallTimeWatchedMs > 0L ||
+            !state.watchedBitfield.isNullOrBlank()
 
     override fun toString(): String =
         "StremioLibraryItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, removed=$removed, temp=$temp, mtime=$mtimeEpochMs)"
@@ -86,15 +94,6 @@ data class LibraryMergeResult(
  * with `removed: true` tombstone preservation (matching Stremio/stremio-core `library_bucket.rs`).
  */
 object LibrarySyncMerger {
-    /**
-     * Merges a single item pair using `_mtime` LWW.
-     *
-     * Rules:
-     * - Strictly greater `mtimeEpochMs` always wins (handles completion, rewind to earlier position,
-     *   tombstone deletion without resurrection, and deliberate re-add after deletion).
-     * - Equal `mtimeEpochMs`: prefer a `removed = true` tombstone over non-removed to avoid resurrection;
-     *   otherwise incoming remote wins deterministically.
-     */
     fun resolveConflict(
         local: StremioLibraryItem,
         remote: StremioLibraryItem,
@@ -108,10 +107,6 @@ object LibrarySyncMerger {
         }
     }
 
-    /**
-     * Merges local and remote collections into one authoritative map plus the exact deltas
-     * needed to bring both sides into agreement.
-     */
     fun merge(
         localItems: Map<String, StremioLibraryItem>,
         remoteItems: Map<String, StremioLibraryItem>,
@@ -166,4 +161,100 @@ object LibrarySyncMerger {
             .filter { it.isInLibrary }
             .sortedByDescending { it.mtimeEpochMs }
             .toList()
+}
+
+/**
+ * Pure watch-progress and watched-bitfield transitions matching `Stremio/stremio-core`
+ * `src/models/player.rs` (elapsed delta `max(0, pos - prevOffset)`, single completion per play
+ * gated on `flaggedWatched == 0`, and Stremio watched bitfield updates).
+ */
+object LibraryProgressCalculator {
+    const val COMPLETION_THRESHOLD = 0.85
+
+    fun applyProgress(
+        prevState: LibraryItemState,
+        positionMs: Long,
+        durationMs: Long,
+        videoId: String,
+        nowEpochMs: Long,
+        orderedVideoIds: List<String> = emptyList(),
+    ): LibraryItemState {
+        val clampedPos = positionMs.coerceAtLeast(0L)
+        val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
+
+        val switchedVideo = prevState.videoId != null && prevState.videoId != videoId
+        var timeWatched = if (switchedVideo) 0L else prevState.timeWatchedMs
+        var overallTimeWatched = prevState.overallTimeWatchedMs
+        var flaggedWatched = if (switchedVideo) 0 else prevState.flaggedWatched
+        var timesWatched = prevState.timesWatched
+        var watchedBitfield = prevState.watchedBitfield
+
+        val elapsedMs = if (switchedVideo) {
+            clampedPos
+        } else {
+            (clampedPos - prevState.timeOffsetMs).coerceAtLeast(0L)
+        }
+        timeWatched += elapsedMs
+        overallTimeWatched += elapsedMs
+
+        val reachedThreshold = clampedDur > 0L && (clampedPos.toDouble() / clampedDur.toDouble()) >= COMPLETION_THRESHOLD
+        val newlyCompleted = reachedThreshold && flaggedWatched == 0
+        if (newlyCompleted) {
+            flaggedWatched = 1
+            timesWatched += 1
+            if (orderedVideoIds.isNotEmpty()) {
+                val bf = StremioWatchedBitfield.constructAndResize(watchedBitfield, orderedVideoIds)
+                if (bf.setVideo(videoId, true)) {
+                    watchedBitfield = bf.serialize()
+                }
+            }
+        }
+
+        val nextOffset = if (newlyCompleted) 0L else clampedPos
+
+        return prevState.copy(
+            lastWatchedEpochMs = nowEpochMs,
+            timeWatchedMs = timeWatched,
+            timeOffsetMs = nextOffset,
+            overallTimeWatchedMs = overallTimeWatched,
+            timesWatched = timesWatched,
+            flaggedWatched = flaggedWatched,
+            durationMs = clampedDur,
+            videoId = videoId,
+            watchedBitfield = watchedBitfield,
+        )
+    }
+
+    fun applyMarkEpisodeWatched(
+        prevState: LibraryItemState,
+        videoId: String,
+        orderedVideoIds: List<String>,
+        watched: Boolean,
+        nowEpochMs: Long,
+    ): LibraryItemState {
+        val ids = if (orderedVideoIds.contains(videoId)) {
+            orderedVideoIds
+        } else {
+            orderedVideoIds + videoId
+        }
+        val bf = StremioWatchedBitfield.constructAndResize(prevState.watchedBitfield, ids)
+        val wasWatched = bf.getVideo(videoId)
+        bf.setVideo(videoId, watched)
+        val serialized = bf.serialize()
+
+        val nextTimesWatched = when {
+            watched && !wasWatched -> prevState.timesWatched + 1
+            !watched && wasWatched -> (prevState.timesWatched - 1).coerceAtLeast(0)
+            else -> prevState.timesWatched
+        }
+
+        return prevState.copy(
+            lastWatchedEpochMs = if (watched) nowEpochMs else prevState.lastWatchedEpochMs,
+            timesWatched = nextTimesWatched,
+            flaggedWatched = if (watched && prevState.videoId == videoId) 1 else if (!watched && prevState.videoId == videoId) 0 else prevState.flaggedWatched,
+            timeOffsetMs = if (watched && prevState.videoId == videoId) 0L else prevState.timeOffsetMs,
+            videoId = prevState.videoId ?: videoId,
+            watchedBitfield = serialized,
+        )
+    }
 }

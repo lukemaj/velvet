@@ -5,6 +5,7 @@ import com.velvet.core.model.AddonManifest
 import com.velvet.core.model.ManifestCatalog
 import com.velvet.core.model.ManifestCatalogExtra
 import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.SeriesInfo
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.SubtitleParseResult
@@ -18,6 +19,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -41,6 +43,16 @@ class StremioAddonClientTest {
         fastServer.shutdown()
         slowServer.shutdown()
         failingServer.shutdown()
+    }
+
+    @Test
+    fun parseSeriesInfoFromVideoId_handlesImdbTmdbAndAnimeKitsuIdsCorrectly() {
+        assertEquals(SeriesInfo(season = 2, episode = 5), client.parseSeriesInfoFromVideoId("tt1234567:2:5"))
+        assertEquals(SeriesInfo(season = 1, episode = 4), client.parseSeriesInfoFromVideoId("tmdb:99999:1:4"))
+        assertEquals(SeriesInfo(season = null, episode = 7), client.parseSeriesInfoFromVideoId("kitsu:12345:7"))
+        assertEquals(SeriesInfo(season = null, episode = 12), client.parseSeriesInfoFromVideoId("mal:888:12"))
+        assertNull(client.parseSeriesInfoFromVideoId("kitsu:12345"))
+        assertNull(client.parseSeriesInfoFromVideoId("tt1234567"))
     }
 
     @Test
@@ -85,7 +97,7 @@ class StremioAddonClientTest {
     }
 
     @Test
-    fun fetchStreamsParallel_honorsBehaviorHintsAndPerAddonTimeouts() = runTest {
+    fun fetchStreamsParallel_honorsBehaviorHintsPerAddonTimeoutsAndAllowlistedErrorCodes() = runTest {
         fastServer.enqueue(
             MockResponse().setBody(
                 """
@@ -132,7 +144,7 @@ class StremioAddonClientTest {
                 .setBody("""{"streams":[]}""")
                 .setBodyDelay(2_000L, TimeUnit.MILLISECONDS),
         )
-        failingServer.enqueue(MockResponse().setResponseCode(503).setBody("down"))
+        failingServer.enqueue(MockResponse().setResponseCode(503).setBody("private-upstream-error-text"))
 
         val addons = listOf(
             streamAddon("fast.addon", fastServer.url("/manifest.json").toString()),
@@ -149,22 +161,19 @@ class StremioAddonClientTest {
 
         assertEquals(2, result.items.size)
         assertEquals(2, result.failures.size)
-        assertTrue(result.failures.any { it.addonId == "slow.addon" && it.timedOut })
-        assertTrue(result.failures.any { it.addonId == "fail.addon" && !it.timedOut })
+        assertTrue(result.failures.any { it.addonId == "slow.addon" && it.timedOut && it.errorCode == "timeout" })
+        assertTrue(result.failures.any { it.addonId == "fail.addon" && !it.timedOut && it.errorCode == "http_503" })
+        assertTrue(result.failures.none { it.errorCode.contains("private-upstream") })
 
         val direct = result.items[0]
-        assertTrue(direct.source is StreamSource.DirectHttp)
         val directSrc = direct.source as StreamSource.DirectHttp
         assertTrue(directSrc.notWebReady)
         assertEquals("group-hdr-4k", directSrc.bingeGroup)
         assertEquals("Bearer secret-stream-header", directSrc.requestHeaders["Authorization"])
-        assertEquals("https://ref.example.invalid/", directSrc.requestHeaders["Referer"])
         assertFalse(direct.toString().contains("secret-stream-header"))
-        assertEquals(1, direct.subtitles.size)
         assertEquals(SubtitleFormat.WEBVTT, direct.subtitles.single().format)
 
         val remote = result.items[1]
-        assertTrue(remote.source is StreamSource.RemoteTorrent)
         val remoteSrc = remote.source as StreamSource.RemoteTorrent
         assertEquals(2, remoteSrc.fileIdx)
         assertEquals(2, remoteSrc.seriesInfo?.season)

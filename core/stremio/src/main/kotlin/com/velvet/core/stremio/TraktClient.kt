@@ -2,7 +2,6 @@ package com.velvet.core.stremio
 
 import com.velvet.core.model.PersonalList
 import com.velvet.core.model.PersonalListItem
-import com.velvet.core.model.TelemetryRedactor
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.model.TraktDeviceCode
 import com.velvet.core.model.TraktLastActivities
@@ -28,7 +27,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -47,9 +45,16 @@ sealed interface TraktDevicePollResult {
 data class TraktSyncCounts(
     val addedMovies: Int = 0,
     val addedShows: Int = 0,
+    val existingMovies: Int = 0,
+    val existingShows: Int = 0,
     val deletedMovies: Int = 0,
     val deletedShows: Int = 0,
-)
+    val notFoundMovies: Int = 0,
+    val notFoundShows: Int = 0,
+) {
+    val totalNotFound: Int
+        get() = notFoundMovies + notFoundShows
+}
 
 data class TraktHistoryEntry(
     val historyId: Long,
@@ -61,21 +66,22 @@ data class TraktHistoryEntry(
 )
 
 class TraktApiException(
-    message: String,
+    val errorCode: String,
     val httpStatus: Int? = null,
     cause: Throwable? = null,
-) : IOException(TelemetryRedactor.redactText(message), cause)
+) : IOException(errorCode, cause)
 
 /**
  * Pure Kotlin Trakt API v2 client with zero embedded secrets:
- * - Device-code OAuth (`POST /oauth/device/code`, `/oauth/device/token`, `/oauth/token`)
- * - Scrobbling (`POST /scrobble/start|pause|stop`) & History (`GET /sync/history`)
- * - Watchlist & Last Activities (`GET /sync/last_activities`, `GET/POST /sync/watchlist`, `POST /sync/watchlist/remove`)
- * - Optional Personal Lists (`GET /users/me/lists`, `GET /users/me/lists/{id}/items`)
+ * - OAuth routes (`/oauth/device/code`, `/oauth/device/token`, `/oauth/token`) target [authBaseUrl] (`https://auth.trakt.tv`).
+ * - Resource routes (`/scrobble`, `/sync`, `/users`) target [apiBaseUrl] (`https://api.trakt.tv`).
+ * - Full pagination for watchlist and personal lists (`X-Pagination-Page-Count`) failing closed on partial errors.
+ * - HTTP 409 on scrobble treated as already recorded.
  */
 class TraktClient(
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
+    private val authBaseUrl: String = DEFAULT_AUTH_BASE_URL,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) {
     suspend fun requestDeviceCode(
@@ -85,16 +91,17 @@ class TraktClient(
             put("client_id", JsonPrimitive(credentials.clientId))
         }
         val body = executeJson(
+            baseUrl = authBaseUrl,
             method = "POST",
             path = "/oauth/device/code",
             credentials = credentials,
             accessToken = null,
             payload = payload,
-        )
-        val obj = parseObject(body, "device_code")
+        ).body
+        val obj = parseObject(body)
         TraktDeviceCode(
-            deviceCode = obj.str("device_code") ?: throw TraktApiException("Missing device_code"),
-            userCode = obj.str("user_code") ?: throw TraktApiException("Missing user_code"),
+            deviceCode = obj.str("device_code") ?: throw TraktApiException("missing_device_code"),
+            userCode = obj.str("user_code") ?: throw TraktApiException("missing_user_code"),
             verificationUrl = obj.str("verification_url") ?: "https://trakt.tv/activate",
             expiresInSec = obj.int("expires_in") ?: 600,
             intervalSec = obj.int("interval") ?: 5,
@@ -111,6 +118,7 @@ class TraktClient(
             put("client_secret", JsonPrimitive(credentials.clientSecret))
         }
         val request = buildRequest(
+            baseUrl = authBaseUrl,
             method = "POST",
             path = "/oauth/device/token",
             credentials = credentials,
@@ -121,7 +129,7 @@ class TraktClient(
             httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 when (response.code) {
-                    200 -> TraktDevicePollResult.Authorized(parseToken(parseObject(raw, "device_token")))
+                    200 -> TraktDevicePollResult.Authorized(parseToken(parseObject(raw)))
                     400 -> TraktDevicePollResult.Pending
                     404 -> TraktDevicePollResult.InvalidCode
                     409 -> TraktDevicePollResult.AlreadyUsed
@@ -129,7 +137,7 @@ class TraktClient(
                     418 -> TraktDevicePollResult.Denied
                     429 -> TraktDevicePollResult.SlowDown
                     else -> throw TraktApiException(
-                        message = "Trakt device token poll failed with HTTP ${response.code}",
+                        errorCode = "http_${response.code}",
                         httpStatus = response.code,
                     )
                 }
@@ -137,7 +145,7 @@ class TraktClient(
         } catch (e: TraktApiException) {
             throw e
         } catch (e: IOException) {
-            throw TraktApiException("Trakt network error: ${e.javaClass.simpleName}", cause = e)
+            throw TraktApiException(errorCode = "network_error", cause = e)
         }
     }
 
@@ -152,13 +160,14 @@ class TraktClient(
             put("grant_type", JsonPrimitive("refresh_token"))
         }
         val body = executeJson(
+            baseUrl = authBaseUrl,
             method = "POST",
             path = "/oauth/token",
             credentials = credentials,
             accessToken = null,
             payload = payload,
-        )
-        parseToken(parseObject(body, "refresh_token"))
+        ).body
+        parseToken(parseObject(body))
     }
 
     suspend fun scrobble(
@@ -172,21 +181,47 @@ class TraktClient(
             TraktScrobbleAction.STOP -> "/scrobble/stop"
         }
         val payload = buildScrobblePayload(request)
-        val body = executeJson(
+        val httpReq = buildRequest(
+            baseUrl = apiBaseUrl,
             method = "POST",
             path = endpoint,
             credentials = credentials,
             accessToken = accessToken,
             payload = payload,
         )
-        val obj = parseObject(body, "scrobble")
-        val actionStr = obj.str("action") ?: request.action.name.lowercase()
-        val progress = (obj["progress"] as? JsonPrimitive)?.doubleOrNull ?: request.progressPercent
-        TraktScrobbleResult(
-            action = actionStr,
-            progressPercent = progress,
-            historyEntryRecorded = actionStr.equals("scrobble", ignoreCase = true) || request.completesHistoryEntry,
-        )
+        try {
+            httpClient.newCall(httpReq).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (response.code == 409) {
+                    // HTTP 409 Conflict indicates Trakt already recorded a recent scrobble for this item.
+                    return@withContext TraktScrobbleResult(
+                        action = "scrobble",
+                        progressPercent = request.progressPercent,
+                        historyEntryRecorded = true,
+                        alreadyRecorded = true,
+                    )
+                }
+                if (!response.isSuccessful) {
+                    throw TraktApiException(
+                        errorCode = "http_${response.code}",
+                        httpStatus = response.code,
+                    )
+                }
+                val obj = parseObject(raw)
+                val actionStr = obj.str("action") ?: request.action.name.lowercase()
+                val progress = (obj["progress"] as? JsonPrimitive)?.doubleOrNull ?: request.progressPercent
+                TraktScrobbleResult(
+                    action = actionStr,
+                    progressPercent = progress,
+                    historyEntryRecorded = actionStr.equals("scrobble", ignoreCase = true) || request.completesHistoryEntry,
+                    alreadyRecorded = false,
+                )
+            }
+        } catch (e: TraktApiException) {
+            throw e
+        } catch (e: IOException) {
+            throw TraktApiException(errorCode = "network_error", cause = e)
+        }
     }
 
     suspend fun getHistory(
@@ -195,13 +230,14 @@ class TraktClient(
         limit: Int = 20,
     ): List<TraktHistoryEntry> = withContext(Dispatchers.IO) {
         val body = executeJson(
+            baseUrl = apiBaseUrl,
             method = "GET",
             path = "/sync/history?limit=$limit",
             credentials = credentials,
             accessToken = accessToken,
             payload = null,
-        )
-        val array = parseArray(body, "history")
+        ).body
+        val array = parseArray(body)
         array.mapNotNull { el -> (el as? JsonObject)?.let(::parseHistoryEntry) }
     }
 
@@ -210,13 +246,14 @@ class TraktClient(
         accessToken: String,
     ): TraktLastActivities = withContext(Dispatchers.IO) {
         val body = executeJson(
+            baseUrl = apiBaseUrl,
             method = "GET",
             path = "/sync/last_activities",
             credentials = credentials,
             accessToken = accessToken,
             payload = null,
-        )
-        val obj = parseObject(body, "last_activities")
+        ).body
+        val obj = parseObject(body)
         val movies = obj["movies"] as? JsonObject
         val shows = obj["shows"] as? JsonObject
         val episodes = obj["episodes"] as? JsonObject
@@ -235,15 +272,12 @@ class TraktClient(
         credentials: TraktClientCredentials,
         accessToken: String,
     ): List<WatchlistItem> = withContext(Dispatchers.IO) {
-        val body = executeJson(
-            method = "GET",
-            path = "/sync/watchlist",
+        fetchAllPages(
+            pathPrefix = "/sync/watchlist",
             credentials = credentials,
             accessToken = accessToken,
-            payload = null,
+            parser = ::parseWatchlistItem,
         )
-        val array = parseArray(body, "watchlist")
-        array.mapNotNull { el -> (el as? JsonObject)?.let(::parseWatchlistItem) }
     }
 
     suspend fun addToWatchlist(
@@ -253,13 +287,14 @@ class TraktClient(
     ): TraktSyncCounts = withContext(Dispatchers.IO) {
         val payload = buildWatchlistMutationPayload(mutation)
         val body = executeJson(
+            baseUrl = apiBaseUrl,
             method = "POST",
             path = "/sync/watchlist",
             credentials = credentials,
             accessToken = accessToken,
             payload = payload,
-        )
-        parseSyncCounts(parseObject(body, "watchlist_add"))
+        ).body
+        parseSyncCounts(parseObject(body))
     }
 
     suspend fun removeFromWatchlist(
@@ -269,28 +304,26 @@ class TraktClient(
     ): TraktSyncCounts = withContext(Dispatchers.IO) {
         val payload = buildWatchlistMutationPayload(mutation)
         val body = executeJson(
+            baseUrl = apiBaseUrl,
             method = "POST",
             path = "/sync/watchlist/remove",
             credentials = credentials,
             accessToken = accessToken,
             payload = payload,
-        )
-        parseSyncCounts(parseObject(body, "watchlist_remove"))
+        ).body
+        parseSyncCounts(parseObject(body))
     }
 
     suspend fun getPersonalLists(
         credentials: TraktClientCredentials,
         accessToken: String,
     ): List<PersonalList> = withContext(Dispatchers.IO) {
-        val body = executeJson(
-            method = "GET",
-            path = "/users/me/lists",
+        fetchAllPages(
+            pathPrefix = "/users/me/lists",
             credentials = credentials,
             accessToken = accessToken,
-            payload = null,
+            parser = ::parsePersonalList,
         )
-        val array = parseArray(body, "personal_lists")
-        array.mapNotNull { el -> (el as? JsonObject)?.let(::parsePersonalList) }
     }
 
     suspend fun getPersonalListItems(
@@ -298,15 +331,48 @@ class TraktClient(
         accessToken: String,
         listId: String,
     ): List<PersonalListItem> = withContext(Dispatchers.IO) {
-        val body = executeJson(
-            method = "GET",
-            path = "/users/me/lists/$listId/items",
+        fetchAllPages(
+            pathPrefix = "/users/me/lists/$listId/items",
             credentials = credentials,
             accessToken = accessToken,
-            payload = null,
+            parser = { obj -> parsePersonalListItem(listId, obj) },
         )
-        val array = parseArray(body, "personal_list_items")
-        array.mapNotNull { el -> (el as? JsonObject)?.let { parsePersonalListItem(listId, it) } }
+    }
+
+    private fun <T> fetchAllPages(
+        pathPrefix: String,
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        parser: (JsonObject) -> T?,
+    ): List<T> {
+        val collected = mutableListOf<T>()
+        var page = 1
+        var totalPages = 1
+        while (page <= totalPages && page <= MAX_PAGINATION_PAGES) {
+            val sep = if (pathPrefix.contains('?')) '&' else '?'
+            val resp = executeJson(
+                baseUrl = apiBaseUrl,
+                method = "GET",
+                path = "$pathPrefix${sep}page=$page&limit=$DEFAULT_PAGE_LIMIT",
+                credentials = credentials,
+                accessToken = accessToken,
+                payload = null,
+            )
+            val array = parseArray(resp.body)
+            for (el in array) {
+                (el as? JsonObject)?.let(parser)?.let(collected::add)
+            }
+            val headerPageCount = resp.pageCount
+            if (headerPageCount != null && headerPageCount > 0) {
+                totalPages = headerPageCount
+            } else if (array.size < DEFAULT_PAGE_LIMIT) {
+                break
+            } else {
+                totalPages = page + 1
+            }
+            page++
+        }
+        return collected
     }
 
     private fun buildScrobblePayload(request: TraktScrobbleRequest): JsonObject = buildJsonObject {
@@ -354,13 +420,14 @@ class TraktClient(
     }
 
     private fun buildRequest(
+        baseUrl: String,
         method: String,
         path: String,
         credentials: TraktClientCredentials,
         accessToken: String?,
         payload: JsonObject?,
     ): Request {
-        val url = "${apiBaseUrl.trimEnd('/')}$path"
+        val url = "${baseUrl.trimEnd('/')}$path"
         val builder = Request.Builder()
             .url(url)
             .header("content-type", "application/json")
@@ -380,49 +447,56 @@ class TraktClient(
         return builder.build()
     }
 
+    private data class JsonHttpResponse(
+        val body: String,
+        val pageCount: Int?,
+    )
+
     private fun executeJson(
+        baseUrl: String,
         method: String,
         path: String,
         credentials: TraktClientCredentials,
         accessToken: String?,
         payload: JsonObject?,
-    ): String {
-        val request = buildRequest(method, path, credentials, accessToken, payload)
+    ): JsonHttpResponse {
+        val request = buildRequest(baseUrl, method, path, credentials, accessToken, payload)
         return try {
             httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw TraktApiException(
-                        message = "Trakt $method $path failed with HTTP ${response.code}",
+                        errorCode = "http_${response.code}",
                         httpStatus = response.code,
                     )
                 }
-                raw
+                val pageCount = response.header("X-Pagination-Page-Count")?.toIntOrNull()
+                JsonHttpResponse(body = raw, pageCount = pageCount)
             }
         } catch (e: TraktApiException) {
             throw e
         } catch (e: IOException) {
-            throw TraktApiException("Trakt network error: ${e.javaClass.simpleName}", cause = e)
+            throw TraktApiException(errorCode = "network_error", cause = e)
         }
     }
 
-    private fun parseObject(body: String, label: String): JsonObject =
+    private fun parseObject(body: String): JsonObject =
         try {
             json.parseToJsonElement(body).jsonObject
         } catch (e: Exception) {
-            throw TraktApiException("Invalid JSON in Trakt $label response", cause = e)
+            throw TraktApiException(errorCode = "invalid_json", cause = e)
         }
 
-    private fun parseArray(body: String, label: String): JsonArray =
+    private fun parseArray(body: String): JsonArray =
         try {
             json.parseToJsonElement(body).jsonArray
         } catch (e: Exception) {
-            throw TraktApiException("Invalid JSON array in Trakt $label response", cause = e)
+            throw TraktApiException(errorCode = "invalid_json", cause = e)
         }
 
     private fun parseToken(obj: JsonObject): TraktToken = TraktToken(
-        accessToken = obj.str("access_token") ?: throw TraktApiException("Missing access_token"),
-        refreshToken = obj.str("refresh_token") ?: throw TraktApiException("Missing refresh_token"),
+        accessToken = obj.str("access_token") ?: throw TraktApiException("missing_access_token"),
+        refreshToken = obj.str("refresh_token") ?: throw TraktApiException("missing_refresh_token"),
         expiresInSec = obj.long("expires_in") ?: 7_776_000L,
         createdAtEpochSec = obj.long("created_at") ?: Instant.now().epochSecond,
     )
@@ -525,12 +599,18 @@ class TraktClient(
 
     private fun parseSyncCounts(obj: JsonObject): TraktSyncCounts {
         val added = obj["added"] as? JsonObject
+        val existing = obj["existing"] as? JsonObject
         val deleted = obj["deleted"] as? JsonObject
+        val notFound = obj["not_found"] as? JsonObject
         return TraktSyncCounts(
             addedMovies = added?.int("movies") ?: 0,
             addedShows = added?.int("shows") ?: 0,
+            existingMovies = existing?.int("movies") ?: 0,
+            existingShows = existing?.int("shows") ?: 0,
             deletedMovies = deleted?.int("movies") ?: 0,
             deletedShows = deleted?.int("shows") ?: 0,
+            notFoundMovies = (notFound?.get("movies") as? JsonArray)?.size ?: 0,
+            notFoundShows = (notFound?.get("shows") as? JsonArray)?.size ?: 0,
         )
     }
 
@@ -539,7 +619,10 @@ class TraktClient(
 
     companion object {
         const val DEFAULT_API_BASE_URL = "https://api.trakt.tv"
+        const val DEFAULT_AUTH_BASE_URL = "https://auth.trakt.tv"
         const val TRAKT_API_VERSION = "2"
+        private const val DEFAULT_PAGE_LIMIT = 100
+        private const val MAX_PAGINATION_PAGES = 100
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

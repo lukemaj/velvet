@@ -9,8 +9,8 @@ data class AccountState(
     val installedAddonsCount: Int = 0,
     val traktConnected: Boolean = false,
     val traktCredentialsConfigured: Boolean = false,
-    val traktDirectScrobbleBlockedByStremioLink: Boolean = false,
-    val overrideDirectScrobbleWhenStremioLinked: Boolean = false,
+    val stremioTraktLinked: Boolean = false,
+    val remoteServerConfigured: Boolean = false,
     val pendingOfflineMutationsCount: Int = 0,
     val lastSyncEpochMs: Long? = null,
 )

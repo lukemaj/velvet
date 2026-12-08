@@ -40,6 +40,9 @@ interface CatalogCacheDao {
 
     @Query("DELETE FROM catalog_cache WHERE fetchedAtMs < :olderThanMs")
     suspend fun pruneOlderThan(olderThanMs: Long)
+
+    @Query("DELETE FROM catalog_cache")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -49,6 +52,9 @@ interface MetaCacheDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: MetaCacheEntity)
+
+    @Query("DELETE FROM meta_cache")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -142,6 +148,9 @@ interface PersonalListDao {
     @Query("DELETE FROM personal_list_items WHERE listId = :listId")
     suspend fun deleteItemsForList(listId: String)
 
+    @Query("DELETE FROM personal_list_items")
+    suspend fun deleteAllItems()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertItems(items: List<PersonalListItemEntity>)
 
@@ -159,6 +168,9 @@ interface OfflineMutationDao {
     @Query("SELECT * FROM offline_mutations ORDER BY createdAtMs ASC, id ASC")
     suspend fun getAllPending(): List<OfflineMutationEntity>
 
+    @Query("SELECT * FROM offline_mutations WHERE accountScope = :accountScope ORDER BY createdAtMs ASC, id ASC")
+    suspend fun getPendingForAccount(accountScope: String): List<OfflineMutationEntity>
+
     @Query("SELECT COUNT(*) FROM offline_mutations")
     fun observePendingCount(): Flow<Int>
 
@@ -168,11 +180,19 @@ interface OfflineMutationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: OfflineMutationEntity): Long
 
-    @Query("DELETE FROM offline_mutations WHERE dedupeKey = :dedupeKey AND mutationType = :mutationType")
-    suspend fun deleteByDedupeKey(mutationType: String, dedupeKey: String)
+    @Query(
+        "DELETE FROM offline_mutations WHERE accountScope = :accountScope AND mutationType = :mutationType AND dedupeKey = :dedupeKey",
+    )
+    suspend fun deleteByDedupeKey(accountScope: String, mutationType: String, dedupeKey: String)
 
     @Query("DELETE FROM offline_mutations WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM offline_mutations WHERE mutationType IN (:types)")
+    suspend fun deleteByMutationTypes(types: List<String>)
+
+    @Query("DELETE FROM offline_mutations WHERE accountScope = :accountScope")
+    suspend fun deleteByAccountScope(accountScope: String)
 
     @Query("UPDATE offline_mutations SET attemptCount = attemptCount + 1, lastError = :error WHERE id = :id")
     suspend fun recordFailure(id: Long, error: String)
@@ -182,7 +202,7 @@ interface OfflineMutationDao {
 
     @Transaction
     suspend fun enqueueReplacingDedupe(entity: OfflineMutationEntity): Long {
-        deleteByDedupeKey(entity.mutationType, entity.dedupeKey)
+        deleteByDedupeKey(entity.accountScope, entity.mutationType, entity.dedupeKey)
         return insert(entity)
     }
 }
@@ -197,6 +217,9 @@ interface CompletedScrobbleDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(entity: CompletedScrobbleEntity)
+
+    @Query("DELETE FROM completed_scrobbles")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -206,4 +229,10 @@ interface SyncMetadataDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: SyncMetadataEntity)
+
+    @Query("DELETE FROM sync_metadata WHERE `key` = :key")
+    suspend fun deleteByKey(key: String)
+
+    @Query("DELETE FROM sync_metadata")
+    suspend fun deleteAll()
 }

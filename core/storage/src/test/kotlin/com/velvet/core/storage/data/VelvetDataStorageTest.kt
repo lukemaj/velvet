@@ -11,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -19,7 +20,7 @@ import org.robolectric.RobolectricTestRunner
 class VelvetDataStorageTest {
 
     @Test
-    fun databasePersistsLibraryAndOfflineQueueAcrossReopen() = runTest {
+    fun databasePersistsLibraryAndScopedOfflineQueueAcrossReopen() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         context.deleteDatabase("velvet_data_reopen_test.db")
 
@@ -48,6 +49,7 @@ class VelvetDataStorageTest {
         )
         db1.offlineMutationDao().enqueueReplacingDedupe(
             OfflineMutationEntity(
+                accountScope = "stremio:u1",
                 mutationType = OfflineMutationTypes.STREMIO_LIBRARY_PUT,
                 dedupeKey = "tt5551234",
                 payloadJson = """{"step":1}""",
@@ -56,6 +58,7 @@ class VelvetDataStorageTest {
         )
         db1.offlineMutationDao().enqueueReplacingDedupe(
             OfflineMutationEntity(
+                accountScope = "stremio:u1",
                 mutationType = OfflineMutationTypes.STREMIO_LIBRARY_PUT,
                 dedupeKey = "tt5551234",
                 payloadJson = """{"step":2}""",
@@ -78,20 +81,21 @@ class VelvetDataStorageTest {
 
         val pending = db2.offlineMutationDao().getAllPending()
         assertEquals(1, pending.size)
+        assertEquals("stremio:u1", pending.single().accountScope)
         assertEquals("""{"step":2}""", pending.single().payloadJson)
         assertTrue(db2.completedScrobbleDao().exists("STOP:MOVIE:tt5551234:s1"))
         db2.close()
     }
 
     @Test
-    fun secureCredentialsStoreEncryptsSecretsAndNeverStoresPlaintext() {
+    fun secureCredentialsStoreEncryptsSecretsAndFailsClosedWithoutAndroidKeyStore() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefsName = "velvet_secure_test_prefs"
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().clear().commit()
 
         val store = SecureCredentialsStore(
             context = context,
-            cipher = SoftwareAesGcmSecretCipher(),
+            cipher = TestAesGcmSecretCipher(),
             prefsName = prefsName,
         )
 
@@ -101,7 +105,6 @@ class VelvetDataStorageTest {
         store.saveTraktToken(TraktToken("trakt_acc_333", "trakt_ref_444", 7_776_000L, 1_760_000_000L))
         store.saveRemoteServerConfig(RemoteServerConfig.parse("https://server.example.invalid:11470").getOrThrow())
 
-        // Raw SharedPreferences must NOT contain any plaintext secret.
         val rawDump = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).all.toString()
         assertFalse(rawDump.contains("super_secret_stremio_auth_key_9876"))
         assertFalse(rawDump.contains("private@example.invalid"))
@@ -114,5 +117,14 @@ class VelvetDataStorageTest {
         assertEquals("trakt_cid_111", store.getTraktCredentials()!!.clientId)
         assertEquals("trakt_acc_333", store.getTraktToken()!!.accessToken)
         assertEquals("https://server.example.invalid:11470", store.getRemoteServerConfig()!!.baseUrl)
+
+        // Default production store must fail closed (no shared software fallback key) when AndroidKeyStore is absent.
+        val failClosedStore = SecureCredentialsStore(context = context, prefsName = "velvet_fail_closed_test")
+        try {
+            failClosedStore.saveStremioAuthKey("must_not_fallback")
+            fail("Expected AndroidKeystoreSecretCipher to fail closed in Robolectric JVM without AndroidKeyStore")
+        } catch (_: Exception) {
+            // Expected fail-closed behavior.
+        }
     }
 }

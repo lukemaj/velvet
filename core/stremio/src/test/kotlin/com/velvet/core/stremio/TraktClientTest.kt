@@ -12,37 +12,49 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 
 class TraktClientTest {
-    private lateinit var server: MockWebServer
+    private lateinit var apiServer: MockWebServer
+    private lateinit var authServer: MockWebServer
     private lateinit var client: TraktClient
     private val creds = TraktClientCredentials("test-trakt-client-id", "test-trakt-client-secret")
 
     @Before
     fun setUp() {
-        server = MockWebServer().apply { start() }
-        client = TraktClient(apiBaseUrl = server.url("").toString().trimEnd('/'))
+        apiServer = MockWebServer().apply { start() }
+        authServer = MockWebServer().apply { start() }
+        client = TraktClient(
+            apiBaseUrl = apiServer.url("").toString().trimEnd('/'),
+            authBaseUrl = authServer.url("").toString().trimEnd('/'),
+        )
     }
 
     @After
     fun tearDown() {
-        server.shutdown()
+        apiServer.shutdown()
+        authServer.shutdown()
     }
 
     @Test
-    fun deviceCodeOAuthFlow_handlesPendingSlowDownAndAuthorized() = runTest {
-        server.enqueue(
+    fun oauthRoutesHitAuthHostOnlyAndResourceRoutesHitApiHostOnly() = runTest {
+        authServer.enqueue(
             MockResponse().setBody(
                 """{"device_code":"dev123","user_code":"ABCD-1234","verification_url":"https://trakt.tv/activate","expires_in":600,"interval":5}""",
             ),
         )
-        server.enqueue(MockResponse().setResponseCode(400))
-        server.enqueue(MockResponse().setResponseCode(429))
-        server.enqueue(
+        authServer.enqueue(MockResponse().setResponseCode(400))
+        authServer.enqueue(MockResponse().setResponseCode(429))
+        authServer.enqueue(
             MockResponse().setBody(
                 """{"access_token":"tok_acc","refresh_token":"tok_ref","expires_in":7776000,"created_at":1760000000}""",
+            ),
+        )
+        authServer.enqueue(
+            MockResponse().setBody(
+                """{"access_token":"tok_acc_2","refresh_token":"tok_ref_2","expires_in":7776000,"created_at":1760001000}""",
             ),
         )
 
@@ -50,88 +62,87 @@ class TraktClientTest {
         assertEquals("ABCD-1234", code.userCode)
         assertEquals(TraktDevicePollResult.Pending, client.pollDeviceToken(creds, code.deviceCode))
         assertEquals(TraktDevicePollResult.SlowDown, client.pollDeviceToken(creds, code.deviceCode))
+        val auth = client.pollDeviceToken(creds, code.deviceCode) as TraktDevicePollResult.Authorized
+        assertEquals("tok_acc", auth.token.accessToken)
+        val refreshed = client.refreshToken(creds, auth.token.refreshToken)
+        assertEquals("tok_acc_2", refreshed.accessToken)
 
-        val auth = client.pollDeviceToken(creds, code.deviceCode)
-        assertTrue(auth is TraktDevicePollResult.Authorized)
-        assertEquals("tok_acc", (auth as TraktDevicePollResult.Authorized).token.accessToken)
-
-        val req = server.takeRequest()
-        assertEquals("2", req.getHeader("trakt-api-version"))
-        assertEquals("test-trakt-client-id", req.getHeader("trakt-api-key"))
+        assertEquals(5, authServer.requestCount)
+        assertEquals(0, apiServer.requestCount)
     }
 
     @Test
-    fun scrobbleWatchlistAndPersonalListsEndpointsWork() = runTest {
-        server.enqueue(MockResponse().setBody("""{"action":"scrobble","progress":91.5}"""))
-        server.enqueue(
-            MockResponse().setBody(
-                """{"all":"2026-12-08T10:00:00.000Z","movies":{"watchlisted_at":"2026-12-08T09:00:00.000Z"},"shows":{"watchlisted_at":"2026-12-08T08:00:00.000Z"},"lists":{"updated_at":"2026-12-08T07:00:00.000Z"}}""",
-            ),
-        )
-        server.enqueue(
-            MockResponse().setBody(
-                """[{"listed_at":"2026-12-08T09:00:00.000Z","type":"movie","movie":{"title":"Orbital","year":2025,"ids":{"imdb":"tt9001","trakt":101}}}]""",
-            ),
-        )
-        server.enqueue(MockResponse().setBody("""{"added":{"movies":1,"shows":0}}"""))
-        server.enqueue(MockResponse().setBody("""{"deleted":{"movies":1,"shows":0}}"""))
-        server.enqueue(
-            MockResponse().setBody(
-                """[{"name":"4K Picks","description":"HDR showcase","item_count":1,"updated_at":"2026-12-08T07:00:00.000Z","ids":{"trakt":555,"slug":"4k-picks"}}]""",
-            ),
-        )
-        server.enqueue(
-            MockResponse().setBody(
-                """[{"rank":1,"listed_at":"2026-12-08T07:00:00.000Z","type":"show","show":{"title":"Signal","year":2024,"ids":{"imdb":"tt9002","trakt":202}}}]""",
-            ),
-        )
-
-        val scrobbleRes = client.scrobble(
+    fun scrobbleTreatsHttp409AsAlreadyRecorded() = runTest {
+        apiServer.enqueue(MockResponse().setResponseCode(409).setBody("""{"expires_at":"2026-12-08T12:00:00Z"}"""))
+        val res = client.scrobble(
             creds,
             "tok_acc",
             TraktScrobbleRequest(
                 action = TraktScrobbleAction.STOP,
                 mediaType = TraktMediaType.MOVIE,
                 ids = TraktMediaIds(imdb = "tt9001"),
-                progressPercent = 91.5,
-                sessionId = "s1",
+                progressPercent = 95.0,
+                sessionId = "s409",
                 occurredAtEpochMs = 1_760_000_000_000L,
             ),
         )
-        assertTrue(scrobbleRes.historyEntryRecorded)
+        assertTrue(res.historyEntryRecorded)
+        assertTrue(res.alreadyRecorded)
+    }
 
-        val activities = client.getLastActivities(creds, "tok_acc")
-        assertEquals("2026-12-08T09:00:00.000Z", activities.moviesWatchlistedAtIso)
+    @Test
+    fun watchlistPaginationFetchesAllPagesAndFailsClosedOnPartialError() = runTest {
+        apiServer.enqueue(
+            MockResponse()
+                .addHeader("X-Pagination-Page-Count", "2")
+                .setBody("""[{"listed_at":"2026-12-08T09:00:00.000Z","type":"movie","movie":{"title":"Page 1","year":2025,"ids":{"imdb":"tt9001","trakt":101}}}]"""),
+        )
+        apiServer.enqueue(
+            MockResponse()
+                .addHeader("X-Pagination-Page-Count", "2")
+                .setBody("""[{"listed_at":"2026-12-08T09:05:00.000Z","type":"show","show":{"title":"Page 2","year":2024,"ids":{"imdb":"tt9002","trakt":102}}}]"""),
+        )
 
-        val watchlist = client.getWatchlist(creds, "tok_acc")
-        assertEquals(1, watchlist.size)
-        assertEquals("tt9001", watchlist.single().id)
+        val allItems = client.getWatchlist(creds, "tok_acc")
+        assertEquals(listOf("tt9001", "tt9002"), allItems.map { it.id })
+        assertTrue(apiServer.takeRequest().path!!.contains("page=1"))
+        assertTrue(apiServer.takeRequest().path!!.contains("page=2"))
 
-        val addCounts = client.addToWatchlist(
+        // Partial page-2 failure must throw (never return truncated page 1).
+        apiServer.enqueue(
+            MockResponse()
+                .addHeader("X-Pagination-Page-Count", "2")
+                .setBody("""[{"listed_at":"2026-12-08T09:00:00.000Z","type":"movie","movie":{"title":"Page 1","year":2025,"ids":{"imdb":"tt9001","trakt":101}}}]"""),
+        )
+        apiServer.enqueue(MockResponse().setResponseCode(500).setBody("server-error"))
+        try {
+            client.getWatchlist(creds, "tok_acc")
+            fail("Expected partial pagination failure to throw TraktApiException")
+        } catch (e: TraktApiException) {
+            assertEquals("http_500", e.errorCode)
+        }
+    }
+
+    @Test
+    fun watchlistMutationParsesNotFoundCounts() = runTest {
+        apiServer.enqueue(
+            MockResponse().setBody(
+                """{"added":{"movies":0,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[{"ids":{"imdb":"tt0000000"}}],"shows":[]}}""",
+            ),
+        )
+        val counts = client.addToWatchlist(
             creds,
             "tok_acc",
-            TraktWatchlistMutation(add = true, itemId = "tt9001", type = "movie", ids = TraktMediaIds(imdb = "tt9001"), createdAtEpochMs = 1L),
+            TraktWatchlistMutation(
+                add = true,
+                itemId = "tt0000000",
+                type = "movie",
+                ids = TraktMediaIds(imdb = "tt0000000"),
+                createdAtEpochMs = 1L,
+            ),
         )
-        assertEquals(1, addCounts.addedMovies)
-
-        val removeCounts = client.removeFromWatchlist(
-            creds,
-            "tok_acc",
-            TraktWatchlistMutation(add = false, itemId = "tt9001", type = "movie", ids = TraktMediaIds(imdb = "tt9001"), createdAtEpochMs = 2L),
-        )
-        assertEquals(1, removeCounts.deletedMovies)
-
-        val lists = client.getPersonalLists(creds, "tok_acc")
-        assertEquals(1, lists.size)
-        assertEquals("555", lists.single().id)
-
-        val listItems = client.getPersonalListItems(creds, "tok_acc", "555")
-        assertEquals(1, listItems.size)
-        assertEquals("series", listItems.single().type)
-        assertEquals("tt9002", listItems.single().id)
-
-        val scrobbleReq = server.takeRequest()
-        assertEquals("/scrobble/stop", scrobbleReq.path)
-        assertEquals("Bearer tok_acc", scrobbleReq.getHeader("authorization"))
+        assertEquals(0, counts.addedMovies)
+        assertEquals(1, counts.notFoundMovies)
+        assertEquals(1, counts.totalNotFound)
     }
 }

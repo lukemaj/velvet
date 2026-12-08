@@ -14,6 +14,7 @@ import com.velvet.core.data.TraktScrobbleRepository
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
 import com.velvet.core.data.WatchlistSyncOutcome
+import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.AddonDescriptor
 import com.velvet.core.model.AddonManifest
@@ -22,6 +23,7 @@ import com.velvet.core.model.CatalogPage
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.LibraryItemState
+import com.velvet.core.model.LibraryProgressCalculator
 import com.velvet.core.model.LibrarySyncMerger
 import com.velvet.core.model.ManifestCatalog
 import com.velvet.core.model.ManifestCatalogExtra
@@ -48,11 +50,14 @@ import com.velvet.core.model.TraktDeviceCode
 import com.velvet.core.model.TraktMediaIds
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
+import com.velvet.core.model.TraktToken
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistSource
 import com.velvet.core.stremio.AddonFanOutResult
+import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -72,6 +77,9 @@ class FakeVelvetDataClient(
     private val fakeWatchlist = MutableStateFlow(sampleWatchlistItems())
     private val fakePersonalLists = MutableStateFlow(samplePersonalLists())
     private val fakePersonalListItems = MutableStateFlow(samplePersonalListItems())
+    private var fakeRemoteServerConfig: RemoteServerConfig? = null
+    private val devicePollAttempts = mutableMapOf<String, Int>()
+
     private val fakeAccountState = MutableStateFlow(
         AccountState(
             stremioSignedIn = initialStremioSignedIn,
@@ -83,8 +91,8 @@ class FakeVelvetDataClient(
             installedAddonsCount = 2,
             traktConnected = initialTraktConnected,
             traktCredentialsConfigured = initialTraktConnected,
-            traktDirectScrobbleBlockedByStremioLink = false,
-            overrideDirectScrobbleWhenStremioLinked = false,
+            stremioTraktLinked = false,
+            remoteServerConfigured = false,
             pendingOfflineMutationsCount = 0,
             lastSyncEpochMs = 1_760_000_000_000L,
         ),
@@ -120,6 +128,7 @@ class FakeVelvetDataClient(
 
     override val streams: StreamRepository = object : StreamRepository {
         override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
+            val generatedHash = syntheticHash("velvet-synthetic-stream:$type:$id")
             val syntheticStreams = listOf(
                 AddonStream(
                     addonId = "fake.http.addon",
@@ -144,7 +153,7 @@ class FakeVelvetDataClient(
                     name = "4K HDR10 • Remote Server",
                     description = "Synthetic RemoteTorrent fixture",
                     source = StreamSource.RemoteTorrent(
-                        infoHash = "0123456789abcdef0123456789abcdef01234567",
+                        infoHash = generatedHash,
                         fileIdx = 0,
                         seriesInfo = if (type == "series") SeriesInfo(season = 1, episode = 1) else null,
                         bingeGroup = "velvet-fake-remote-hdr",
@@ -163,7 +172,7 @@ class FakeVelvetDataClient(
         ): String = when (source) {
             is StreamSource.DirectHttp -> source.url
             is StreamSource.RemoteTorrent -> {
-                val base = serverConfig?.baseUrl ?: "https://example.invalid/remote"
+                val base = (serverConfig ?: fakeRemoteServerConfig)?.baseUrl ?: "https://example.invalid/remote"
                 "$base/${source.infoHash}/${source.fileIdx ?: 0}"
             }
         }
@@ -191,6 +200,15 @@ class FakeVelvetDataClient(
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
+            val orderedIds = metaById[item.id]?.videos?.map { it.id }.orEmpty()
+            val nextState = LibraryProgressCalculator.applyProgress(
+                prevState = existing?.state ?: LibraryItemState(),
+                positionMs = positionMs,
+                durationMs = durationMs,
+                videoId = videoId ?: item.id,
+                nowEpochMs = now,
+                orderedVideoIds = orderedIds,
+            )
             current[item.id] = (existing ?: StremioLibraryItem(
                 id = item.id,
                 name = item.name,
@@ -202,17 +220,21 @@ class FakeVelvetDataClient(
                 mtimeEpochMs = now,
             )).copy(
                 mtimeEpochMs = now,
-                state = (existing?.state ?: LibraryItemState()).copy(
-                    lastWatchedEpochMs = now,
-                    timeOffsetMs = positionMs,
-                    durationMs = durationMs,
-                    videoId = videoId ?: item.id,
-                ),
+                state = nextState,
             )
             fakeLibrary.value = current
         }
 
         override suspend fun markWatched(item: MetaPreview, watched: Boolean, videoId: String?) {
+            if (videoId != null && videoId != item.id) {
+                markEpisodeWatched(
+                    item = item,
+                    videoId = videoId,
+                    orderedVideoIds = metaById[item.id]?.videos?.map { it.id }.orEmpty(),
+                    watched = watched,
+                )
+                return
+            }
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
@@ -234,6 +256,39 @@ class FakeVelvetDataClient(
                     lastWatchedEpochMs = now,
                     videoId = videoId ?: item.id,
                 ),
+            )
+            fakeLibrary.value = current
+        }
+
+        override suspend fun markEpisodeWatched(
+            item: MetaPreview,
+            videoId: String,
+            orderedVideoIds: List<String>,
+            watched: Boolean,
+        ) {
+            val current = fakeLibrary.value.toMutableMap()
+            val existing = current[item.id]
+            val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
+            val ids = orderedVideoIds.ifEmpty { metaById[item.id]?.videos?.map { it.id } ?: listOf(videoId) }
+            val nextState = LibraryProgressCalculator.applyMarkEpisodeWatched(
+                prevState = existing?.state ?: LibraryItemState(),
+                videoId = videoId,
+                orderedVideoIds = ids,
+                watched = watched,
+                nowEpochMs = now,
+            )
+            current[item.id] = (existing ?: StremioLibraryItem(
+                id = item.id,
+                name = item.name,
+                type = item.type,
+                poster = item.poster,
+                removed = true,
+                temp = true,
+                ctimeEpochMs = now,
+                mtimeEpochMs = now,
+            )).copy(
+                mtimeEpochMs = now,
+                state = nextState,
             )
             fakeLibrary.value = current
         }
@@ -260,7 +315,16 @@ class FakeVelvetDataClient(
         override fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>> =
             fakePersonalListItems.map { map -> map[listId].orEmpty() }
 
-        override suspend fun toggleWatchlist(item: MetaPreview, add: Boolean) {
+        override suspend fun toggleWatchlist(
+            item: MetaPreview,
+            add: Boolean,
+            explicitIds: TraktMediaIds?,
+        ): WatchlistToggleResult {
+            val ids = explicitIds?.takeIf { it.hasAnyTraktMappableId() }
+                ?: TraktMediaIds.fromContentId(item.id)
+            if (fakeAccountState.value.traktConnected && !ids.hasAnyTraktMappableId()) {
+                return WatchlistToggleResult.UnmappedForTrakt(item.id)
+            }
             val current = fakeWatchlist.value.toMutableList()
             current.removeAll { it.id == item.id }
             if (add) {
@@ -271,7 +335,7 @@ class FakeVelvetDataClient(
                         type = item.type,
                         title = item.name,
                         poster = item.poster,
-                        ids = TraktMediaIds(imdb = item.id.takeIf { it.startsWith("tt") }),
+                        ids = ids,
                         listedAtEpochMs = 1_760_000_000_000L,
                         source = if (fakeAccountState.value.traktConnected) {
                             WatchlistSource.TRAKT
@@ -282,6 +346,7 @@ class FakeVelvetDataClient(
                 )
             }
             fakeWatchlist.value = current
+            return WatchlistToggleResult.Synced
         }
 
         override suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean) {
@@ -403,6 +468,7 @@ class FakeVelvetDataClient(
         }
 
         override suspend fun signOutStremio() {
+            fakeLibrary.value = emptyMap()
             fakeAccountState.value = fakeAccountState.value.copy(stremioSignedIn = false, stremioUser = null)
         }
 
@@ -412,32 +478,64 @@ class FakeVelvetDataClient(
             fakeAccountState.value = fakeAccountState.value.copy(traktCredentialsConfigured = true)
         }
 
-        override suspend fun startTraktDeviceAuth(): TraktDeviceCode = TraktDeviceCode(
-            deviceCode = "fake_device_code",
-            userCode = "VELV-1234",
-            verificationUrl = "https://trakt.tv/activate",
-            expiresInSec = 600,
-            intervalSec = 5,
-        )
+        override suspend fun startTraktDeviceAuth(): TraktDeviceCode {
+            devicePollAttempts["fake_device_code"] = 0
+            return TraktDeviceCode(
+                deviceCode = "fake_device_code",
+                userCode = "VELV-1234",
+                verificationUrl = "https://trakt.tv/activate",
+                expiresInSec = 600,
+                intervalSec = 5,
+            )
+        }
 
+        /**
+         * Models real Trakt device-code transitions: first poll returns [TraktDevicePollResult.Pending]
+         * while leaving `traktConnected = false`; subsequent poll returns [TraktDevicePollResult.Authorized]
+         * and flips `traktConnected = true`.
+         */
         override suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult {
+            val attempt = (devicePollAttempts[deviceCode] ?: 0) + 1
+            devicePollAttempts[deviceCode] = attempt
+            if (attempt == 1) {
+                return TraktDevicePollResult.Pending
+            }
+            val token = TraktToken(
+                accessToken = "fake_access_token",
+                refreshToken = "fake_refresh_token",
+                expiresInSec = 7_776_000L,
+                createdAtEpochSec = 1_760_000_000L,
+            )
             fakeAccountState.value = fakeAccountState.value.copy(traktConnected = true)
-            return TraktDevicePollResult.Pending
+            return TraktDevicePollResult.Authorized(token)
         }
 
         override suspend fun disconnectTrakt() {
+            fakeWatchlist.value = emptyList()
             fakeAccountState.value = fakeAccountState.value.copy(traktConnected = false)
         }
 
-        override suspend fun setOverrideDirectScrobbleWhenStremioLinked(enabled: Boolean) {
-            fakeAccountState.value = fakeAccountState.value.copy(overrideDirectScrobbleWhenStremioLinked = enabled)
+        override suspend fun getRemoteServerConfig(): RemoteServerConfig? = fakeRemoteServerConfig
+
+        override suspend fun setRemoteServerConfig(config: RemoteServerConfig) {
+            fakeRemoteServerConfig = config
+            fakeAccountState.value = fakeAccountState.value.copy(remoteServerConfigured = true)
         }
 
+        override suspend fun probeRemoteServer(config: RemoteServerConfig): ServerHealth =
+            ServerHealth(reachable = true, httpStatus = 200, cacheSizeBytes = 2L * 1024L * 1024L * 1024L)
+
         override suspend fun flushOfflineQueue(): OfflineQueueFlushResult =
-            OfflineQueueFlushResult(succeeded = 0, failed = 0, skippedByGuard = 0)
+            OfflineQueueFlushResult(succeeded = 0, failed = 0, droppedAsStale = 0, skippedByGuard = 0)
     }
 
     private companion object {
+        fun syntheticHash(seed: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(seed.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(40)
+
         fun sampleAddons(): List<AddonDescriptor> = listOf(
             AddonDescriptor(
                 transportUrl = "https://example.invalid/cinemeta/manifest.json",

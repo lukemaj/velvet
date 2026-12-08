@@ -2,6 +2,7 @@ package com.velvet.core.model
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -75,23 +76,97 @@ class M2DomainLogicTest {
         val deletedNewer = active.copy(removed = true, mtimeEpochMs = 11_000L)
         val deletedEqual = active.copy(removed = true, mtimeEpochMs = 10_000L)
 
-        val newerWinner = LibrarySyncMerger.resolveConflict(local = active, remote = deletedNewer)
-        assertTrue(newerWinner.removed)
+        assertTrue(LibrarySyncMerger.resolveConflict(local = active, remote = deletedNewer).removed)
+        assertTrue(LibrarySyncMerger.resolveConflict(local = deletedNewer, remote = active).removed)
+        assertTrue(LibrarySyncMerger.resolveConflict(local = deletedEqual, remote = active).removed)
 
-        val staleRemoteActive = LibrarySyncMerger.resolveConflict(local = deletedNewer, remote = active)
-        assertTrue(staleRemoteActive.removed)
-
-        val tieWinner = LibrarySyncMerger.resolveConflict(local = deletedEqual, remote = active)
-        assertTrue(tieWinner.removed)
-
-        // Explicit re-add with strictly newer mtime revives the item.
         val reAdded = active.copy(removed = false, mtimeEpochMs = 12_000L)
-        val revivedWinner = LibrarySyncMerger.resolveConflict(local = deletedNewer, remote = reAdded)
-        assertFalse(revivedWinner.removed)
+        assertFalse(LibrarySyncMerger.resolveConflict(local = deletedNewer, remote = reAdded).removed)
     }
 
     @Test
-    fun traktScrobblePolicy_blocksLinkedStremioByDefaultAndDeduplicatesReplay() {
+    fun libraryProgressCalculator_accumulatesElapsedDeltaOnlyAndCountsCompletionOnce() {
+        val duration = 100_000L
+        var state = LibraryItemState()
+
+        // 5 ticks: 10s, 20s, 30s, 40s, 50s -> total elapsed must be 50s (NOT 150s!).
+        for (pos in listOf(10_000L, 20_000L, 30_000L, 40_000L, 50_000L)) {
+            state = LibraryProgressCalculator.applyProgress(
+                prevState = state,
+                positionMs = pos,
+                durationMs = duration,
+                videoId = "tt100:1:1",
+                nowEpochMs = pos,
+            )
+        }
+        assertEquals(50_000L, state.timeWatchedMs)
+        assertEquals(50_000L, state.overallTimeWatchedMs)
+        assertEquals(50_000L, state.timeOffsetMs)
+
+        // Rewind to 20s -> offset updates to 20s, elapsed delta = 0.
+        state = LibraryProgressCalculator.applyProgress(
+            prevState = state,
+            positionMs = 20_000L,
+            durationMs = duration,
+            videoId = "tt100:1:1",
+            nowEpochMs = 60_000L,
+        )
+        assertEquals(20_000L, state.timeOffsetMs)
+        assertEquals(50_000L, state.timeWatchedMs)
+
+        // Two callbacks past 85% (86s, 92s) -> completion counted ONCE (flaggedWatched == 1).
+        val ordered = listOf("tt100:1:1", "tt100:1:2")
+        state = LibraryProgressCalculator.applyProgress(
+            prevState = state,
+            positionMs = 86_000L,
+            durationMs = duration,
+            videoId = "tt100:1:1",
+            nowEpochMs = 70_000L,
+            orderedVideoIds = ordered,
+        )
+        assertEquals(1, state.timesWatched)
+        assertEquals(1, state.flaggedWatched)
+        assertEquals(0L, state.timeOffsetMs)
+        assertNotNull(state.watchedBitfield)
+        assertTrue(StremioWatchedBitfield.constructAndResize(state.watchedBitfield, ordered).getVideo("tt100:1:1"))
+
+        state = LibraryProgressCalculator.applyProgress(
+            prevState = state,
+            positionMs = 92_000L,
+            durationMs = duration,
+            videoId = "tt100:1:1",
+            nowEpochMs = 75_000L,
+            orderedVideoIds = ordered,
+        )
+        assertEquals(1, state.timesWatched)
+    }
+
+    @Test
+    fun stremioWatchedBitfield_roundTripsAndResizesOnPrependedEpisode() {
+        val originalEpisodes = listOf("tt500:1:1", "tt500:1:2", "tt500:1:3")
+        val bf = StremioWatchedBitfield.constructEmpty(originalEpisodes)
+        bf.setVideo("tt500:1:1", true)
+        bf.setVideo("tt500:1:3", true)
+        val wire = bf.serialize()!!
+        assertTrue(wire.startsWith("tt500:1:3:3:"))
+
+        val decoded = StremioWatchedBitfield.constructAndResize(wire, originalEpisodes)
+        assertTrue(decoded.getVideo("tt500:1:1"))
+        assertFalse(decoded.getVideo("tt500:1:2"))
+        assertTrue(decoded.getVideo("tt500:1:3"))
+
+        // Prepending a special episode shifts indices; anchor-based resize preserves watched bits.
+        val expandedEpisodes = listOf("tt500:0:1", "tt500:1:1", "tt500:1:2", "tt500:1:3", "tt500:1:4")
+        val shifted = StremioWatchedBitfield.constructAndResize(wire, expandedEpisodes)
+        assertFalse(shifted.getVideo("tt500:0:1"))
+        assertTrue(shifted.getVideo("tt500:1:1"))
+        assertFalse(shifted.getVideo("tt500:1:2"))
+        assertTrue(shifted.getVideo("tt500:1:3"))
+        assertFalse(shifted.getVideo("tt500:1:4"))
+    }
+
+    @Test
+    fun traktScrobblePolicy_alwaysAllowsDirectScrobbleWhenConnectedAndDeduplicatesReplay() {
         val stopRequest = TraktScrobbleRequest(
             action = TraktScrobbleAction.STOP,
             mediaType = TraktMediaType.MOVIE,
@@ -101,41 +176,35 @@ class M2DomainLogicTest {
             occurredAtEpochMs = 100_000L,
         )
 
-        val linkedBlocked = TraktScrobblePolicy.evaluate(
+        val firstPlay = TraktScrobblePolicy.evaluate(
             traktConnected = true,
-            stremioTraktLinked = true,
-            overrideDirectScrobbleWhenStremioLinked = false,
             request = stopRequest,
             completedSessionKeys = emptySet(),
         )
-        assertTrue(linkedBlocked is ScrobbleDecision.Skip)
-
-        val linkedOverride = TraktScrobblePolicy.evaluate(
-            traktConnected = true,
-            stremioTraktLinked = true,
-            overrideDirectScrobbleWhenStremioLinked = true,
-            request = stopRequest,
-            completedSessionKeys = emptySet(),
-        )
-        assertEquals(ScrobbleDecision.SendDirectToTrakt, linkedOverride)
-
-        val unlinkedFirst = TraktScrobblePolicy.evaluate(
-            traktConnected = true,
-            stremioTraktLinked = false,
-            overrideDirectScrobbleWhenStremioLinked = false,
-            request = stopRequest,
-            completedSessionKeys = emptySet(),
-        )
-        assertEquals(ScrobbleDecision.SendDirectToTrakt, unlinkedFirst)
+        assertEquals(ScrobbleDecision.SendDirectToTrakt, firstPlay)
 
         val replayDuplicate = TraktScrobblePolicy.evaluate(
             traktConnected = true,
-            stremioTraktLinked = false,
-            overrideDirectScrobbleWhenStremioLinked = false,
             request = stopRequest,
             completedSessionKeys = setOf(stopRequest.idempotencyKey),
         )
         assertTrue(replayDuplicate is ScrobbleDecision.Skip)
+
+        val unmapped = TraktScrobblePolicy.evaluate(
+            traktConnected = true,
+            request = stopRequest.copy(ids = TraktMediaIds()),
+            completedSessionKeys = emptySet(),
+        )
+        assertTrue(unmapped is ScrobbleDecision.Skip)
+    }
+
+    @Test
+    fun traktMediaIds_mapsSupportedPrefixesAndFlagsUnmapped() {
+        assertEquals("tt1234567", TraktMediaIds.fromContentId("tt1234567:1:2").imdb)
+        assertEquals(550L, TraktMediaIds.fromContentId("tmdb:550").tmdb)
+        assertEquals(901L, TraktMediaIds.fromContentId("trakt:901").trakt)
+        assertEquals(777L, TraktMediaIds.fromContentId("tvdb:777").tvdb)
+        assertFalse(TraktMediaIds.fromContentId("kitsu:12345").hasAnyTraktMappableId())
     }
 
     @Test

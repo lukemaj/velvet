@@ -91,10 +91,14 @@ data class PersonalListItemEntity(
 
 @Entity(
     tableName = "offline_mutations",
-    indices = [Index(value = ["dedupeKey"]), Index(value = ["createdAtMs"])],
+    indices = [
+        Index(value = ["accountScope", "mutationType", "dedupeKey"]),
+        Index(value = ["createdAtMs"]),
+    ],
 )
 data class OfflineMutationEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val accountScope: String,
     val mutationType: String,
     val dedupeKey: String,
     val payloadJson: String,
@@ -121,4 +125,7 @@ object OfflineMutationTypes {
     const val TRAKT_SCROBBLE = "TRAKT_SCROBBLE"
     const val TRAKT_WATCHLIST_ADD = "TRAKT_WATCHLIST_ADD"
     const val TRAKT_WATCHLIST_REMOVE = "TRAKT_WATCHLIST_REMOVE"
+
+    val STREMIO_TYPES = listOf(STREMIO_LIBRARY_PUT)
+    val TRAKT_TYPES = listOf(TRAKT_SCROBBLE, TRAKT_WATCHLIST_ADD, TRAKT_WATCHLIST_REMOVE)
 }

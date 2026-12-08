@@ -4,11 +4,17 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 
 /**
  * Cache-first Room database for Milestone 2 (addons, catalogs, meta, library, watchlist,
  * personal lists, offline write queue, completed scrobbles, and sync timestamps).
  * Kept separate from Milestone 1's frozen `VelvetDatabase` (`velvet.db`).
+ *
+ * Schema versioning policy: all future schema changes must add an explicit [Migration] to
+ * [MIGRATIONS] (never destructive fallback on user offline queues). Room schema export
+ * (`ksp { arg("room.schemaLocation", ...) }`) will be enabled in `:core:storage/build.gradle.kts`
+ * once Milestone 1 unfreezes existing build files.
  */
 @Database(
     entities = [
@@ -39,13 +45,16 @@ abstract class VelvetDataDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "velvet_data.db"
+        val MIGRATIONS: Array<Migration> = emptyArray()
 
         fun create(context: Context): VelvetDataDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 VelvetDataDatabase::class.java,
                 DB_NAME,
-            ).build()
+            )
+                .addMigrations(*MIGRATIONS)
+                .build()
 
         fun createInMemory(context: Context): VelvetDataDatabase =
             Room.inMemoryDatabaseBuilder(

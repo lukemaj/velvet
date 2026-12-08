@@ -33,13 +33,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -52,7 +50,7 @@ import okhttp3.Response
 data class AddonFailure(
     val addonId: String,
     val timedOut: Boolean,
-    val reason: String,
+    val errorCode: String,
 )
 
 data class AddonFanOutResult<T>(
@@ -61,11 +59,11 @@ data class AddonFanOutResult<T>(
 )
 
 class StremioAddonException(
-    message: String,
+    val errorCode: String,
     val httpStatus: Int? = null,
     val timedOut: Boolean = false,
     cause: Throwable? = null,
-) : IOException(TelemetryRedactor.redactText(message), cause)
+) : IOException(errorCode, cause)
 
 /**
  * Pure Kotlin Stremio Addon Protocol client supporting parallel manifest, catalog, meta,
@@ -83,7 +81,7 @@ class StremioAddonClient(
     ): AddonManifest {
         val url = normalizeManifestUrl(transportUrl)
         val body = executeGet(url, timeoutMs)
-        val root = parseJsonObject(body, "manifest")
+        val root = parseJsonObject(body)
         return parseManifest(root)
     }
 
@@ -96,7 +94,7 @@ class StremioAddonClient(
     ): List<MetaPreview> {
         val url = buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra)
         val body = executeGet(url, timeoutMs)
-        val root = parseJsonObject(body, "catalog")
+        val root = parseJsonObject(body)
         val metas = root["metas"] as? JsonArray ?: return emptyList()
         return metas.mapNotNull { el -> (el as? JsonObject)?.let(::parseMetaPreview) }
     }
@@ -109,7 +107,7 @@ class StremioAddonClient(
     ): MetaItem? {
         val url = buildResourceUrl(addon.baseUrl(), "meta", type, id, emptyMap())
         val body = executeGet(url, timeoutMs)
-        val root = parseJsonObject(body, "meta")
+        val root = parseJsonObject(body)
         val metaObj = root["meta"] as? JsonObject ?: return null
         return parseMetaItem(metaObj)
     }
@@ -122,7 +120,7 @@ class StremioAddonClient(
     ): List<AddonStream> {
         val url = buildResourceUrl(addon.baseUrl(), "stream", type, id, emptyMap())
         val body = executeGet(url, timeoutMs)
-        val root = parseJsonObject(body, "stream")
+        val root = parseJsonObject(body)
         val streams = root["streams"] as? JsonArray ?: return emptyList()
         val seriesInfo = parseSeriesInfoFromVideoId(id)
         return streams.mapNotNull { el ->
@@ -139,7 +137,7 @@ class StremioAddonClient(
     ): List<ExternalSubtitle> {
         val url = buildResourceUrl(addon.baseUrl(), "subtitles", type, id, extra)
         val body = executeGet(url, timeoutMs)
-        val root = parseJsonObject(body, "subtitles")
+        val root = parseJsonObject(body)
         val subs = root["subtitles"] as? JsonArray ?: return emptyList()
         return subs.mapNotNull { el ->
             (el as? JsonObject)?.let { parseSubtitle(it, addon.manifest.id) }
@@ -152,10 +150,15 @@ class StremioAddonClient(
     ): SubtitleParseResult {
         val raw = try {
             executeGet(subtitle.url, timeoutMs)
-        } catch (e: Exception) {
+        } catch (e: StremioAddonException) {
             return SubtitleParseResult.UnsupportedGraceful(
                 detectedFormat = subtitle.format.name,
-                reason = "Subtitle fetch failed gracefully: ${TelemetryRedactor.redactText(e.message ?: e.javaClass.simpleName)}",
+                reason = e.errorCode,
+            )
+        } catch (_: Exception) {
+            return SubtitleParseResult.UnsupportedGraceful(
+                detectedFormat = subtitle.format.name,
+                reason = "subtitle_fetch_error",
             )
         }
         return SubtitleParser.parseExternal(rawContent = raw, hintedFormat = subtitle.format)
@@ -200,19 +203,7 @@ class StremioAddonClient(
             if (outcome.isSuccess) {
                 items.addAll(outcome.getOrThrow())
             } else {
-                val err = outcome.exceptionOrNull()
-                val timedOut = (err as? StremioAddonException)?.timedOut == true || err is InterruptedIOException
-                failures.add(
-                    AddonFailure(
-                        addonId = addon.manifest.id,
-                        timedOut = timedOut,
-                        reason = if (timedOut) {
-                            "timeout_${perAddonTimeoutMs}ms"
-                        } else {
-                            TelemetryRedactor.redactText(err?.message ?: "error")
-                        },
-                    ),
-                )
+                failures.add(toAddonFailure(addon.manifest.id, outcome.exceptionOrNull()))
             }
         }
         AddonFanOutResult(items = items, failures = failures)
@@ -243,19 +234,7 @@ class StremioAddonClient(
             if (outcome.isSuccess) {
                 items.addAll(outcome.getOrThrow())
             } else {
-                val err = outcome.exceptionOrNull()
-                val timedOut = (err as? StremioAddonException)?.timedOut == true || err is InterruptedIOException
-                failures.add(
-                    AddonFailure(
-                        addonId = addon.manifest.id,
-                        timedOut = timedOut,
-                        reason = if (timedOut) {
-                            "timeout_${perAddonTimeoutMs}ms"
-                        } else {
-                            TelemetryRedactor.redactText(err?.message ?: "error")
-                        },
-                    ),
-                )
+                failures.add(toAddonFailure(addon.manifest.id, outcome.exceptionOrNull()))
             }
         }
         AddonFanOutResult(items = items, failures = failures)
@@ -305,22 +284,21 @@ class StremioAddonClient(
                     seen.putIfAbsent("${meta.type}:${meta.id}", meta)
                 }
             } else {
-                val err = outcome.exceptionOrNull()
-                val timedOut = (err as? StremioAddonException)?.timedOut == true || err is InterruptedIOException
-                failures.add(
-                    AddonFailure(
-                        addonId = addon.manifest.id,
-                        timedOut = timedOut,
-                        reason = if (timedOut) {
-                            "timeout_${perAddonTimeoutMs}ms"
-                        } else {
-                            TelemetryRedactor.redactText(err?.message ?: "error")
-                        },
-                    ),
-                )
+                failures.add(toAddonFailure(addon.manifest.id, outcome.exceptionOrNull()))
             }
         }
         AddonFanOutResult(items = seen.values.toList(), failures = failures)
+    }
+
+    private fun toAddonFailure(addonId: String, err: Throwable?): AddonFailure {
+        val addonEx = err as? StremioAddonException
+        val timedOut = addonEx?.timedOut == true || err is InterruptedIOException
+        val code = when {
+            timedOut -> "timeout"
+            addonEx != null -> addonEx.errorCode
+            else -> "addon_error"
+        }
+        return AddonFailure(addonId = addonId, timedOut = timedOut, errorCode = code)
     }
 
     private suspend fun executeGet(url: String, timeoutMs: Long): String = withContext(Dispatchers.IO) {
@@ -345,11 +323,7 @@ class StremioAddonClient(
                         val timedOut = e is InterruptedIOException
                         cont.resumeWithException(
                             StremioAddonException(
-                                message = if (timedOut) {
-                                    "Addon request timed out after ${timeoutMs}ms"
-                                } else {
-                                    "Addon network error: ${e.javaClass.simpleName}"
-                                },
+                                errorCode = if (timedOut) "timeout" else "network_error",
                                 timedOut = timedOut,
                                 cause = e,
                             ),
@@ -364,7 +338,7 @@ class StremioAddonClient(
                                 if (!res.isSuccessful) {
                                     cont.resumeWithException(
                                         StremioAddonException(
-                                            message = "Addon request failed with HTTP ${res.code}",
+                                            errorCode = "http_${res.code}",
                                             httpStatus = res.code,
                                         ),
                                     )
@@ -375,11 +349,7 @@ class StremioAddonClient(
                                 val timedOut = e is InterruptedIOException
                                 cont.resumeWithException(
                                     StremioAddonException(
-                                        message = if (timedOut) {
-                                            "Addon body read timed out after ${timeoutMs}ms"
-                                        } else {
-                                            "Addon body read error: ${e.javaClass.simpleName}"
-                                        },
+                                        errorCode = if (timedOut) "timeout" else "network_error",
                                         timedOut = timedOut,
                                         cause = e,
                                     ),
@@ -392,11 +362,11 @@ class StremioAddonClient(
         }
     }
 
-    private fun parseJsonObject(body: String, label: String): JsonObject =
+    private fun parseJsonObject(body: String): JsonObject =
         try {
             json.parseToJsonElement(body).jsonObject
         } catch (e: Exception) {
-            throw StremioAddonException("Invalid JSON in addon $label response", cause = e)
+            throw StremioAddonException(errorCode = "invalid_json", cause = e)
         }
 
     internal fun buildResourceUrl(
@@ -668,17 +638,48 @@ class StremioAddonClient(
         )
     }
 
-    private fun parseSeriesInfoFromVideoId(videoId: String): SeriesInfo? {
-        val parts = videoId.split(':')
+    /**
+     * Parses episode/season info from Stremio video IDs:
+     * - `tt<imdb>:<season>:<episode>` -> `SeriesInfo(season, episode)`
+     * - `tmdb:<id>:<season>:<episode>` or `tvdb:<id>:<season>:<episode>` -> `SeriesInfo(season, episode)`
+     * - `kitsu:<animeId>:<episode>` / `mal:<animeId>:<episode>` / `anidb:<animeId>:<episode>` ->
+     *   `SeriesInfo(season = null, episode = episode)` (never treats `<animeId>` as a season number!)
+     * - All other shapes (movies, bare series ids) -> `null`.
+     */
+    internal fun parseSeriesInfoFromVideoId(videoId: String): SeriesInfo? {
+        val parts = videoId.trim().split(':')
         if (parts.size < 3) return null
-        val season = parts[parts.size - 2].toIntOrNull() ?: return null
-        val episode = parts[parts.size - 1].toIntOrNull() ?: return null
-        if (season < 0 || episode < 0) return null
-        return SeriesInfo(season = season, episode = episode)
+        val prefix = parts[0].lowercase()
+        return when {
+            prefix in ANIME_ABSOLUTE_ID_PREFIXES -> {
+                if (parts.size == 3) {
+                    val episode = parts[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                    SeriesInfo(season = null, episode = episode)
+                } else {
+                    val season = parts[parts.size - 2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                    val episode = parts[parts.size - 1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                    SeriesInfo(season = season, episode = episode)
+                }
+            }
+            prefix in PREFIXED_SEASON_EPISODE_IDS -> {
+                if (parts.size < 4) return null
+                val season = parts[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                val episode = parts[3].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                SeriesInfo(season = season, episode = episode)
+            }
+            parts.size == 3 -> {
+                val season = parts[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                val episode = parts[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                SeriesInfo(season = season, episode = episode)
+            }
+            else -> null
+        }
     }
 
     companion object {
         const val DEFAULT_ADDON_TIMEOUT_MS = 8_000L
+        private val ANIME_ABSOLUTE_ID_PREFIXES = setOf("kitsu", "mal", "anidb", "anilist")
+        private val PREFIXED_SEASON_EPISODE_IDS = setOf("tmdb", "tvdb", "trakt")
     }
 }
 
