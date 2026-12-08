@@ -80,4 +80,5 @@ class VelvetData(
     val titles: TitleRepository,
     val search: SearchRepository,
     val playback: PlaybackReporter = PlaybackReporter { },
+    val sourcePicks: SourcePicks = InMemorySourcePicks(),
 )

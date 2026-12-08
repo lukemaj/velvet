@@ -190,10 +190,16 @@ internal fun rowTops(rows: List<HomeRow>, firstTop: Int): IntArray {
     return tops
 }
 
+/**
+ * The hero wordmark's size by name length, so even a long name fits the hero's
+ * width in two left-aligned lines.
+ */
 internal fun logoSize(title: Title): Float = when {
     title.name.length <= 12 -> 128f
     title.name.length <= 18 -> 100f
-    else -> 84f
+    title.name.length <= 30 -> 84f
+    title.name.length <= 44 -> 68f
+    else -> 56f
 }
 
 internal val Title.isSeries: Boolean get() = kind == TitleKind.Series

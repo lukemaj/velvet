@@ -14,6 +14,8 @@ import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.HomeRepository
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.InMemorySourcePicks
+import com.velvet.feature.api.SourcePicks
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.PlaybackMoment
 import com.velvet.feature.api.PlaybackReport
@@ -58,7 +60,11 @@ import java.util.concurrent.ConcurrentHashMap
  * on the IO dispatcher, so no screen call blocks a frame.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class RealData(private val client: VelvetDataClient, private val scope: CoroutineScope) {
+class RealData(
+    private val client: VelvetDataClient,
+    private val scope: CoroutineScope,
+    private val sourcePicks: SourcePicks = InMemorySourcePicks(),
+) {
     // What screens have been shown, kept so a later toggle or progress report
     // can hand the data layer the full item it asks for.
     private val previews = ConcurrentHashMap<String, MetaPreview>()
@@ -323,7 +329,7 @@ class RealData(private val client: VelvetDataClient, private val scope: Coroutin
         if (action == TraktScrobbleAction.STOP) sessions.remove(sessionKey)
     }
 
-    val data = VelvetData(home = home, watchState = watchState, titles = titles, search = search, playback = reporter)
+    val data = VelvetData(home = home, watchState = watchState, titles = titles, search = search, playback = reporter, sourcePicks = sourcePicks)
 
     private companion object {
         const val ROW_ITEMS = 40

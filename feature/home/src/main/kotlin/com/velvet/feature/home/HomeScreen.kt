@@ -144,7 +144,7 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
     Box(Modifier.padding(start = 80.px).width(900.px).height(535.px), contentAlignment = Alignment.BottomStart) {
         Column {
             Column(Modifier.graphicsLayer { alpha = textAlpha.value }) {
-                TitleLogo(title, logoSize(title))
+                TitleLogo(title, logoSize(title), maxLines = 2)
                 MetaLine(title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year), title, Modifier.padding(top = 26.px))
                 VText(
                     title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 760.px),

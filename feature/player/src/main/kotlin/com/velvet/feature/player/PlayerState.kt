@@ -14,6 +14,8 @@ import com.velvet.feature.api.SkipSegment
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.autoplaySource
+import com.velvet.feature.api.chooseSource
+import com.velvet.feature.api.pickKey
 import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.nextInSeason
 import com.velvet.feature.api.seasonAfter
@@ -51,7 +53,7 @@ class PlayerState(
     private val titleId: String,
     season: Int?,
     episode: Int?,
-    initialSourceIndex: Int,
+    private val initialSourceIndex: Int?,
     private val data: VelvetData,
     private val nav: PlayerNavigator,
     private val scope: CoroutineScope,
@@ -70,7 +72,7 @@ class PlayerState(
         private set
     var engine by mutableStateOf<PlayerEngine?>(null)
         private set
-    var sourceIndex by mutableIntStateOf(initialSourceIndex)
+    var sourceIndex by mutableIntStateOf(initialSourceIndex ?: 0)
         private set
     var audioIndex by mutableIntStateOf(0)
         private set
@@ -156,7 +158,9 @@ class PlayerState(
                 return@launch nav.close(this@PlayerState)
             }
             item = loaded
-            sourceIndex = sourceIndex.coerceIn(0, maxOf(0, loaded.sources.size - 1))
+            // No source handed in: the viewer's remembered choice for this title, else the best one.
+            sourceIndex = (initialSourceIndex ?: chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId)))
+                .coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
             if (problem != null) return@launch
             startEngine(loaded, loaded.startPositionMs)
@@ -307,6 +311,7 @@ class PlayerState(
         val loaded = item ?: return
         val at = engine?.positionMs() ?: 0L
         sourceIndex = i
+        loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pickKey) }
         audioIndex = 0
         startEngine(loaded, at)
         refresh()

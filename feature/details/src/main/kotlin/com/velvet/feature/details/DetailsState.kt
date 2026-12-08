@@ -10,6 +10,8 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.chooseSource
+import com.velvet.feature.api.pickKey
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
 import com.velvet.ui.MenuItem
@@ -23,8 +25,8 @@ import kotlinx.coroutines.launch
 interface DetailsNavigator {
     fun openDetails(titleId: String)
 
-    /** [season] and [episode] are null for a movie. */
-    fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int)
+    /** [season] and [episode] are null for a movie. A null [sourceIndex] lets the player choose. */
+    fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?)
 
     /** Removes that screen from the stack, wherever it sits by now. */
     fun close(screen: KeyTarget)
@@ -86,7 +88,7 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex)
+                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded })
                         1 -> openSheet()
                         2 -> data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value)
                         else -> data.watchState.setWatched(d.title.id, titleId !in data.watchState.watched.value)
@@ -104,12 +106,14 @@ class DetailsState(
                 enter = { episodeInProgress()?.let { n -> episodes.indexOfFirst { it.number == n } }?.coerceAtLeast(0) ?: 0 },
                 neighbors = { if (it == RemoteKey.Up) listOf(SEASON, BUTTONS) else emptyList() },
                 onAct = { i ->
-                    if (isSeries) episodes.getOrNull(i)?.let { nav.play(titleId, it.season, it.number, 0) }
+                    // Another episode has its own source list; the player picks from it.
+                    if (isSeries) episodes.getOrNull(i)?.let { nav.play(titleId, it.season, it.number, null) }
                     else details?.related?.getOrNull(i)?.let { nav.openDetails(it.id) }
                 },
             ),
             Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
                 sourceIndex = i
+                sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pickKey) }
                 closeSheet()
             }),
         ),
@@ -128,7 +132,10 @@ class DetailsState(
             }
             focus.focus(BUTTONS, 0)
             // Sources come from every addon and can take seconds; the page does not wait for them.
-            sources = data.titles.sources(titleId, cur?.first, cur?.second)
+            val found = data.titles.sources(titleId, cur?.first, cur?.second)
+            // The viewer's own earlier choice for this title, else the best picture and sound.
+            sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId))
+            sources = found
             sourcesLoaded = true
         }
     }

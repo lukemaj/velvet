@@ -131,10 +131,10 @@ class AppNavigator(
     // A series opened from the hero has no episode yet. The player finds it in its own
     // scope, so going Back before it is found cancels the lookup with the screen.
     override fun play(title: Title) = push {
-        PlayerState(title.id, null, null, 0, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series)
+        PlayerState(title.id, null, null, null, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series)
     }
 
-    override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int) =
+    override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?) =
         push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps) }
 
     override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
@@ -213,6 +213,6 @@ class AppNavigator(
         pendingLink = null
         if (stack.firstOrNull()?.state !is HomeState) return
         while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
-        play(titleId, season, episode, 0)
+        play(titleId, season, episode, null)
     }
 }

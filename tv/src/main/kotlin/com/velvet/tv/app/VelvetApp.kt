@@ -12,6 +12,7 @@ import coil3.request.allowHardware
 import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.fake.GeneratedArtFetcher
+import com.velvet.feature.api.SourcePicks
 import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,13 +29,23 @@ class AppGraph(context: Context) {
     val resumeStore: PlaybackResumeStore by lazy { PlaybackResumeStore.create(context) }
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
     val real: RealData by lazy {
-        RealData(client, scope).also { real ->
+        RealData(client, scope, StoredSourcePicks(context)).also { real ->
             // The launcher's Watch Next row follows the account's Continue Watching:
             // every library change, including the write after playback stops, lands here.
             val publisher = WatchNextPublisher(context)
             scope.launch { real.continueWatching.collect { publisher.sync(it) } }
         }
     }
+}
+
+/**
+ * The viewer's manual source choices, kept in app-private storage so they
+ * survive a restart. One short entry per title the viewer chose a source for.
+ */
+class StoredSourcePicks(context: Context) : SourcePicks {
+    private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
+    override fun pickFor(titleId: String): String? = prefs.getString(titleId, null)
+    override fun remember(titleId: String, pickKey: String) = prefs.edit().putString(titleId, pickKey).apply()
 }
 
 class VelvetApp : Application(), SingletonImageLoader.Factory {
