@@ -121,6 +121,19 @@ class TraktClientTest {
         } catch (e: TraktApiException) {
             assertEquals("http_500", e.errorCode)
         }
+
+        // Exceeding 100-page safety limit must throw instead of silently truncating.
+        apiServer.enqueue(
+            MockResponse()
+                .addHeader("X-Pagination-Page-Count", "101")
+                .setBody("[]"),
+        )
+        try {
+            client.getWatchlist(creds, "tok_acc")
+            fail("Expected >100 pages to throw pagination_limit_exceeded")
+        } catch (e: TraktApiException) {
+            assertEquals("pagination_limit_exceeded", e.errorCode)
+        }
     }
 
     @Test

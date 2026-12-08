@@ -339,25 +339,36 @@ object WatchlistSyncEngine {
         localLibrary: Map<String, StremioLibraryItem>,
         velvetAddedMirrorIds: Set<String>,
         nowEpochMs: Long,
+        pendingTraktAddIds: Set<String> = emptySet(),
     ): ExternalTraktReconciliation {
-        val traktIds = traktWatchlist.map { it.id }.toSet()
         val mirrorRemovals = mutableListOf<StremioLibraryItem>()
         val remainingMirrors = LinkedHashSet<String>()
 
-        for (mirrorId in velvetAddedMirrorIds) {
-            if (mirrorId in traktIds) {
-                remainingMirrors.add(mirrorId)
-            } else {
-                val existing = localLibrary[mirrorId]
-                if (existing != null && !existing.removed && !existing.hasWatchProgressOrHistory) {
-                    mirrorRemovals.add(
-                        existing.copy(
-                            removed = true,
-                            temp = false,
-                            mtimeEpochMs = maxOf(nowEpochMs, existing.mtimeEpochMs + 1L),
-                        ),
+        fun isPresentInTraktWatchlist(mirrorId: String, libraryItem: StremioLibraryItem?): Boolean {
+            val mirrorIds = TraktMediaIds.fromContentId(mirrorId)
+            val mirrorType = normalizeMediaType(libraryItem?.type)
+            return traktWatchlist.any { traktItem ->
+                val sameType = mirrorType == null || mirrorType == normalizeMediaType(traktItem.type)
+                sameType && (
+                    traktItem.id == mirrorId ||
+                        (mirrorIds.hasAnyTraktMappableId() && mirrorIds.matches(traktItem.ids))
                     )
-                }
+            }
+        }
+
+        for (mirrorId in velvetAddedMirrorIds) {
+            val existing = localLibrary[mirrorId]
+            val isStillPendingAdd = mirrorId in pendingTraktAddIds
+            if (isStillPendingAdd || isPresentInTraktWatchlist(mirrorId, existing)) {
+                remainingMirrors.add(mirrorId)
+            } else if (existing != null && !existing.removed && !existing.hasWatchProgressOrHistory) {
+                mirrorRemovals.add(
+                    existing.copy(
+                        removed = true,
+                        temp = false,
+                        mtimeEpochMs = maxOf(nowEpochMs, existing.mtimeEpochMs + 1L),
+                    ),
+                )
             }
         }
 
@@ -366,6 +377,12 @@ object WatchlistSyncEngine {
             stremioMirrorRemovals = mirrorRemovals,
             remainingVelvetMirrorIds = remainingMirrors,
         )
+    }
+
+    private fun normalizeMediaType(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+        "movie" -> "movie"
+        "series", "show" -> "series"
+        else -> null
     }
 
     fun fallbackWatchlistFromStremioLibrary(

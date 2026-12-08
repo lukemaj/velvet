@@ -224,21 +224,55 @@ class TraktClient(
         }
     }
 
-    suspend fun getHistory(
+    suspend fun getAccountSlug(
         credentials: TraktClientCredentials,
         accessToken: String,
-        limit: Int = 20,
-    ): List<TraktHistoryEntry> = withContext(Dispatchers.IO) {
+    ): String = withContext(Dispatchers.IO) {
         val body = executeJson(
             baseUrl = apiBaseUrl,
             method = "GET",
-            path = "/sync/history?limit=$limit",
+            path = "/users/settings",
             credentials = credentials,
             accessToken = accessToken,
             payload = null,
         ).body
-        val array = parseArray(body)
-        array.mapNotNull { el -> (el as? JsonObject)?.let(::parseHistoryEntry) }
+        val obj = parseObject(body)
+        val user = obj["user"] as? JsonObject
+        val ids = user?.get("ids") as? JsonObject
+        ids?.str("slug") ?: user?.str("username")
+            ?: throw TraktApiException("missing_user_slug")
+    }
+
+    suspend fun getHistory(
+        credentials: TraktClientCredentials,
+        accessToken: String,
+        mediaType: TraktMediaType? = null,
+        itemIds: TraktMediaIds? = null,
+        startAtEpochMs: Long? = null,
+        endAtEpochMs: Long? = null,
+        limit: Int = 100,
+    ): List<TraktHistoryEntry> = withContext(Dispatchers.IO) {
+        val pathBase = when (mediaType) {
+            TraktMediaType.MOVIE -> if (itemIds?.trakt != null) "/sync/history/movies/${itemIds.trakt}" else "/sync/history/movies"
+            TraktMediaType.SHOW -> if (itemIds?.trakt != null) "/sync/history/shows/${itemIds.trakt}" else "/sync/history/shows"
+            TraktMediaType.EPISODE -> if (itemIds?.trakt != null) "/sync/history/shows/${itemIds.trakt}" else "/sync/history/episodes"
+            null -> "/sync/history"
+        }
+        val queryParts = mutableListOf<String>()
+        if (startAtEpochMs != null) {
+            queryParts.add("start_at=${Instant.ofEpochMilli(startAtEpochMs)}")
+        }
+        if (endAtEpochMs != null) {
+            queryParts.add("end_at=${Instant.ofEpochMilli(endAtEpochMs)}")
+        }
+        val pathPrefix = if (queryParts.isEmpty()) pathBase else "$pathBase?${queryParts.joinToString("&")}"
+        fetchAllPages(
+            pathPrefix = pathPrefix,
+            credentials = credentials,
+            accessToken = accessToken,
+            pageLimit = limit.coerceIn(1, DEFAULT_PAGE_LIMIT),
+            parser = ::parseHistoryEntry,
+        )
     }
 
     suspend fun getLastActivities(
@@ -343,17 +377,21 @@ class TraktClient(
         pathPrefix: String,
         credentials: TraktClientCredentials,
         accessToken: String,
+        pageLimit: Int = DEFAULT_PAGE_LIMIT,
         parser: (JsonObject) -> T?,
     ): List<T> {
         val collected = mutableListOf<T>()
         var page = 1
         var totalPages = 1
-        while (page <= totalPages && page <= MAX_PAGINATION_PAGES) {
+        while (page <= totalPages) {
+            if (page > MAX_PAGINATION_PAGES) {
+                throw TraktApiException("pagination_limit_exceeded")
+            }
             val sep = if (pathPrefix.contains('?')) '&' else '?'
             val resp = executeJson(
                 baseUrl = apiBaseUrl,
                 method = "GET",
-                path = "$pathPrefix${sep}page=$page&limit=$DEFAULT_PAGE_LIMIT",
+                path = "$pathPrefix${sep}page=$page&limit=$pageLimit",
                 credentials = credentials,
                 accessToken = accessToken,
                 payload = null,
@@ -364,8 +402,11 @@ class TraktClient(
             }
             val headerPageCount = resp.pageCount
             if (headerPageCount != null && headerPageCount > 0) {
+                if (headerPageCount > MAX_PAGINATION_PAGES) {
+                    throw TraktApiException("pagination_limit_exceeded")
+                }
                 totalPages = headerPageCount
-            } else if (array.size < DEFAULT_PAGE_LIMIT) {
+            } else if (array.size < pageLimit) {
                 break
             } else {
                 totalPages = page + 1

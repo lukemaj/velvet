@@ -191,24 +191,35 @@ class FakeVelvetDataClient(
         override suspend fun syncWithRemote(): LibrarySyncOutcome =
             LibrarySyncOutcome(syncedRemoteCount = 0, pushedLocalCount = 0)
 
+        private val fakeLastPositions = mutableMapOf<String, Long>()
+
         override suspend fun recordPlaybackProgress(
             item: MetaPreview,
             positionMs: Long,
             durationMs: Long,
             videoId: String?,
+            isSeek: Boolean,
+            isNewPlaySession: Boolean,
         ) {
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
+            val targetVideoId = videoId ?: existing?.state?.videoId ?: item.id
             val orderedIds = metaById[item.id]?.videos?.map { it.id }.orEmpty()
-            val nextState = LibraryProgressCalculator.applyProgress(
+            val posKey = "${item.id}|$targetVideoId"
+            val prevPos = if (isNewPlaySession) null else fakeLastPositions[posKey]
+            val result = LibraryProgressCalculator.applyProgress(
                 prevState = existing?.state ?: LibraryItemState(),
+                previousPlaybackPositionMs = prevPos,
                 positionMs = positionMs,
                 durationMs = durationMs,
-                videoId = videoId ?: item.id,
+                videoId = targetVideoId,
                 nowEpochMs = now,
                 orderedVideoIds = orderedIds,
+                isSeek = isSeek,
+                isNewPlaySession = isNewPlaySession,
             )
+            fakeLastPositions[posKey] = result.lastPlaybackPositionMs
             current[item.id] = (existing ?: StremioLibraryItem(
                 id = item.id,
                 name = item.name,
@@ -220,8 +231,29 @@ class FakeVelvetDataClient(
                 mtimeEpochMs = now,
             )).copy(
                 mtimeEpochMs = now,
-                state = nextState,
+                state = result.state,
             )
+            fakeLibrary.value = current
+        }
+
+        override suspend fun finishPlaybackSession(
+            item: MetaPreview,
+            positionMs: Long,
+            durationMs: Long,
+            videoId: String?,
+        ) {
+            val current = fakeLibrary.value.toMutableMap()
+            val existing = current[item.id] ?: return
+            val now = existing.mtimeEpochMs + 1000L
+            val targetVideoId = videoId ?: existing.state.videoId ?: item.id
+            fakeLastPositions.remove("${item.id}|$targetVideoId")
+            val ended = LibraryProgressCalculator.applyPlaybackEnded(
+                prevState = existing.state,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                nowEpochMs = now,
+            )
+            current[item.id] = existing.copy(mtimeEpochMs = now, state = ended)
             fakeLibrary.value = current
         }
 

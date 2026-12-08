@@ -181,9 +181,28 @@ interface OfflineMutationDao {
     suspend fun insert(entity: OfflineMutationEntity): Long
 
     @Query(
+        "SELECT * FROM offline_mutations WHERE accountScope = :accountScope AND mutationType = :mutationType AND dedupeKey = :dedupeKey ORDER BY id DESC LIMIT 1",
+    )
+    suspend fun findByDedupeKey(
+        accountScope: String,
+        mutationType: String,
+        dedupeKey: String,
+    ): OfflineMutationEntity?
+
+    @Query(
         "DELETE FROM offline_mutations WHERE accountScope = :accountScope AND mutationType = :mutationType AND dedupeKey = :dedupeKey",
     )
     suspend fun deleteByDedupeKey(accountScope: String, mutationType: String, dedupeKey: String)
+
+    @Query(
+        "DELETE FROM offline_mutations WHERE accountScope = :accountScope AND mutationType = :mutationType AND dedupeKey = :dedupeKey AND id <= :maxId",
+    )
+    suspend fun deleteByDedupeKeyUpToId(
+        accountScope: String,
+        mutationType: String,
+        dedupeKey: String,
+        maxId: Long,
+    )
 
     @Query("DELETE FROM offline_mutations WHERE id = :id")
     suspend fun deleteById(id: Long)
