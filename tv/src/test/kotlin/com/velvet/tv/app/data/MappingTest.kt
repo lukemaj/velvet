@@ -67,6 +67,10 @@ class MappingTest {
         assertEquals(2, p.episode)
         assertEquals(20, p.remainingMinutes)
         assertEquals(0.6f, p.fraction, 0.001f)
+        // No play time recorded: the item's last change stands in for it.
+        assertEquals(1L, p.lastWatchedEpochMs)
+        val played = item.copy(state = item.state.copy(lastWatchedEpochMs = 1_700_000_000_000L)).toProgress()
+        assertEquals(1_700_000_000_000L, played.lastWatchedEpochMs)
     }
 
     @Test

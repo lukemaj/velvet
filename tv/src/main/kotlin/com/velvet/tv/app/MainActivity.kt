@@ -20,8 +20,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import com.velvet.core.storage.PlaybackResumeStore
-import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.fake.FakeCatalog
 import com.velvet.feature.account.AboutScreen
 import com.velvet.feature.account.AboutState
@@ -35,7 +33,6 @@ import com.velvet.feature.account.TextEntryScreen
 import com.velvet.feature.account.TextEntryState
 import com.velvet.feature.account.TraktConnectScreen
 import com.velvet.feature.account.TraktConnectState
-import com.velvet.tv.app.data.RealData
 import com.velvet.fake.fakeVelvetData
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.details.DetailsScreen
@@ -53,20 +50,21 @@ import com.velvet.ui.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // Everything a screen starts is a child of this job and ends with the activity.
+    private val activityJob = SupervisorJob()
+    private val activityScope = CoroutineScope(activityJob + Dispatchers.Main.immediate)
     private lateinit var navigator: AppNavigator
-    private var resumeStore: PlaybackResumeStore? = null
     private var handledDown = false
+    private var lastRepeatAt = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val graph = (application as VelvetApp).graph
         val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-        val resume = PlaybackResumeStore.create(applicationContext).also { resumeStore = it }
         val data: VelvetData
         if (intent?.getBooleanExtra(EXTRA_DEMO, false) == true) {
             // Demo mode: the synthetic catalog, no account, nothing leaves the TV. Used for
@@ -78,23 +76,19 @@ class MainActivity : ComponentActivity() {
                 // Debuggable builds log playback moments (never titles) so the hook can be checked by hand.
                 if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
             }
-            navigator = AppNavigator(data, PlaybackDeps(applicationContext, resume) { null }, appScope)
+            navigator = AppNavigator(data, PlaybackDeps(applicationContext, graph.resumeStore) { null }, activityJob)
             if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
                 // Synthetic titles stay off the launcher unless a test asks for them.
-                appScope.launch { WatchNextPublisher(applicationContext).sync(FakeCatalog.continueWatching) }
+                activityScope.launch { WatchNextPublisher(applicationContext).sync(FakeCatalog.continueWatching) }
             }
         } else {
             // The account's own addons, library and watchlist through :core:data.
-            val client = DefaultVelvetDataClient.create(applicationContext)
-            val real = RealData(client, appScope)
+            val real = graph.real
             data = real.data
             navigator = AppNavigator(
-                data, PlaybackDeps(applicationContext, resume) { real.serverConfig }, appScope,
-                account = client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
+                data, PlaybackDeps(applicationContext, graph.resumeStore) { real.serverConfig }, activityJob,
+                account = graph.client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
             )
-            // The launcher's Watch Next row follows the account's Continue Watching.
-            val publisher = WatchNextPublisher(applicationContext)
-            appScope.launch { real.continueWatching.collect { publisher.sync(it) } }
         }
 
         setContent { VelvetRoot(navigator, data) }
@@ -120,9 +114,15 @@ class MainActivity : ComponentActivity() {
         val key = remoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
-                // Holding OK or Back does not repeat; holding a direction does.
-                val repeats = key == RemoteKey.Left || key == RemoteKey.Right || key == RemoteKey.Up || key == RemoteKey.Down
-                if (event.repeatCount > 0 && !repeats) return true
+                if (event.repeatCount > 0) {
+                    // A held direction repeats at a pace the eye can follow. A held OK repeats
+                    // only where the screen asks for it (backspace); nothing else repeats.
+                    val direction = key == RemoteKey.Left || key == RemoteKey.Right || key == RemoteKey.Up || key == RemoteKey.Down
+                    val okRepeat = key == RemoteKey.Enter && navigator.top?.state?.okRepeats == true
+                    if (!direction && !okRepeat) return true
+                    if (event.eventTime - lastRepeatAt < HELD_KEY_INTERVAL_MS) return true
+                }
+                lastRepeatAt = event.eventTime
                 handledDown = navigator.onKey(key)
                 return handledDown || super.dispatchKeyEvent(event)
             }
@@ -142,12 +142,15 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        appScope.cancel()
-        resumeStore?.close()
+        // Screens first (a player releases its decoder), then whatever they started.
+        navigator.dispose()
+        activityJob.cancel()
         super.onDestroy()
     }
 
     companion object {
+        /** At most one move per this many milliseconds while a key is held: about 11 a second. */
+        const val HELD_KEY_INTERVAL_MS = 90L
         const val EXTRA_DEMO = "velvet.demo"
         const val EXTRA_DEMO_STREAM_URL = "velvet.demo_stream_url"
         const val EXTRA_PUBLISH_WATCH_NEXT = "velvet.publish_watch_next"
@@ -159,7 +162,11 @@ class MainActivity : ComponentActivity() {
             KeyEvent.KEYCODE_DPAD_DOWN -> RemoteKey.Down
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> RemoteKey.Enter
             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> RemoteKey.Back
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> RemoteKey.PlayPause
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> RemoteKey.PlayPause
+            KeyEvent.KEYCODE_MEDIA_PLAY -> RemoteKey.Play
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> RemoteKey.Pause
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> RemoteKey.FastForward
+            KeyEvent.KEYCODE_MEDIA_REWIND -> RemoteKey.Rewind
             else -> null
         }
     }

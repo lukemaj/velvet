@@ -33,6 +33,7 @@ import com.velvet.ui.Tab
 import com.velvet.ui.ToastState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
@@ -48,12 +49,14 @@ class Entry(val id: Int, val state: KeyTarget, val scope: CoroutineScope)
 class AppNavigator(
     private val data: VelvetData,
     private val playbackDeps: PlaybackDeps?,
-    private val appScope: CoroutineScope,
+    /** The activity's job. Every screen's scope is its child, so none outlives the activity. */
+    private val parentJob: Job,
     /** The account behind real data. Null in demo mode, where there is nothing to sign in to. */
     private val account: AccountRepository? = null,
     private val real: RealData? = null,
     private val version: String = "",
 ) : HomeNavigator, DetailsNavigator, SearchNavigator, PlayerNavigator, AccountNavigator {
+    private val appScope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main.immediate)
     val stack = mutableStateListOf<Entry>()
     val toast = ToastState(appScope)
 
@@ -95,7 +98,7 @@ class AppNavigator(
     }
 
     private fun push(build: (CoroutineScope) -> KeyTarget) {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val scope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main.immediate)
         popping = false
         stack.add(Entry(nextId++, build(scope), scope))
     }
@@ -125,13 +128,10 @@ class AppNavigator(
 
     override fun openDetails(titleId: String) = push { DetailsState(titleId, data, this, it) }
 
-    override fun play(title: Title) {
-        if (title.kind == TitleKind.Movie) return play(title.id, null, null, 0)
-        appScope.launch {
-            val details = data.titles.details(title.id) ?: return@launch
-            val p = details.progress
-            play(title.id, p?.season ?: details.seasons.firstOrNull() ?: 1, p?.episode ?: 1, 0)
-        }
+    // A series opened from the hero has no episode yet. The player finds it in its own
+    // scope, so going Back before it is found cancels the lookup with the screen.
+    override fun play(title: Title) = push {
+        PlayerState(title.id, null, null, 0, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series)
     }
 
     override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int) =
@@ -182,8 +182,23 @@ class AppNavigator(
 
     override fun message(text: String) = toast.show(text)
 
-    override fun back() {
-        pop()
+    /**
+     * Removes one screen, wherever it is. A screen that gives up after loading
+     * (a title that no longer exists) may no longer be on top by then.
+     */
+    override fun close(screen: KeyTarget) {
+        val index = stack.indexOfFirst { it.state === screen }
+        if (index < 0) return
+        if (index == stack.lastIndex && stack.size > 1) {
+            pop()
+        } else if (stack.size > 1) {
+            dispose(stack.removeAt(index))
+        }
+    }
+
+    /** The activity is going away: release every screen, players first among them. */
+    fun dispose() {
+        while (stack.isNotEmpty()) dispose(stack.removeAt(stack.lastIndex))
     }
 
     override fun notAvailable(what: String) = toast.show("$what is not available yet")

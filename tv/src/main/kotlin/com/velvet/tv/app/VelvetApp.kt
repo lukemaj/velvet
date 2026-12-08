@@ -9,9 +9,37 @@ import coil3.SingletonImageLoader
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
+import com.velvet.core.data.DefaultVelvetDataClient
+import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.fake.GeneratedArtFetcher
+import com.velvet.tv.app.data.RealData
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * What lives as long as the process: one data client, one adapter over it and
+ * one resume store. An activity that is recreated gets the same instances, so
+ * there is never a second database connection or a second sync running.
+ */
+class AppGraph(context: Context) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val resumeStore: PlaybackResumeStore by lazy { PlaybackResumeStore.create(context) }
+    val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
+    val real: RealData by lazy {
+        RealData(client, scope).also { real ->
+            // The launcher's Watch Next row follows the account's Continue Watching:
+            // every library change, including the write after playback stops, lands here.
+            val publisher = WatchNextPublisher(context)
+            scope.launch { real.continueWatching.collect { publisher.sync(it) } }
+        }
+    }
+}
 
 class VelvetApp : Application(), SingletonImageLoader.Factory {
+    val graph: AppGraph by lazy { AppGraph(applicationContext) }
+
     /**
      * One image loader for the app. Its memory cache is capped at 32 MB, or
      * 24 MB on a low-RAM TV: a Home screen holds about 12 MB of artwork, so the

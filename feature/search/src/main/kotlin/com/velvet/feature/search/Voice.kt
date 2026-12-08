@@ -59,12 +59,17 @@ fun VoiceBinding(state: SearchState) {
         holder.deliver(text)
     }
     val recognizer = remember { InAppRecognizer(context) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        when {
-            granted -> recognizer.listen(holder::deliver)
-            canUseScreen -> runCatching { screen.launch(recognizeIntent()) }.onFailure { holder.deliver(null) }
-            else -> holder.deliver(null)
+    // The system speech screen, or no voice input at all when this TV has neither route.
+    val useScreen: () -> Unit = {
+        if (canUseScreen) {
+            runCatching { screen.launch(recognizeIntent()) }.onFailure { holder.callback = null; state.voiceUnavailable() }
+        } else {
+            holder.callback = null
+            state.voiceUnavailable()
         }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) recognizer.listen(holder::deliver, useScreen) else useScreen()
     }
 
     DisposableEffect(state) {
@@ -74,11 +79,11 @@ fun VoiceBinding(state: SearchState) {
             when (route) {
                 VoiceRoute.InApp ->
                     if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                        recognizer.listen(holder::deliver)
+                        recognizer.listen(holder::deliver, useScreen)
                     } else {
                         permission.launch(Manifest.permission.RECORD_AUDIO)
                     }
-                VoiceRoute.SystemScreen -> runCatching { screen.launch(recognizeIntent()) }.onFailure { holder.deliver(null) }
+                VoiceRoute.SystemScreen -> useScreen()
                 VoiceRoute.None -> holder.deliver(null)
             }
         }
@@ -94,6 +99,9 @@ fun VoiceBinding(state: SearchState) {
     }
 }
 
+/** The two errors that mean "the recogniser works, the viewer said nothing it understood". */
+fun heardNothing(error: Int): Boolean = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+
 private class PendingResult {
     var callback: ((String?) -> Unit)? = null
     fun deliver(text: String?) {
@@ -106,14 +114,20 @@ private class PendingResult {
 private class InAppRecognizer(private val context: Context) {
     private var recognizer: SpeechRecognizer? = null
 
-    fun listen(onResult: (String?) -> Unit) {
+    /**
+     * [onResult] gets the transcript, or null when nothing was heard.
+     * [onBroken] is called instead when the recogniser itself failed (no
+     * service, no network, no permission), so the caller can try another route.
+     */
+    fun listen(onResult: (String?) -> Unit, onBroken: () -> Unit) {
         cancel()
-        val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return onResult(null)
+        val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return onBroken()
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle?) =
                 onResult(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull())
-            override fun onError(error: Int) = onResult(null)
+            override fun onError(error: Int) =
+                if (heardNothing(error)) onResult(null) else onBroken()
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) = Unit
@@ -122,7 +136,7 @@ private class InAppRecognizer(private val context: Context) {
             override fun onPartialResults(partialResults: Bundle?) = Unit
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
-        runCatching { r.startListening(recognizeIntent()) }.onFailure { onResult(null) }
+        runCatching { r.startListening(recognizeIntent()) }.onFailure { onBroken() }
     }
 
     fun cancel() {

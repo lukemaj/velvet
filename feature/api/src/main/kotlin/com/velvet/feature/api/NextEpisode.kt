@@ -2,16 +2,18 @@ package com.velvet.feature.api
 
 data class EpisodeRef(val season: Int, val episode: Int)
 
-/** The episode after [current], crossing into the next season when one exists. */
-fun nextEpisode(
-    current: EpisodeRef,
-    episodesInSeason: Int,
-    seasons: List<Int>,
-): EpisodeRef? {
-    if (current.episode < episodesInSeason) return current.copy(episode = current.episode + 1)
-    val next = seasons.sorted().firstOrNull { it > current.season } ?: return null
-    return EpisodeRef(next, 1)
-}
+/**
+ * The episode that follows [current] among the numbers a season really has.
+ * Seasons skip numbers and may not start at 1, so nothing is assumed about them.
+ */
+fun nextInSeason(current: EpisodeRef, episodeNumbers: List<Int>): EpisodeRef? =
+    episodeNumbers.filter { it > current.episode }.minOrNull()?.let { current.copy(episode = it) }
+
+/** The season after [current]'s. Specials (season 0) never follow a numbered season. */
+fun seasonAfter(current: EpisodeRef, seasons: List<Int>): Int? = seasons.filter { it > current.season && it > 0 }.minOrNull()
+
+/** Where a season starts: its lowest episode number. */
+fun firstEpisodeOf(season: Int, episodeNumbers: List<Int>): EpisodeRef? = episodeNumbers.minOrNull()?.let { EpisodeRef(season, it) }
 
 /**
  * Picks the source for the next episode during autoplay: the one in the same

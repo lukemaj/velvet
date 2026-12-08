@@ -32,6 +32,7 @@ import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
+import com.velvet.ui.zoneItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -159,8 +160,10 @@ fun SignInScreen(state: SignInState, modifier: Modifier = Modifier) {
             Row(Modifier.padding(top = 44.px), horizontalArrangement = Arrangement.spacedBy(16.px)) {
                 val email by state.focus.focusedState(ACTIONS, 0)
                 val again by state.focus.focusedState(ACTIONS, 1)
-                GlassButton(email) { ink -> VText("Use email and password", 26, weight = 600, color = ink, maxLines = 1) }
-                GlassButton(again) { ink -> VText("New code", 26, weight = 600, color = ink, maxLines = 1) }
+                GlassButton(email, Modifier.zoneItem(state.focus, ACTIONS, 0, "Use email and password")) { ink ->
+                    VText("Use email and password", 26, weight = 600, color = ink, maxLines = 1)
+                }
+                GlassButton(again, Modifier.zoneItem(state.focus, ACTIONS, 1, "New code")) { ink -> VText("New code", 26, weight = 600, color = ink, maxLines = 1) }
             }
         }
         // The code sits on white so a phone camera reads it.

@@ -22,6 +22,18 @@ fun hiddenPollDelayMs(positionMs: Long, segments: List<SkipSegment>): Long {
     return if (near) HIDDEN_POLL_NEAR_SEGMENT_MS else HIDDEN_POLL_MS
 }
 
+/**
+ * Where to jump once a real stream is ready. The controller resumes from its
+ * own store on this TV. When that store had nothing, playback starts at the
+ * beginning, and the position the account knows (from another device) wins.
+ * Null means stay where playback is.
+ */
+fun resumeTarget(localPositionMs: Long, accountPositionMs: Long, durationMs: Long): Long? {
+    val startedFromTheBeginning = localPositionMs < 5_000L
+    val worthResuming = accountPositionMs >= 5_000L && (durationMs <= 0L || accountPositionMs < durationMs - 5_000L)
+    return if (startedFromTheBeginning && worthResuming) accountPositionMs else null
+}
+
 /** "2:14", "1:02:05". */
 fun clock(ms: Long): String {
     val sec = (ms.coerceAtLeast(0L) + 500L) / 1000L

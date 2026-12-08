@@ -43,6 +43,24 @@ class PlayerLogicTest {
     }
 
     @Test
+    fun aFreshTvResumesWhereTheAccountLeftOff() {
+        assertEquals(5_310_000L, resumeTarget(localPositionMs = 0L, accountPositionMs = 5_310_000L, durationMs = 8_760_000L))
+    }
+
+    @Test
+    fun aPositionOnThisTvIsNotOverriddenByTheAccount() {
+        assertNull(resumeTarget(localPositionMs = 600_000L, accountPositionMs = 5_310_000L, durationMs = 8_760_000L))
+    }
+
+    @Test
+    fun anAccountPositionAtTheVeryStartOrEndIsNotAResumePoint() {
+        assertNull(resumeTarget(0L, 2_000L, 8_760_000L))
+        assertNull(resumeTarget(0L, 8_758_000L, 8_760_000L))
+        // Duration not known yet: the account position is still used.
+        assertEquals(60_000L, resumeTarget(0L, 60_000L, 0L))
+    }
+
+    @Test
     fun pcmBadgeNamesTheLayoutAndTheCodec() {
         val trueHd = SourceOption("s", "4K", "Dolby Vision", "TrueHD 7.1 Atmos", "61.2 GB", "Relay", decodesToPcm = true)
         assertEquals("PCM 7.1" to "TrueHD decoded on TV", pcmBadge(trueHd))

@@ -31,6 +31,7 @@ import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
+import com.velvet.ui.zoneItem
 import com.velvet.ui.tabsZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -85,7 +86,10 @@ fun AddonsScreen(state: AddonsState, modifier: Modifier = Modifier) {
                 items(state.addons.size) { i ->
                     val addon = state.addons[i]
                     val focused by state.focus.focusedState(ROWS, i)
-                    ListRow(focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22, modifier = Modifier.padding(top = 6.px).height(108.px)) { ink, dim, _ ->
+                    ListRow(
+                        focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
+                        modifier = Modifier.padding(top = 6.px).height(108.px).zoneItem(state.focus, ROWS, i, "${addon.manifest.name}, ${addonSummary(addon)}"),
+                    ) { ink, dim, _ ->
                         Column(Modifier.weight(1f)) {
                             VText(addon.manifest.name, 28, weight = 700, color = ink, maxLines = 1)
                             VText(addonSummary(addon), 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
@@ -123,7 +127,7 @@ class TraktConnectState(private val account: AccountRepository, private val nav:
                 when (runCatching { account.pollTraktDeviceAuth(device.deviceCode) }.getOrNull()) {
                     is TraktDevicePollResult.Authorized -> {
                         nav.message("Trakt connected")
-                        return@launch nav.back()
+                        return@launch nav.close(this@TraktConnectState)
                     }
                     TraktDevicePollResult.Pending, null -> Unit
                     TraktDevicePollResult.SlowDown -> waitMs += 1000L

@@ -15,6 +15,7 @@ import com.velvet.ui.ZoneFocus
 import com.velvet.ui.tabsZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 interface SearchNavigator {
@@ -25,6 +26,7 @@ interface SearchNavigator {
 internal const val KEYBOARD = "kb"
 internal const val TOP = "top"
 internal const val MORE = "more"
+private const val SEARCH_DEBOUNCE_MS = 250L
 
 enum class KeyMode(val keys: String, val switchLabel: String) {
     Letters("abcdefghijklmnopqrstuvwxyz", "123"),
@@ -147,6 +149,8 @@ class SearchState(
         searchJob?.cancel()
         val q = query
         searchJob = scope.launch {
+            // Typing fast asks once, for the last query, instead of once per letter.
+            if (q.isNotBlank()) delay(SEARCH_DEBOUNCE_MS)
             val found = if (q.isBlank()) data.search.trending() else data.search.search(q)
             results = found
             focus.forget(TOP)
@@ -164,6 +168,15 @@ class SearchState(
             listening = false
             if (!transcript.isNullOrBlank()) updateQuery(transcript.trim())
         }
+    }
+
+    /** Holding OK on backspace keeps deleting. */
+    override val okRepeats: Boolean get() = focus.zoneId == KEYBOARD && line.getOrNull(focus.index) == KeyboardKey.Backspace
+
+    /** The mic key failed for good on this device: take it off the line. */
+    fun voiceUnavailable() {
+        listening = false
+        micAvailability(false)
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {

@@ -88,6 +88,7 @@ internal fun StremioLibraryItem.toProgress(): WatchProgress {
     return WatchProgress(
         season = se?.first, episode = se?.second, fraction = progressFraction,
         remainingMinutes = ((leftMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1),
+        lastWatchedEpochMs = state.lastWatchedEpochMs ?: mtimeEpochMs.takeIf { it > 0L },
     )
 }
 

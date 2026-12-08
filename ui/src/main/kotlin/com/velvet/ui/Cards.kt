@@ -22,6 +22,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,6 +40,7 @@ import androidx.compose.ui.zIndex
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.formatRemaining
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * A row of equal cards. The focused card stays at the row's left edge and the
@@ -52,6 +54,8 @@ fun <T> CardRow(
     state: LazyListState,
     itemWidth: Int,
     key: (T) -> Any,
+    /** The card's name for assistive services. */
+    label: (T) -> String,
     modifier: Modifier = Modifier,
     gap: Int = 28,
     card: @Composable (item: T, index: Int, focused: Boolean, after: Boolean) -> Unit,
@@ -67,19 +71,21 @@ fun <T> CardRow(
         itemsIndexed(items, key = { _, item -> key(item) }) { index, item ->
             val focused by focus.focusedState(zone, index)
             val after by remember(focus, zone, index) { derivedStateOf { focus.zoneId == zone && focus.index < index } }
-            card(item, index, focused, after)
+            Box(Modifier.zoneItem(focus, zone, index, label(item))) { card(item, index, focused, after) }
         }
     }
 }
 
 @Composable
 private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int) {
-    val selected = focus.selected(zone)
     val pitchPx = with(LocalDensity.current) { pitch.px.toPx() }
-    LaunchedEffect(selected, pitchPx) {
-        val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
-        val delta = selected * pitchPx - current
-        if (delta != 0f) state.animateScrollBy(delta, Motion.page())
+    // The selection is watched from a coroutine, so moving along a row recomposes nothing here.
+    LaunchedEffect(focus, zone, state, pitchPx) {
+        snapshotFlow { focus.selected(zone) }.collectLatest { selected ->
+            val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
+            val delta = selected * pitchPx - current
+            if (delta != 0f) state.animateScrollBy(delta, Motion.page())
+        }
     }
 }
 
@@ -89,13 +95,14 @@ private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitc
  */
 @Composable
 fun ColumnScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int, visible: Int) {
-    val selected = focus.selected(zone)
     val pitchPx = with(LocalDensity.current) { pitch.px.toPx() }
-    LaunchedEffect(selected, pitchPx) {
-        val first = (selected - visible / 2).coerceAtLeast(0)
-        val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
-        val delta = first * pitchPx - current
-        if (delta != 0f) state.animateScrollBy(delta, Motion.page())
+    LaunchedEffect(focus, zone, state, pitchPx, visible) {
+        snapshotFlow { focus.selected(zone) }.collectLatest { selected ->
+            val first = (selected - visible / 2).coerceAtLeast(0)
+            val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
+            val delta = first * pitchPx - current
+            if (delta != 0f) state.animateScrollBy(delta, Motion.page())
+        }
     }
 }
 

@@ -136,6 +136,9 @@ enum class TitleAction(val offIcon: VIcon, val onIcon: VIcon, val offLabel: Stri
 
     /** A check, which gains a solid disc once watched. */
     Watched(VIcon.Check, VIcon.Check, "Mark Watched", "Watched"),
+    ;
+
+    fun label(on: Boolean): String = if (on) onLabel else offLabel
 }
 
 /**

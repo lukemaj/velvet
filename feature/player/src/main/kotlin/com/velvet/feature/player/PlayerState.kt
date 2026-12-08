@@ -14,7 +14,9 @@ import com.velvet.feature.api.SkipSegment
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.autoplaySource
-import com.velvet.feature.api.nextEpisode
+import com.velvet.feature.api.firstEpisodeOf
+import com.velvet.feature.api.nextInSeason
+import com.velvet.feature.api.seasonAfter
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
 import com.velvet.ui.MenuItem
@@ -28,7 +30,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 interface PlayerNavigator {
-    fun back()
+    /** Removes that player from the stack, wherever it sits by now. */
+    fun close(screen: KeyTarget)
+    fun message(text: String)
 
     /** Replaces this player with the next episode's. */
     fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int)
@@ -45,14 +49,23 @@ private const val SEEK_STEP_MS = 10_000L
 /** The player as state: an engine, the HUD's visibility, and focus inside the HUD. */
 class PlayerState(
     private val titleId: String,
-    private val season: Int?,
-    private val episode: Int?,
+    season: Int?,
+    episode: Int?,
     initialSourceIndex: Int,
     private val data: VelvetData,
     private val nav: PlayerNavigator,
     private val scope: CoroutineScope,
     private val deps: PlaybackDeps?,
+    /**
+     * For a series opened without an episode (the Home hero's Play): find the
+     * episode in progress, or the first one, inside this screen's own scope so
+     * leaving the screen cancels the lookup.
+     */
+    private val resumeSeries: Boolean = false,
 ) : KeyTarget {
+    private var season: Int? = season
+    private var episode: Int? = episode
+
     var item by mutableStateOf<PlaybackItem?>(null)
         private set
     var engine by mutableStateOf<PlayerEngine?>(null)
@@ -128,7 +141,20 @@ class PlayerState(
 
     init {
         scope.launch {
-            val loaded = data.titles.playback(titleId, season, episode) ?: return@launch nav.back()
+            if (resumeSeries && this@PlayerState.season == null) {
+                val details = data.titles.details(titleId)
+                val first = details?.seasons?.firstOrNull()
+                val start = details?.progress?.let { p -> if (p.season != null && p.episode != null) EpisodeRef(p.season!!, p.episode!!) else null }
+                    ?: first?.let { firstEpisodeOf(it, data.titles.episodes(titleId, it).map { e -> e.number }) }
+                this@PlayerState.season = start?.season
+                this@PlayerState.episode = start?.episode
+            }
+            val loaded = data.titles.playback(titleId, this@PlayerState.season, this@PlayerState.episode)
+            if (loaded == null) {
+                // A launcher card or link for a title the account no longer has.
+                nav.message("This title is no longer available")
+                return@launch nav.close(this@PlayerState)
+            }
             item = loaded
             sourceIndex = sourceIndex.coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
@@ -203,14 +229,17 @@ class PlayerState(
         val played = source
         val s = season
         val ep = episode
-        if (loaded == null || played == null || s == null || ep == null) return nav.back()
+        if (loaded == null || played == null || s == null || ep == null) return nav.close(this)
         scope.launch {
-            val seasons = data.titles.details(titleId)?.seasons.orEmpty()
-            val next = nextEpisode(EpisodeRef(s, ep), data.titles.episodes(titleId, s).size, seasons)
+            val current = EpisodeRef(s, ep)
+            // The real successor: the next number this season has, else the next season's first.
+            val next = nextInSeason(current, data.titles.episodes(titleId, s).map { it.number })
+                ?: seasonAfter(current, data.titles.details(titleId)?.seasons.orEmpty())
+                    ?.let { following -> firstEpisodeOf(following, data.titles.episodes(titleId, following).map { it.number }) }
             val candidates = if (next != null) data.titles.sources(titleId, next.season, next.episode) else emptyList()
             val pick = if (next != null) autoplaySource(played, candidates) else null
             // Autoplay only continues the same binge group; otherwise the viewer chooses.
-            if (next != null && pick != null) nav.playNext(titleId, next.season, next.episode, candidates.indexOf(pick)) else nav.back()
+            if (next != null && pick != null) nav.playNext(titleId, next.season, next.episode, candidates.indexOf(pick)) else nav.close(this@PlayerState)
         }
     }
 
@@ -219,8 +248,9 @@ class PlayerState(
         hideJob = scope.launch {
             while (true) {
                 delay(HUD_HIDE_MS)
-                // Paused playback and an open menu keep the HUD up.
-                if (engine?.playing == true && !menu.isOpen) break
+                // Paused playback, an open menu, and a stream that is still loading keep the
+                // HUD up: a hidden HUD over a picture that has not started is a blank screen.
+                if (engine?.playing == true && engine?.buffering != true && !menu.isOpen) break
             }
             hudVisible = false
         }
@@ -283,9 +313,23 @@ class PlayerState(
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
-        if (key == RemoteKey.PlayPause) {
-            togglePlay()
+        // Play only plays and Pause only pauses; the combined key toggles.
+        val playing = engine?.playing == true
+        val transport = when (key) {
+            RemoteKey.PlayPause -> true
+            RemoteKey.Play -> !playing
+            RemoteKey.Pause -> playing
+            else -> null
+        }
+        if (transport != null) {
+            if (transport) togglePlay()
             if (!hudVisible) wake()
+            return true
+        }
+        if (key == RemoteKey.FastForward || key == RemoteKey.Rewind) {
+            if (!hudVisible) wake()
+            seekBy(if (key == RemoteKey.FastForward) SEEK_STEP_MS else -SEEK_STEP_MS)
+            armHide()
             return true
         }
         if (!hudVisible) {
@@ -323,6 +367,8 @@ class PlayerState(
             report(PlaybackMoment.Started)
         }
         refresh()
+        // The HUD came back up while the app was away; let it fade again.
+        armHide()
     }
 
     fun release() {

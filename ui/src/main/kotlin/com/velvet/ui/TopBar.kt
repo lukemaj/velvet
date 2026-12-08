@@ -68,7 +68,8 @@ fun TopBar(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
             Tab.entries.forEachIndexed { i, tab ->
                 val focused by focus.focusedState(TABS_ZONE, i)
                 GlassButton(
-                    focused, height = 60, scale = 1.06f, edged = false,
+                    focused, Modifier.zoneItem(focus, TABS_ZONE, i, tab.label ?: tab.name, if (tab == active) "Selected" else null),
+                    height = 60, scale = 1.06f, edged = false,
                     rest = if (tab == active) VelvetColors.white(0.24f) else Color.Transparent,
                     padding = PaddingValues(horizontal = (if (tab.icon != null) 18 else 28).px),
                 ) { ink ->

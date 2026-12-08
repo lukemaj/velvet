@@ -12,18 +12,21 @@ class NextEpisodeTest {
     )
 
     @Test
-    fun nextEpisodeStaysInSeasonUntilItsLastEpisode() {
-        assertEquals(EpisodeRef(2, 5), nextEpisode(EpisodeRef(2, 4), episodesInSeason = 6, seasons = listOf(1, 2, 3)))
+    fun theNextEpisodeIsTheNextNumberThatExists() {
+        assertEquals(EpisodeRef(2, 5), nextInSeason(EpisodeRef(2, 4), listOf(1, 2, 3, 4, 5, 6)))
+        // Episode 5 is missing from the season: 6 follows 4.
+        assertEquals(EpisodeRef(2, 6), nextInSeason(EpisodeRef(2, 4), listOf(6, 1, 2, 4)))
+        assertNull(nextInSeason(EpisodeRef(2, 6), listOf(1, 2, 4, 6)))
     }
 
     @Test
-    fun nextEpisodeCrossesToTheNextSeason() {
-        assertEquals(EpisodeRef(3, 1), nextEpisode(EpisodeRef(2, 6), episodesInSeason = 6, seasons = listOf(3, 1, 2)))
-    }
-
-    @Test
-    fun nextEpisodeEndsAfterTheLastSeason() {
-        assertNull(nextEpisode(EpisodeRef(3, 8), episodesInSeason = 8, seasons = listOf(1, 2, 3)))
+    fun theNextSeasonIsTheNextNumberedOneAndStartsAtItsLowestEpisode() {
+        assertEquals(3, seasonAfter(EpisodeRef(1, 9), listOf(3, 1, 0)))
+        assertNull(seasonAfter(EpisodeRef(3, 8), listOf(0, 1, 3)))
+        // Specials never follow the last numbered season.
+        assertNull(seasonAfter(EpisodeRef(0, 2), listOf(0)))
+        assertEquals(EpisodeRef(3, 2), firstEpisodeOf(3, listOf(4, 2, 3)))
+        assertNull(firstEpisodeOf(3, emptyList()))
     }
 
     @Test

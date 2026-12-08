@@ -34,7 +34,6 @@ dependencies {
     api(libs.compose.ui)
     api(libs.compose.foundation)
     api(libs.compose.animation)
-    api(libs.tv.material)
     api(libs.coil.compose)
     implementation(libs.kotlinx.coroutines.android)
 

@@ -54,6 +54,7 @@ import com.velvet.ui.WideCard
 import com.velvet.ui.focusedState
 import com.velvet.ui.insetLine
 import com.velvet.ui.px
+import com.velvet.ui.zoneItem
 
 private const val SHEET_VISIBLE = 7
 
@@ -111,9 +112,14 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
             val watched by watchState.watched.collectAsState()
             val verb = if (state.details?.progress != null) "Resume" else "Play"
             val cur = state.current
-            WhitePill(if (cur != null) "$verb S${cur.first} · E${cur.second}" else verb, VIcon.Play, play)
+            val listed = title.id in onList
+            val isWatched = title.id in watched
+            WhitePill(if (cur != null) "$verb S${cur.first} · E${cur.second}" else verb, VIcon.Play, play, Modifier.zoneItem(focus, BUTTONS, 0, "$verb ${title.name}"))
             val chosen = state.sources.getOrNull(state.sourceIndex)
-            GlassButton(source, rest = if (state.sheetOpen) VelvetColors.white(0.3f) else VelvetColors.Glass, gap = 14) { ink ->
+            GlassButton(
+                source, Modifier.zoneItem(focus, BUTTONS, 1, "Choose source", chosen?.let { "${it.quality} ${it.dynamicRange}".trim() }),
+                rest = if (state.sheetOpen) VelvetColors.white(0.3f) else VelvetColors.Glass, gap = 14,
+            ) { ink ->
                 VelvetIcon(VIcon.Source, 30, tint = ink)
                 VText(
                     when {
@@ -125,8 +131,8 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
                 )
                 VelvetIcon(VIcon.ChevronRight, 26, stroke = 2.6f, tint = ink)
             }
-            ActionButton(TitleAction.Watchlist, on = title.id in onList, focused = list)
-            ActionButton(TitleAction.Watched, on = title.id in watched, focused = seen)
+            ActionButton(TitleAction.Watchlist, on = listed, focused = list, modifier = Modifier.zoneItem(focus, BUTTONS, 2, TitleAction.Watchlist.label(listed)))
+            ActionButton(TitleAction.Watched, on = isWatched, focused = seen, modifier = Modifier.zoneItem(focus, BUTTONS, 3, TitleAction.Watched.label(isWatched)))
         }
     }
 }
@@ -141,7 +147,7 @@ private fun BottomRow(state: DetailsState) {
                 val seasonFocused by focus.focusedState(SEASON, 0)
                 // The pill is larger than the heading line; it overhangs by its padding.
                 GlassButton(
-                    seasonFocused, Modifier.offset(x = (-18).px), height = 56, rest = Color.Transparent, edged = false, gap = 10,
+                    seasonFocused, Modifier.offset(x = (-18).px).zoneItem(focus, SEASON, 0, "Season ${state.season}", "Choose season"), height = 56, rest = Color.Transparent, edged = false, gap = 10,
                     padding = PaddingValues(horizontal = 18.px),
                 ) { ink ->
                     VText("Season ${state.season}", 30, weight = 700, color = ink, letterSpacingEm = -0.01f, maxLines = 1)
@@ -156,6 +162,7 @@ private fun BottomRow(state: DetailsState) {
             val now = state.episodeInProgress()
             CardRow(
                 state.episodes, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.season * 1000 + it.number },
+                label = { "Episode ${it.number}, ${it.name}" },
                 modifier = Modifier.padding(top = 22.px),
             ) { ep, _, focused, _ ->
                 WideCard(
@@ -182,7 +189,7 @@ private fun BottomRow(state: DetailsState) {
             }
         } else {
             CardRow(
-                details.related, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.id },
+                details.related, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.id }, label = { it.name },
                 modifier = Modifier.padding(top = 22.px),
             ) { t, _, focused, _ ->
                 WideCard(t.landscape, 316, 16, focused) {
@@ -236,7 +243,13 @@ private fun SourceSheet(state: DetailsState, title: Title) {
           items(state.sources.size) { i ->
             val s = state.sources[i]
             val focused by focus.focusedState(SHEET, i)
-            ListRow(focused, minHeight = 108, corner = 22, scale = 1.045f, paddingH = 22, modifier = Modifier.padding(top = 6.px).height(108.px)) { ink, dim, p ->
+            ListRow(
+                focused, minHeight = 108, corner = 22, scale = 1.045f, paddingH = 22,
+                modifier = Modifier.padding(top = 6.px).height(108.px).zoneItem(
+                    focus, SHEET, i, listOf(s.quality, s.dynamicRange, s.audio, s.sizeLabel, s.addonName).filter { it.isNotBlank() }.joinToString(", "),
+                    if (i == state.sourceIndex) "Selected" else null,
+                ),
+            ) { ink, dim, p ->
                 Column(Modifier.weight(1f)) {
                     VText(listOf(s.quality, s.dynamicRange).filter { it.isNotBlank() }.joinToString(" · "), 28, weight = 700, color = ink, maxLines = 1)
                     VText(listOf(s.audio, s.sizeLabel).filter { it.isNotBlank() }.joinToString(" · "), 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)

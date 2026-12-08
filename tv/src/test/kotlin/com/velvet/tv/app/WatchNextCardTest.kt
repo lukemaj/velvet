@@ -26,6 +26,7 @@ class WatchNextCardTest {
         assertEquals(45 * 60_000L, card.positionMs)
         assertFalse(card.isEpisode)
         assertNull(card.link.season)
+        assertNull(card.lastWatchedEpochMs)
     }
 
     @Test
@@ -33,6 +34,12 @@ class WatchNextCardTest {
         val card = watchNextCard(ContinueItem(title(TitleKind.Series, "x"), WatchProgress(2, 4, 0.5f, 26)))
         assertTrue(card.isEpisode)
         assertEquals(PlayLink("fixture", 2, 4), card.link)
+    }
+
+    @Test
+    fun aCardKeepsTheTimeItsTitleWasLastWatched() {
+        val card = watchNextCard(ContinueItem(title(TitleKind.Movie, "x"), WatchProgress(fraction = 0.5f, remainingMinutes = 30, lastWatchedEpochMs = 1_700_000_000_000L)))
+        assertEquals(1_700_000_000_000L, card.lastWatchedEpochMs)
     }
 
     @Test

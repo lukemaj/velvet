@@ -18,6 +18,7 @@ import com.velvet.player.PlaybackRequest
 import com.velvet.player.VelvetPlayerController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -157,7 +158,9 @@ class ControllerEngine(
     private var anchorPositionMs = 0L
     private var anchorClockMs = SystemClock.elapsedRealtime()
     private var advancing = false
+    private var everPlayed = false
     private val job: Job
+    private val startTimeout: Job
 
     init {
         job = scope.launch {
@@ -166,18 +169,27 @@ class ControllerEngine(
                 anchorPositionMs = ui.positionMs
                 anchorClockMs = SystemClock.elapsedRealtime()
                 advancing = ui.playbackState == Player.STATE_READY
+                if (advancing) everPlayed = true
                 buffering = !advancing && ui.status != "ENDED" && ui.status != "ERROR"
                 if (ui.status == "ERROR") error = ui.lastError ?: "Playback failed"
                 if (advancing && accountResumePending) {
                     accountResumePending = false
-                    // Started from the beginning although the account has a position: go there.
-                    if (ui.positionMs < 5_000L && accountPositionMs < durationMs - 5_000L) seekTo(accountPositionMs)
+                    resumeTarget(ui.positionMs, accountPositionMs, durationMs)?.let(::seekTo)
                 }
                 if (ui.status == "ENDED") {
                     ended = true
                     playing = false
                 }
                 if (ui.audioState.mode != com.velvet.core.model.AudioPlaybackMode.UNKNOWN) decodingToPcm = ui.audioState.showPcmBadge
+            }
+        }
+        // A source with nothing behind it (a dead torrent) would load forever. Say so instead.
+        startTimeout = scope.launch {
+            delay(START_TIMEOUT_MS)
+            if (!everPlayed && error == null) {
+                error = "The stream did not start within ${START_TIMEOUT_MS / 1000} seconds."
+                playing = false
+                controller.onStop()
             }
         }
         controller.start(
@@ -222,6 +234,11 @@ class ControllerEngine(
     }
     override fun release() {
         job.cancel()
+        startTimeout.cancel()
         controller.release()
+    }
+
+    private companion object {
+        const val START_TIMEOUT_MS = 45_000L
     }
 }

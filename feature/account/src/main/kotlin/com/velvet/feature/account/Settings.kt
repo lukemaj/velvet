@@ -32,6 +32,7 @@ import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
+import com.velvet.ui.zoneItem
 import com.velvet.ui.tabsZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -183,7 +184,10 @@ fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
             VText("Settings", 30, Modifier.padding(start = 20.px, bottom = 14.px), weight = 700, letterSpacingEm = -0.01f)
             state.rows.forEachIndexed { i, row ->
                 val focused by state.focus.focusedState(ROWS, i)
-                ListRow(focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22, modifier = Modifier.padding(top = 6.px)) { ink, dim, _ ->
+                ListRow(
+                    focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
+                    modifier = Modifier.padding(top = 6.px).zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
+                ) { ink, dim, _ ->
                     Column(Modifier.weight(1f)) {
                         VText(row.label, 28, weight = 700, color = ink, maxLines = 1)
                         VText(row.value, 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)

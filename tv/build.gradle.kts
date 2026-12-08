@@ -27,6 +27,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Debug builds install beside a release build instead of replacing it.
+            applicationIdSuffix = ".dev"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

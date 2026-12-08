@@ -108,7 +108,8 @@ class HomeState(
         )
         add(
             Zone(
-                HERO, count = { if (featured.isEmpty()) 0 else 3 },
+                // Play, Watchlist, Watched, Info.
+                HERO, count = { if (featured.isEmpty()) 0 else 4 },
                 neighbors = {
                     when (it) {
                         RemoteKey.Up -> listOf(TABS_ZONE)
@@ -128,6 +129,7 @@ class HomeState(
                     when (i) {
                         0 -> nav.play(t)
                         1 -> data.watchState.setOnWatchlist(t.id, t.id !in data.watchState.watchlist.value)
+                        2 -> data.watchState.setWatched(t.id, t.id !in data.watchState.watched.value)
                         else -> nav.openDetails(t.id)
                     }
                 },

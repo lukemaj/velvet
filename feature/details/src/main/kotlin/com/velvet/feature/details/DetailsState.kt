@@ -25,7 +25,9 @@ interface DetailsNavigator {
 
     /** [season] and [episode] are null for a movie. */
     fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int)
-    fun back()
+
+    /** Removes that screen from the stack, wherever it sits by now. */
+    fun close(screen: KeyTarget)
 }
 
 internal const val BUTTONS = "btns"
@@ -116,7 +118,7 @@ class DetailsState(
 
     init {
         scope.launch {
-            val d = data.titles.details(titleId) ?: return@launch nav.back()
+            val d = data.titles.details(titleId) ?: return@launch nav.close(this@DetailsState)
             details = d
             val cur = current
             if (cur != null) {
@@ -156,19 +158,18 @@ class DetailsState(
 
     private fun openSeasonMenu() {
         val d = details ?: return
-        scope.launch {
-            val items = d.seasons.map { s -> MenuItem("Season $s", "${data.titles.episodes(titleId, s).size} episodes") }
-            menu.open(
-                MenuModel("Season", items, selected = d.seasons.indexOf(season).coerceAtLeast(0)) { i ->
-                    scope.launch {
-                        season = d.seasons[i]
-                        episodes = data.titles.episodes(titleId, season)
-                        focus.forget(EPISODES)
-                        rowState.scrollToItem(0)
-                    }
-                },
-            )
-        }
+        // Only the season that is picked has its episodes fetched.
+        val items = d.seasons.map { s -> MenuItem(if (s == 0) "Specials" else "Season $s") }
+        menu.open(
+            MenuModel("Season", items, selected = d.seasons.indexOf(season).coerceAtLeast(0)) { i ->
+                scope.launch {
+                    season = d.seasons[i]
+                    episodes = data.titles.episodes(titleId, season)
+                    focus.forget(EPISODES)
+                    rowState.scrollToItem(0)
+                }
+            },
+        )
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {

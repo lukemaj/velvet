@@ -17,12 +17,37 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.focused
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 
 /** Whether one item has focus. Only the two items that change are recomposed. */
 @Composable
 fun ZoneFocus.focusedState(zone: String, index: Int): State<Boolean> =
     remember(this, zone, index) { derivedStateOf { isFocused(zone, index) } }
+
+/**
+ * What assistive services need to know about an item of a focus zone: its
+ * name, that it is a button, whether the remote is on it, and how to press it.
+ * Focus here is plain state, so without this TalkBack would see nothing move.
+ */
+fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String, state: String? = null): Modifier =
+    semantics(mergeDescendants = true) {
+        contentDescription = label
+        role = Role.Button
+        focused = focus.isFocused(zone, index)
+        if (state != null) stateDescription = state
+        onClick {
+            focus.focus(zone, index)
+            focus.act()
+            true
+        }
+    }
 
 /** 0 to 1 over the focus transition; read it in draw or layer blocks. */
 @Composable

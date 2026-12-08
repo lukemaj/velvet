@@ -118,7 +118,12 @@ fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier =
               items(model.items.size) { i ->
                 val item = model.items[i]
                 val focused by focus.focusedState(MENU_ZONE, i)
-                ListRow(focused, minHeight = 84, corner = 20, scale = 1.03f, paddingH = 20, modifier = Modifier.height(84.px)) { ink, dim, p ->
+                ListRow(
+                    focused, minHeight = 84, corner = 20, scale = 1.03f, paddingH = 20,
+                    modifier = Modifier.height(84.px).zoneItem(
+                        focus, MENU_ZONE, i, listOfNotNull(item.label, item.detail).joinToString(", "), if (i == model.selected) "Selected" else null,
+                    ),
+                ) { ink, dim, p ->
                     Box(Modifier.width(30.px)) {
                         if (i == model.selected) VelvetIcon(VIcon.Check, 28, stroke = 3f, tint = ink)
                     }

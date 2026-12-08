@@ -48,7 +48,7 @@ class TextEntryState(val spec: TextEntrySpec, private val nav: AccountNavigator)
     fun submit() {
         val text = value.text.trim()
         if (text.isEmpty()) return
-        nav.back()
+        nav.close(this)
         spec.onDone(text)
     }
 

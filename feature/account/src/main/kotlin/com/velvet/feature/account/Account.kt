@@ -1,5 +1,6 @@
 package com.velvet.feature.account
 
+import com.velvet.ui.KeyTarget
 import com.velvet.ui.Tab
 
 /** A request for one line of typed text: an address, an email, a password. */
@@ -16,7 +17,8 @@ class TextEntrySpec(
 
 /** Where the account screens send the viewer. */
 interface AccountNavigator {
-    fun back()
+    /** Removes that screen from the stack, wherever it sits by now. */
+    fun close(screen: KeyTarget)
     fun openTab(tab: Tab)
     fun openTextEntry(spec: TextEntrySpec)
     fun openTraktConnect()

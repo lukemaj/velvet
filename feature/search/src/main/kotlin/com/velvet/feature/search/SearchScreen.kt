@@ -49,6 +49,7 @@ import com.velvet.ui.focusProgress
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
 import com.velvet.ui.softShadow
+import com.velvet.ui.zoneItem
 
 @Composable
 fun SearchScreen(state: SearchState, modifier: Modifier = Modifier) {
@@ -99,7 +100,7 @@ private fun KeyboardLine(state: SearchState) {
     Box(Modifier.fillMaxWidth().padding(start = 80.px, end = 80.px, top = 296.px).height(92.px)) {
         if (state.micAvailable) {
             val focused by focus.focusedState(KEYBOARD, 0)
-            Mic(focused, state.listening, Modifier.align(Alignment.CenterStart))
+            Mic(focused, state.listening, Modifier.align(Alignment.CenterStart).zoneItem(focus, KEYBOARD, 0, "Voice search", if (state.listening) "Listening" else null))
         }
         Row(
             Modifier.align(Alignment.Center).offset(x = (-92).px),
@@ -114,7 +115,12 @@ private fun KeyboardLine(state: SearchState) {
             val base = micOffset + keyCount
             for (n in 0 until 3) {
                 val focused by focus.focusedState(KEYBOARD, base + n)
-                GlassButton(focused, Modifier.width(84.px), height = 76, corner = 20.px, padding = PaddingValues(0.px)) { ink ->
+                val name = when (line.getOrNull(base + n)) {
+                    KeyboardKey.SwitchMode -> if (state.mode == KeyMode.Letters) "Numbers and symbols" else "Letters"
+                    KeyboardKey.Space -> "Space"
+                    else -> "Backspace"
+                }
+                GlassButton(focused, Modifier.width(84.px).zoneItem(focus, KEYBOARD, base + n, name), height = 76, corner = 20.px, padding = PaddingValues(0.px)) { ink ->
                     Box(Modifier.size(84.px, 76.px), contentAlignment = Alignment.Center) {
                         when (line.getOrNull(base + n)) {
                             KeyboardKey.SwitchMode -> VText(state.mode.switchLabel, 26, weight = 600, color = ink)
@@ -151,6 +157,7 @@ private fun LetterKey(state: SearchState, index: Int, first: Int, last: Int) {
     Box(
         Modifier
             .size(SLOT.px, 76.px)
+            .zoneItem(focus, KEYBOARD, index, char.toString())
             .zIndex(if (focused) 1f else 0f)
             .graphicsLayer { translationX = shift.px.toPx() }
             .drawBehind {
@@ -217,7 +224,7 @@ private fun Results(state: SearchState) {
         Column(Modifier.offset(y = 440.px).graphicsLayer { alpha = topAlpha }) {
             Heading(if (results.query.isBlank()) "Trending Now" else "Top Results")
             CardRow(
-                results.top, focus, TOP, state.topState, itemWidth = 419, key = { it.id }, modifier = Modifier.padding(top = 22.px),
+                results.top, focus, TOP, state.topState, itemWidth = 419, key = { it.id }, label = { it.name }, modifier = Modifier.padding(top = 22.px),
             ) { t, _, focused, _ ->
                 WideCard(t.landscape, 419, 20, focused) {
                     VText(t.name, 28, Modifier.padding(top = 14.px), weight = 700, maxLines = 1)
@@ -232,7 +239,7 @@ private fun Results(state: SearchState) {
             Column(Modifier.offset(y = 858.px)) {
                 Heading("Movies & Series")
                 CardRow(
-                    results.more, focus, MORE, state.moreState, itemWidth = 190, key = { it.id }, modifier = Modifier.padding(top = 22.px),
+                    results.more, focus, MORE, state.moreState, itemWidth = 190, key = { it.id }, label = { it.name }, modifier = Modifier.padding(top = 22.px),
                 ) { t, _, focused, after -> PosterCard(t, focused, after) }
             }
         }

@@ -6,11 +6,14 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-enum class RemoteKey { Left, Right, Up, Down, Enter, Back, PlayPause }
+enum class RemoteKey { Left, Right, Up, Down, Enter, Back, PlayPause, Play, Pause, FastForward, Rewind }
 
 /** Whatever is on screen and takes the remote. Returns false to let the key go. */
 interface KeyTarget {
     fun onRemoteKey(key: RemoteKey): Boolean
+
+    /** True while holding OK should repeat, as on a keyboard's backspace. Elsewhere a held OK acts once. */
+    val okRepeats: Boolean get() = false
 }
 
 /**

@@ -1,5 +1,6 @@
 package com.velvet.feature.player
 
+import android.content.Context
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
@@ -24,6 +25,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -50,6 +53,7 @@ import com.velvet.ui.WhitePill
 import com.velvet.ui.focusProgress
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
+import com.velvet.ui.zoneItem
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -58,13 +62,19 @@ import java.util.Locale
 @Composable
 fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
-        val item = state.item ?: return@Box
+        val item = state.item
+        if (item == null) {
+            // Looking the title up, which asks the addons. Never a blank screen; Back leaves.
+            VText("Loading…", 30, Modifier.padding(start = 80.px, top = 60.px), weight = 700, color = VelvetColors.Dim)
+            return@Box
+        }
         val problem = state.problem ?: state.engine?.error?.let { "This source could not be played. Choose another source.\n$it" }
         if (problem != null) {
             Message(item.title.name, problem)
             return@Box
         }
         val engine = state.engine ?: return@Box
+        KeepScreenOn(engine.playing)
         val video = engine.video
         if (video != null) {
             VideoSurface(video)
@@ -95,22 +105,40 @@ private fun Message(title: String, text: String) {
     }
 }
 
-/** Video on its own SurfaceView under the UI, so frames never pass through Compose. */
+/**
+ * Video on its own SurfaceView under the UI, so frames never pass through
+ * Compose. The views live as long as the screen; whichever engine is current
+ * is attached to them, so a new engine (another source, or the app coming
+ * back) gets the same surface the old one gave up.
+ */
 @Composable
 private fun VideoSurface(video: VideoOutput) {
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { context ->
-            val surface = SurfaceView(context)
-            val subtitles = SubtitleView(context)
-            FrameLayout(context).apply {
-                addView(surface, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-                addView(subtitles, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-                video.attach(surface, subtitles)
-            }
-        },
-    )
-    DisposableEffect(video) { onDispose { video.detach() } }
+    val context = LocalContext.current
+    val views = remember { PlayerViews(context) }
+    AndroidView(modifier = Modifier.fillMaxSize(), factory = { views.container })
+    DisposableEffect(video) {
+        video.attach(views.surface, views.subtitles)
+        onDispose { video.detach() }
+    }
+}
+
+private class PlayerViews(context: Context) {
+    val surface = SurfaceView(context)
+    val subtitles = SubtitleView(context)
+    val container = FrameLayout(context).apply {
+        addView(surface, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        addView(subtitles, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
+}
+
+/** The TV must not dim or start its screensaver mid-film; a paused or closed player lets it. */
+@Composable
+private fun KeepScreenOn(on: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, on) {
+        view.keepScreenOn = on
+        onDispose { view.keepScreenOn = false }
+    }
 }
 
 @Composable
@@ -141,7 +169,8 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
             val skipFocused by focus.focusedState(SKIP, 0)
             WhitePill(
                 segment?.label ?: "Skip", VIcon.Skip, skipFocused,
-                Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 312.px).graphicsLayer { alpha = skipAlpha.value },
+                Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 312.px).graphicsLayer { alpha = skipAlpha.value }
+                    .zoneItem(focus, SKIP, 0, segment?.label ?: "Skip"),
                 height = 84, textSize = 32, iconSize = 32, padding = PaddingValues(start = 32.px, end = 40.px),
                 scale = 1.08f, origin = TransformOrigin(1f, 0.5f),
             )
@@ -154,24 +183,27 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
             Option("Cast", VIcon.Cast, 3, state)
         }
 
-        val remaining = (engine.durationMs - state.shownPositionMs).coerceAtLeast(0L)
-        Row(
-            Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 206.px),
-            horizontalArrangement = Arrangement.spacedBy(18.px), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            VelvetIcon(if (engine.playing) VIcon.Pause else VIcon.Play, 40, tint = VelvetColors.white(0.8f))
-            VText(
-                when {
-                    !engine.playing -> "Paused"
-                    engine.buffering -> "Loading…"
-                    else -> "Ends at ${endsAt(remaining)}"
-                }, 26, weight = 500,
-                color = VelvetColors.white(0.8f), maxLines = 1, tabularNumbers = true,
-            )
-        }
+        PlayState(state, engine, Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 206.px))
 
-        Timeline(state, item, engine, remaining)
+        Timeline(state, item, engine)
         PopupMenu(state.menu, focus, width = 620, Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 292.px))
+    }
+}
+
+/** Play or pause mark and when the film ends. It reads the ticking position, so only this line follows the clock. */
+@Composable
+private fun PlayState(state: PlayerState, engine: PlayerEngine, modifier: Modifier = Modifier) {
+    val remaining = (engine.durationMs - state.shownPositionMs).coerceAtLeast(0L)
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(18.px), verticalAlignment = Alignment.CenterVertically) {
+        VelvetIcon(if (engine.playing) VIcon.Pause else VIcon.Play, 40, tint = VelvetColors.white(0.8f))
+        VText(
+            when {
+                !engine.playing -> "Paused"
+                engine.buffering -> "Loading…"
+                else -> "Ends at ${endsAt(remaining)}"
+            }, 26, weight = 500,
+            color = VelvetColors.white(0.8f), maxLines = 1, tabularNumbers = true,
+        )
     }
 }
 
@@ -213,19 +245,23 @@ private fun TopLine(state: PlayerState, item: PlaybackItem, engine: PlayerEngine
 @Composable
 private fun Option(label: String, icon: VIcon, index: Int, state: PlayerState) {
     val focused by state.focus.focusedState(OPTIONS, index)
-    GlassButton(focused, height = 72, padding = PaddingValues(start = 22.px, end = 28.px)) { ink ->
+    GlassButton(focused, Modifier.zoneItem(state.focus, OPTIONS, index, label), height = 72, padding = PaddingValues(start = 22.px, end = 28.px)) { ink ->
         VelvetIcon(icon, 32, tint = ink)
         VText(label, 26, weight = 600, color = ink, maxLines = 1)
     }
 }
 
 @Composable
-private fun BoxScope.Timeline(state: PlayerState, item: PlaybackItem, engine: PlayerEngine, remaining: Long) {
+private fun BoxScope.Timeline(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
+    val remaining = (engine.durationMs - state.shownPositionMs).coerceAtLeast(0L)
     val focused by state.focus.focusedState(TIMELINE, 0)
     val p by focusProgress(focused)
     val duration = engine.durationMs.coerceAtLeast(1L).toFloat()
     val played by animateFloatAsState(state.shownPositionMs / duration, tween(200), label = "played")
-    Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 80.px, end = 80.px, bottom = 96.px)) {
+    Column(
+        Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 80.px, end = 80.px, bottom = 96.px)
+            .zoneItem(state.focus, TIMELINE, 0, "Timeline", "${clock(state.shownPositionMs)} of ${clock(engine.durationMs)}"),
+    ) {
         Box(
             Modifier.fillMaxWidth().height(8.px).drawBehind {
                 val r = CornerRadius(size.height / 2)

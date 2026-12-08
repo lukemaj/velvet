@@ -57,6 +57,7 @@ import com.velvet.ui.VelvetColors
 import com.velvet.ui.WhitePill
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
+import com.velvet.ui.zoneItem
 
 /** The three scrims over a backdrop, drawn as flat gradients on top of it. */
 internal fun Modifier.heroScrim(): Modifier = drawWithContent {
@@ -156,13 +157,18 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
                 horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically,
             ) {
                 val onList by watchState.watchlist.collectAsState()
+                val watched by watchState.watched.collectAsState()
                 val live = state.currentFeatured ?: title
                 val play by focus.focusedState(HERO, 0)
                 val list by focus.focusedState(HERO, 1)
-                val info by focus.focusedState(HERO, 2)
-                WhitePill("Play", VIcon.Play, play)
-                ActionButton(TitleAction.Watchlist, on = live.id in onList, focused = list)
-                CircleButton(VIcon.Info, info)
+                val seen by focus.focusedState(HERO, 2)
+                val info by focus.focusedState(HERO, 3)
+                val listed = live.id in onList
+                val isWatched = live.id in watched
+                WhitePill("Play", VIcon.Play, play, Modifier.zoneItem(focus, HERO, 0, "Play ${live.name}"))
+                ActionButton(TitleAction.Watchlist, on = listed, focused = list, modifier = Modifier.zoneItem(focus, HERO, 1, TitleAction.Watchlist.label(listed)))
+                ActionButton(TitleAction.Watched, on = isWatched, focused = seen, modifier = Modifier.zoneItem(focus, HERO, 2, TitleAction.Watched.label(isWatched)))
+                CircleButton(VIcon.Info, info, Modifier.zoneItem(focus, HERO, 3, "Details"))
             }
         }
     }
@@ -204,12 +210,12 @@ private fun RowSection(state: HomeState, row: HomeRow, top: Int, above: Boolean)
         val zone = rowZone(row.id)
         when (row) {
             is HomeRow.ContinueWatching -> CardRow(
-                row.items, state.focus, zone, state.rowState(row.id), itemWidth = 400, key = { it.title.id },
+                row.items, state.focus, zone, state.rowState(row.id), itemWidth = 400, key = { it.title.id }, label = { it.title.name },
                 modifier = Modifier.padding(top = 22.px),
             ) { item, _, focused, after -> ContinueCard(item, focused, after) }
 
             is HomeRow.Posters -> CardRow(
-                row.items, state.focus, zone, state.rowState(row.id), itemWidth = 190, key = { it.id },
+                row.items, state.focus, zone, state.rowState(row.id), itemWidth = 190, key = { it.id }, label = { it.name },
                 modifier = Modifier.padding(top = 22.px),
             ) { item, _, focused, after -> PosterCard(item, focused, after) }
         }

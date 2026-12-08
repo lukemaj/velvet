@@ -40,6 +40,8 @@ data class WatchNextCard(
     val durationMs: Long,
     val posterUrl: String?,
     val link: PlayLink,
+    /** When the title was last played. The launcher orders the row by it. */
+    val lastWatchedEpochMs: Long?,
 )
 
 /** Position and duration follow from what is left and how far along the title is. */
@@ -60,6 +62,7 @@ fun watchNextCard(item: ContinueItem): WatchNextCard {
         // The launcher loads artwork itself, so only web artwork can be handed over.
         posterUrl = item.title.landscape?.takeIf { it.startsWith("http://") || it.startsWith("https://") },
         link = PlayLink(item.title.id, p.season, p.episode),
+        lastWatchedEpochMs = p.lastWatchedEpochMs,
     )
 }
 
@@ -103,8 +106,9 @@ class WatchNextPublisher(private val context: Context) {
             val values = WatchNextProgram.Builder()
                 .setType(if (card.isEpisode) TvContractCompat.WatchNextPrograms.TYPE_TV_EPISODE else TvContractCompat.WatchNextPrograms.TYPE_MOVIE)
                 .setWatchNextType(TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE)
-                // Earlier items in the list count as watched more recently.
-                .setLastEngagementTimeUtcMillis(now - order * 1_000L)
+                // The real last-watched time, so a sync never reorders the launcher's row.
+                // Without one, list order stands in: earlier items count as more recent.
+                .setLastEngagementTimeUtcMillis(card.lastWatchedEpochMs ?: (now - order * 1_000L))
                 .setTitle(card.title)
                 .setDescription(card.description)
                 .setLastPlaybackPositionMillis(card.positionMs.toInt())
@@ -114,7 +118,11 @@ class WatchNextPublisher(private val context: Context) {
                 .apply {
                     card.season?.let { setSeasonNumber(it) }
                     card.episode?.let { setEpisodeNumber(it) }
-                    card.posterUrl?.let { setPosterArtUri(Uri.parse(it)) }
+                    card.posterUrl?.let {
+                        // Wide artwork, shown uncropped.
+                        setPosterArtUri(Uri.parse(it))
+                        setPosterArtAspectRatio(TvContractCompat.WatchNextPrograms.ASPECT_RATIO_16_9)
+                    }
                 }
                 .build()
                 .toContentValues()

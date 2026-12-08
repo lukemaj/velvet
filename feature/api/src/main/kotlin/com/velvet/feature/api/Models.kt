@@ -49,6 +49,8 @@ data class WatchProgress(
     val episode: Int? = null,
     val fraction: Float,
     val remainingMinutes: Int,
+    /** When this title was last played, when the data layer knows. */
+    val lastWatchedEpochMs: Long? = null,
 )
 
 data class ContinueItem(val title: Title, val progress: WatchProgress)
