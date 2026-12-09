@@ -107,9 +107,13 @@ class EligibleIntervalMetricsTracker(
     @Synchronized
     internal fun onRestart(nowNs: Long, countersRendered: Long, countersDropped: Long) {
         updateLatestCounters(countersRendered, countersDropped)
-        sample(nowNs, countersRendered, countersDropped)
         if (phase == Phase.EXCLUDED_POST_WINDOW) return
         if (phase == Phase.ELIGIBLE) closeEligibleInterval(nowNs, countersRendered, countersDropped)
+        // Rebuilt player counters start from 0; drop the retired player's samples so openAt()
+        // cannot seed a new interval with the old player's higher counts.
+        counterHistory.clear()
+        boundarySampleRendered = -1L
+        boundarySampleDropped = -1L
         phase = Phase.EXCLUDED_STARTUP
         awaitingReveal = true
         hiddenFrameRendered = false
