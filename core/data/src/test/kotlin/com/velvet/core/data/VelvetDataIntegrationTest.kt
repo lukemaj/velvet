@@ -7936,4 +7936,152 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_repeatRemoveWaitingOnInFlightFlushHttp423ReturnsRejectedByTraktToAllCallersAndRestoresBookmark(): Unit = runBlocking {
+        val prefsName = "issue16_r7_concurrent_423_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
+
+        installR15StremioRemote()
+        val baseStremioDispatcher = stremioServer.dispatcher
+        val countRepeatGets = AtomicBoolean(false)
+        val repeatGetsObserved = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val traktRemoveEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val releaseTraktRemove = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val traktRemoveStatus = AtomicInteger(200)
+        val traktRemoveCalls = AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = baseStremioDispatcher.dispatch(request)
+                if (request.path == "/api/datastoreGet" && countRepeatGets.get()) {
+                    repeatGetsObserved.get()?.countDown()
+                }
+                return response
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> MockResponse().setResponseCode(201)
+                    .setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                "/sync/watchlist/remove" -> {
+                    traktRemoveCalls.incrementAndGet()
+                    traktRemoveEntered.get()?.countDown()
+                    releaseTraktRemove.get()?.await(10, TimeUnit.SECONDS)
+                    when (val status = traktRemoveStatus.get()) {
+                        200 -> MockResponse().setResponseCode(200)
+                            .setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        else -> MockResponse().setResponseCode(status).setBody("""{"error":"locked_user_account"}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            // --- Subcase A: Two concurrent repeat removes + one cancelled caller waiting on an in-flight flush that hits HTTP 423 ---
+            val movie423 = MetaPreview("tt7770001", "movie", "Concurrent 423 Movie")
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movie423, add = true))
+            assertTrue(owned.watchlist.observeWatchlist().first().any { it.id == movie423.id })
+
+            // Queue a deferred removal while Stremio credentials are unreadable, then recover Stremio.
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie423, add = false))
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+
+            // Start flushOfflineQueue(); pause inside Trakt POST /sync/watchlist/remove (HTTP 423).
+            val entered423 = CountDownLatch(1)
+            val release423 = CountDownLatch(1)
+            val gets423 = CountDownLatch(3)
+            traktRemoveStatus.set(423)
+            traktRemoveCalls.set(0)
+            traktRemoveEntered.set(entered423)
+            releaseTraktRemove.set(release423)
+            repeatGetsObserved.set(gets423)
+
+            val flushJob = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue("flush must enter Trakt remove", entered423.await(5, TimeUnit.SECONDS))
+
+            // While flush holds the in-flight Trakt remove, attach three repeat removes: two stay attached, one cancels.
+            countRepeatGets.set(true)
+            val callerA = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movie423, add = false) }
+            val callerB = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movie423, add = false) }
+            val cancelledCaller = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movie423, add = false) }
+            assertTrue("all repeat callers must pass Stremio check", gets423.await(5, TimeUnit.SECONDS))
+            kotlinx.coroutines.delay(50)
+            cancelledCaller.cancel()
+            cancelledCaller.join()
+            kotlinx.coroutines.delay(25)
+
+            // Release Trakt HTTP 423: flush rolls back and restores local watchlist row; BOTH attached callers must see RejectedByTrakt.
+            release423.countDown()
+            val flushRes = flushJob.await()
+            val resA = callerA.await()
+            val resB = callerB.await()
+            countRepeatGets.set(false)
+
+            assertEquals(1, traktRemoveCalls.get())
+            assertEquals(0, flushRes.succeeded)
+            assertEquals(0, flushRes.failed)
+            assertEquals(1, flushRes.rejected)
+            assertEquals(
+                "attached repeat remove A must observe HTTP 423 rejection, never Synced",
+                WatchlistToggleResult.RejectedByTrakt(movie423.id, "http_423"),
+                resA,
+            )
+            assertEquals(
+                "attached repeat remove B must also observe HTTP 423 rejection, never Synced",
+                WatchlistToggleResult.RejectedByTrakt(movie423.id, "http_423"),
+                resB,
+            )
+            assertTrue(
+                "local watchlist bookmark must be restored after HTTP 423 rejection",
+                owned.watchlist.observeWatchlist().first().any { it.id == movie423.id },
+            )
+            assertEquals(0, owned.account.flushOfflineQueue().let { it.succeeded + it.failed + it.rejected })
+
+            // --- Subcase B: Concurrent repeat remove waiting on an in-flight flush that succeeds (HTTP 200) still returns Synced ---
+            val movie200 = MetaPreview("tt7770002", "movie", "Concurrent 200 Movie")
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movie200, add = true))
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie200, add = false))
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+
+            val entered200 = CountDownLatch(1)
+            val release200 = CountDownLatch(1)
+            val gets200 = CountDownLatch(1)
+            traktRemoveStatus.set(200)
+            traktRemoveCalls.set(0)
+            traktRemoveEntered.set(entered200)
+            releaseTraktRemove.set(release200)
+            repeatGetsObserved.set(gets200)
+
+            val flush200Job = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(entered200.await(5, TimeUnit.SECONDS))
+
+            countRepeatGets.set(true)
+            val caller200 = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movie200, add = false) }
+            assertTrue(gets200.await(5, TimeUnit.SECONDS))
+            kotlinx.coroutines.delay(50)
+
+            release200.countDown()
+            val flush200Res = flush200Job.await()
+            val res200 = caller200.await()
+            countRepeatGets.set(false)
+
+            assertEquals(1, traktRemoveCalls.get())
+            assertEquals(1, flush200Res.succeeded)
+            assertEquals(0, flush200Res.rejected)
+            assertEquals(WatchlistToggleResult.Synced, res200)
+            assertFalse(owned.watchlist.observeWatchlist().first().any { it.id == movie200.id })
+        } finally {
+            owned.closeActor()
+        }
+    }
 }

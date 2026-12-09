@@ -219,7 +219,12 @@ class DefaultVelvetDataClient private constructor(
     private var stremioOwnerInMemory: String? = null
     private var stremioOwnerKnown: Boolean = false
     private var nextPlaySessionId: Long = 0L
-    private val activeToggleOutcomeSlots = mutableMapOf<Long, TraktMutationSendResult?>()
+    private data class ActiveToggleOutcomeSlot(
+        var callers: Int = 0,
+        var outcome: TraktMutationSendResult? = null,
+    )
+
+    private val activeToggleOutcomeSlots = mutableMapOf<Long, ActiveToggleOutcomeSlot>()
     private val inFlightLibraryWrites = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val inFlightScrobbles = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val inFlightTraktWatchlistOps = mutableMapOf<String, CompletableDeferred<Unit>>()
@@ -1255,10 +1260,21 @@ class DefaultVelvetDataClient private constructor(
         recordWatchlistIntentInActor(key, add = true, ids = mutation.ids)
     }
 
-    private fun recordActiveToggleOutcomeInActor(rowId: Long, outcome: TraktMutationSendResult) {
-        if (activeToggleOutcomeSlots.containsKey(rowId)) {
-            activeToggleOutcomeSlots[rowId] = outcome
+    private fun retainActiveToggleOutcomeSlotInActor(rowId: Long) {
+        val slot = activeToggleOutcomeSlots.getOrPut(rowId) { ActiveToggleOutcomeSlot() }
+        slot.callers += 1
+    }
+
+    private fun releaseActiveToggleOutcomeSlotInActor(rowId: Long) {
+        val slot = activeToggleOutcomeSlots[rowId] ?: return
+        slot.callers -= 1
+        if (slot.callers <= 0) {
+            activeToggleOutcomeSlots.remove(rowId)
         }
+    }
+
+    private fun recordActiveToggleOutcomeInActor(rowId: Long, outcome: TraktMutationSendResult) {
+        activeToggleOutcomeSlots[rowId]?.outcome = outcome
     }
 
     /** Sends the newest queued intent for one watchlist key ([dedupeKey] = [WatchlistKey.storageKey]). */
@@ -1292,7 +1308,7 @@ class DefaultVelvetDataClient private constructor(
                     )
                     if (liveRow == null || (expectedRowId != null && liveRow.id != expectedRowId)) {
                         val recorded = if (reportActiveToggleOutcome && expectedRowId != null) {
-                            activeToggleOutcomeSlots[expectedRowId]
+                            activeToggleOutcomeSlots[expectedRowId]?.outcome
                         } else {
                             null
                         }
@@ -1327,6 +1343,7 @@ class DefaultVelvetDataClient private constructor(
                             restoreWatchlistRowAfterRejectedRemovalInActor(resolvedMutation, liveRow.id)
                         }
                         database.offlineMutationDao().deleteById(liveRow.id)
+                        recordActiveToggleOutcomeInActor(liveRow.id, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT)
                         return@runActorNonCancellable TraktWatchlistClaim.DroppedOtherAccount
                     }
                     val gate = CompletableDeferred<Unit>()
@@ -1361,7 +1378,7 @@ class DefaultVelvetDataClient private constructor(
                     } else if (database.offlineMutationDao().findById(active.row.id) != null) {
                         TraktMutationSendResult.QUEUED_OFFLINE
                     } else {
-                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
                             ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
@@ -1384,7 +1401,7 @@ class DefaultVelvetDataClient private constructor(
                         dedupeKey = dedupeKey,
                     )
                     if (liveRow?.id != active.row.id) {
-                        return@runActorNonCancellable (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                        return@runActorNonCancellable (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
                             ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                     if (unmatched) {
@@ -1433,7 +1450,7 @@ class DefaultVelvetDataClient private constructor(
                         database.offlineMutationDao().recordFailure(active.row.id, e.errorCode)
                         TraktMutationSendResult.QUEUED_OFFLINE
                     } else {
-                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
                             ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
@@ -1448,7 +1465,7 @@ class DefaultVelvetDataClient private constructor(
                         database.offlineMutationDao().recordFailure(active.row.id, "trakt_watchlist_error")
                         TraktMutationSendResult.QUEUED_OFFLINE
                     } else {
-                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
                             ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
@@ -3452,12 +3469,20 @@ class DefaultVelvetDataClient private constructor(
             val maxSupersededId = plan.maxSupersededId
             var enqueuedRowId: Long? = null
             var pendingTraktRemoveRowId: Long? = null
+            var trackedOutcomeRowId: Long? = null
             var traktEnqueueFailure: WatchlistToggleResult? = null
             var noLocalTraktRow = false
             var deferredAlreadyHandled = false
             // Unmapped-for-Trakt is reported only after the Stremio row's type was checked (D-3).
             var unmappedInGate = plan.unmappedForTrakt
+            fun attachOutcomeSlotInActor(rowId: Long) {
+                if (deferredRowId != null || trackedOutcomeRowId == rowId) return
+                trackedOutcomeRowId?.let { previousId -> releaseActiveToggleOutcomeSlotInActor(previousId) }
+                retainActiveToggleOutcomeSlotInActor(rowId)
+                trackedOutcomeRowId = rowId
+            }
 
+            try {
             val stremioResult = executeOnlineStremioLibraryWrite(
                 itemId = item.id,
                 expectedSessionKey = requiredStremioKey ?: plan.stremioSession.key,
@@ -3493,6 +3518,15 @@ class DefaultVelvetDataClient private constructor(
                             noLocalTraktRow = true
                             traktMutation = null
                             unmappedInGate = false
+                            val pendingId = database.offlineMutationDao().findByDedupeKey(
+                                accountScope = startTrakt.accountScope,
+                                mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE,
+                                dedupeKey = key.storageKey,
+                            )?.id
+                            if (pendingId != null) {
+                                pendingTraktRemoveRowId = pendingId
+                                attachOutcomeSlotInActor(pendingId)
+                            }
                         } else {
                             stored.ids.takeIf { it.hasAnyTraktMappableId() }?.let { storedIds ->
                                 traktMutation = traktMutation?.copy(ids = storedIds)
@@ -3533,13 +3567,19 @@ class DefaultVelvetDataClient private constructor(
                             }
                             // Preserve any already-queued Trakt removal for this key in place so
                             // repeating remove after local watchlist_items deletion (e.g. promoted
-                            // deferred removal hitting Trakt 503) never bypasses the pending row
-                            // or reorders it behind newer intents.
-                            pendingTraktRemoveRowId = database.offlineMutationDao().findByDedupeKey(
-                                accountScope = liveTrakt.accountScope,
-                                mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE,
-                                dedupeKey = key.storageKey,
-                            )?.id
+                            // deferred removal hitting Trakt 503 or in-flight HTTP 423) never
+                            // bypasses the pending row or reorders it behind newer intents.
+                            if (pendingTraktRemoveRowId == null) {
+                                val foundPendingId = database.offlineMutationDao().findByDedupeKey(
+                                    accountScope = liveTrakt.accountScope,
+                                    mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE,
+                                    dedupeKey = key.storageKey,
+                                )?.id
+                                if (foundPendingId != null) {
+                                    pendingTraktRemoveRowId = foundPendingId
+                                    attachOutcomeSlotInActor(foundPendingId)
+                                }
+                            }
                             notifyAccountChangedInActor()
                         }
                     }
@@ -3700,7 +3740,7 @@ class DefaultVelvetDataClient private constructor(
                                                 ),
                                             )
                                             enqueuedRowId = insertedRowId
-                                            activeToggleOutcomeSlots[insertedRowId] = null
+                                            attachOutcomeSlotInActor(insertedRowId)
                                         }
                                     }
                                 }
@@ -3846,48 +3886,48 @@ class DefaultVelvetDataClient private constructor(
             }
 
             // 5. Send ordered durable Trakt mutation and map through the single result table.
-            //    Remove the active outcome slot in finally so it is retained until consumed or cancelled
-            //    without any bounded LRU eviction.
+            //    The ref-counted active outcome slot is released in the outer finally so every
+            //    attached caller (inserter or waiting repeat-remove) observes the exact outcome
+            //    without premature deletion or bounded LRU eviction.
             val rowId = enqueuedRowId ?: pendingTraktRemoveRowId
-            val trackActiveSlot = enqueuedRowId != null && deferredRowId == null
-            val traktSendResult = try {
-                if (trackActiveSlot) {
-                    onBeforeDirectTraktWatchlistSend?.invoke()
-                }
-                // Older queued intents go first; when replaying from flush/in-order queue, earlier
-                // rows were already processed before this one.
-                val olderSent = deferredRowId != null ||
-                    rowId == null ||
-                    sendQueuedWatchlistIntentsInOrder(expectedTraktKey = startTrakt.key, olderThanRowId = rowId)
-                if (olderSent) {
-                    sendTraktWatchlistMutationForItem(
-                        expectedTraktKey = startTrakt.key,
-                        dedupeKey = key.storageKey,
-                        expectedRowId = rowId,
-                        reportActiveToggleOutcome = trackActiveSlot,
-                    )
-                } else {
-                    runActorNonCancellable {
-                        val live = readTraktSessionInActor()
-                        when {
-                            live !is TraktSessionState.Connected || live.key != startTrakt.key ->
-                                TraktMutationSendResult.SESSION_CHANGED
-                            database.offlineMutationDao().findById(rowId) != null ->
-                                TraktMutationSendResult.QUEUED_OFFLINE
-                            else -> (if (trackActiveSlot) activeToggleOutcomeSlots[rowId] else null)
-                                ?: TraktMutationSendResult.ALREADY_HANDLED
-                        }
+            val reportOutcome = trackedOutcomeRowId != null
+            if (enqueuedRowId != null && deferredRowId == null) {
+                onBeforeDirectTraktWatchlistSend?.invoke()
+            }
+            // Older queued intents go first; when replaying from flush/in-order queue, earlier
+            // rows were already processed before this one.
+            val olderSent = deferredRowId != null ||
+                rowId == null ||
+                sendQueuedWatchlistIntentsInOrder(expectedTraktKey = startTrakt.key, olderThanRowId = rowId)
+            val traktSendResult = if (olderSent) {
+                sendTraktWatchlistMutationForItem(
+                    expectedTraktKey = startTrakt.key,
+                    dedupeKey = key.storageKey,
+                    expectedRowId = rowId,
+                    reportActiveToggleOutcome = reportOutcome,
+                )
+            } else {
+                runActorNonCancellable {
+                    val live = readTraktSessionInActor()
+                    when {
+                        live !is TraktSessionState.Connected || live.key != startTrakt.key ->
+                            TraktMutationSendResult.SESSION_CHANGED
+                        database.offlineMutationDao().findById(rowId) != null ->
+                            TraktMutationSendResult.QUEUED_OFFLINE
+                        else -> (if (reportOutcome) activeToggleOutcomeSlots[rowId]?.outcome else null)
+                            ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
-                }
-            } finally {
-                if (trackActiveSlot && rowId != null) {
-                    runActorNonCancellable { activeToggleOutcomeSlots.remove(rowId) }
                 }
             }
             return WatchlistToggleExecutionOutcome(
                 mapToggleWatchlistResult(item.id, stremioResult, traktSendResult),
                 traktSendResult,
             )
+            } finally {
+                trackedOutcomeRowId?.let { trackedId ->
+                    runActorNonCancellable { releaseActiveToggleOutcomeSlotInActor(trackedId) }
+                }
+            }
         }
 
         override suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean) {
