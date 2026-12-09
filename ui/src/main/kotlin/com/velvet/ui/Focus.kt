@@ -1,5 +1,13 @@
 package com.velvet.ui
 
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
+import android.graphics.NinePatch
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint as AndroidPaint
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
@@ -15,8 +23,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.ObserverModifierNode
 import androidx.compose.ui.node.SemanticsModifierNode
@@ -31,6 +41,9 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.roundToInt
 
 /** Whether one item has focus. Only the two items that change are recomposed. */
 @Composable
@@ -130,8 +143,8 @@ fun Modifier.lift(
 }
 
 /**
- * The ring and drop shadow of a focused item, drawn behind it with flat shapes:
- * no blur, no offscreen layer.
+ * The ring and shadow of a focused item, drawn behind it once with a pre-blurred
+ * cached nine-patch: no per-frame blur, no offscreen layer.
  */
 fun Modifier.focusHalo(
     progress: () -> Float,
@@ -154,18 +167,139 @@ fun Modifier.focusHalo(
     )
 }
 
-/** A stepped stand-in for `0 26px 44px rgba(0,0,0,.85)`: four flat rounded rects. */
-fun DrawScope.softShadow(corner: Float, strength: Float) {
-    val drop = 13.px.toPx()
-    val steps = 4
-    for (i in steps downTo 1) {
-        val grow = 5.px.toPx() * i
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.22f * strength),
-            topLeft = Offset(-grow, drop - grow * 0.6f),
-            size = Size(size.width + grow * 2f, size.height + grow * 1.2f),
-            cornerRadius = CornerRadius(corner + grow, corner + grow),
+private const val SHADOW_BLUR_PX = 16
+private const val SHADOW_ALPHA = 0.80f
+private const val NINE_PATCH_STRETCH = 2
+
+internal data class ShadowPatchSpec(
+    val cornerPx: Int,
+    val blurPx: Int,
+    val pad: Int,
+    val sliceX: Int,
+    val sliceY: Int,
+    val width: Int,
+    val height: Int,
+)
+
+internal fun shadowPatchSpec(
+    widthPx: Float,
+    heightPx: Float,
+    cornerPx: Float,
+    blurPx: Int,
+): ShadowPatchSpec {
+    val safeBlur = blurPx.coerceAtLeast(1)
+    val pad = (safeBlur * 2).coerceAtLeast(2)
+    val maxCorner = (minOf(widthPx, heightPx) / 2f).toInt().coerceAtLeast(0)
+    val clampedCorner = cornerPx.roundToInt().coerceIn(0, maxCorner)
+    val straightX = widthPx >= (clampedCorner + safeBlur) * 2 + NINE_PATCH_STRETCH
+    val straightY = heightPx >= (clampedCorner + safeBlur) * 2 + NINE_PATCH_STRETCH
+    val sliceX = pad + clampedCorner + if (straightX) safeBlur else 0
+    val sliceY = pad + clampedCorner + if (straightY) safeBlur else 0
+    return ShadowPatchSpec(
+        cornerPx = clampedCorner,
+        blurPx = safeBlur,
+        pad = pad,
+        sliceX = sliceX,
+        sliceY = sliceY,
+        width = sliceX * 2 + NINE_PATCH_STRETCH,
+        height = sliceY * 2 + NINE_PATCH_STRETCH,
+    )
+}
+
+internal fun ninePatchChunk(xDivStart: Int, xDivEnd: Int, yDivStart: Int, yDivEnd: Int): ByteArray {
+    // Android Res_png_9patch binary header: 32-byte header, 2 X divs, 2 Y divs, 9 NO_COLOR entries.
+    val buf = ByteBuffer.allocate(84).order(ByteOrder.nativeOrder())
+    buf.put(1) // wasDeserialized
+    buf.put(2) // numXDivs
+    buf.put(2) // numYDivs
+    buf.put(9) // numColors
+    buf.putInt(0) // xDivsOffset
+    buf.putInt(0) // yDivsOffset
+    buf.putInt(0) // paddingLeft
+    buf.putInt(0) // paddingRight
+    buf.putInt(0) // paddingTop
+    buf.putInt(0) // paddingBottom
+    buf.putInt(0) // colorsOffset
+    buf.putInt(xDivStart)
+    buf.putInt(xDivEnd)
+    buf.putInt(yDivStart)
+    buf.putInt(yDivEnd)
+    repeat(9) { buf.putInt(0x00000001) } // NO_COLOR
+    return buf.array()
+}
+
+private object ShadowCache {
+    private const val MAX_ENTRIES = 16
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<ShadowPatchSpec, NinePatch>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ShadowPatchSpec, NinePatch>?): Boolean =
+            size > MAX_ENTRIES
+    }
+    val paint: ThreadLocal<AndroidPaint> = ThreadLocal.withInitial {
+        AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
+    }
+    val rect: ThreadLocal<Rect> = ThreadLocal.withInitial { Rect() }
+
+    fun get(spec: ShadowPatchSpec): NinePatch {
+        synchronized(lock) {
+            entries[spec]?.let { return it }
+        }
+        val created = build(spec)
+        synchronized(lock) {
+            return entries.getOrPut(spec) { created }
+        }
+    }
+
+    private fun build(spec: ShadowPatchSpec): NinePatch {
+        val bitmap = Bitmap.createBitmap(spec.width, spec.height, Bitmap.Config.ARGB_8888)
+        val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.BLACK
+            maskFilter = BlurMaskFilter(spec.blurPx.toFloat(), BlurMaskFilter.Blur.NORMAL)
+        }
+        val shapeRect = RectF(
+            spec.pad.toFloat(),
+            spec.pad.toFloat(),
+            (spec.width - spec.pad).toFloat(),
+            (spec.height - spec.pad).toFloat(),
         )
+        AndroidCanvas(bitmap).drawRoundRect(shapeRect, spec.cornerPx.toFloat(), spec.cornerPx.toFloat(), paint)
+        val chunk = ninePatchChunk(
+            xDivStart = spec.sliceX,
+            xDivEnd = spec.sliceX + NINE_PATCH_STRETCH,
+            yDivStart = spec.sliceY,
+            yDivEnd = spec.sliceY + NINE_PATCH_STRETCH,
+        )
+        return NinePatch(bitmap, chunk)
+    }
+}
+
+/**
+ * One soft, even shadow around the focused shape (equal on all four sides),
+ * drawn once from a tiny pre-blurred nine-patch cached by corner and blur size.
+ */
+fun DrawScope.softShadow(
+    corner: Float,
+    strength: Float,
+    topLeft: Offset = Offset.Zero,
+    rectSize: Size = size,
+) {
+    val alpha = (strength.coerceIn(0f, 1f) * SHADOW_ALPHA * 255f).roundToInt()
+    if (alpha <= 0 || rectSize.width <= 0f || rectSize.height <= 0f) return
+    val blurPx = SHADOW_BLUR_PX.px.toPx().roundToInt().coerceAtLeast(1)
+    val spec = shadowPatchSpec(rectSize.width, rectSize.height, corner, blurPx)
+    val patch = ShadowCache.get(spec)
+    val pad = spec.pad.toFloat()
+    drawIntoCanvas { canvas ->
+        val dst = ShadowCache.rect.get()!!
+        dst.set(
+            (topLeft.x - pad).roundToInt(),
+            (topLeft.y - pad).roundToInt(),
+            (topLeft.x + rectSize.width + pad).roundToInt(),
+            (topLeft.y + rectSize.height + pad).roundToInt(),
+        )
+        val paint = ShadowCache.paint.get()!!
+        paint.alpha = alpha
+        patch.draw(canvas.nativeCanvas, dst, paint)
     }
 }
 

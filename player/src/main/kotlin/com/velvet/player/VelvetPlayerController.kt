@@ -25,7 +25,6 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -51,6 +50,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -97,6 +97,7 @@ data class PlayerUiState(
     val steadyStateHttpOpens: Int = 0,
     val windowClosed: Boolean = false,
     val tailCompleted: Boolean = false,
+    val videoVisible: Boolean = false,
     val reportFilePath: String? = null,
     val lastError: String? = null,
 )
@@ -130,7 +131,7 @@ class VelvetPlayerController(
 
     private var currentRequest: PlaybackRequest? = null
     private var currentResolvedUrl: String? = null
-    private var videoDecoderCounters: DecoderCounters? = null
+    @Volatile private var videoDecoderCounters: DecoderCounters? = null
 
     private var videoDecoderName: String? = null
     private var videoMimeType: String? = null
@@ -148,8 +149,8 @@ class VelvetPlayerController(
     private var pcmRetryCount: Int = 0
     private var pcmFallbackActive: Boolean = false
     private var expiredUrlRecoveries: Int = 0
-    private var selfCheckGapInjected: Boolean = false
-    private var selfCheckInjectedAtNs: Long = -1L
+    @Volatile private var selfCheckGapInjected: Boolean = false
+    @Volatile private var selfCheckInjectedAtNs: Long = -1L
     private val sessionGuard = PlaybackSessionGuard()
     private val startup = StartupCoordinator(StartupEffects())
     private val pcmRetry = OneShotPcmRetry(
@@ -192,6 +193,8 @@ class VelvetPlayerController(
      * the real record (for example a longer position saved on another source).
      */
     private var resumeSaveArmed: Boolean = false
+    /** The viewer sought on the current source: its position is a real position even before a frame. */
+    private var viewerSought: Boolean = false
     private var windowClosedNs: Long = -1L
     private var startupTimelineLogged: Boolean = false
     private var coveredAfterFirstFrameMs: Double = -1.0
@@ -200,6 +203,7 @@ class VelvetPlayerController(
     private var revealReason: StartupVideoGate.Reason? = null
     private var windowClosed: Boolean = false
     private var tailCompleted: Boolean = false
+    private var videoVisible: Boolean = false
     private var lastSubtitleTrackAutoSelected: Boolean = false
     private var lastAudioTrackAutoSelected: Boolean = false
     private val playerErrors = mutableListOf<String>()
@@ -213,6 +217,8 @@ class VelvetPlayerController(
     fun attachViews(surfaceView: SurfaceView, subtitleView: SubtitleView) {
         this.surfaceView = surfaceView
         this.subtitleView = subtitleView
+        VideoPresentation.styleSubtitles(subtitleView)
+        applyVideoAspect()
         player?.setVideoSurfaceView(surfaceView)
         surfaceView.foreground = if (startup.revealed) null else ColorDrawable(Color.BLACK)
     }
@@ -220,6 +226,7 @@ class VelvetPlayerController(
     /** Performs what [StartupCoordinator] decides (main thread). */
     private inner class StartupEffects : StartupCoordinator.Effects {
         override fun setCovered(covered: Boolean) {
+            if (covered) this@VelvetPlayerController.videoVisible = false
             surfaceView?.foreground = if (covered) ColorDrawable(Color.BLACK) else null
         }
 
@@ -250,6 +257,8 @@ class VelvetPlayerController(
 
         override fun videoVisible(visibleNs: Long) {
             resumeSaveArmed = true
+            this@VelvetPlayerController.videoVisible = true
+            updateUiSnapshot(_uiState.value.status)
             // First moment video is on screen after the reveal (monotonic clock, as logcat -v monotonic).
             logRedacted(
                 "VIDEO_VISIBLE fixture=${currentRequest?.fixtureId} visibleMonoS=${TelemetryNumbers.fixed(visibleNs / 1e9, 3)} " +
@@ -287,8 +296,40 @@ class VelvetPlayerController(
         this.subtitleView = null
     }
 
-    fun start(request: PlaybackRequest) {
-        releasePlayerInternal(saveResume = false)
+    fun start(request: PlaybackRequest) = startWith(request, offered = null)
+
+    /**
+     * Starts [request] at [resumeRecord]'s position. The caller already read the record (for its
+     * source); Room is not read again, so a relaunch never pairs one row's source with another's
+     * position.
+     */
+    fun start(request: PlaybackRequest, resumeRecord: PlaybackResumeRecord) = startWith(request, offered = resumeRecord)
+
+    private fun startWith(original: PlaybackRequest, offered: PlaybackResumeRecord?) {
+        // A record for another content or another source is rejected: it would pair this source
+        // with someone else's position. The start then uses the requested start, not Room.
+        val providedResume = offered?.takeIf { it.contentKey == original.contentKey && it.source == original.source }
+        val recordRejected = offered != null && providedResume == null
+        val request = if (recordRejected) original.copy(resumeFromSaved = false) else original
+        val outgoingContentKey = currentRequest?.contentKey
+        // Save the outgoing stream's position to Room, and keep it in memory across consecutive
+        // starts of the same content (even if the next switch happens before a first frame) until
+        // a newer viewer position exists or another content starts.
+        val outgoingSavedPos = releasePlayerInternal(saveResume = true)
+        if (providedResume != null) {
+            carriedContentKey = null
+            carriedPositionMs = null
+        } else {
+            if (outgoingSavedPos != null && outgoingContentKey != null) {
+                carriedContentKey = outgoingContentKey
+                carriedPositionMs = outgoingSavedPos
+            }
+            if (carriedContentKey != request.contentKey) {
+                carriedContentKey = null
+                carriedPositionMs = null
+            }
+        }
+        val carriedForStart = if (carriedContentKey == request.contentKey) carriedPositionMs else null
         resetSessionMetrics(request)
 
         val safeFixtureId = TelemetryRedactor.sanitizeFixtureId(request.fixtureId)
@@ -303,21 +344,23 @@ class VelvetPlayerController(
             subtitlesEnabled = sanitizedRequest.subtitlesEnabled,
         )
 
+        if (recordRejected) logRedacted("RESUME_RECORD_REJECTED fixture=${request.fixtureId} reason=content_or_source_mismatch")
         val sessionToken = sessionGuard.begin()
         startupMarks.clear()
         markStartup("start")
         val flow = StartFlow(
             guard = sessionGuard,
             lookupResume = {
-                val record = if (sanitizedRequest.resumeFromSaved) {
-                    runCatching { resumeStore.get(sanitizedRequest.contentKey) }.getOrNull()
-                } else {
-                    null
+                val positionMs = when {
+                    providedResume != null -> providedResume.positionMs
+                    !sanitizedRequest.resumeFromSaved -> null
+                    carriedForStart != null -> carriedForStart
+                    else -> readResumeRecord(sanitizedRequest.contentKey)?.positionMs
                 }
                 markStartup("resumeLookup")
-                record
+                positionMs
             },
-            resolveUrl = { savedRecord ->
+            resolveUrl = { _ ->
                 when {
                     // The resume record supplies only the position; the stream URL always comes from
                     // the requested source (a stored URL may belong to another source).
@@ -325,14 +368,14 @@ class VelvetPlayerController(
                     else -> resolveFreshStreamUrl(sanitizedRequest)
                 }
             },
-            build = { url, savedRecord ->
+            build = { url, startPositionMs ->
                 markStartup("urlResolved")
                 currentResolvedUrl = url
                 buildAndStartExoPlayer(
                     // currentRequest carries choices made while resolving (subtitle toggle).
                     request = currentRequest ?: sanitizedRequest,
                     streamUrl = url,
-                    startPositionMs = savedRecord?.positionMs ?: 0L,
+                    startPositionMs = (startPositionMs ?: 0L).also { sessionStartPositionMs = it },
                     forcePcm = false,
                 )
             },
@@ -372,18 +415,19 @@ class VelvetPlayerController(
         releasePlayerOnly()
         val generation = playerGeneration
 
-        val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
-        val abortable = AbortableCallFactory(requestHeaders = requestHeaders)
-        callFactory = abortable
+        val xfer = transferListener?.also { if (forcePcm) it.onPlayerRebuilt() }
+            ?: RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() }).also { transferListener = it }
 
-        val xfer = RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() })
-        transferListener = xfer
+        val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
+        val abortable = AbortableCallFactory(
+            requestHeaders = requestHeaders,
+            networkInterceptors = listOf(xfer.networkInterceptor(), EofRange200Interceptor()),
+        )
+        callFactory = abortable
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
-            .setDataSourceFactory(httpFactory)
-            .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
+        val mediaSourceFactory = createVelvetMediaSourceFactory(httpFactory)
 
         val observingCodecFactory = ObservingMediaCodecAdapterFactory(
             context = appContext,
@@ -474,6 +518,7 @@ class VelvetPlayerController(
 
     fun seekTo(positionMs: Long) {
         val exo = player ?: return
+        viewerSought = true
         val counters = readCounters()
         metricsTracker.onSeekOrTrackSwitchStarted(
             nowNs = System.nanoTime(),
@@ -495,7 +540,10 @@ class VelvetPlayerController(
             val req = currentRequest ?: return
             currentRequest = req.copy(subtitlesEnabled = enabled)
             _uiState.value = _uiState.value.copy(subtitlesEnabled = enabled)
-            if (!enabled) cueDisplay(emptyList())
+            if (!enabled) {
+                currentRawCues = emptyList()
+                cueDisplay(emptyList())
+            }
             return
         }
         val counters = readCounters()
@@ -516,6 +564,7 @@ class VelvetPlayerController(
             metricsTracker.onPlayerReady(System.nanoTime())
         }
         if (!enabled) {
+            currentRawCues = emptyList()
             cueDisplay(emptyList())
         }
         updateUiSnapshot(_uiState.value.status)
@@ -528,10 +577,13 @@ class VelvetPlayerController(
         if (exo.playWhenReady) {
             val counters = readCounters()
             metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
+            cancelPendingCooldown()
+            if (!startup.revealed) startup.onPausedStartup(System.nanoTime())
             exo.pause()
             persistResumePositionNow()
         } else {
             metricsTracker.onResumed(System.nanoTime())
+            startup.onPlaybackResumed()
             exo.play()
         }
     }
@@ -557,14 +609,30 @@ class VelvetPlayerController(
         persistResumePositionNow()?.let { savedMs ->
             logRedacted("RESUME_SAVED fixture=${currentRequest?.fixtureId} positionMs=$savedMs")
         }
+        carriedContentKey = null
+        carriedPositionMs = null
         releasePlayerInternal(saveResume = false)
     }
+
+    /**
+     * The content's resume record as of every save queued before this call (reopening right after
+     * leaving or switching source sees the last save). Bounded: after [RESUME_LOOKUP_DEADLINE_MS]
+     * it takes what Room returns now (bounded too), else null, which starts at the requested start.
+     */
+    suspend fun readResumeRecord(contentKey: String, deadlineMs: Long = RESUME_LOOKUP_DEADLINE_MS): PlaybackResumeRecord? =
+        withTimeoutOrNull(deadlineMs) {
+            runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(contentKey) } }.getOrNull()
+        } ?: withTimeoutOrNull(RESUME_LOOKUP_FALLBACK_MS) { runCatching { resumeStore.get(contentKey) }.getOrNull() }
 
     fun release() {
         sessionGuard.end()
         persistResumePositionNow()
+        carriedContentKey = null
+        carriedPositionMs = null
         releasePlayerInternal(saveResume = false)
         scope.cancel()
+        // Pending resume saves stay queued on the process-lifetime ResumeSaveQueue: never cancelled
+        // or waited for here, so the store must outlive the activity (the app holds one per process).
     }
 
     fun buildTelemetryReport(): PlaybackTelemetryReport {
@@ -621,31 +689,53 @@ class VelvetPlayerController(
         }
     }
 
-    /** Codec callback thread. A frame from an older player generation (or a post that lands after a rebuild) is ignored. */
+    /**
+     * Codec callback thread: captures delivery timestamps and decoder counters together at the
+     * exact callback moment (so a drop recorded before main dispatch cannot be attributed to the
+     * earlier timestamp), then posts all controller and timer work to [mainHandler] so cooldowns,
+     * startup, and window state stay single-threaded. Frames from an older player generation are
+     * ignored.
+     */
     internal fun onHardwareFrameRendered(generation: Int, renderTimeNs: Long) {
         if (generation != playerGeneration) return
         val callbackNowNs = System.nanoTime()
+        val callbackMonoMs = SystemClock.elapsedRealtime()
+        val counters = readCounters()
+        mainHandler.post {
+            handleHardwareFrameRenderedOnMain(
+                generation = generation,
+                renderTimeNs = renderTimeNs,
+                callbackNowNs = callbackNowNs,
+                callbackMonoMs = callbackMonoMs,
+                countersRendered = counters.first,
+                countersDropped = counters.second,
+            )
+        }
+    }
+
+    private fun handleHardwareFrameRenderedOnMain(
+        generation: Int,
+        renderTimeNs: Long,
+        callbackNowNs: Long,
+        callbackMonoMs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
+        if (generation != playerGeneration) return
         if (firstRenderNs < 0L) {
             firstRenderNs = renderTimeNs
-            mainHandler.post {
-                if (generation == playerGeneration) startup.onFrameRendered(renderTimeNs, System.nanoTime())
-            }
+            startup.onFrameRendered(renderTimeNs, System.nanoTime())
         } else if (secondRenderNs < 0L) {
             secondRenderNs = renderTimeNs
-            mainHandler.post {
-                if (generation == playerGeneration) {
-                    startup.onFrameRendered(renderTimeNs, System.nanoTime())
-                    logStartupTimeline()
-                }
-            }
+            startup.onFrameRendered(renderTimeNs, System.nanoTime())
+            logStartupTimeline()
         }
-        val counters = readCounters()
         metricsTracker.onFrameRenderedWithClock(
             renderTimeNs = renderTimeNs,
             callbackNowNs = callbackNowNs,
-            nowMonoMs = SystemClock.elapsedRealtime(),
-            countersRendered = counters.first,
-            countersDropped = counters.second,
+            nowMonoMs = callbackMonoMs,
+            countersRendered = countersRendered,
+            countersDropped = countersDropped,
         )
         if (windowClosed) return
         if (metricsTracker.isEligible()) {
@@ -773,11 +863,17 @@ class VelvetPlayerController(
      * nor without a known position and duration (a 0 duration would corrupt the record).
      */
     private fun saveResume(positionMs: Long, durationMs: Long): Long? {
-        if (!resumeSaveArmed) return null
+        // A viewer seek is a viewer position even before the first frame; the bare requested start
+        // position is not.
+        if (!resumeSaveArmed && !viewerSought) return null
         val req = currentRequest ?: return null
         val pos = positionMs
         val dur = durationMs
-        if (pos <= 0L || dur <= 0L) return null
+        // 0 is a real position (the viewer rewound to the start). A save without a known duration is
+        // kept only when the viewer caused it (a seek); it then carries the content's stored duration.
+        if (pos < 0L) return null
+        val viewerCaused = viewerSought
+        if (dur <= 0L && !viewerCaused) return null
         val record = PlaybackResumeRecord(
             contentKey = req.contentKey,
             source = req.source,
@@ -786,8 +882,10 @@ class VelvetPlayerController(
             updatedAtMs = System.currentTimeMillis(),
             // No lastResolvedUrl: the stream URL always comes from the requested source.
         )
-        scope.launch(Dispatchers.IO) {
-            runCatching { resumeStore.save(record) }
+        ResumeSaveQueue.enqueue {
+            val duration = if (dur > 0L) dur else resumeStore.get(record.contentKey)?.durationMs?.takeIf { it > 0L }
+            // Never store a 0 duration: with no known duration anywhere there is nothing to save.
+            if (duration != null) resumeStore.save(record.copy(durationMs = duration))
         }
         return pos
     }
@@ -802,7 +900,7 @@ class VelvetPlayerController(
 
         expiredUrlRecoveries++
         val recoveringPlayer = player
-        val savedPos = recoveringPlayer?.currentPosition?.takeIf { it > 0L }
+        val savedPos = viewerPosition(recoveringPlayer)
         markStartup("expiredHttp$code")
         logRedacted("EXPIRED_URL_HTTP_$code fixture=${req.fixtureId} recovering=true")
         updateUiSnapshot("RECOVERING_EXPIRED_URL")
@@ -810,13 +908,13 @@ class VelvetPlayerController(
         val sessionToken = sessionGuard.current()
         val flow = ExpiredUrlRecoveryFlow(
             guard = sessionGuard,
-            savedPosition = {
-                savedPos ?: runCatching { resumeStore.get(req.contentKey)?.positionMs }.getOrNull() ?: 0L
-            },
+            // The session's own position: the latest viewer position, else where this session
+            // started (0 with resume off). Room is not read: it may hold another source's row.
+            savedPosition = { savedPos ?: sessionStartPositionMs },
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
                 currentResolvedUrl = freshUrl
-                saveResume(latestViewerPosition(recoveringPlayer, resumePos), recoveringPlayer?.duration ?: C.TIME_UNSET)
+                saveResume(viewerPosition(recoveringPlayer) ?: resumePos, recoveringPlayer?.duration ?: C.TIME_UNSET)
             },
             apply = { freshUrl, resumePos ->
                 RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existingPlayer ->
@@ -825,7 +923,7 @@ class VelvetPlayerController(
                     currentRequest = now
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
                     // A seek made while the fresh URL was resolving wins over the position at the 404/410.
-                    val startPos = latestViewerPosition(existingPlayer, resumePos)
+                    val startPos = viewerPosition(existingPlayer) ?: resumePos.coerceAtLeast(0L)
                     existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
@@ -853,9 +951,16 @@ class VelvetPlayerController(
         return true
     }
 
-    /** The player's current position (it follows viewer seeks even after an error), else [fallbackMs]. */
-    private fun latestViewerPosition(player: ExoPlayer?, fallbackMs: Long): Long =
-        player?.currentPosition?.takeIf { it > 0L } ?: fallbackMs.coerceAtLeast(0L)
+    /**
+     * The viewer's position on [player], or null when there is none yet: nothing of this source was
+     * shown and the viewer has not sought, so the player only holds the requested start position.
+     * 0 is a real position (the start). The player's position follows seeks even after an error.
+     */
+    private fun viewerPosition(player: ExoPlayer?): Long? {
+        val exo = player ?: return null
+        if (!resumeSaveArmed && !viewerSought) return null
+        return exo.currentPosition.coerceAtLeast(0L)
+    }
 
     private fun handleOneShotPcmRetryIfApplicable(error: PlaybackException): Boolean {
         if (pcmFallbackActive) return false
@@ -1006,18 +1111,23 @@ class VelvetPlayerController(
             steadyStateHttpOpens = http?.steadyStateOpens ?: 0,
             windowClosed = windowClosed,
             tailCompleted = tailCompleted,
+            videoVisible = videoVisible,
             lastError = error ?: _uiState.value.lastError,
         )
     }
 
     private fun resetSessionMetrics(request: PlaybackRequest) {
         metricsTracker = EligibleIntervalMetricsTracker()
+        transferListener = RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() })
         videoDecoderCounters = null
         videoDecoderName = null
         videoMimeType = null
         videoWidth = 0
         videoHeight = 0
         videoColorInfo = null
+        videoAspectRatio = 0f
+        videoStorageAspect = 0f
+        currentRawCues = emptyList()
         audioState = AudioPlaybackState()
         firstFrameRendered = false
         ttffMs = null
@@ -1033,7 +1143,9 @@ class VelvetPlayerController(
         windowStartNs = -1L
         windowClosedNs = -1L
         resumeSaveArmed = false
+        viewerSought = false
         tailCompleted = false
+        videoVisible = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
         playerErrors.clear()
@@ -1051,8 +1163,8 @@ class VelvetPlayerController(
         pendingCooldownRunnable = null
     }
 
-    private fun releasePlayerInternal(saveResume: Boolean) {
-        if (saveResume) persistResumePositionNow()
+    private fun releasePlayerInternal(saveResume: Boolean): Long? {
+        val savedPositionMs = if (saveResume) persistResumePositionNow() else null
         resumeSaverJob?.cancel()
         resumeSaverJob = null
         scheduleJob?.cancel()
@@ -1061,12 +1173,15 @@ class VelvetPlayerController(
         windowTimerJob = null
         cancelPendingCooldown()
         releasePlayerOnly()
+        return savedPositionMs
     }
 
     private fun releasePlayerOnly() {
         playerGeneration++
-        // The old source's cues must not stay on screen over the next source.
+        // The old source's cues and counters must not carry into a rebuilt or next player.
+        currentRawCues = emptyList()
         cueDisplay(emptyList())
+        videoDecoderCounters = null
         callFactory?.abortAll()
         callFactory = null
         player?.let { exo ->
@@ -1108,9 +1223,59 @@ class VelvetPlayerController(
     internal val startupRevealedForTest: Boolean get() = startup.revealed
     internal val scoredWindowStartNsForTest: Long get() = windowStartNs
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
+    internal val networkReadsForTest: Long get() = transferListener?.networkReads() ?: 0L
+    internal val opensPerSeekForTest: List<Int> get() = transferListener?.opensPerSeek().orEmpty()
+    internal val totalBytesTransferredForTest: Long get() = transferListener?.snapshot()?.totalBytesTransferred ?: 0L
+    internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
+    internal val videoDecoderCountersForTest: DecoderCounters? get() = videoDecoderCounters
+    internal val callFactoryForTest: AbortableCallFactory? get() = callFactory
+    internal val transferListenerForTest: RedactedTransferListener? get() = transferListener
+    internal val hasPendingCooldownForTest: Boolean get() = pendingCooldownRunnable != null
+
+    private fun subtitleViewAspect(): Float {
+        val view = subtitleView ?: return 0f
+        return if (view.width > 0 && view.height > 0) view.width.toFloat() / view.height else 0f
+    }
+
+    /** Where the current session started playing (the resume position, or 0). */
+    private var sessionStartPositionMs: Long = 0L
+
+    /** In-memory resume position carried across consecutive starts of the same content. */
+    private var carriedContentKey: String? = null
+    private var carriedPositionMs: Long? = null
+
+    /** Last known storage aspect (coded width / height, before the pixel aspect ratio; 0 = unknown). */
+    private var videoStorageAspect: Float = 0f
+
+    /** Last known display aspect ratio of the playing stream (0 = unknown). */
+    private var videoAspectRatio: Float = 0f
+
+    /** Last raw cues delivered by the player, retained so bitmap cues can be re-placed on aspect change. */
+    private var currentRawCues: List<androidx.media3.common.text.Cue> = emptyList()
+
+    /**
+     * Keeps the video plane at the stream's display aspect ratio. The surface's parent, when it is an
+     * [androidx.media3.ui.AspectRatioFrameLayout], letterboxes or pillarboxes it inside the screen.
+     */
+    private fun applyVideoAspect() {
+        if (videoAspectRatio <= 0f) return
+        (surfaceView?.parent as? androidx.media3.ui.AspectRatioFrameLayout)?.setAspectRatio(videoAspectRatio)
+    }
 
     private val playerListener = object : Player.Listener {
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            val ratio = VideoPresentation.displayAspectRatio(videoSize)
+            if (ratio > 0f) {
+                videoAspectRatio = ratio
+                videoStorageAspect = videoSize.width.toFloat() / videoSize.height
+                applyVideoAspect()
+                if (currentRequest?.subtitlesEnabled == true && currentRawCues.any { it.bitmap != null }) {
+                    cueDisplay(TvCues.forDisplay(currentRawCues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect))
+                }
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
@@ -1157,8 +1322,13 @@ class VelvetPlayerController(
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            cueDisplay(cueGroup.cues)
-            val hasVisibleCue = cueGroup.cues.any { !it.text.isNullOrBlank() || it.bitmap != null }
+            currentRawCues = cueGroup.cues
+            val shown = TvCues.forDisplay(cueGroup.cues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect)
+            cueDisplay(shown)
+            // Counted from what is drawn (after cleaning), so an invisible cue cannot pass the gate.
+            // Bitmap pixels are scanned only while a scored window is open (the gate counts only there).
+            val inWindow = cueCounter.isWindowOpen
+            val hasVisibleCue = shown.any { TvCues.isVisible(it, scanPixels = inWindow) }
             if (hasVisibleCue) {
                 subtitleCuesObserved++
             }
@@ -1267,6 +1437,8 @@ class VelvetPlayerController(
 
     companion object {
         const val TELEMETRY_TAG = "VelvetTelemetry"
+        internal const val RESUME_LOOKUP_DEADLINE_MS = 2_000L
+        private const val RESUME_LOOKUP_FALLBACK_MS = 500L
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
 
         init {

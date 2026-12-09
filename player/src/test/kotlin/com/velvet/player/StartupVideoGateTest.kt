@@ -99,4 +99,13 @@ class StartupVideoGateTest {
         org.junit.Assert.assertNull(already.onFrameRendered())
         assertEquals("a frame already on the surface is revealed at once", StartupVideoGate.Reason.PAUSED, already.onPausedStartup())
     }
+
+    @Test
+    fun resumingClearsThePausedStartupRule() {
+        val gate = StartupVideoGate()
+        gate.reset()
+        gate.onPausedStartup()
+        gate.onResumed()
+        assertNull("audio is expected again", gate.onFrameRendered())
+    }
 }

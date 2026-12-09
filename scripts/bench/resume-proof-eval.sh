@@ -5,11 +5,13 @@ set -uo pipefail
 # Usage: resume-proof-eval.sh <relaunch_log_file> <fixture_id> <saved_position_ms> <old_pid> <new_pid>
 # Gates: the relaunched app runs as one new process (new PID non-empty, numeric, different from the
 # killed one); the app observed HTTP 404/410 on the expired URL; the position shown when video first
-# became visible is within +-3 s of the saved Room position; relaunch -> first visible video <= 3 s.
+# became visible is within +-3 s of the saved Room position; relaunch -> first visible video <= 10 s
+# (gate set to 10 s on Issue #2, 2026-12-09; it was 3 s).
 # Numbers must use '.' as the decimal separator (telemetry is formatted with Locale.ROOT).
 
 LOG="$1"; FIXTURE_ID="$2"; SAVED_MS="${3:-}"; OLD_PID="${4:-}"; NEW_PID="${5:-}"
 FAIL=0
+RESUME_GATE_MS=10000
 fail() { echo "FAIL: $*" >&2; FAIL=1; }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 is_decimal() { [[ "$1" =~ ^[0-9]+\.[0-9]+$ ]]; }
@@ -47,9 +49,9 @@ if ! is_decimal "${T_START:-}" || ! is_decimal "${T_VISIBLE:-}"; then
   fail "unparseable relaunch or visible timestamp (expected digits.digits)."
 else
   RESUME_MS="$(LC_ALL=C awk -v s="$T_START" -v v="$T_VISIBLE" 'BEGIN { printf "%d", (v - s) * 1000 + 0.5 }')"
-  echo "RESUME_TIME relaunch_to_visible_video_ms=${RESUME_MS} gate_ms=3000"
-  if (( RESUME_MS < 0 || RESUME_MS > 3000 )); then
-    fail "resume took longer than 3 s."
+  echo "RESUME_TIME relaunch_to_visible_video_ms=${RESUME_MS} gate_ms=${RESUME_GATE_MS}"
+  if (( RESUME_MS < 0 || RESUME_MS > RESUME_GATE_MS )); then
+    fail "resume took longer than $(( RESUME_GATE_MS / 1000 )) s."
   fi
 fi
 

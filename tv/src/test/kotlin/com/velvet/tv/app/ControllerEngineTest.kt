@@ -14,7 +14,6 @@ import androidx.media3.ui.SubtitleView
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.StreamSource
 import com.velvet.feature.player.ControllerEngine
-import com.velvet.feature.player.FIRST_FRAME_STATUS
 import com.velvet.feature.player.PlaybackDeps
 import com.velvet.feature.player.SavedPosition
 import com.velvet.feature.player.StreamController
@@ -98,8 +97,14 @@ class ControllerEngineTest {
         assertFalse("ready is not a picture", engine.hasPlayed)
         assertFalse(engine.buffering)
 
-        // The controller's first rendered frame.
-        player.uiState.value = player.uiState.value.copy(status = FIRST_FRAME_STATUS)
+        // Media3's onRenderedFirstFrame sets PLAYING while the black startup cover is still up:
+        // the viewer has not seen a picture yet.
+        player.uiState.value = player.uiState.value.copy(status = "PLAYING", videoVisible = false)
+        runCurrent()
+        assertFalse("covered first frame is not a visible picture", engine.hasPlayed)
+
+        // Once the cover lifts and video is visible, hasPlayed latches.
+        player.uiState.value = player.uiState.value.copy(videoVisible = true)
         runCurrent()
         assertTrue(engine.hasPlayed)
         engine.release()
@@ -110,10 +115,10 @@ class ControllerEngineTest {
         val player = Stub()
         val engine = engine(player, startMs = 0L)
         runCurrent()
-        // The frame is rendered and, in the same breath, the viewer's Pause or a rebuffer puts
-        // another status in its place. A reader that waits its turn sees only the last one.
-        player.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY)
-        player.uiState.value = PlayerUiState(status = "BUFFERING", playbackState = Player.STATE_BUFFERING)
+        // Video becomes visible and, in the same breath, a rebuffer or rebuild puts
+        // another state in its place. A reader that waits its turn sees only the last one.
+        player.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, videoVisible = true)
+        player.uiState.value = PlayerUiState(status = "BUFFERING", playbackState = Player.STATE_BUFFERING, videoVisible = false)
         assertTrue("the picture was shown, and that is not forgotten", engine.hasPlayed)
         runCurrent()
         assertTrue(engine.hasPlayed)
@@ -313,7 +318,7 @@ class ControllerEngineTest {
 
         // The stream is 65 minutes; it plays to the 44th, and the viewer leaves.
         player.built = true
-        player.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY, positionMs = 44 * minute, durationMs = 65 * minute)
+        player.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, positionMs = 44 * minute, durationMs = 65 * minute, videoVisible = true)
         runCurrent()
         engine.release()
         runCurrent()
@@ -321,13 +326,20 @@ class ControllerEngineTest {
         assertEquals(44 * minute, kept.positionMs)
         assertEquals(65 * minute, kept.durationMs)
 
+        // Reopening that title and failing before a picture must keep the stored durationMs (never zero it).
+        val failedReopen = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Opening(SavedPosition(0L, 1_000L)))
+        runCurrent()
+        failedReopen.release()
+        runCurrent()
+        assertEquals("failed reopen preserves stored durationMs", 65 * minute, PlaybackResumeStore(rows).get(key)!!.durationMs)
+
         // A stream that never says how long it is leaves no length, not the catalog's 52 minutes.
         rows.clear()
         val other = Stub()
         val unmeasured = engine(other, startMs = 0L, catalogMs = 52 * minute)
         runCurrent()
         other.built = true
-        other.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY, positionMs = 10 * minute, durationMs = 0L)
+        other.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, positionMs = 10 * minute, durationMs = 0L, videoVisible = true)
         runCurrent()
         unmeasured.release()
         runCurrent()

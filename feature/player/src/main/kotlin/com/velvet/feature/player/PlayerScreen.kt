@@ -1,8 +1,11 @@
 package com.velvet.feature.player
 
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.view.Gravity
 import android.view.SurfaceView
 import android.widget.FrameLayout
+import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -38,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.SubtitleView
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.formatRuntime
@@ -138,12 +143,37 @@ private fun VideoSurface(video: VideoOutput) {
     }
 }
 
-private class PlayerViews(context: Context) {
+/**
+ * The video plane inside a centered [AspectRatioFrameLayout] so 2.39:1 and 4:3
+ * streams letterbox or pillarbox on the black container instead of stretching,
+ * with [subtitles] full-screen in the outer [container] so text sits in the bars
+ * and bitmap cues place onto the video frame.
+ */
+@OptIn(UnstableApi::class)
+class PlayerViews(context: Context) {
     val surface = SurfaceView(context)
+    val videoFrame = AspectRatioFrameLayout(context).apply {
+        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+        addView(surface, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
     val subtitles = SubtitleView(context)
     val container = FrameLayout(context).apply {
-        addView(surface, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        addView(subtitles, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setBackgroundColor(AndroidColor.BLACK)
+        addView(
+            videoFrame,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+        addView(
+            subtitles,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
     }
 }
 
