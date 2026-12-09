@@ -179,4 +179,37 @@ class VelvetExtractorsFactoryTest {
 
         assertEquals(MimeTypes.AUDIO_E_AC3_JOC, recorder.formats.last().sampleMimeType)
     }
+
+    @Test
+    fun velvetMediaSourceFactoryWithSubtitlesKeepsProgressiveWithoutSubsAndMergesWithSubs() {
+        val dsFactory = androidx.media3.datasource.DataSource.Factory { ByteArrayDataSource(ByteArray(0)) }
+        val factory = createVelvetMediaSourceFactoryWithSubtitles(
+            videoDataSourceFactory = dsFactory,
+            subtitleDataSourceFactory = dsFactory,
+            subtitleParserFactory = SniffingSubtitleParserFactory(contentTypeForFormatId = { null }),
+        )
+
+        val videoOnly = androidx.media3.common.MediaItem.fromUri("https://media.invalid/film.mkv")
+        val videoSource = factory.createMediaSource(videoOnly)
+        assertEquals(
+            androidx.media3.exoplayer.source.ProgressiveMediaSource::class.java,
+            videoSource.javaClass,
+        )
+
+        val subConfig = androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse("https://subs.invalid/en.srt"))
+            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("en")
+            .setId("addon:en")
+            .build()
+        val withSubs = videoOnly.buildUpon().setSubtitleConfigurations(listOf(subConfig)).build()
+        val merged = factory.createMediaSource(withSubs)
+        assertEquals(
+            androidx.media3.exoplayer.source.MergingMediaSource::class.java,
+            merged.javaClass,
+        )
+        assertEquals(
+            listOf("addon:en"),
+            merged.mediaItem.localConfiguration?.subtitleConfigurations?.map { it.id },
+        )
+    }
 }
