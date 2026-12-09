@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.20] - 2026-12-09
+
+### Changed
+
+- am-kill gate is 10 s to visible video (Issue #2 decision); position, 404 and PID checks unchanged
+
 ## [0.1.19] - 2026-12-09
 
 ### Changed
