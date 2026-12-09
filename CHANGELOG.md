@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.4] - 2026-12-09
+
+### Changed
+
+- AGENTS.md: merging to main is pre-approved when the exact head is green
+
 ## [0.4.3] - 2026-12-09
 
 ### Changed
