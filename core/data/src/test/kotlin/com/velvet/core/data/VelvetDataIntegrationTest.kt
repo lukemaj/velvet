@@ -1800,6 +1800,7 @@ class VelvetDataIntegrationTest {
             DefaultVelvetDataClient.TraktMutationSendResult.UNMATCHED,
             DefaultVelvetDataClient.TraktMutationSendResult.SESSION_CHANGED,
             DefaultVelvetDataClient.TraktMutationSendResult.Rejected("account_limit"),
+            DefaultVelvetDataClient.TraktMutationSendResult.DROPPED_OTHER_ACCOUNT,
         )
         for (stremio in stremioCases) {
             for (trakt in traktCases) {
@@ -1818,7 +1819,9 @@ class VelvetDataIntegrationTest {
                         -> WatchlistToggleResult.Synced
                         DefaultVelvetDataClient.TraktMutationSendResult.QUEUED_OFFLINE -> WatchlistToggleResult.QueuedOffline
                         DefaultVelvetDataClient.TraktMutationSendResult.UNMATCHED -> WatchlistToggleResult.UnmatchedOnTrakt("tt_tbl")
-                        DefaultVelvetDataClient.TraktMutationSendResult.SESSION_CHANGED -> WatchlistToggleResult.SessionChanged
+                        DefaultVelvetDataClient.TraktMutationSendResult.SESSION_CHANGED,
+                        DefaultVelvetDataClient.TraktMutationSendResult.DROPPED_OTHER_ACCOUNT,
+                        -> WatchlistToggleResult.SessionChanged
                         is DefaultVelvetDataClient.TraktMutationSendResult.Rejected -> WatchlistToggleResult.RejectedByTrakt("tt_tbl", trakt.reason)
                     }
                 }
@@ -4684,7 +4687,8 @@ class VelvetDataIntegrationTest {
                     "/api/datastoreGet" -> {
                         remote.gets.incrementAndGet()
                         remote.beforeGetAnswers?.invoke()
-                        val matched = synchronized(store) { store.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value } }
+                        val all = json.parseToJsonElement(body).jsonObject["all"]?.toString() == "true"
+                        val matched = synchronized(store) { store.entries.filter { (k, _) -> all || body.contains("\"$k\"") }.map { it.value } }
                         MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
                     }
                     "/api/datastorePut" -> {
@@ -5239,17 +5243,23 @@ class VelvetDataIntegrationTest {
             assertEquals(1L, stored.num("flaggedWatched"))
             assertEquals("null", stored["watched"].toString())
 
-            // Metadata and Stremio recover: the next write sees the flagged episode and sets its bit.
+            // Metadata and Stremio recover. This play already made its one metadata request (round-18
+            // cap), so it saves and reports the missing bit; the next play of the episode sets it.
             remote.putMode.set("ok")
             metaOnline.set(true)
             clock.addAndGet(31_000L)
-            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 85_000L, dur))
+            assertEquals(
+                LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable"),
+                client.library.recordPlaybackProgress(play, 85_000L, dur),
+            )
+            val nextPlay = client.library.openPlaySession(show, videoId = "tt_r15_bit:1:2", isNewPlay = false)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(nextPlay, 85_000L, dur))
             val repaired = remote.state("auth_u1", show.id)!!
             assertEquals(1L, repaired.num("flaggedWatched"))
             val bits = StremioWatchedBitfield.constructAndResize(repaired["watched"].toString().trim('"'), order)
             assertTrue("Episode bit must be set once metadata is available", bits.getVideo("tt_r15_bit:1:2"))
             assertFalse(bits.getVideo("tt_r15_bit:1:1"))
-            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(play, 86_000L, dur))
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(nextPlay, 86_000L, dur))
             val local = client.library.observeItem(show.id).first()!!
             assertTrue(StremioWatchedBitfield.constructAndResize(local.state.watchedBitfield, order).getVideo("tt_r15_bit:1:2"))
         } finally {
@@ -5293,12 +5303,18 @@ class VelvetDataIntegrationTest {
 
             remote.putMode.set("ok")
             metaOnline.set(true)
-            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(play, 81_000L, dur))
+            // The play's one metadata request was spent while metadata was down (round-18 cap).
+            assertEquals(
+                LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable"),
+                client.library.finishPlaybackSession(play, 81_000L, dur),
+            )
+            val nextPlay = client.library.openPlaySession(show, videoId = "tt_r15_fin:1:1", isNewPlay = false)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(nextPlay, 81_000L, dur))
             val bits = StremioWatchedBitfield.constructAndResize(
                 remote.state("auth_u1", show.id)!!["watched"].toString().trim('"'),
                 order,
             )
-            assertTrue("Finish after a lost-ack completion must set the episode bit", bits.getVideo("tt_r15_fin:1:1"))
+            assertTrue("The next play after a lost-ack completion must set the episode bit", bits.getVideo("tt_r15_fin:1:1"))
         } finally {
             metaServer.shutdown()
         }
@@ -5900,7 +5916,7 @@ class VelvetDataIntegrationTest {
     }
 
     @Test
-    fun round17_removalRefusedByTraktRollsBackToStillOnWatchlist() = runTest {
+    fun round17_removalRefusedByTraktRestoresOnlyTheLocalTraktRowNeverStremio() = runTest {
         connectR15Accounts()
         val remote = installR15StremioRemote()
         val fake = R15TraktWatchlist(
@@ -5912,14 +5928,16 @@ class VelvetDataIntegrationTest {
         assertTrue(db.libraryItemDao().getById(movie.id)!!.velvetAddedMirror)
 
         fake.rejectStatusByTraktId[9661L] = 423
+        val putsBefore = remote.puts.get()
         assertEquals(
             WatchlistToggleResult.RejectedByTrakt(movie.id, "http_423"),
             client.watchlist.toggleWatchlist(movie, add = false),
         )
         assertTrue("Trakt still has it, so it is still on the watchlist", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
         assertEquals("Locked Movie", client.watchlist.observeWatchlist().first().single().title)
-        assertEquals("Stremio bookmark restored", true, remote.bookmarkActive(movie.id))
-        assertTrue("Mirror flag restored", db.libraryItemDao().getById(movie.id)!!.velvetAddedMirror)
+        // D-5: a rollback never writes Stremio. Only the toggle's own removal PUT happened.
+        assertEquals(putsBefore + 1, remote.puts.get())
+        assertEquals(false, remote.bookmarkActive(movie.id))
         assertEquals(0, db.offlineMutationDao().getPendingCount())
         assertTrue(9661L in fake.listed)
     }
@@ -6041,5 +6059,270 @@ class VelvetDataIntegrationTest {
         assertFalse(9681L in fake.listed)
         assertFalse(client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
         assertEquals(false, remote.bookmarkActive(movie.id))
+    }
+
+    // --- Round 18 probes ---
+
+    @Test
+    fun round18_durableIntentsOfAnotherStremioAccountAreDroppedUnsent() = runTest {
+        connectR15Accounts()
+        installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(R15TraktWatchlist.Title("movie", 9811L, imdb = "tt9811000", tmdb = 9811L, name = "Account A Movie")),
+        )
+        installR15TraktWatchlist(fake)
+        val stopPosts = AtomicInteger(0)
+        val base = traktServer.dispatcher
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.path == "/scrobble/stop") {
+                    stopPosts.incrementAndGet()
+                    MockResponse().setResponseCode(503)
+                } else {
+                    base.dispatch(request)
+                }
+        }
+        // Under Stremio account u1 (Trakt stays connected): a watchlist add and a STOP stay queued.
+        fake.failPosts.set(true)
+        assertEquals(
+            WatchlistToggleResult.QueuedOffline,
+            client.watchlist.toggleWatchlist(MetaPreview("tt9811000", "movie", "Account A Movie"), add = true),
+        )
+        val stop = TraktScrobbleRequest(
+            action = TraktScrobbleAction.STOP,
+            mediaType = TraktMediaType.MOVIE,
+            ids = TraktMediaIds(imdb = "tt9811000"),
+            progressPercent = 95.0,
+            sessionId = "r18_owner",
+            occurredAtEpochMs = clock.get(),
+        )
+        assertTrue(client.scrobble.scrobble(stop) is ScrobbleExecutionResult.QueuedOffline)
+        assertEquals(1, stopPosts.get())
+
+        // Another Stremio account signs in on this device; Trakt recovers.
+        client.account.signOutStremio()
+        credsStore.saveStremioSession("auth_b", StremioUser(id = "user_b"))
+        fake.failPosts.set(false)
+        fake.postLog.clear()
+        val flush = client.account.flushOfflineQueue()
+        assertEquals("Both of u1's intents are dropped", 2, flush.droppedAsStale)
+        assertEquals(0, flush.succeeded)
+        assertTrue("No watchlist POST for another account's intent", fake.postLog.isEmpty())
+        assertEquals("No STOP POST for another account's play", 1, stopPosts.get())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+    }
+
+    @Test
+    fun round18_removeFromLibraryAndSyncNeverActOnASameIdRowOfAnotherType() = runTest {
+        connectR15Accounts()
+        val remote = installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(R15TraktWatchlist.Title("show", 9822L, imdb = null, tmdb = 9821L, name = "Mirror Show")),
+        )
+        installR15TraktWatchlist(fake)
+        // A Velvet-added series mirror and a plain series row, then another client replaces both
+        // ids with movies.
+        assertEquals(
+            WatchlistToggleResult.Synced,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9821", "series", "Mirror Show"), add = true),
+        )
+        assertTrue(db.libraryItemDao().getById("tmdb:9821")!!.velvetAddedMirror)
+        remote.putRow("tt_r18_rm", "series")
+        client.library.syncWithRemote()
+        assertEquals("series", db.libraryItemDao().getById("tt_r18_rm")!!.type)
+        remote.putRow("tmdb:9821", "movie", mtimeIso = "2026-12-05T00:00:00.000Z")
+        remote.putRow("tt_r18_rm", "movie", mtimeIso = "2026-12-05T00:00:00.000Z")
+
+        // removeFromLibrary uses the type the user saw (the local row's) and refuses.
+        val puts = remote.puts.get()
+        assertEquals(LibraryWriteResult.NotSaved("type_conflict"), client.library.removeFromLibrary("tt_r18_rm"))
+        assertEquals(puts, remote.puts.get())
+        assertEquals(true, remote.bookmarkActive("tt_r18_rm"))
+
+        // Library sync takes the movie rows but never copies the series' Velvet mirror flag.
+        client.library.syncWithRemote()
+        val synced = db.libraryItemDao().getById("tmdb:9821")!!
+        assertEquals("movie", synced.type)
+        assertFalse("Mirror flag stays with the title it was set on", synced.velvetAddedMirror)
+        assertNull(synced.mirrorTraktAccountScope)
+    }
+
+    @Test
+    fun round18_episodeMarkReportsTypeConflictBeforeMissingMetadata() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        // No metadata addon is installed (metadata unreachable); Stremio is online and holds a movie
+        // under the series' id.
+        remote.putRow("tt_r18_mark", "movie")
+        assertEquals(
+            LibraryWriteResult.NotSaved("type_conflict"),
+            client.library.markEpisodeWatched(MetaPreview("tt_r18_mark", "series", "Mark Show"), videoId = "tt_r18_mark:1:1", watched = true),
+        )
+        // Same call without a conflicting row: metadata is unreachable, so Offline.
+        assertEquals(
+            LibraryWriteResult.Offline,
+            client.library.markEpisodeWatched(MetaPreview("tt_r18_free", "series", "Free Show"), videoId = "tt_r18_free:1:1", watched = true),
+        )
+    }
+
+    @Test
+    fun round18_aMoviePlayMustUseTheMovieIdAsItsVideo() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        installR15StremioRemote()
+        val movie = MetaPreview("tt_r18_movie", "movie", "Movie")
+        val refused = runCatching { client.library.openPlaySession(movie, videoId = "tt_r18_movie:1:1", isNewPlay = true) }.exceptionOrNull()
+        assertTrue(refused is IllegalArgumentException)
+        assertEquals("tt_r18_movie", client.library.openPlaySession(movie, videoId = movie.id, isNewPlay = true).videoId)
+    }
+
+    @Test
+    fun round18_addonItemTypedShowCompletesAsASeriesAndGetsItsEpisodeBit() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        val metaServer = MockWebServer().apply { start() }
+        metaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody(
+                """{"meta":{"id":"tt_r18_show","type":"show","name":"Show Typed","videos":[{"id":"tt_r18_show:1:1","season":1,"episode":1},{"id":"tt_r18_show:1:2","season":1,"episode":2}]}}""",
+            )
+        }
+        try {
+            val addon = AddonDescriptor(
+                transportUrl = metaServer.url("/manifest.json").toString(),
+                manifest = AddonManifest("meta.r18", "1.0.0", "Meta R18", types = listOf("show"), resources = listOf(ManifestResource("meta"))),
+            )
+            db.installedAddonDao().insertAll(
+                listOf(InstalledAddonEntity(addon.transportUrl, "meta.r18", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())),
+            )
+            val show = MetaPreview("tt_r18_show", "show", "Show Typed")
+            val play = client.library.openPlaySession(show, videoId = "tt_r18_show:1:2", isNewPlay = true)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 0L, 100_000L))
+            clock.addAndGet(80_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 80_000L, 100_000L))
+            val bits = StremioWatchedBitfield.constructAndResize(
+                remote.state("auth_u1", show.id)!!["watched"].toString().trim('"'),
+                listOf("tt_r18_show:1:1", "tt_r18_show:1:2"),
+            )
+            assertTrue(bits.getVideo("tt_r18_show:1:2"))
+        } finally {
+            metaServer.shutdown()
+        }
+    }
+
+    @Test
+    fun round18_truncated409StopIsAConflictNotATransportError() = runTest {
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val stopPosts = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/scrobble/stop" -> {
+                    stopPosts.incrementAndGet()
+                    MockResponse().setResponseCode(409).setBody("x".repeat(64 * 1024))
+                        .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                }
+                request.path?.startsWith("/sync/history") == true ->
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val stop = TraktScrobbleRequest(
+            action = TraktScrobbleAction.STOP,
+            mediaType = TraktMediaType.MOVIE,
+            ids = TraktMediaIds(imdb = "tt_r18_409"),
+            progressPercent = 95.0,
+            sessionId = "r18_409",
+            occurredAtEpochMs = clock.get(),
+        )
+        assertTrue(client.scrobble.scrobble(stop) is ScrobbleExecutionResult.QueuedOffline)
+        val payload = json.parseToJsonElement(db.offlineMutationDao().getAllPending().single().payloadJson).jsonObject
+        assertEquals("The 409 status wins over the lost body", "true", payload["unresolvedConflict"].toString())
+        clock.addAndGet(60_000L)
+        assertEquals(1, client.account.flushOfflineQueue().failed)
+        assertEquals("The conflict path never re-POSTs inside the conflict window", 1, stopPosts.get())
+    }
+
+    @Test
+    fun round18_addThenImmediateRemoveOfAnAddonIdWithExplicitTraktIdsEndsRemoved(): Unit = runBlocking {
+        connectR15Accounts()
+        val remote = installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(R15TraktWatchlist.Title("movie", 9891L, imdb = null, tmdb = 9891L, name = "Addon Id Movie")),
+        )
+        installR15TraktWatchlist(fake)
+        val item = MetaPreview("kitsu:9891", "movie", "Addon Id Movie")
+        val addInFlight = CountDownLatch(1)
+        val releaseAdd = CountDownLatch(1)
+        val firstGet = AtomicBoolean(true)
+        remote.beforeGetAnswers = {
+            if (firstGet.compareAndSet(true, false)) {
+                addInFlight.countDown()
+                releaseAdd.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val addResult = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(item, add = true, explicitIds = TraktMediaIds(tmdb = 9891L))
+        }
+        assertTrue(addInFlight.await(5, TimeUnit.SECONDS))
+        // The removal carries no Trakt ids of its own: it must use the ones the add stores.
+        val removeResult = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(item, add = false) }
+        kotlinx.coroutines.delay(300L)
+        releaseAdd.countDown()
+        assertEquals(WatchlistToggleResult.Synced, withTimeout(10_000L) { addResult.await() })
+        assertEquals(WatchlistToggleResult.Synced, withTimeout(10_000L) { removeResult.await() })
+        assertEquals(listOf("add:9891", "remove:9891"), fake.postLog.toList())
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", item.id).first())
+    }
+
+    @Test
+    fun round18_oneMetadataRequestPerPlayEvenWhenTheAddonIsDown() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        installR15StremioRemote()
+        val metaServer = MockWebServer().apply { start() }
+        metaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setResponseCode(503)
+        }
+        try {
+            val addon = AddonDescriptor(
+                transportUrl = metaServer.url("/manifest.json").toString(),
+                manifest = AddonManifest("meta.r18d", "1.0.0", "Meta R18D", types = listOf("series"), resources = listOf(ManifestResource("meta"))),
+            )
+            db.installedAddonDao().insertAll(
+                listOf(InstalledAddonEntity(addon.transportUrl, "meta.r18d", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())),
+            )
+            val show = MetaPreview("tt_r18_down", "series", "Down Show")
+            val play = client.library.openPlaySession(show, videoId = "tt_r18_down:1:1", isNewPlay = true)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 0L, 100_000L))
+            clock.addAndGet(80_000L)
+            assertEquals(
+                LibraryWriteResult.SavedWithoutEpisodeBitfield("meta_unreachable"),
+                client.library.recordPlaybackProgress(play, 80_000L, 100_000L),
+            )
+            for (tick in 1..3) {
+                clock.addAndGet(31_000L)
+                client.library.recordPlaybackProgress(play, 80_000L + tick * 1_000L, 100_000L)
+            }
+            client.library.finishPlaybackSession(play, 90_000L, 100_000L)
+            assertEquals("One metadata request for the play, not one per write", 1, metaServer.requestCount)
+        } finally {
+            metaServer.shutdown()
+        }
+    }
+
+    @Test
+    fun round18_fakeClientRefusesExactlyWhatTheRealClientRefuses() = runTest {
+        val fakeClient = FakeVelvetDataClient()
+        val movie = fakeClient.library.observeLibrary().first().first { it.type == "movie" }
+        // D-4
+        assertTrue(runCatching { fakeClient.library.openPlaySession(MetaPreview(movie.id, "movie", movie.name), videoId = "${movie.id}:1:1") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { fakeClient.library.openPlaySession(MetaPreview("tt_fake_ser", "series", "S"), videoId = "tt_fake_ser") }.exceptionOrNull() is IllegalArgumentException)
+        // D-3: the same id typed as a series is another title.
+        val asSeries = MetaPreview(movie.id, "series", movie.name)
+        val play = fakeClient.library.openPlaySession(asSeries, videoId = "${movie.id}:1:1", isNewPlay = true)
+        assertEquals(LibraryWriteResult.NotSaved("type_conflict"), fakeClient.library.recordPlaybackProgress(play, 1_000L, 100_000L))
+        assertEquals(LibraryWriteResult.NotSaved("type_conflict"), fakeClient.library.finishPlaybackSession(play, 1_000L, 100_000L))
+        assertEquals(LibraryWriteResult.NotSaved("type_conflict"), fakeClient.library.markWatched(asSeries, watched = true))
+        assertEquals(LibraryWriteResult.NotSaved("type_conflict"), fakeClient.library.markEpisodeWatched(asSeries, videoId = "${movie.id}:1:1", watched = true))
+        assertEquals(WatchlistToggleResult.NotSaved("type_conflict"), fakeClient.watchlist.toggleWatchlist(asSeries, add = true))
+        assertEquals("movie", fakeClient.library.observeItem(movie.id).first()!!.type)
     }
 }

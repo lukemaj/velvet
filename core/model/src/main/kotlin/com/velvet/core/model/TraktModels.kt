@@ -310,9 +310,8 @@ data class TraktWatchlistMutation(
     /** Display data to restore the watchlist row if Trakt refuses a removal for good. */
     val title: String? = null,
     val poster: String? = null,
-    /** The removed Stremio bookmark was a Velvet-added mirror; restore it as one on rollback. */
-    val restoreAsMirror: Boolean = false,
-    val restoreMirrorMatchedIdsJson: String? = null,
+    /** D-6: Stremio user the intent was created under; a flush under another account drops it. */
+    val stremioUserId: String? = null,
 )
 
 data class ExternalTraktReconciliation(

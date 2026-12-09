@@ -204,16 +204,17 @@ class TraktClient(
                         serverDateEpochMs = serverDate,
                     )
                 }
-                val raw = try {
-                    response.body?.string().orEmpty()
-                } catch (e: IOException) {
-                    throw TraktApiException(errorCode = "network_error", httpStatus = response.code, cause = e, serverDateEpochMs = serverDate)
-                }
                 if (response.code == 409) {
                     // HTTP 409 Conflict indicates Trakt already recorded a recent scrobble for this item.
-                    // Parse `watched_at` and `expires_at` so callers can resolve the exact history ID and
-                    // avoid letting one server entry satisfy two distinct plays.
-                    val conflictObj = runCatching { parseObject(raw) }.getOrNull()
+                    // The status line decides: a lost or unreadable body still reports the conflict
+                    // (without timestamps). Parse `watched_at` and `expires_at` when present so callers
+                    // can resolve the exact history ID and never let one entry satisfy two plays.
+                    val conflictRaw = try {
+                        response.body?.string()
+                    } catch (_: IOException) {
+                        null
+                    }
+                    val conflictObj = conflictRaw?.let { runCatching { parseObject(it) }.getOrNull() }
                     val conflictWatchedAt = conflictObj?.str("watched_at")?.let(::parseIsoEpochMs)
                     val conflictExpiresAt = conflictObj?.str("expires_at")?.let(::parseIsoEpochMs)
                     return@withContext TraktScrobbleResult(
@@ -226,6 +227,11 @@ class TraktClient(
                         conflictExpiresAtEpochMs = conflictExpiresAt,
                         serverDateEpochMs = serverDate,
                     )
+                }
+                val raw = try {
+                    response.body?.string().orEmpty()
+                } catch (e: IOException) {
+                    throw TraktApiException(errorCode = "network_error", httpStatus = response.code, cause = e, serverDateEpochMs = serverDate)
                 }
                 val obj = try {
                     parseObject(raw)
