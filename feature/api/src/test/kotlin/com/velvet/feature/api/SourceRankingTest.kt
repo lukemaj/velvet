@@ -330,61 +330,23 @@ class SourceRankingTest {
     }
 
     @Test
-    fun matchRefreshedSourceIndexPrefersExactStreamThenOccurrenceAmongEqualKeys() {
+    fun matchRefreshedSourceIndexPrefersExactStreamThenStableKeyThenRanking() {
         val mirror1 = SourceOption(
             "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
             stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
             bingeGroup = "harbor-1080",
-            refreshKey = "harbor-same-key",
+            refreshKey = "harbor-key",
         )
         val mirror2 = mirror1.copy(
             id = "s1",
             stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"),
         )
-        val list = listOf(mirror1, mirror2)
-        // Unchanged list: choosing the second of two identical-metadata streams starts its exact URL.
-        assertEquals(1, matchRefreshedSourceIndex(mirror2, list, runtimeMs = 0L, preferredOccurrence = stableIdentityOccurrence(list, 1)))
-        // Even if preferredOccurrence is omitted, exact stream match still picks mirror2.
-        assertEquals(1, matchRefreshedSourceIndex(mirror2, list, runtimeMs = 0L))
+        // Exact stream match picks mirror2 even when metadata/refreshKey match mirror1.
+        assertEquals(1, matchRefreshedSourceIndex(mirror2, listOf(mirror1, mirror2), runtimeMs = 0L))
 
-        // Rotated URLs + an inserted source ahead: occurrence 1 among equal keys picks mirror2's rotated URL.
+        // Rotated URL + inserted source ahead: stable key matches the rotated row.
         val inserted = SourceOption("s0", "720p", "", "AAC", 800_000_000L, "Other", stream = StreamSource.DirectHttp("https://other.invalid/720"), refreshKey = "other-key")
-        val mirror1v2 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v2"))
-        val mirror2v2 = mirror2.copy(id = "s2", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
-        assertEquals(
-            2,
-            matchRefreshedSourceIndex(
-                mirror2,
-                listOf(inserted, mirror1v2, mirror2v2),
-                runtimeMs = 0L,
-                preferredOccurrence = stableIdentityOccurrence(list, 1),
-            ),
-        )
-
-        // Two rows sharing the EXACT same stream (e.g. different subtitles): choosing the second resolves to index 1.
-        val shared = StreamSource.DirectHttp("https://cdn.invalid/same.mp4")
-        val row0NoSubs = SourceOption("s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor", stream = shared, refreshKey = "key-no-subs")
-        val row1WithSubs = SourceOption("s1", "1080p", "", "AAC", 2_000_000_000L, "Harbor", stream = shared, refreshKey = "key-with-subs")
-        assertEquals(
-            1,
-            matchRefreshedSourceIndex(
-                row1WithSubs,
-                listOf(row0NoSubs, row1WithSubs),
-                runtimeMs = 0L,
-                preferredOccurrence = stableIdentityOccurrence(listOf(row0NoSubs, row1WithSubs), 1),
-            ),
-        )
-        // Even with equal refreshKey and exact same stream, occurrence 1 resolves to index 1.
-        val sameKeyRow1 = row0NoSubs.copy(id = "s1")
-        val sameKeyList = listOf(row0NoSubs, sameKeyRow1)
-        assertEquals(
-            1,
-            matchRefreshedSourceIndex(
-                sameKeyRow1,
-                sameKeyList,
-                runtimeMs = 0L,
-                preferredOccurrence = stableIdentityOccurrence(sameKeyList, 1),
-            ),
-        )
+        val rotated = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v2"))
+        assertEquals(1, matchRefreshedSourceIndex(mirror1, listOf(inserted, rotated), runtimeMs = 0L))
     }
 }

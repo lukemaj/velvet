@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.8] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 7: merge duplicate-stream addon rows with deduplicated subtitle union, remove occurrence plumbing, and wire external subtitles into PlaybackRequest and MediaItem
+
 ## [0.3.7] - 2026-12-09
 
 ### Changed
