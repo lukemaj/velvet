@@ -216,7 +216,8 @@ interface LibraryRepository {
         orderedVideoIds: List<String> = emptyList(),
         watched: Boolean,
     ): LibraryWriteResult
-    suspend fun removeFromLibrary(itemId: String): LibraryWriteResult
+    /** Removes ([type], [itemId]) from the library; a same-id row of another type returns `NotSaved("type_conflict")`. */
+    suspend fun removeFromLibrary(type: String, itemId: String): LibraryWriteResult
 }
 
 interface WatchlistRepository {
