@@ -101,6 +101,7 @@ class DetailsStateTest {
             episode: Int?,
             selectedSource: SourceOption?,
             sourceChosen: Boolean,
+            previousSources: List<SourceOption>,
         ) {
             startedWith += selectedSource
             episodesStarted += season to episode

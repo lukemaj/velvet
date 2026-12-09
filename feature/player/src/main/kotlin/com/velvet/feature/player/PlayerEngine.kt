@@ -11,7 +11,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.Player
 import androidx.media3.ui.SubtitleView
-import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
@@ -278,8 +277,6 @@ class ControllerEngine(
     scope: CoroutineScope,
     /** Whether this engine opens a play, at the account's position or a newer one this TV holds, or carries one on. */
     private val start: EngineStart = EngineStart.Opening(SavedPosition(0L, 0L)),
-    /** External subtitle tracks advertised by addons for this stream. */
-    private val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     /** Builds the player underneath. The app's is Milestone 1's controller. */
     controllers: (PlaybackResumeStore) -> StreamController = { velvetController(deps, it) },
 ) : PlayerEngine, VideoOutput {
@@ -393,7 +390,6 @@ class ControllerEngine(
                     source = stream,
                     serverConfig = deps.serverConfig(),
                     subtitlesEnabled = subtitlesEnabled,
-                    externalSubtitles = externalSubtitles,
                     telemetryEnabled = false,
                 ),
             )
@@ -544,66 +540,11 @@ class RememberingResumeDao(private val rows: PlaybackResumeDao) : PlaybackResume
 
 /** Builds the engine for one source. The app's builds real playback; a test hands in its own. */
 fun interface EngineFactory {
-    fun create(
-        titleKey: String,
-        stream: StreamSource?,
-        item: com.velvet.feature.api.PlaybackItem,
-        from: EngineStart,
-        subtitlesEnabled: Boolean,
-        scope: CoroutineScope,
-    ): PlayerEngine
-
-    fun create(
-        titleKey: String,
-        source: com.velvet.feature.api.SourceOption?,
-        item: com.velvet.feature.api.PlaybackItem,
-        from: EngineStart,
-        subtitlesEnabled: Boolean,
-        scope: CoroutineScope,
-    ): PlayerEngine = create(titleKey, source?.stream, item, from, subtitlesEnabled, scope)
+    fun create(titleKey: String, stream: StreamSource?, item: com.velvet.feature.api.PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: CoroutineScope): PlayerEngine
 }
 
 /** Real playback for a source with a stream, when the app provided what it needs; otherwise the preview clock. */
-fun engineFactory(deps: PlaybackDeps?): EngineFactory = object : EngineFactory {
-    override fun create(
-        titleKey: String,
-        stream: StreamSource?,
-        item: com.velvet.feature.api.PlaybackItem,
-        from: EngineStart,
-        subtitlesEnabled: Boolean,
-        scope: CoroutineScope,
-    ): PlayerEngine = create(titleKey, stream, emptyList(), item, from, subtitlesEnabled, scope)
-
-    override fun create(
-        titleKey: String,
-        source: com.velvet.feature.api.SourceOption?,
-        item: com.velvet.feature.api.PlaybackItem,
-        from: EngineStart,
-        subtitlesEnabled: Boolean,
-        scope: CoroutineScope,
-    ): PlayerEngine = create(titleKey, source?.stream, source?.externalSubtitles.orEmpty(), item, from, subtitlesEnabled, scope)
-
-    private fun create(
-        titleKey: String,
-        stream: StreamSource?,
-        externalSubtitles: List<ExternalSubtitle>,
-        item: com.velvet.feature.api.PlaybackItem,
-        from: EngineStart,
-        subtitlesEnabled: Boolean,
-        scope: CoroutineScope,
-    ): PlayerEngine =
-        if (stream != null && deps != null) {
-            ControllerEngine(
-                deps,
-                titleKey,
-                stream,
-                item.durationMs,
-                subtitlesEnabled,
-                scope,
-                start = from,
-                externalSubtitles = externalSubtitles,
-            )
-        } else {
-            PreviewEngine(item.durationMs, from.positionMs)
-        }
+fun engineFactory(deps: PlaybackDeps?): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
+    if (stream != null && deps != null) ControllerEngine(deps, titleKey, stream, item.durationMs, subtitlesEnabled, scope, start = from)
+    else PreviewEngine(item.durationMs, from.positionMs)
 }
