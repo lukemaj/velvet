@@ -22,7 +22,10 @@ import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -103,6 +106,8 @@ class StoredSourcePicks(context: Context, private val open: () -> Boolean, priva
     private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
     private val temporary = HashMap<String, SourcePick>()
     private var temporaryIsOf = Int.MIN_VALUE
+    private val remembered = MutableStateFlow(0)
+    override val changes: StateFlow<Int> = remembered
 
     // The in-memory choices of the session now running; an earlier session's are dropped on the way.
     private fun unsaved(): HashMap<String, SourcePick> {
@@ -120,6 +125,7 @@ class StoredSourcePicks(context: Context, private val open: () -> Boolean, priva
     @Synchronized
     override fun remember(titleId: String, pick: SourcePick) {
         if (open()) prefs.edit().putString(titleId, encodePick(pick)).apply() else unsaved()[titleId] = pick
+        remembered.update { it + 1 }
     }
 
     /** Forgets every stored choice. True once that is on disk. */

@@ -74,7 +74,7 @@ class DetailsStateTest {
     }
 
     @Test
-    fun playStartsWithTheSourceTheViewerLastChoseEvenIfThatWasInThePlayer() = runTest {
+    fun afterASourceSwitchInThePlayerTheLabelNamesTheSourcePlayWillUse() = runTest {
         val nav = Plays()
         val state = DetailsState(film.id, data, nav, backgroundScope)
         runCurrent()
@@ -84,10 +84,21 @@ class DetailsStateTest {
         // the other source; the player remembers that, and the viewer comes back to this screen.
         state.onRemoteKey(RemoteKey.Enter)
         data.sourcePicks.remember(film.id, offered[1].pick)
+        runCurrent()
+
+        // Before anything is pressed, the screen already names the source just chosen.
+        assertEquals("the Source label", offered[1], state.sources[state.sourceIndex])
 
         state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("and Play starts that same source", listOf<Int?>(0, 1), nav.startedWith)
+    }
 
-        assertEquals(listOf<Int?>(0, 1), nav.startedWith)
-        assertEquals("and the button says which source that is", 1, state.sourceIndex)
+    @Test
+    fun aChoiceMadeForAnotherTitleChangesNothingHere() = runTest {
+        val state = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        data.sourcePicks.remember("movie:other", offered[1].pick)
+        runCurrent()
+        assertEquals(0, state.sourceIndex)
     }
 }

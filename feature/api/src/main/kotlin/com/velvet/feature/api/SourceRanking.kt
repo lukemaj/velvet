@@ -1,6 +1,9 @@
 package com.velvet.feature.api
 
 import com.velvet.core.model.StreamSource
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import java.security.MessageDigest
 
 /**
@@ -130,13 +133,23 @@ fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?): Int {
 interface SourcePicks {
     fun pickFor(titleId: String): SourcePick?
     fun remember(titleId: String, pick: SourcePick)
+
+    /**
+     * Moves on every time a choice is remembered. A screen that shows which
+     * source will play watches it, so what it shows is never an older choice
+     * than the one a player made while that screen was underneath.
+     */
+    val changes: StateFlow<Int>
 }
 
 /** Remembers for as long as the process lives. The app supplies a stored one. */
 class InMemorySourcePicks : SourcePicks {
     private val picks = HashMap<String, SourcePick>()
+    private val remembered = MutableStateFlow(0)
+    override val changes: StateFlow<Int> = remembered
     override fun pickFor(titleId: String): SourcePick? = picks[titleId]
     override fun remember(titleId: String, pick: SourcePick) {
         picks[titleId] = pick
+        remembered.update { it + 1 }
     }
 }

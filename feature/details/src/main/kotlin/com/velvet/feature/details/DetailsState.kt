@@ -86,12 +86,7 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> {
-                            // This screen stays open under the player. A source chosen there is
-                            // the viewer's latest choice, and is the one Play starts with now.
-                            if (sourcesLoaded) sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId))
-                            nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded })
-                        }
+                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded })
                         1 -> openSheet()
                         // The buttons show what the data layer holds, so a change that was not
                         // kept leaves them as they were; the viewer is told why.
@@ -148,6 +143,9 @@ class DetailsState(
             sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId))
             sources = found
             sourcesLoaded = true
+            // This screen stays open under the player. A source chosen there is the viewer's
+            // latest choice: the label names it and Play starts with it, from the moment it is made.
+            data.sourcePicks.changes.collect { sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId)) }
         }
     }
 
