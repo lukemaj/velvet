@@ -8247,4 +8247,361 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_queuedStopAndBookmarkWithHeldTraktTokenRefreshDropOnViewerSwitchWithZeroMutationPosts(): Unit = runBlocking {
+        val prefsName = "issue16_r11_refresh_switch_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        val tokenExpiresInSec = 3600L
+        store.saveTraktSession(
+            "alice",
+            TraktToken("tok_init", "ref_0", tokenExpiresInSec, clock.get() / 1000L),
+        )
+
+        val stremioEmailToAccount = mapOf(
+            "u1@example.invalid" to ("auth_u1" to "u1"),
+            "u2@example.invalid" to ("auth_u2" to "u2"),
+        )
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/login" -> {
+                        val email = Regex(""""email"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1) ?: "u2@example.invalid"
+                        val (authKey, uid) = stremioEmailToAccount[email] ?: ("auth_u2" to "u2")
+                        MockResponse().setBody(
+                            """{"result":{"authKey":"$authKey","user":{"_id":"$uid","email":"$email"}}}""",
+                        )
+                    }
+                    "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
+                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                    "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+                }
+            }
+        }
+
+        val failTraktMutations = AtomicBoolean(false)
+        val pauseNextRefresh = AtomicBoolean(false)
+        val refreshEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val releaseRefresh = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val pauseNextHistory = AtomicBoolean(false)
+        val historyEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val releaseHistory = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val refreshCounter = AtomicInteger(0)
+        val scrobbleIdCounter = AtomicInteger(9000)
+        val mutationPostLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val historyGetCount = AtomicInteger(0)
+
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                return when {
+                    path == "/oauth/token" -> {
+                        val n = refreshCounter.incrementAndGet()
+                        if (pauseNextRefresh.compareAndSet(true, false)) {
+                            refreshEntered.get()?.countDown()
+                            releaseRefresh.get()?.await(10, TimeUnit.SECONDS)
+                        }
+                        val createdAt = clock.get() / 1000L
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"access_token":"tok_ref_$n","refresh_token":"ref_$n","expires_in":$tokenExpiresInSec,"created_at":$createdAt}""",
+                        )
+                    }
+                    path == "/sync/watchlist" -> {
+                        mutationPostLog.add("POST /sync/watchlist")
+                        if (failTraktMutations.get()) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            MockResponse().setResponseCode(201).setBody(
+                                """{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""",
+                            )
+                        }
+                    }
+                    path == "/sync/watchlist/remove" -> {
+                        mutationPostLog.add("POST /sync/watchlist/remove")
+                        if (failTraktMutations.get()) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""",
+                            )
+                        }
+                    }
+                    path == "/scrobble/stop" -> {
+                        mutationPostLog.add("POST /scrobble/stop")
+                        if (failTraktMutations.get()) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            val hid = scrobbleIdCounter.incrementAndGet()
+                            MockResponse().setResponseCode(201).setBody(
+                                """{"id":$hid,"action":"scrobble","progress":95.0}""",
+                            )
+                        }
+                    }
+                    path.startsWith("/sync/history") -> {
+                        historyGetCount.incrementAndGet()
+                        if (pauseNextHistory.compareAndSet(true, false)) {
+                            historyEntered.get()?.countDown()
+                            releaseHistory.get()?.await(10, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setResponseCode(200)
+                            .setHeader("X-Pagination-Page-Count", "1")
+                            .setBody("[]")
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody("[]")
+                }
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            // --- Subcase A: Queued bookmark add paused in /oauth/token across u1 -> u2 switch -> zero mutation POSTs, dropped, rolled back ---
+            val movieBookmark = MetaPreview("tt9110001", "movie", "R11 Queued Bookmark")
+            failTraktMutations.set(true)
+            assertEquals(
+                WatchlistToggleResult.QueuedOffline,
+                owned.watchlist.toggleWatchlist(movieBookmark, add = true),
+            )
+            assertTrue(owned.watchlist.observeWatchlist().first().any { it.id == movieBookmark.id })
+            assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            failTraktMutations.set(false)
+            mutationPostLog.clear()
+            val enteredA = CountDownLatch(1)
+            val releaseA = CountDownLatch(1)
+            refreshEntered.set(enteredA)
+            releaseRefresh.set(releaseA)
+            pauseNextRefresh.set(true)
+
+            val flushA = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue("bookmark flush must pause inside Trakt /oauth/token refresh", enteredA.await(5, TimeUnit.SECONDS))
+
+            // Complete Stremio viewer switch u1 -> u2 while Trakt token refresh is suspended.
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseA.countDown()
+
+            val resA = flushA.await()
+            assertTrue(
+                "queued bookmark from u1 must send ZERO Trakt mutation POSTs after u1->u2 switch during refresh; posts=$mutationPostLog",
+                mutationPostLog.isEmpty(),
+            )
+            assertEquals(0, resA.succeeded)
+            assertEquals(1, resA.droppedAsStale)
+            assertEquals(0, resA.failed)
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+            assertTrue(
+                "u1's local optimistic bookmark must be rolled back after drop",
+                owned.watchlist.observeWatchlist().first().none { it.id == movieBookmark.id },
+            )
+
+            // --- Subcase A2: Queued bookmark removal paused in /oauth/token across u2 -> u1 switch -> zero POSTs, dropped, local Trakt row restored ---
+            val movieRemove = MetaPreview("tt9110011", "movie", "R11 Queued Removal")
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movieRemove, add = true))
+            assertTrue(owned.watchlist.observeWatchlist().first().any { it.id == movieRemove.id })
+            failTraktMutations.set(true)
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movieRemove, add = false))
+            assertTrue(owned.watchlist.observeWatchlist().first().none { it.id == movieRemove.id })
+            assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            failTraktMutations.set(false)
+            mutationPostLog.clear()
+            val enteredA2 = CountDownLatch(1)
+            val releaseA2 = CountDownLatch(1)
+            refreshEntered.set(enteredA2)
+            releaseRefresh.set(releaseA2)
+            pauseNextRefresh.set(true)
+
+            val flushA2 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue("removal flush must pause inside Trakt /oauth/token refresh", enteredA2.await(5, TimeUnit.SECONDS))
+
+            assertEquals("u1", owned.account.signInStremioWithPassword("u1@example.invalid", "pw").id)
+            releaseA2.countDown()
+
+            val resA2 = flushA2.await()
+            assertTrue(
+                "queued bookmark removal from u2 must send ZERO Trakt mutation POSTs after u2->u1 switch during refresh; posts=$mutationPostLog",
+                mutationPostLog.isEmpty(),
+            )
+            assertEquals(0, resA2.succeeded)
+            assertEquals(1, resA2.droppedAsStale)
+            assertEquals(0, resA2.failed)
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+            assertTrue(
+                "Trakt still holds movieRemove, so local Trakt watchlist row must be restored after dropping u2's removal",
+                owned.watchlist.observeWatchlist().first().any { it.id == movieRemove.id },
+            )
+
+            // --- Subcase B: Queued STOP scrobble paused in /oauth/token across u1 -> u2 switch -> zero mutation POSTs, dropped ---
+            failTraktMutations.set(true)
+            val stopB = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9110002"),
+                progressPercent = 95.0,
+                sessionId = "r11_stop_refresh_switch",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(stopB) is ScrobbleExecutionResult.QueuedOffline)
+            assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            failTraktMutations.set(false)
+            mutationPostLog.clear()
+            historyGetCount.set(0)
+            val enteredB = CountDownLatch(1)
+            val releaseB = CountDownLatch(1)
+            refreshEntered.set(enteredB)
+            releaseRefresh.set(releaseB)
+            pauseNextRefresh.set(true)
+
+            val flushB = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue("STOP flush must pause inside Trakt /oauth/token refresh", enteredB.await(5, TimeUnit.SECONDS))
+
+            // Complete Stremio viewer switch u1 -> u2 while Trakt token refresh is suspended.
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseB.countDown()
+
+            val resB = flushB.await()
+            assertTrue(
+                "queued STOP from u1 must send ZERO Trakt mutation POSTs after u1->u2 switch during refresh; posts=$mutationPostLog",
+                mutationPostLog.isEmpty(),
+            )
+            assertEquals("no history GET should run after viewer switched during refresh", 0, historyGetCount.get())
+            assertEquals(0, resB.succeeded)
+            assertEquals(1, resB.droppedAsStale)
+            assertEquals(0, resB.failed)
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+            // --- Subcase C: Queued STOP scrobble paused in Step-1 history lookup across u2 -> u1 switch -> zero POSTs ---
+            failTraktMutations.set(true)
+            val stopC = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9110003"),
+                progressPercent = 95.0,
+                sessionId = "r11_stop_history_switch",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(stopC) is ScrobbleExecutionResult.QueuedOffline)
+            assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+            failTraktMutations.set(false)
+            mutationPostLog.clear()
+            val enteredC = CountDownLatch(1)
+            val releaseC = CountDownLatch(1)
+            historyEntered.set(enteredC)
+            releaseHistory.set(releaseC)
+            pauseNextHistory.set(true)
+
+            val flushC = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue("STOP replay must pause inside Step-1 history lookup", enteredC.await(5, TimeUnit.SECONDS))
+
+            assertEquals("u1", owned.account.signInStremioWithPassword("u1@example.invalid", "pw").id)
+            releaseC.countDown()
+
+            val resC = flushC.await()
+            assertTrue(
+                "queued STOP from u2 must send ZERO POSTs after u2->u1 switch during history lookup; posts=$mutationPostLog",
+                mutationPostLog.isEmpty(),
+            )
+            assertEquals(0, resC.succeeded)
+            assertEquals(1, resC.droppedAsStale)
+            assertEquals(0, resC.failed)
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+            // --- Subcase D: Same-account Trakt token refresh + replay succeeds for both bookmark and STOP ---
+            failTraktMutations.set(true)
+            val movieD = MetaPreview("tt9110004", "movie", "R11 Same Account Bookmark")
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movieD, add = true))
+            val stopD = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9110004"),
+                progressPercent = 95.0,
+                sessionId = "r11_same_account_stop",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(stopD) is ScrobbleExecutionResult.QueuedOffline)
+            assertEquals(2, db.offlineMutationDao().getPendingCount())
+
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            failTraktMutations.set(false)
+            mutationPostLog.clear()
+            val enteredD = CountDownLatch(1)
+            val releaseD = CountDownLatch(1)
+            refreshEntered.set(enteredD)
+            releaseRefresh.set(releaseD)
+            pauseNextRefresh.set(true)
+
+            val flushD = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(enteredD.await(5, TimeUnit.SECONDS))
+            releaseD.countDown()
+
+            val resD = flushD.await()
+            assertEquals(2, resD.succeeded)
+            assertEquals(0, resD.droppedAsStale)
+            assertEquals(0, resD.failed)
+            assertEquals(listOf("POST /sync/watchlist", "POST /scrobble/stop"), mutationPostLog.toList())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+            assertTrue(owned.watchlist.observeWatchlist().first().any { it.id == movieD.id })
+
+            // --- Subcase E: Unreadable Trakt credentials during refresh keep rows queued, never drop or send ---
+            failTraktMutations.set(true)
+            val movieE = MetaPreview("tt9110005", "movie", "R11 Unreadable During Refresh")
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movieE, add = true))
+            val stopE = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9110005"),
+                progressPercent = 95.0,
+                sessionId = "r11_unreadable_stop",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(stopE) is ScrobbleExecutionResult.QueuedOffline)
+            assertEquals(2, db.offlineMutationDao().getPendingCount())
+
+            val validTraktTokenEnc = requireNotNull(prefs.getString("trakt_token_enc", null))
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            failTraktMutations.set(false)
+            mutationPostLog.clear()
+            val enteredE = CountDownLatch(1)
+            val releaseE = CountDownLatch(1)
+            refreshEntered.set(enteredE)
+            releaseRefresh.set(releaseE)
+            pauseNextRefresh.set(true)
+
+            val flushE = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(enteredE.await(5, TimeUnit.SECONDS))
+            prefs.edit().putString("trakt_token_enc", cipher.encrypt("{corrupt_trakt")).commit()
+            releaseE.countDown()
+
+            val resE = flushE.await()
+            assertTrue(
+                "unreadable Trakt credentials during refresh must send ZERO mutation POSTs; posts=$mutationPostLog",
+                mutationPostLog.isEmpty(),
+            )
+            assertEquals(0, resE.succeeded)
+            assertEquals(0, resE.droppedAsStale)
+            assertEquals(2, resE.failed)
+            assertEquals(2, db.offlineMutationDao().getPendingCount())
+
+            // Restoring Trakt credentials replays both cleanly for the same viewer.
+            prefs.edit().putString("trakt_token_enc", validTraktTokenEnc).commit()
+            val resERecover = owned.account.flushOfflineQueue()
+            assertEquals(2, resERecover.succeeded)
+            assertEquals(0, resERecover.droppedAsStale)
+            assertEquals(0, resERecover.failed)
+            assertEquals(listOf("POST /sync/watchlist", "POST /scrobble/stop"), mutationPostLog.toList())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+        } finally {
+            owned.closeActor()
+        }
+    }
 }

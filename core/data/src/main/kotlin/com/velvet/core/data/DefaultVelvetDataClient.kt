@@ -515,6 +515,7 @@ class DefaultVelvetDataClient private constructor(
             val durableRowId: Long?,
             val priorAttemptExists: Boolean,
             val attempt: DurableScrobbleAttempt?,
+            val stremioUserId: String?,
         ) : ScrobbleClaim
     }
 
@@ -1052,10 +1053,38 @@ class DefaultVelvetDataClient private constructor(
 
     private data class IntentOwnerSnapshot(val userId: String?, val known: Boolean)
 
+    private sealed interface TraktDispatchOwnership {
+        data object Ready : TraktDispatchOwnership
+        data object TraktSessionChanged : TraktDispatchOwnership
+        data object CredentialsUnreadable : TraktDispatchOwnership
+        data object DroppedOtherAccount : TraktDispatchOwnership
+    }
+
     /** D-6 / Issue #16: current Stremio owner and whether any readable Stremio check has occurred. */
     private fun currentIntentOwnerSnapshotInActor(): IntentOwnerSnapshot {
         readStremioSessionInActor()
         return IntentOwnerSnapshot(userId = stremioOwnerInMemory, known = stremioOwnerKnown)
+    }
+
+    /**
+     * Single shared actor-confined ownership check before any Trakt mutation network step
+     * (watchlist add/remove, scrobble history reconciliation, and scrobble POST). Re-checks
+     * both the bound Trakt session and the live Stremio viewer so a viewer switch or sign-out
+     * while token refresh or history lookup was suspended never sends the previous viewer's intent.
+     */
+    private fun verifyTraktMutationOwnershipInActor(
+        expectedTraktKey: TraktSessionKey,
+        expectedStremioUserId: String?,
+    ): TraktDispatchOwnership {
+        val liveTrakt = readTraktSessionInActor()
+        if (liveTrakt is TraktSessionState.Unreadable) return TraktDispatchOwnership.CredentialsUnreadable
+        if (liveTrakt !is TraktSessionState.Connected || liveTrakt.key != expectedTraktKey) {
+            return TraktDispatchOwnership.TraktSessionChanged
+        }
+        val ownerSnapshot = currentIntentOwnerSnapshotInActor()
+        if (!ownerSnapshot.known) return TraktDispatchOwnership.CredentialsUnreadable
+        if (ownerSnapshot.userId != expectedStremioUserId) return TraktDispatchOwnership.DroppedOtherAccount
+        return TraktDispatchOwnership.Ready
     }
 
     /**
@@ -1277,6 +1306,20 @@ class DefaultVelvetDataClient private constructor(
         activeToggleOutcomeSlots[rowId]?.outcome = outcome
     }
 
+    private suspend fun dropForeignTraktWatchlistMutationInActor(
+        expectedTraktKey: TraktSessionKey,
+        mutation: TraktWatchlistMutation,
+        rowId: Long,
+    ) {
+        if (mutation.add) {
+            handleUnmatchedTraktWatchlistMutationInActor(expectedTraktKey, mutation, rowId)
+        } else {
+            restoreWatchlistRowAfterRejectedRemovalInActor(mutation, rowId)
+        }
+        database.offlineMutationDao().deleteById(rowId)
+        recordActiveToggleOutcomeInActor(rowId, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT)
+    }
+
     /** Sends the newest queued intent for one watchlist key ([dedupeKey] = [WatchlistKey.storageKey]). */
     private suspend fun sendTraktWatchlistMutationForItem(
         expectedTraktKey: TraktSessionKey,
@@ -1337,13 +1380,7 @@ class DefaultVelvetDataClient private constructor(
                     if (resolvedMutation.stremioUserId != ownerSnapshot.userId) {
                         // D-6: an intent made under another Stremio account is never sent; its local
                         // effect is undone like a refusal (add: unmatched path; removal: D-5).
-                        if (resolvedMutation.add) {
-                            handleUnmatchedTraktWatchlistMutationInActor(current.key, resolvedMutation, liveRow.id)
-                        } else {
-                            restoreWatchlistRowAfterRejectedRemovalInActor(resolvedMutation, liveRow.id)
-                        }
-                        database.offlineMutationDao().deleteById(liveRow.id)
-                        recordActiveToggleOutcomeInActor(liveRow.id, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT)
+                        dropForeignTraktWatchlistMutationInActor(current.key, resolvedMutation, liveRow.id)
                         return@runActorNonCancellable TraktWatchlistClaim.DroppedOtherAccount
                     }
                     val gate = CompletableDeferred<Unit>()
@@ -1370,25 +1407,54 @@ class DefaultVelvetDataClient private constructor(
             currentCoroutineContext().ensureActive()
             val active = claimed!!
             val validTrakt = requireValidTraktSession(expectedKey = active.session.key)
-            if (validTrakt == null) {
-                return runActorNonCancellable {
-                    val live = readTraktSessionInActor()
-                    if (live !is TraktSessionState.Connected || live.key != active.session.key) {
-                        TraktMutationSendResult.SESSION_CHANGED
-                    } else if (database.offlineMutationDao().findById(active.row.id) != null) {
-                        TraktMutationSendResult.QUEUED_OFFLINE
-                    } else {
-                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
-                            ?: TraktMutationSendResult.ALREADY_HANDLED
+            val preSendAbort: TraktMutationSendResult? = runActorNonCancellable {
+                when (
+                    verifyTraktMutationOwnershipInActor(
+                        expectedTraktKey = active.session.key,
+                        expectedStremioUserId = active.mutation.stremioUserId,
+                    )
+                ) {
+                    TraktDispatchOwnership.TraktSessionChanged -> TraktMutationSendResult.SESSION_CHANGED
+                    TraktDispatchOwnership.CredentialsUnreadable -> TraktMutationSendResult.QUEUED_OFFLINE
+                    TraktDispatchOwnership.DroppedOtherAccount -> {
+                        val liveRow = database.offlineMutationDao().findLatestForDedupeKey(
+                            accountScope = active.session.accountScope,
+                            mutationTypes = OfflineMutationTypes.TRAKT_WATCHLIST_TYPES,
+                            dedupeKey = dedupeKey,
+                        )
+                        if (liveRow?.id == active.row.id) {
+                            dropForeignTraktWatchlistMutationInActor(active.session.key, active.mutation, active.row.id)
+                            TraktMutationSendResult.DROPPED_OTHER_ACCOUNT
+                        } else {
+                            (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
+                                ?: TraktMutationSendResult.ALREADY_HANDLED
+                        }
+                    }
+                    TraktDispatchOwnership.Ready -> {
+                        val liveRow = database.offlineMutationDao().findLatestForDedupeKey(
+                            accountScope = active.session.accountScope,
+                            mutationTypes = OfflineMutationTypes.TRAKT_WATCHLIST_TYPES,
+                            dedupeKey = dedupeKey,
+                        )
+                        if (liveRow?.id != active.row.id) {
+                            (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id]?.outcome else null)
+                                ?: TraktMutationSendResult.ALREADY_HANDLED
+                        } else if (validTrakt == null) {
+                            TraktMutationSendResult.QUEUED_OFFLINE
+                        } else {
+                            null
+                        }
                     }
                 }
             }
+            if (preSendAbort != null) return preSendAbort
+            val readyTrakt = validTrakt!!
 
             return try {
                 val counts = if (active.mutation.add) {
-                    traktClient.addToWatchlist(validTrakt.credentials, validTrakt.token.accessToken, active.mutation)
+                    traktClient.addToWatchlist(readyTrakt.credentials, readyTrakt.token.accessToken, active.mutation)
                 } else {
-                    traktClient.removeFromWatchlist(validTrakt.credentials, validTrakt.token.accessToken, active.mutation)
+                    traktClient.removeFromWatchlist(readyTrakt.credentials, readyTrakt.token.accessToken, active.mutation)
                 }
                 val unmatched = isTraktMutationUnmatched(active.mutation.add, counts)
                 runActorNonCancellable {
@@ -4412,6 +4478,7 @@ class DefaultVelvetDataClient private constructor(
                         var durableRowId: Long? = null
                         var priorAttemptExists = false
                         var durableAttempt: DurableScrobbleAttempt? = null
+                        val claimedStremioUserId: String?
 
                         if (request.completesHistoryEntry) {
                             val existingRow = database.offlineMutationDao().findByDedupeKey(
@@ -4457,7 +4524,7 @@ class DefaultVelvetDataClient private constructor(
                             if (reusableRow != null) {
                                 durableRowId = reusableRow.id
                                 priorAttemptExists = true
-                                durableAttempt = resolvedExistingAttempt
+                                val attempt = resolvedExistingAttempt
                                     ?: decodeDurableScrobbleAttempt(reusableRow.payloadJson)
                                     ?: DurableScrobbleAttempt(
                                         playId = playId,
@@ -4465,6 +4532,8 @@ class DefaultVelvetDataClient private constructor(
                                         originalAttemptEpochMs = request.occurredAtEpochMs,
                                         attemptTimestampsEpochMs = listOf(request.occurredAtEpochMs),
                                     )
+                                durableAttempt = attempt
+                                claimedStremioUserId = attempt.stremioUserId
                             } else {
                                 val ownerSnapshot = currentIntentOwnerSnapshotInActor()
                                 val initialAttempt = DurableScrobbleAttempt(
@@ -4489,7 +4558,14 @@ class DefaultVelvetDataClient private constructor(
                                 if (!ownerSnapshot.known) {
                                     return@runActorNonCancellable ScrobbleClaim.KeepPending(playId)
                                 }
+                                claimedStremioUserId = ownerSnapshot.userId
                             }
+                        } else {
+                            val ownerSnapshot = currentIntentOwnerSnapshotInActor()
+                            if (!ownerSnapshot.known) {
+                                return@runActorNonCancellable ScrobbleClaim.SkipNow("credentials_unreadable")
+                            }
+                            claimedStremioUserId = ownerSnapshot.userId
                         }
 
                         val gate = CompletableDeferred<Unit>()
@@ -4502,6 +4578,7 @@ class DefaultVelvetDataClient private constructor(
                             durableRowId = durableRowId,
                             priorAttemptExists = priorAttemptExists,
                             attempt = durableAttempt,
+                            stremioUserId = claimedStremioUserId,
                         )
                     }
 
@@ -4522,11 +4599,17 @@ class DefaultVelvetDataClient private constructor(
                 var postSentAtMs: Long? = null
                 try {
                     val validSession = requireValidTraktSession(expectedKey = plan.session.key)
-                        ?: return if (request.completesHistoryEntry) {
+                    checkScrobbleDispatchOwnershipInActor(
+                        plan = plan,
+                        completesHistoryEntry = request.completesHistoryEntry,
+                    )?.let { return it }
+                    if (validSession == null) {
+                        return if (request.completesHistoryEntry) {
                             ScrobbleExecutionResult.QueuedOffline(plan.playId)
                         } else {
                             ScrobbleExecutionResult.Skipped("trakt_session_changed")
                         }
+                    }
                     val creds = validSession.credentials
                     val accessToken = validSession.token.accessToken
 
@@ -4633,33 +4716,27 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
 
-                    // 2. Persist this attempt's send timestamp BEFORE POSTing.
+                    // 2. Re-verify dispatch ownership and persist this attempt's send timestamp BEFORE POSTing.
                     val sendTimeMs = clockMs()
                     var currentAttempt = plan.attempt
-                    if (request.completesHistoryEntry && plan.durableRowId != null && currentAttempt != null) {
+                    val updatedAttemptForPersist = if (request.completesHistoryEntry && plan.durableRowId != null && currentAttempt != null) {
                         val updatedTimestamps = (currentAttempt.allAttemptTimestamps() + sendTimeMs).distinct().sorted()
-                        val updatedAttempt = currentAttempt.copy(
+                        currentAttempt.copy(
                             attemptTimestampsEpochMs = updatedTimestamps,
                             firstSendDeviceMs = currentAttempt.firstSendDeviceMs ?: sendTimeMs,
                             unresolvedConflict = false,
                             conflictWatchedAtEpochMs = null,
                             conflictExpiresAtEpochMs = null,
                             conflictParked = false,
-                        )
-                        currentAttempt = updatedAttempt
-                        runActorNonCancellable {
-                            if (readTraktSessionInActor().key == plan.session.key) {
-                                val existing = database.offlineMutationDao().findById(plan.durableRowId)
-                                if (existing != null) {
-                                    database.offlineMutationDao().updatePayloadAndAttempt(
-                                        id = plan.durableRowId,
-                                        payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), updatedAttempt),
-                                        attemptCount = existing.attemptCount + 1,
-                                    )
-                                }
-                            }
-                        }
+                        ).also { currentAttempt = it }
+                    } else {
+                        null
                     }
+                    checkScrobbleDispatchOwnershipInActor(
+                        plan = plan,
+                        completesHistoryEntry = request.completesHistoryEntry,
+                        persistSendAttempt = updatedAttemptForPersist,
+                    )?.let { return it }
 
                     // 3. Send POST /scrobble/* using ONLY the bound session's credentials!
                     postSentAtMs = sendTimeMs
@@ -4784,6 +4861,59 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                     done.gate.complete(Unit)
+                }
+            }
+        }
+
+        /**
+         * Re-checks bound Trakt + Stremio ownership in the actor before history lookup or
+         * scrobble POST, dropping a foreign viewer's durable row without sending and
+         * atomically persisting [persistSendAttempt] when ready to POST.
+         */
+        private suspend fun checkScrobbleDispatchOwnershipInActor(
+            plan: ScrobbleClaim.Claimed,
+            completesHistoryEntry: Boolean,
+            persistSendAttempt: DurableScrobbleAttempt? = null,
+        ): ScrobbleExecutionResult? = runActorNonCancellable {
+            when (
+                verifyTraktMutationOwnershipInActor(
+                    expectedTraktKey = plan.session.key,
+                    expectedStremioUserId = plan.stremioUserId,
+                )
+            ) {
+                TraktDispatchOwnership.TraktSessionChanged -> {
+                    if (completesHistoryEntry) {
+                        ScrobbleExecutionResult.QueuedOffline(plan.playId)
+                    } else {
+                        ScrobbleExecutionResult.Skipped("trakt_session_changed")
+                    }
+                }
+                TraktDispatchOwnership.CredentialsUnreadable -> {
+                    if (completesHistoryEntry) {
+                        ScrobbleExecutionResult.QueuedOffline(plan.playId)
+                    } else {
+                        ScrobbleExecutionResult.Skipped("credentials_unreadable")
+                    }
+                }
+                TraktDispatchOwnership.DroppedOtherAccount -> {
+                    if (plan.durableRowId != null) {
+                        database.offlineMutationDao().deleteById(plan.durableRowId)
+                    }
+                    ScrobbleExecutionResult.Skipped(DROPPED_OTHER_ACCOUNT_REASON)
+                }
+                TraktDispatchOwnership.Ready -> {
+                    if (completesHistoryEntry && plan.durableRowId != null) {
+                        val existing = database.offlineMutationDao().findById(plan.durableRowId)
+                            ?: return@runActorNonCancellable ScrobbleExecutionResult.Skipped("stale_queued_row")
+                        if (persistSendAttempt != null) {
+                            database.offlineMutationDao().updatePayloadAndAttempt(
+                                id = plan.durableRowId,
+                                payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), persistSendAttempt),
+                                attemptCount = existing.attemptCount + 1,
+                            )
+                        }
+                    }
+                    null
                 }
             }
         }
