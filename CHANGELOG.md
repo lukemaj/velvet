@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.4] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 3: keep matchRefreshedSourceIndex to exact identity or ranking without binge-group gate, and assert full unclipped row 8 bounds inside 1080p in SettingsScreen test
+
 ## [0.3.3] - 2026-12-09
 
 ### Changed

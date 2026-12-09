@@ -1873,9 +1873,10 @@ class PlayerStartReportTest {
             stream = StreamSource.DirectHttp("https://cdn.invalid/harbor.mp4?token=v2"),
         )
         val low720 = SourceOption(
-            "s0", "720p", "", "AAC", 800_000_000L, "FallbackLow",
+            "s0", "720p", "", "AAC", 800_000_000L, "Harbor",
             stream = StreamSource.DirectHttp("https://cdn.invalid/low.mp4"),
-            refreshKey = "stable-low",
+            bingeGroup = "harbor-1080",
+            refreshKey = "stable-harbor-low",
         )
         val best4k = SourceOption(
             "s1", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "FallbackBest",

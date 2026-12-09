@@ -121,10 +121,13 @@ class ScreenRegressionTest {
                 compose.mainClock.advanceTimeBy(1_000L)
                 compose.waitForIdle()
 
-                val aboutNode = compose.onNodeWithText("About and licenses").fetchSemanticsNode()
-                val bounds = aboutNode.boundsInRoot
-                assertTrue("row 8 must scroll inside 1080p viewport, was bottom=${bounds.bottom}", bounds.bottom <= 1080f)
-                assertTrue("row 8 must stay below top edge, was top=${bounds.top}", bounds.top >= 0f)
+                val aboutRow = compose.onNodeWithContentDescription("About and licenses, Open").fetchSemanticsNode()
+                val top = aboutRow.positionInRoot.y
+                val height = aboutRow.size.height
+                val bottom = top + height
+                assertTrue("row 8 full height must be rendered (not squished), was height=$height", height >= 108)
+                assertTrue("row 8 unclipped bottom must fit inside 1080p viewport, was [$top..$bottom]", top >= 0f && bottom <= 1080f)
+                assertEquals("row 8 must not be clipped at the bottom of the screen", height.toFloat(), aboutRow.boundsInRoot.height, 1f)
                 assertTrue("LazyColumn scrolled down to reveal row 8", state.listState.firstVisibleItemIndex > 0)
             }
         } finally {

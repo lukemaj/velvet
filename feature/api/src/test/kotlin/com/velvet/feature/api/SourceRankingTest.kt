@@ -305,8 +305,27 @@ class SourceRankingTest {
         val rotated = wanted.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/v?token=new"))
         assertEquals(1, matchRefreshedSourceIndex(wanted, listOf(inserted, rotated), runtimeMs = 0L))
 
-        val low720 = SourceOption("s0", "720p", "", "AAC", 800_000_000L, "Low", stream = StreamSource.DirectHttp("https://low.invalid/720"), refreshKey = "low-key")
-        val best4k = SourceOption("s1", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Best", stream = StreamSource.DirectHttp("https://best.invalid/4k"), refreshKey = "best-key")
-        assertEquals(1, matchRefreshedSourceIndex(wanted, listOf(low720, best4k), runtimeMs = 0L))
+        // Original source is gone; a 720p source in the same addon and binge group must NOT beat a ranked 4K.
+        val sameGroup720 = SourceOption(
+            "s0", "720p", "", "AAC", 800_000_000L, "Harbor",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/720"),
+            bingeGroup = "harbor-1080",
+            refreshKey = "harbor-720-key",
+        )
+        val best4k = SourceOption(
+            "s1", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Best",
+            stream = StreamSource.DirectHttp("https://best.invalid/4k"),
+            refreshKey = "best-key",
+        )
+        assertEquals(1, matchRefreshedSourceIndex(wanted, listOf(sameGroup720, best4k), runtimeMs = 0L))
+        // Same behavior even when refreshKey is null: binge group never gates ahead of ranking.
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(
+                wanted.copy(refreshKey = null),
+                listOf(sameGroup720.copy(refreshKey = null), best4k.copy(refreshKey = null)),
+                runtimeMs = 0L,
+            ),
+        )
     }
 }

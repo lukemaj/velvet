@@ -207,21 +207,23 @@ private fun sameStreamKind(a: StreamSource?, b: StreamSource?): Boolean = when {
 /**
  * Finds the refreshed counterpart of [wanted] in [fresh] without relying on
  * the old URL (which may have rotated) or the old list index (which shifts
- * when an addon inserts or reorders entries). Falls back to source ranking
- * when no stable match exists.
+ * when an addon inserts or reorders entries). Matches only by exact stable
+ * identity; if the original source is gone, falls back directly to normal
+ * ranking (never a binge-group gate ahead of ranking).
  */
 fun matchRefreshedSourceIndex(wanted: SourceOption, fresh: List<SourceOption>, runtimeMs: Long): Int {
     if (fresh.isEmpty()) return -1
     if (wanted.refreshKey != null) {
         val byKey = fresh.indexOfFirst { it.refreshKey == wanted.refreshKey }
         if (byKey >= 0) return byKey
+        return defaultSourceIndex(fresh, runtimeMs)
     }
     if (wanted.stream is StreamSource.RemoteTorrent) {
         val fp = sourceFingerprint(wanted.stream)
         val byTorrent = fresh.indexOfFirst { it.stream?.let(::sourceFingerprint) == fp }
         if (byTorrent >= 0) return byTorrent
     }
-    val byMetadata = fresh.indexOfFirst { candidate ->
+    val byExactMetadata = fresh.indexOfFirst { candidate ->
         sameStreamKind(wanted.stream, candidate.stream) &&
             candidate.addonName == wanted.addonName &&
             candidate.bingeGroup == wanted.bingeGroup &&
@@ -231,17 +233,7 @@ fun matchRefreshedSourceIndex(wanted: SourceOption, fresh: List<SourceOption>, r
             candidate.sizeBytes == wanted.sizeBytes &&
             candidate.decodesToPcm == wanted.decodesToPcm
     }
-    if (byMetadata >= 0) return byMetadata
-    val byGroupSameKind = fresh.indexOfFirst { candidate ->
-        sameStreamKind(wanted.stream, candidate.stream) &&
-            candidate.addonName == wanted.addonName &&
-            candidate.pickKey == wanted.pickKey
-    }
-    if (byGroupSameKind >= 0) return byGroupSameKind
-    val byGroup = fresh.indexOfFirst { candidate ->
-        candidate.addonName == wanted.addonName && candidate.pickKey == wanted.pickKey
-    }
-    if (byGroup >= 0) return byGroup
+    if (byExactMetadata >= 0) return byExactMetadata
     return defaultSourceIndex(fresh, runtimeMs)
 }
 
