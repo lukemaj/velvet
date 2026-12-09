@@ -192,7 +192,7 @@ class M2DomainLogicTest {
     }
 
     @Test
-    fun stremioWatchedBitfield_roundTripsAndResizesOnPrependedEpisode() {
+    fun stremioWatchedBitfield_roundTripsAppendsAndRefusesAnyPreAnchorShift() {
         val originalEpisodes = listOf("tt500:1:1", "tt500:1:2", "tt500:1:3")
         val bf = StremioWatchedBitfield.constructEmpty(originalEpisodes)
         bf.setVideo("tt500:1:1", true)
@@ -205,14 +205,46 @@ class M2DomainLogicTest {
         assertFalse(decoded.getVideo("tt500:1:2"))
         assertTrue(decoded.getVideo("tt500:1:3"))
 
-        // Prepending a special episode shifts indices; anchor-based resize preserves watched bits.
-        val expandedEpisodes = listOf("tt500:0:1", "tt500:1:1", "tt500:1:2", "tt500:1:3", "tt500:1:4")
-        val shifted = StremioWatchedBitfield.constructAndResize(wire, expandedEpisodes)
-        assertFalse(shifted.getVideo("tt500:0:1"))
-        assertTrue(shifted.getVideo("tt500:1:1"))
-        assertFalse(shifted.getVideo("tt500:1:2"))
-        assertTrue(shifted.getVideo("tt500:1:3"))
-        assertFalse(shifted.getVideo("tt500:1:4"))
+        // Appending new episodes after the anchor keeps offset == 0 and preserves watched bits.
+        val appendedEpisodes = listOf("tt500:1:1", "tt500:1:2", "tt500:1:3", "tt500:1:4")
+        val appended = StremioWatchedBitfield.tryConstructAndResize(wire, appendedEpisodes)
+        assertNotNull(appended)
+        assertTrue(appended!!.getVideo("tt500:1:1"))
+        assertFalse(appended.getVideo("tt500:1:2"))
+        assertTrue(appended.getVideo("tt500:1:3"))
+        assertFalse(appended.getVideo("tt500:1:4"))
+
+        // Round 9 Fix #3: Prepending or inserting before the anchor produces offset != 0 and MUST refuse!
+        val prependedEpisodes = listOf("tt500:0:1", "tt500:1:1", "tt500:1:2", "tt500:1:3", "tt500:1:4")
+        assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(wire, prependedEpisodes))
+
+        // GPT probe: [1, 2, 4, 5] -> [1, 2, 3, 4, 5] inserts before anchor (offset < 0) -> null!
+        val gptWire = StremioWatchedBitfield.constructEmpty(listOf("e1", "e2", "e4", "e5")).apply {
+            setVideo("e1", true)
+            setVideo("e5", true)
+        }.serialize()!!
+        assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(gptWire, listOf("e1", "e2", "e3", "e4", "e5")))
+
+        // Claude probe: [1, 3, 4] -> [1, 2, 3, 4] inserts before anchor (offset < 0) -> null!
+        val claudeWire = StremioWatchedBitfield.constructEmpty(listOf("e1", "e3", "e4")).apply {
+            setVideo("e1", true)
+            setVideo("e4", true)
+        }.serialize()!!
+        assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(claudeWire, listOf("e1", "e2", "e3", "e4")))
+
+        // Playback completion path leaves remote bitfield unchanged when offset != 0, while saving progress!
+        val completionWithShift = LibraryProgressCalculator.applyProgress(
+            prevState = LibraryItemState(videoId = "e2", watchedBitfield = claudeWire, durationMs = 100_000L),
+            previousPlaybackPositionMs = 0L,
+            positionMs = 80_000L,
+            durationMs = 100_000L,
+            videoId = "e2",
+            nowEpochMs = 80_000L,
+            orderedVideoIds = listOf("e1", "e2", "e3", "e4"),
+        )
+        assertEquals(1, completionWithShift.state.timesWatched)
+        assertEquals(1, completionWithShift.state.flaggedWatched)
+        assertEquals("Playback completion must leave shifted remote bitfield unchanged", claudeWire, completionWithShift.state.watchedBitfield)
 
         // Fix #6: Partial episode order missing anchor OR dropping an already-set bit returns null!
         val ep1OnlyWire = StremioWatchedBitfield.constructEmpty(originalEpisodes).apply {
@@ -223,8 +255,7 @@ class M2DomainLogicTest {
         assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(wire, listOf("tt500:1:2", "tt500:1:3")))
         assertNotNull(StremioWatchedBitfield.tryConstructAndResize(ep1OnlyWire, originalEpisodes))
 
-        // Round 8 Fix #3: Shrinking pre-anchor prefix (offset > 0) shifts episode identities and must return null
-        // even when all set bits fall in-bounds of the shrunk list (episodes 2 & 4 watched -> [1, 3, 4] shrinks prefix).
+        // Round 8 Fix #3: Shrinking pre-anchor prefix (offset > 0) shifts episode identities and must return null.
         val fourEps = listOf("tt500:1:1", "tt500:1:2", "tt500:1:3", "tt500:1:4")
         val ep2And4Wire = StremioWatchedBitfield.constructEmpty(fourEps).apply {
             setVideo("tt500:1:2", true)

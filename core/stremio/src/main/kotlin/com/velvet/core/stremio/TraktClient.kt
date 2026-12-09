@@ -31,7 +31,8 @@ import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 
 sealed interface TraktDevicePollResult {
     data class Authorized(val token: TraktToken) : TraktDevicePollResult
@@ -491,11 +492,23 @@ class TraktClient(
             "GET" -> builder.get()
             "POST" -> {
                 val raw = json.encodeToString(JsonObject.serializer(), payload ?: buildJsonObject {})
-                builder.post(raw.toRequestBody(JSON_MEDIA_TYPE))
+                builder.post(oneShotJsonBody(raw))
             }
             else -> throw IllegalArgumentException("Unsupported HTTP method $method")
         }
         return builder.build()
+    }
+
+    private fun oneShotJsonBody(body: String): RequestBody {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        return object : RequestBody() {
+            override fun contentType() = JSON_MEDIA_TYPE
+            override fun contentLength() = bytes.size.toLong()
+            override fun isOneShot(): Boolean = true
+            override fun writeTo(sink: BufferedSink) {
+                sink.write(bytes)
+            }
+        }
     }
 
     private data class JsonHttpResponse(
@@ -681,6 +694,7 @@ class TraktClient(
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 }

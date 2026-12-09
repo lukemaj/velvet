@@ -141,6 +141,13 @@ class DefaultVelvetDataClient private constructor(
     private val actorScope = CoroutineScope(actorJob + actorDispatcher)
     private val commandChannel = Channel<ActorCommand>(Channel.UNLIMITED)
 
+    private data class PlaySessionWatchState(
+        var elapsedMs: Long = 0L,
+        var timeWatchedBaselineMs: Long? = null,
+        var overallTimeWatchedBaselineMs: Long? = null,
+        val startedWithNewPlaySession: Boolean = false,
+    )
+
     // Actor-owned state (accessed EXCLUSIVELY inside `runActor` / `runActorNonCancellable`):
     private var startupValidated: Boolean = false
     private var stremioSessionGen: Long = 0L
@@ -148,12 +155,12 @@ class DefaultVelvetDataClient private constructor(
     private var watchlistMutationEpoch: Long = 0L
     private val recentWatchlistMutations = mutableMapOf<String, Long>()
     private val lastPlaybackPositions = mutableMapOf<String, Long>()
-    private val pendingElapsedWatchedMs = mutableMapOf<String, Long>()
+    private val playSessionWatchStates = mutableMapOf<String, PlaySessionWatchState>()
     private val closedPlaySessionKeys = mutableSetOf<String>()
     private val lastActiveVideoIdByItem = mutableMapOf<String, String>()
     private val explicitlyMarkedWatchedInPlay = mutableSetOf<String>()
     private val lastProgressPushAttemptMs = mutableMapOf<String, Long>()
-    private val completedTraktWatchlistOutcomes = LinkedHashMap<Long, TraktMutationSendResult>()
+    private val activeToggleOutcomeSlots = mutableMapOf<Long, TraktMutationSendResult?>()
     private val inFlightLibraryWrites = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val inFlightScrobbles = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val inFlightTraktWatchlistOps = mutableMapOf<String, CompletableDeferred<Unit>>()
@@ -548,7 +555,7 @@ class DefaultVelvetDataClient private constructor(
 
     private suspend fun clearStremioLocalDataInActor() {
         lastPlaybackPositions.clear()
-        pendingElapsedWatchedMs.clear()
+        playSessionWatchStates.clear()
         closedPlaySessionKeys.clear()
         lastActiveVideoIdByItem.clear()
         explicitlyMarkedWatchedInPlay.clear()
@@ -566,7 +573,7 @@ class DefaultVelvetDataClient private constructor(
     private suspend fun clearTraktLocalDataInActor() {
         watchlistMutationEpoch++
         recentWatchlistMutations.clear()
-        completedTraktWatchlistOutcomes.clear()
+        activeToggleOutcomeSlots.clear()
         database.withTransaction {
             database.watchlistDao().deleteAll()
             database.personalListDao().deleteAllItems()
@@ -932,11 +939,9 @@ class DefaultVelvetDataClient private constructor(
         }
     }
 
-    private fun recordTraktWatchlistOutcomeInActor(rowId: Long, outcome: TraktMutationSendResult) {
-        completedTraktWatchlistOutcomes[rowId] = outcome
-        while (completedTraktWatchlistOutcomes.size > MAX_TRACKED_WATCHLIST_OUTCOMES) {
-            val oldestKey = completedTraktWatchlistOutcomes.keys.firstOrNull() ?: break
-            completedTraktWatchlistOutcomes.remove(oldestKey)
+    private fun recordActiveToggleOutcomeInActor(rowId: Long, outcome: TraktMutationSendResult) {
+        if (activeToggleOutcomeSlots.containsKey(rowId)) {
+            activeToggleOutcomeSlots[rowId] = outcome
         }
     }
 
@@ -944,6 +949,7 @@ class DefaultVelvetDataClient private constructor(
         expectedTraktKey: TraktSessionKey,
         itemId: String,
         expectedRowId: Long?,
+        reportActiveToggleOutcome: Boolean = false,
     ): TraktMutationSendResult {
         var claimed: TraktWatchlistClaim.Claimed? = null
         try {
@@ -968,8 +974,13 @@ class DefaultVelvetDataClient private constructor(
                         dedupeKey = itemId,
                     )
                     if (liveRow == null || (expectedRowId != null && liveRow.id != expectedRowId)) {
+                        val recorded = if (reportActiveToggleOutcome && expectedRowId != null) {
+                            activeToggleOutcomeSlots[expectedRowId]
+                        } else {
+                            null
+                        }
                         return@runActorNonCancellable TraktWatchlistClaim.DoneNothingToSend(
-                            recordedOutcome = expectedRowId?.let { completedTraktWatchlistOutcomes[it] },
+                            recordedOutcome = recorded,
                         )
                     }
                     val mutation = runCatching {
@@ -1010,7 +1021,8 @@ class DefaultVelvetDataClient private constructor(
                     } else if (database.offlineMutationDao().findById(active.row.id) != null) {
                         TraktMutationSendResult.QUEUED_OFFLINE
                     } else {
-                        completedTraktWatchlistOutcomes[active.row.id] ?: TraktMutationSendResult.ALREADY_HANDLED
+                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                            ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
             }
@@ -1032,16 +1044,16 @@ class DefaultVelvetDataClient private constructor(
                         dedupeKey = itemId,
                     )
                     if (liveRow?.id != active.row.id) {
-                        return@runActorNonCancellable completedTraktWatchlistOutcomes[active.row.id]
+                        return@runActorNonCancellable (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
                             ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                     if (unmatched) {
                         handleUnmatchedTraktWatchlistMutationInActor(active.session.key, active.mutation, active.row.id)
-                        recordTraktWatchlistOutcomeInActor(active.row.id, TraktMutationSendResult.UNMATCHED)
+                        recordActiveToggleOutcomeInActor(active.row.id, TraktMutationSendResult.UNMATCHED)
                         TraktMutationSendResult.UNMATCHED
                     } else {
                         database.offlineMutationDao().deleteById(active.row.id)
-                        recordTraktWatchlistOutcomeInActor(active.row.id, TraktMutationSendResult.SUCCEEDED)
+                        recordActiveToggleOutcomeInActor(active.row.id, TraktMutationSendResult.SUCCEEDED)
                         TraktMutationSendResult.SUCCEEDED
                     }
                 }
@@ -1057,7 +1069,8 @@ class DefaultVelvetDataClient private constructor(
                         database.offlineMutationDao().recordFailure(active.row.id, e.errorCode)
                         TraktMutationSendResult.QUEUED_OFFLINE
                     } else {
-                        completedTraktWatchlistOutcomes[active.row.id] ?: TraktMutationSendResult.ALREADY_HANDLED
+                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                            ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
             } catch (_: Exception) {
@@ -1070,7 +1083,8 @@ class DefaultVelvetDataClient private constructor(
                         database.offlineMutationDao().recordFailure(active.row.id, "trakt_watchlist_error")
                         TraktMutationSendResult.QUEUED_OFFLINE
                     } else {
-                        completedTraktWatchlistOutcomes[active.row.id] ?: TraktMutationSendResult.ALREADY_HANDLED
+                        (if (reportActiveToggleOutcome) activeToggleOutcomeSlots[active.row.id] else null)
+                            ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
             }
@@ -1440,7 +1454,7 @@ class DefaultVelvetDataClient private constructor(
                     val switchedLocalVideo = prevActiveVideo != null && prevActiveVideo != targetVideoId
                     if (switchedLocalVideo) {
                         val oldKey = "${item.id}|$prevActiveVideo"
-                        pendingElapsedWatchedMs.remove(oldKey)
+                        playSessionWatchStates.remove(oldKey)
                         closedPlaySessionKeys.remove(oldKey)
                         lastPlaybackPositions.remove(oldKey)
                         explicitlyMarkedWatchedInPlay.remove(oldKey)
@@ -1448,7 +1462,10 @@ class DefaultVelvetDataClient private constructor(
                     // Any playback progress tick opens/re-opens the play session for this video.
                     closedPlaySessionKeys.remove(posKey)
                     if (isNewPlaySession) {
-                        pendingElapsedWatchedMs.remove(posKey)
+                        playSessionWatchStates[posKey] = PlaySessionWatchState(
+                            elapsedMs = 0L,
+                            startedWithNewPlaySession = true,
+                        )
                         lastPlaybackPositions.remove(posKey)
                         explicitlyMarkedWatchedInPlay.remove(posKey)
                     }
@@ -1459,8 +1476,8 @@ class DefaultVelvetDataClient private constructor(
                     } else {
                         (clampedPos - prevPos).coerceAtLeast(0L)
                     }
-                    val accumulatedMs = (pendingElapsedWatchedMs[posKey] ?: 0L) + tickDeltaMs
-                    pendingElapsedWatchedMs[posKey] = accumulatedMs
+                    val sessionState = playSessionWatchStates.getOrPut(posKey) { PlaySessionWatchState() }
+                    sessionState.elapsedMs += tickDeltaMs
                     lastPlaybackPositions[posKey] = clampedPos
                     lastActiveVideoIdByItem[item.id] = targetVideoId
 
@@ -1468,6 +1485,10 @@ class DefaultVelvetDataClient private constructor(
                         return@executeOnlineStremioLibraryWrite null
                     }
 
+                    val previewBaseTw = sessionState.timeWatchedBaselineMs
+                        ?: if (isNewPlaySession || switchedLocalVideo) 0L else (existing?.state?.timeWatchedMs ?: 0L)
+                    val previewBaseOw = sessionState.overallTimeWatchedBaselineMs
+                        ?: (existing?.state?.overallTimeWatchedMs ?: 0L)
                     val preview = LibraryProgressCalculator.applyProgress(
                         prevState = existing?.state ?: LibraryItemState(),
                         previousPlaybackPositionMs = prevPos,
@@ -1478,7 +1499,8 @@ class DefaultVelvetDataClient private constructor(
                         orderedVideoIds = emptyList(),
                         isSeek = isSeek,
                         isNewPlaySession = isNewPlaySession,
-                        explicitElapsedMs = accumulatedMs,
+                        sessionTimeWatchedTargetMs = previewBaseTw + sessionState.elapsedMs,
+                        sessionOverallTimeWatchedTargetMs = previewBaseOw + sessionState.elapsedMs,
                     )
                     val lastAttempt = lastProgressPushAttemptMs[item.id]
                     val shouldPushNow = preview.newlyCompleted ||
@@ -1488,7 +1510,7 @@ class DefaultVelvetDataClient private constructor(
                         lastAttempt == null ||
                         (now - lastAttempt) >= progressSyncIntervalMs
                     if (!shouldPushNow) {
-                        // Throttled transmission only: elapsed watch time stays accumulated in memory.
+                        // Throttled transmission only: session elapsed watch time stays in memory.
                         LibraryWriteResult.Throttled
                     } else {
                         // Throttle on last ATTEMPT so a 503 outage sends at most 1 GET+PUT per interval.
@@ -1504,12 +1526,22 @@ class DefaultVelvetDataClient private constructor(
                     emptyList()
                 }
                 val posKey = "${item.id}|$targetVideoId"
-                val accumulatorKey = if (pendingElapsedWatchedMs.containsKey(posKey)) posKey else (tickPosKey ?: posKey)
-
-                // S-C: Pending elapsed time is accumulated locally and cleared ONLY on a successful PUT.
-                // A lost-but-stored ack may over-count by at most one sync interval (~30s), accepted.
-                val elapsedToApply = pendingElapsedWatchedMs[accumulatorKey] ?: 0L
+                val stateKey = if (playSessionWatchStates.containsKey(posKey)) posKey else (tickPosKey ?: posKey)
+                val sessionState = playSessionWatchStates.getOrPut(stateKey) { PlaySessionWatchState() }
                 val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
+
+                // Idempotent watch time: capture the remote baseline once per play session from the
+                // fresh GET, then every write sets max(currentRemote, baseline + sessionElapsed).
+                if (sessionState.timeWatchedBaselineMs == null) {
+                    sessionState.timeWatchedBaselineMs = if (isNewPlaySession || sessionState.startedWithNewPlaySession || switchedVideo) {
+                        0L
+                    } else {
+                        baseItem?.state?.timeWatchedMs ?: 0L
+                    }
+                    sessionState.overallTimeWatchedBaselineMs = baseItem?.state?.overallTimeWatchedMs ?: 0L
+                }
+                val targetTimeWatched = sessionState.timeWatchedBaselineMs!! + sessionState.elapsedMs
+                val targetOverallTimeWatched = sessionState.overallTimeWatchedBaselineMs!! + sessionState.elapsedMs
                 val prevPos = if (isNewPlaySession) null else lastPlaybackPositions[posKey]
 
                 val progressResult = LibraryProgressCalculator.applyProgress(
@@ -1522,7 +1554,8 @@ class DefaultVelvetDataClient private constructor(
                     orderedVideoIds = orderedVideoIds,
                     isSeek = isSeek,
                     isNewPlaySession = isNewPlaySession,
-                    explicitElapsedMs = elapsedToApply,
+                    sessionTimeWatchedTargetMs = targetTimeWatched,
+                    sessionOverallTimeWatchedTargetMs = targetOverallTimeWatched,
                 )
 
                 val updated = if (baseItem != null) {
@@ -1560,12 +1593,9 @@ class DefaultVelvetDataClient private constructor(
                                 explicitlyMarkedWatchedInPlay.remove(posKey)
                             }
                             closedPlaySessionKeys.remove(posKey)
-                            val remaining = (pendingElapsedWatchedMs[accumulatorKey] ?: 0L) - elapsedToApply
-                            if (remaining <= 0L) {
-                                pendingElapsedWatchedMs.remove(accumulatorKey)
-                                if (accumulatorKey != posKey) pendingElapsedWatchedMs.remove(posKey)
-                            } else {
-                                pendingElapsedWatchedMs[accumulatorKey] = remaining
+                            if (stateKey != posKey) {
+                                playSessionWatchStates[posKey] = sessionState
+                                playSessionWatchStates.remove(stateKey)
                             }
                             lastPlaybackPositions[posKey] = progressResult.lastPlaybackPositionMs
                             lastActiveVideoIdByItem[item.id] = targetVideoId
@@ -1580,90 +1610,113 @@ class DefaultVelvetDataClient private constructor(
             positionMs: Long,
             durationMs: Long,
             videoId: String?,
-        ): LibraryWriteResult = executeOnlineStremioLibraryWrite(
-            itemId = item.id,
-            beforeRemoteCheckInActor = { session, existingEntity ->
-                val targetVideoId = videoId ?: existingEntity?.toDomain()?.state?.videoId ?: item.id
+        ): LibraryWriteResult {
+            var finishPosKey: String? = null
+            return executeOnlineStremioLibraryWrite(
+                itemId = item.id,
+                beforeRemoteCheckInActor = { session, existingEntity ->
+                    val targetVideoId = videoId ?: existingEntity?.toDomain()?.state?.videoId ?: item.id
+                    val posKey = "${item.id}|$targetVideoId"
+                    finishPosKey = posKey
+                    // S-C: finishPlaybackSession is idempotent per play session: the first successful
+                    // finish closes the session and later calls for the same session are no-ops.
+                    if (posKey in closedPlaySessionKeys) {
+                        return@executeOnlineStremioLibraryWrite LibraryWriteResult.Saved
+                    }
+                    val clampedPos = positionMs.coerceAtLeast(0L)
+                    val prevPos = lastPlaybackPositions[posKey]
+                    val trailingDeltaMs = if (prevPos != null) (clampedPos - prevPos).coerceAtLeast(0L) else 0L
+                    val sessionState = playSessionWatchStates.getOrPut(posKey) { PlaySessionWatchState() }
+                    sessionState.elapsedMs += trailingDeltaMs
+                    lastPlaybackPositions[posKey] = clampedPos
+                    if (session is StremioSessionState.SignedIn) {
+                        lastProgressPushAttemptMs[item.id] = clockMs()
+                    }
+                    null
+                },
+            ) { _, existingEntity, baseItem, now ->
+                val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
                 val posKey = "${item.id}|$targetVideoId"
-                // S-C: finishPlaybackSession is idempotent per play session: the first successful
-                // finish closes the session and later calls for the same session are no-ops.
                 if (posKey in closedPlaySessionKeys) {
-                    return@executeOnlineStremioLibraryWrite LibraryWriteResult.Saved
+                    return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
                 }
-                if (session is StremioSessionState.SignedIn) {
-                    lastProgressPushAttemptMs[item.id] = clockMs()
+                val orderedVideoIds = if (item.type == "series") {
+                    getOrderedVideoIdsFromCacheInActor(item.type, item.id)
+                } else {
+                    emptyList()
                 }
-                null
-            },
-        ) { _, existingEntity, baseItem, now ->
-            val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
-            val posKey = "${item.id}|$targetVideoId"
-            if (posKey in closedPlaySessionKeys) {
-                return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
-            }
-            val orderedVideoIds = if (item.type == "series") {
-                getOrderedVideoIdsFromCacheInActor(item.type, item.id)
-            } else {
-                emptyList()
-            }
-            val explicitMark = posKey in explicitlyMarkedWatchedInPlay
-            val clampedPos = positionMs.coerceAtLeast(0L)
-            val prevPos = lastPlaybackPositions[posKey]
-            val trailingDeltaMs = if (prevPos != null) (clampedPos - prevPos).coerceAtLeast(0L) else 0L
-            val accumulatedMs = (pendingElapsedWatchedMs[posKey] ?: 0L) + trailingDeltaMs
+                val explicitMark = posKey in explicitlyMarkedWatchedInPlay
+                val clampedPos = positionMs.coerceAtLeast(0L)
+                val stateKey = if (playSessionWatchStates.containsKey(posKey)) posKey else (finishPosKey ?: posKey)
+                val sessionState = playSessionWatchStates.getOrPut(stateKey) { PlaySessionWatchState() }
+                val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
+                if (sessionState.timeWatchedBaselineMs == null) {
+                    sessionState.timeWatchedBaselineMs = if (switchedVideo) {
+                        0L
+                    } else {
+                        baseItem?.state?.timeWatchedMs ?: 0L
+                    }
+                    sessionState.overallTimeWatchedBaselineMs = baseItem?.state?.overallTimeWatchedMs ?: 0L
+                }
+                val targetTimeWatched = sessionState.timeWatchedBaselineMs!! + sessionState.elapsedMs
+                val targetOverallTimeWatched = sessionState.overallTimeWatchedBaselineMs!! + sessionState.elapsedMs
 
-            val endedState = LibraryProgressCalculator.applyPlaybackEnded(
-                prevState = baseItem?.state ?: LibraryItemState(videoId = targetVideoId),
-                positionMs = clampedPos,
-                durationMs = durationMs,
-                nowEpochMs = now,
-                explicitlyMarkedWatchedInPlay = explicitMark,
-                videoId = targetVideoId,
-                additionalElapsedMs = accumulatedMs,
-                orderedVideoIds = orderedVideoIds,
-            )
-
-            val updated = if (baseItem != null) {
-                baseItem.copy(
-                    name = item.name.ifBlank { baseItem.name },
-                    poster = item.poster ?: baseItem.poster,
-                    mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
-                    state = endedState,
+                val endedState = LibraryProgressCalculator.applyPlaybackEnded(
+                    prevState = baseItem?.state ?: LibraryItemState(videoId = targetVideoId),
+                    positionMs = clampedPos,
+                    durationMs = durationMs,
+                    nowEpochMs = now,
+                    explicitlyMarkedWatchedInPlay = explicitMark,
+                    videoId = targetVideoId,
+                    orderedVideoIds = orderedVideoIds,
+                    sessionTimeWatchedTargetMs = targetTimeWatched,
+                    sessionOverallTimeWatchedTargetMs = targetOverallTimeWatched,
                 )
-            } else {
-                StremioLibraryItem(
-                    id = item.id,
-                    name = item.name,
-                    type = item.type,
-                    poster = item.poster,
-                    posterShape = item.posterShape,
-                    removed = true,
-                    temp = true,
-                    ctimeEpochMs = now,
-                    mtimeEpochMs = now,
-                    state = endedState,
-                )
-            }
 
-            OnlineLibraryTransformResult.Write(
-                OnlineLibraryTransformOutcome(
-                    updatedItem = updated,
-                    mirror = MirrorMetadata(
-                        isMirror = existingEntity?.velvetAddedMirror ?: false,
-                        traktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                        matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                val updated = if (baseItem != null) {
+                    baseItem.copy(
+                        name = item.name.ifBlank { baseItem.name },
+                        poster = item.poster ?: baseItem.poster,
+                        mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
+                        state = endedState,
+                    )
+                } else {
+                    StremioLibraryItem(
+                        id = item.id,
+                        name = item.name,
+                        type = item.type,
+                        poster = item.poster,
+                        posterShape = item.posterShape,
+                        removed = true,
+                        temp = true,
+                        ctimeEpochMs = now,
+                        mtimeEpochMs = now,
+                        state = endedState,
+                    )
+                }
+
+                OnlineLibraryTransformResult.Write(
+                    OnlineLibraryTransformOutcome(
+                        updatedItem = updated,
+                        mirror = MirrorMetadata(
+                            isMirror = existingEntity?.velvetAddedMirror ?: false,
+                            traktAccountScope = existingEntity?.mirrorTraktAccountScope,
+                            matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                        ),
+                        onCommitInActor = {
+                            closedPlaySessionKeys.add(posKey)
+                            playSessionWatchStates.remove(stateKey)
+                            if (stateKey != posKey) playSessionWatchStates.remove(posKey)
+                            lastPlaybackPositions.remove(posKey)
+                            if (stateKey != posKey) lastPlaybackPositions.remove(stateKey)
+                            explicitlyMarkedWatchedInPlay.remove(posKey)
+                            if (lastActiveVideoIdByItem[item.id] == targetVideoId) {
+                                lastActiveVideoIdByItem.remove(item.id)
+                            }
+                        },
                     ),
-                    onCommitInActor = {
-                        closedPlaySessionKeys.add(posKey)
-                        lastPlaybackPositions.remove(posKey)
-                        pendingElapsedWatchedMs.remove(posKey)
-                        explicitlyMarkedWatchedInPlay.remove(posKey)
-                        if (lastActiveVideoIdByItem[item.id] == targetVideoId) {
-                            lastActiveVideoIdByItem.remove(item.id)
-                        }
-                    },
-                ),
-            )
+                )
+            }
         }
 
         override suspend fun markWatched(
@@ -1729,7 +1782,7 @@ class DefaultVelvetDataClient private constructor(
                             matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                         ),
                         onCommitInActor = {
-                            pendingElapsedWatchedMs.remove(posKey)
+                            playSessionWatchStates.remove(posKey)
                             closedPlaySessionKeys.remove(posKey)
                             if (watched) {
                                 explicitlyMarkedWatchedInPlay.add(posKey)
@@ -1884,7 +1937,7 @@ class DefaultVelvetDataClient private constructor(
             executeOnlineStremioLibraryWrite(itemId = itemId) { _, existingEntity, baseItem, now ->
                 val clearItemState: () -> Unit = {
                     val prefix = "$itemId|"
-                    pendingElapsedWatchedMs.keys.removeAll { it.startsWith(prefix) }
+                    playSessionWatchStates.keys.removeAll { it.startsWith(prefix) }
                     closedPlaySessionKeys.removeAll { it.startsWith(prefix) }
                     lastPlaybackPositions.keys.removeAll { it.startsWith(prefix) }
                     explicitlyMarkedWatchedInPlay.removeAll { it.startsWith(prefix) }
@@ -2137,7 +2190,7 @@ class DefaultVelvetDataClient private constructor(
                                         mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE,
                                         dedupeKey = item.id,
                                     )
-                                    enqueuedRowId = database.offlineMutationDao().insert(
+                                    val insertedRowId = database.offlineMutationDao().insert(
                                         OfflineMutationEntity(
                                             accountScope = traktScope,
                                             mutationType = if (add) {
@@ -2150,6 +2203,8 @@ class DefaultVelvetDataClient private constructor(
                                             createdAtMs = traktNow,
                                         ),
                                     )
+                                    enqueuedRowId = insertedRowId
+                                    activeToggleOutcomeSlots[insertedRowId] = null
                                 }
                             }
                         } else {
@@ -2172,12 +2227,22 @@ class DefaultVelvetDataClient private constructor(
             traktEnqueueFailure?.let { return it }
 
             // 4. Send ordered durable Trakt mutation and map through the single result table.
-            onBeforeDirectTraktWatchlistSend?.invoke()
-            val traktSendResult = sendTraktWatchlistMutationForItem(
-                expectedTraktKey = startTrakt.key,
-                itemId = item.id,
-                expectedRowId = enqueuedRowId,
-            )
+            //    Remove the active outcome slot in finally so it is retained until consumed or cancelled
+            //    without any bounded LRU eviction.
+            val rowId = enqueuedRowId
+            val traktSendResult = try {
+                onBeforeDirectTraktWatchlistSend?.invoke()
+                sendTraktWatchlistMutationForItem(
+                    expectedTraktKey = startTrakt.key,
+                    itemId = item.id,
+                    expectedRowId = rowId,
+                    reportActiveToggleOutcome = true,
+                )
+            } finally {
+                if (rowId != null) {
+                    runActorNonCancellable { activeToggleOutcomeSlots.remove(rowId) }
+                }
+            }
             return mapToggleWatchlistResult(item.id, stremioResult, traktSendResult)
         }
 
@@ -3369,6 +3434,7 @@ class DefaultVelvetDataClient private constructor(
             var failed = 0
             var droppedAsStale = snap.initialDropped
             var skipped = 0
+            var alreadyHandled = 0
 
             val connectedKey = (snap.traktSession as? TraktSessionState.Connected)?.key
             val scrobbleRepo = scrobble as DefaultTraktScrobbleRepository
@@ -3412,14 +3478,14 @@ class DefaultVelvetDataClient private constructor(
                                 expectedTraktKey = connectedKey,
                                 itemId = entity.dedupeKey,
                                 expectedRowId = entity.id,
+                                reportActiveToggleOutcome = false,
                             )
                         ) {
                             TraktMutationSendResult.SUCCEEDED -> succeeded++
                             TraktMutationSendResult.QUEUED_OFFLINE -> failed++
                             TraktMutationSendResult.UNMATCHED -> skipped++
-                            TraktMutationSendResult.SESSION_CHANGED,
-                            TraktMutationSendResult.ALREADY_HANDLED,
-                            -> droppedAsStale++
+                            TraktMutationSendResult.SESSION_CHANGED -> droppedAsStale++
+                            TraktMutationSendResult.ALREADY_HANDLED -> alreadyHandled++
                         }
                     }
                 }
@@ -3431,6 +3497,7 @@ class DefaultVelvetDataClient private constructor(
                 failed = failed,
                 droppedAsStale = droppedAsStale,
                 skippedByGuard = skipped,
+                alreadyHandled = alreadyHandled,
             )
         }
     }
@@ -3442,7 +3509,6 @@ class DefaultVelvetDataClient private constructor(
         private const val SCROBBLE_HISTORY_RECONCILE_WINDOW_MS = 10L * 60L * 1000L
         private const val CONFLICT_HISTORY_QUERY_PAD_MS = 60L * 1000L
         private const val DEFAULT_CONFLICT_PARK_DURATION_MS = 24L * 60L * 60L * 1000L
-        private const val MAX_TRACKED_WATCHLIST_OUTCOMES = 256
         private const val KEY_LAST_SYNC_MS = "stremio_last_sync_ms"
         private const val KEY_STREMIO_DATA_OWNER = "stremio_data_owner"
         private const val KEY_TRAKT_DATA_OWNER = "trakt_data_owner"
