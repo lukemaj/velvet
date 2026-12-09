@@ -35,3 +35,40 @@ class AbortableCallFactoryTest {
         assertNull("abortAll threw ${failure.get()}", failure.get())
     }
 }
+
+class AbortableCallFactoryTrackingTest {
+    private val server = okhttp3.mockwebserver.MockWebServer()
+
+    @org.junit.After
+    fun tearDown() = server.shutdown()
+
+    private fun request(): Request {
+        server.enqueue(okhttp3.mockwebserver.MockResponse().setBody("x".repeat(1024)))
+        return Request.Builder().url(server.url("/media")).build()
+    }
+
+    @Test
+    fun aCallStaysTrackedWhileItsBodyIsOpenAndUntrackedOnceClosed() {
+        server.start()
+        val factory = AbortableCallFactory()
+        val call = factory.newCall(request())
+        val response = call.execute() // headers received; the data source now reads the body
+        factory.abortAll()
+        org.junit.Assert.assertTrue("abortAll reaches a transfer in progress", call.isCanceled())
+        response.close()
+
+        val next = factory.newCall(request())
+        next.execute().close()
+        factory.abortAll()
+        org.junit.Assert.assertFalse("a finished transfer is no longer tracked", next.isCanceled())
+    }
+
+    @Test
+    fun aClonedCallIsTracked() {
+        server.start()
+        val factory = AbortableCallFactory()
+        val clone = factory.newCall(request()).clone()
+        factory.abortAll()
+        org.junit.Assert.assertTrue(clone.isCanceled())
+    }
+}
