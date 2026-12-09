@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.16] - 2026-12-09
+
+### Changed
+
+- Round 8 second-review follow-ups: stop writing the unread lastResolvedUrl; a PCM retry while paused shows the first frame at once and keeps scoring paused
+
 ## [0.1.15] - 2026-12-09
 
 ### Changed

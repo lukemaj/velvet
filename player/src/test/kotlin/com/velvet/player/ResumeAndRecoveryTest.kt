@@ -183,6 +183,7 @@ class ResumeAndRecoveryTest {
         assertEquals(10_000L, saved.positionMs)
         assertEquals(60_000L, saved.durationMs)
         assertTrue("stamped now", saved.updatedAtMs >= before)
+        assertEquals("the stream URL is not stored", null, saved.lastResolvedUrl)
     }
 
     @Test

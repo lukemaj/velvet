@@ -239,4 +239,26 @@ class ControllerWiringTest {
         // One bump retiring the failing player before the restart, one for the rebuild's release.
         assertEquals(before + 2, controller.playerGenerationForTest)
     }
+
+    @Test
+    fun aPcmRetryWhilePausedShowsTheFirstFrameAtOnceAndKeepsScoringPaused() {
+        started(request())
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        controller.togglePlayPause() // the viewer pauses
+
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+        assertFalse("rebuilt player starts covered", controller.startupRevealedForTest)
+
+        // The rebuilt, paused player renders its first frame: no audio will start, so it is shown now
+        // (no 3 s reveal timeout has elapsed: the looper clock has not advanced).
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        assertTrue("revealed at the first frame", controller.startupRevealedForTest)
+        assertFalse("scoring stays paused", controller.scoringEligibleForTest)
+    }
 }

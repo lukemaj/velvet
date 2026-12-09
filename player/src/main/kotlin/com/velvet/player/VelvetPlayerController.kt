@@ -454,6 +454,13 @@ class VelvetPlayerController(
         exo.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
         exo.playWhenReady = viewer.playWhenReady
         exo.prepare()
+        if (!viewer.playWhenReady) {
+            // Rebuilt while the viewer is paused: no audio will start, so the first frame is shown at
+            // once (not after the reveal timeout), and scoring stays paused until the viewer resumes.
+            val counters = readCounters()
+            metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
+            startup.onPausedStartup(System.nanoTime())
+        }
 
         markStartup("prepare")
         logRedacted(
@@ -777,7 +784,7 @@ class VelvetPlayerController(
             positionMs = pos,
             durationMs = dur,
             updatedAtMs = System.currentTimeMillis(),
-            lastResolvedUrl = currentResolvedUrl,
+            // No lastResolvedUrl: the stream URL always comes from the requested source.
         )
         scope.launch(Dispatchers.IO) {
             runCatching { resumeStore.save(record) }
@@ -1101,6 +1108,7 @@ class VelvetPlayerController(
     internal val startupRevealedForTest: Boolean get() = startup.revealed
     internal val scoredWindowStartNsForTest: Long get() = windowStartNs
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
+    internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
