@@ -91,5 +91,24 @@ class StoredAccountOwnerTest {
         // Transitioning to TRAKT_DUE or a real owner clears browsingDuringWipe atomically.
         assertTrue(restarted.record(AccountOwner.TRAKT_DUE))
         assertEquals(null, restarted.browsingDuringWipe)
+        assertEquals(AccountOwner.WipeViewer.None, restarted.wipeViewer)
+    }
+
+    @Test
+    fun legacyWipeDueWithoutWipeViewerKeyReadsAsUnknownWhileNewWipeDueReadsAsNone() {
+        val legacyPrefs = Prefs().apply {
+            memory["scope"] = AccountOwner.WIPE_DUE
+            disk["scope"] = AccountOwner.WIPE_DUE
+        }
+        val legacy = StoredAccountOwner(legacyPrefs)
+        assertEquals(AccountOwner.WIPE_DUE, legacy.scope)
+        assertEquals(AccountOwner.WipeViewer.Unknown, legacy.wipeViewer)
+
+        val freshPrefs = Prefs()
+        val fresh = StoredAccountOwner(freshPrefs)
+        assertTrue(fresh.record(AccountOwner.WIPE_DUE))
+        val reloaded = StoredAccountOwner(Prefs().apply { memory.putAll(freshPrefs.disk); disk.putAll(freshPrefs.disk) })
+        assertEquals(AccountOwner.WIPE_DUE, reloaded.scope)
+        assertEquals(AccountOwner.WipeViewer.None, reloaded.wipeViewer)
     }
 }

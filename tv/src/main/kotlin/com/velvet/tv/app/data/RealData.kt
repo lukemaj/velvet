@@ -1058,13 +1058,24 @@ class RealData(
         skipSegments = skipSegments,
     )
 
+    private fun startupPending(): Pending? {
+        val onRecord = Pending.entries.firstOrNull { it.marker == owner.scope }
+        // A legacy WIPE_DUE written by a build without wipe-viewer tracking may have admitted a
+        // viewer who connected Trakt; disconnect Trakt first before wiping or admitting anyone.
+        return if (onRecord == Pending.Wipe && owner.wipeViewer == AccountOwner.WipeViewer.Unknown) {
+            Pending.Trakt
+        } else {
+            onRecord
+        }
+    }
+
     // Last in the class on purpose: these start work that touches the caches and sessions
     // declared above, and must not run before every one of them exists.
     init {
         scope.launch(io) {
             // Surface a persisted blocking boundary right away so cold start shows the finishing
             // screen instead of staying on Starting while the first settle runs or waits.
-            val onRecord = Pending.entries.firstOrNull { it.marker == owner.scope }
+            val onRecord = startupPending()
             if (onRecord?.keepsEveryoneOut == true) {
                 boundary.withLock {
                     if (pending == null) {
@@ -1093,9 +1104,9 @@ class RealData(
         reported = now
         if (atStart) {
             // A boundary that was cut short last time is finished before anything is shown.
-            pending = Pending.entries.firstOrNull { it.marker == owner.scope }
+            pending = startupPending()
             if (pending == Pending.Wipe) {
-                ownerAfterWipe = owner.browsingDuringWipe
+                ownerAfterWipe = (owner.wipeViewer as? AccountOwner.WipeViewer.Known)?.scope
             }
             if (pending != null) {
                 val wasSigningOut = pending == Pending.SignOut
@@ -1151,7 +1162,7 @@ class RealData(
             // restart cannot forget who may have connected Trakt. Fail closed if persistence fails.
             ownerAfterWipe = now
             val wipeOnRecord = owner.scope == AccountOwner.WIPE_DUE || owner.record(AccountOwner.WIPE_DUE)
-            val viewerOnRecord = wipeOnRecord && (owner.browsingDuringWipe == now || owner.recordBrowsingDuringWipe(now))
+            val viewerOnRecord = wipeOnRecord && (owner.wipeViewer == AccountOwner.WipeViewer.Known(now) || owner.recordBrowsingDuringWipe(now))
             if (!viewerOnRecord) {
                 if (session.value == null) session.value = AccountSession(epoch, signedIn = false) else if (current != NO_ACCOUNT) hide()
                 return
@@ -1220,13 +1231,23 @@ class RealData(
  * until Trakt is disconnected, then [WIPE_DUE] until everything stored is wiped.
  */
 interface AccountOwner {
+    /** Distinguishes no viewer yet, a known viewer, and a legacy [WIPE_DUE] without viewer tracking. */
+    sealed interface WipeViewer {
+        data object None : WipeViewer
+        data class Known(val scope: String) : WipeViewer
+        data object Unknown : WipeViewer
+    }
+
     val scope: String?
 
     /**
      * Who has browsed on this TV while [WIPE_DUE] is pending, persisted across restarts so a
      * different viewer after a restart or unreadable-credentials read cannot inherit their Trakt.
      */
-    val browsingDuringWipe: String? get() = null
+    val wipeViewer: WipeViewer get() = browsingDuringWipe?.let(WipeViewer::Known) ?: WipeViewer.None
+
+    /** Convenience view of [wipeViewer] when a known viewer scope is persisted. */
+    val browsingDuringWipe: String? get() = (wipeViewer as? WipeViewer.Known)?.scope
 
     /** Writes the record through to disk. False when it could not be written: then it does not count as recorded. */
     fun record(holder: String?): Boolean
@@ -1243,7 +1264,7 @@ interface AccountOwner {
 
 class InMemoryAccountOwner : AccountOwner {
     override var scope: String? = null
-    override var browsingDuringWipe: String? = null
+    override var wipeViewer: AccountOwner.WipeViewer = AccountOwner.WipeViewer.None
 
     /** A disk that will not take the write. */
     var refusesWrites = false
@@ -1256,14 +1277,14 @@ class InMemoryAccountOwner : AccountOwner {
         val previous = scope
         scope = holder
         if (holder != AccountOwner.WIPE_DUE || previous != AccountOwner.WIPE_DUE) {
-            browsingDuringWipe = null
+            wipeViewer = AccountOwner.WipeViewer.None
         }
         return true
     }
 
     override fun recordBrowsingDuringWipe(viewer: String?): Boolean {
         if (refusesWrites || refuses(viewer)) return false
-        browsingDuringWipe = viewer
+        wipeViewer = viewer?.let(AccountOwner.WipeViewer::Known) ?: AccountOwner.WipeViewer.None
         return true
     }
 }

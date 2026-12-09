@@ -217,6 +217,16 @@ interface OfflineMutationDao {
     suspend fun updatePayloadAndAttempt(id: Long, payloadJson: String, attemptCount: Int)
 
     @Query(
+        "UPDATE offline_mutations SET mutationType = :mutationType, payloadJson = :payloadJson, createdAtMs = :createdAtMs, attemptCount = 0, lastError = NULL WHERE id = :id",
+    )
+    suspend fun promoteInPlace(
+        id: Long,
+        mutationType: String,
+        payloadJson: String,
+        createdAtMs: Long,
+    ): Int
+
+    @Query(
         "DELETE FROM offline_mutations WHERE accountScope = :accountScope AND mutationType = :mutationType AND dedupeKey = :dedupeKey",
     )
     suspend fun deleteByDedupeKey(accountScope: String, mutationType: String, dedupeKey: String)

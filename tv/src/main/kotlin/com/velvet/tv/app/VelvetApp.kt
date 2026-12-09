@@ -346,17 +346,36 @@ class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
     constructor(context: Context) : this(context.getSharedPreferences("account_owner", Context.MODE_PRIVATE))
 
     private var onDisk: String? = prefs.getString(KEY, null)
-    private var onDiskWipeViewer: String? = prefs.getString(KEY_WIPE_VIEWER, null)
+    private var onDiskWipeViewer: AccountOwner.WipeViewer = when {
+        onDisk != AccountOwner.WIPE_DUE -> AccountOwner.WipeViewer.None
+        else -> when (val raw = prefs.getString(KEY_WIPE_VIEWER, null)) {
+            null -> AccountOwner.WipeViewer.Unknown
+            "" -> AccountOwner.WipeViewer.None
+            else -> AccountOwner.WipeViewer.Known(raw)
+        }
+    }
 
     override val scope: String? get() = onDisk
 
-    override val browsingDuringWipe: String? get() = onDiskWipeViewer
+    override val wipeViewer: AccountOwner.WipeViewer get() = onDiskWipeViewer
 
     override fun record(holder: String?): Boolean {
-        val nextWipeViewer = if (holder == AccountOwner.WIPE_DUE && onDisk == AccountOwner.WIPE_DUE) onDiskWipeViewer else null
+        val nextWipeViewer: AccountOwner.WipeViewer
+        val persistedViewer: String?
+        if (holder == AccountOwner.WIPE_DUE) {
+            nextWipeViewer = if (onDisk == AccountOwner.WIPE_DUE) onDiskWipeViewer else AccountOwner.WipeViewer.None
+            persistedViewer = when (nextWipeViewer) {
+                AccountOwner.WipeViewer.None -> ""
+                is AccountOwner.WipeViewer.Known -> nextWipeViewer.scope
+                AccountOwner.WipeViewer.Unknown -> null
+            }
+        } else {
+            nextWipeViewer = AccountOwner.WipeViewer.None
+            persistedViewer = null
+        }
         val written = prefs.edit()
             .putString(KEY, holder)
-            .putString(KEY_WIPE_VIEWER, nextWipeViewer)
+            .putString(KEY_WIPE_VIEWER, persistedViewer)
             .commit()
         if (written) {
             onDisk = holder
@@ -366,8 +385,9 @@ class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
     }
 
     override fun recordBrowsingDuringWipe(viewer: String?): Boolean {
-        val written = prefs.edit().putString(KEY_WIPE_VIEWER, viewer).commit()
-        if (written) onDiskWipeViewer = viewer
+        val next = viewer?.takeIf { it.isNotEmpty() }?.let(AccountOwner.WipeViewer::Known) ?: AccountOwner.WipeViewer.None
+        val written = prefs.edit().putString(KEY_WIPE_VIEWER, viewer.orEmpty()).commit()
+        if (written) onDiskWipeViewer = next
         return written
     }
 

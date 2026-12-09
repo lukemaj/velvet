@@ -1397,4 +1397,89 @@ class AccountSessionTest {
         assertTrue(owner2.browsingDuringWipe != null)
         assertEquals(RealData.Gate.SignedIn, f2.real.gate.value)
     }
+
+    @Test
+    fun legacyWipeDueRecordWithoutViewerDisconnectsTraktOnColdStartBeforeNextViewer() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+
+        fun legacyWipeDuePrefs(): android.content.SharedPreferences {
+            val map = HashMap<String, String?>().apply {
+                put("scope", AccountOwner.WIPE_DUE)
+                // Legacy build never wrote "wipe_viewer": B may have browsed and connected Trakt.
+            }
+            return object : android.content.SharedPreferences {
+                override fun getString(key: String, defValue: String?): String? = map[key] ?: defValue
+                override fun contains(key: String): Boolean = map.containsKey(key)
+                override fun getAll(): MutableMap<String, *> = map
+                override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+                override fun getInt(key: String, defValue: Int): Int = defValue
+                override fun getLong(key: String, defValue: Long): Long = defValue
+                override fun getFloat(key: String, defValue: Float): Float = defValue
+                override fun getBoolean(key: String, defValue: Boolean): Boolean = defValue
+                override fun registerOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) = Unit
+                override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) = Unit
+                override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+                    private val edits = HashMap<String, String?>()
+                    private val removals = HashSet<String>()
+                    override fun putString(key: String, value: String?) = apply {
+                        if (value == null) removals.add(key) else edits[key] = value
+                    }
+                    override fun remove(key: String) = apply { removals.add(key); edits.remove(key) }
+                    override fun clear() = apply { map.clear() }
+                    override fun commit(): Boolean {
+                        removals.forEach { map.remove(it) }
+                        map.putAll(edits)
+                        return true
+                    }
+                    override fun apply() { commit() }
+                    override fun putStringSet(key: String, values: MutableSet<String>?) = this
+                    override fun putInt(key: String, value: Int) = this
+                    override fun putLong(key: String, value: Long) = this
+                    override fun putFloat(key: String, value: Float) = this
+                    override fun putBoolean(key: String, value: Boolean) = this
+                }
+            }
+        }
+
+        // Case 1: Legacy WIPE_DUE on disk, wipe keeps failing, cold start with unreadable credentials,
+        // then C signs in while Trakt is unreachable: MUST disconnect Trakt before admitting C.
+        val legacyOwner1 = com.velvet.tv.app.StoredAccountOwner(legacyWipeDuePrefs())
+        val stored1 = Stored().apply { fails = true }
+        val f1 = Fixture(backgroundScope, dispatcher, local = stored1, owner = legacyOwner1, startAs = noUser)
+        // Cold start already disconnected Trakt before anyone could enter (or holds FinishingSignOut if unreachable).
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(
+            "legacy WIPE_DUE without wipe_viewer must disconnect Trakt on cold start",
+            f1.signOutCalls.any { it.startsWith("disconnectTrakt") },
+        )
+
+        // Case 2: Legacy WIPE_DUE on disk, wipe SUCCEEDS on cold start, Trakt is unreachable:
+        // MUST NOT wipe to clean and admit C without disconnecting Trakt first.
+        val legacyOwner2 = com.velvet.tv.app.StoredAccountOwner(legacyWipeDuePrefs())
+        val stored2 = Stored().apply { fails = false }
+        val traktBlocked = CompletableDeferred<Unit>()
+        val base = Fixture(backgroundScope, dispatcher, local = Stored(), owner = InMemoryAccountOwner(), startAs = noUser)
+        base.traktCannotBeReached = true
+        val real2 = RealData(base.client, backgroundScope, io = dispatcher, work = dispatcher, local = stored2, owner = legacyOwner2)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals("legacy WIPE_DUE with unreachable Trakt must show FinishingSignOut", RealData.Gate.FinishingSignOut, real2.gate.value)
+        assertEquals("wipe must not run before legacy Trakt disconnect succeeds", 0, stored2.wipes)
+
+        base.account.value = signedInAs("user-c")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertFalse("C must not be admitted while legacy WIPE_DUE Trakt disconnect is pending", real2.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, real2.gate.value)
+
+        // Once Trakt disconnects, wipe runs and C is admitted cleanly.
+        base.traktCannotBeReached = false
+        real2.retryPending()
+        runCurrent()
+        assertTrue(real2.accountKnown)
+        assertTrue(real2.localStoresOpen)
+        assertEquals(RealData.Gate.SignedIn, real2.gate.value)
+        assertTrue(traktBlocked.complete(Unit))
+    }
 }
