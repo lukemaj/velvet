@@ -520,5 +520,50 @@ class SkipSegmentMergerTest {
             listOf(out(INTRO, 0, 60_000, ANI_SKIP)),
             SkipSegmentMerger.merge(evidence, 1_440_000),
         )
+
+        // Zero-extent protected scene (endMs == startMs) is NOT handled by keepClearOf when a skip
+        // starts at the same timestamp; ONLY the final global guard drops it.
+        val zeroExtentEvidence = listOf(
+            seg(THE_INTRO_DB, CREDITS, 60_000, 90_000),
+            SkipEvidence.ProtectedScene(CHAPTERS, startMs = 60_000, endMs = 60_000),
+        )
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(zeroExtentEvidence, 1_440_000),
+        )
+
+        // Direct unit tests of the guard itself across all skip types, open-ended spans, and remainders.
+        val scenes = listOf(
+            SkipEvidence.ProtectedScene(CHAPTERS, startMs = 60_000, endMs = 60_000),
+            SkipEvidence.ProtectedScene(CHAPTERS, startMs = 1_260_000, endMs = null),
+        )
+        assertEquals(
+            out(INTRO, 0, 60_000, ANI_SKIP),
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(INTRO, 0, 90_000, ANI_SKIP)),
+        )
+        assertEquals(
+            out(RECAP, 0, 60_000, CHAPTERS),
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(RECAP, 0, 80_000, CHAPTERS)),
+        )
+        assertEquals(
+            out(CREDITS, 1_200_000, 1_260_000, THE_INTRO_DB),
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(CREDITS, 1_200_000, null, THE_INTRO_DB)),
+        )
+        assertEquals(
+            out(PREVIEW, 1_200_000, 1_260_000, CHAPTERS),
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(PREVIEW, 1_200_000, 1_320_000, CHAPTERS)),
+        )
+        assertEquals(
+            null,
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(CREDITS, 60_000, 90_000, THE_INTRO_DB)),
+        )
+        assertEquals(
+            null,
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(CREDITS, 1_259_500, 1_440_000, THE_INTRO_DB)),
+        )
+        assertEquals(
+            out(CREDITS, 1_320_000, 1_440_000, CHAPTERS),
+            SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(CREDITS, 1_320_000, 1_440_000, CHAPTERS)),
+        )
     }
 }

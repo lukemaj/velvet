@@ -561,16 +561,20 @@ internal class TrackFlagsMatroskaExtractor(
                 val draft = chapterStack.removeLastOrNull() ?: return
                 val valid = !draft.hidden && draft.enabled && !draft.hasExternalSegment && draft.startNs != null
                 if (!valid) return
-                val startMs = draft.startNs!! / 1_000_000L
-                val endMs = draft.endNs?.let { it / 1_000_000L }?.takeIf { it > startMs }
-                val boundedChildren = draft.children.mapNotNull { child ->
-                    clampChapterToBounds(child, startMs, endMs)
+                val startNs = draft.startNs!!
+                val startMs = startNs / 1_000_000L
+                // Preserve zero/sub-ms explicit ends (endNs >= startNs -> endMs == startMs) instead
+                // of turning them into null (open-ended), so a zero-length Credits atom never falls
+                // back to media duration. Keep all children intact so protected descendants are
+                // never discarded before SkipSegmentMerger sees their starts and explicit bounds.
+                val endMs = draft.endNs?.let { endNs ->
+                    if (endNs >= startNs) endNs / 1_000_000L else null
                 }
                 val chapter = ContainerChapter(
                     title = selectChapterTitle(draft.displays),
                     startMs = startMs,
                     endMs = endMs,
-                    children = boundedChildren,
+                    children = draft.children.toList(),
                 )
                 if (chapterStack.isEmpty()) {
                     currentEdition?.chapters?.add(chapter)
@@ -603,27 +607,6 @@ internal class TrackFlagsMatroskaExtractor(
             }
             else -> super.endMasterElement(id)
         }
-    }
-
-    private fun clampChapterToBounds(
-        chapter: ContainerChapter,
-        minStartMs: Long,
-        maxEndMs: Long?,
-    ): ContainerChapter? {
-        val startMs = maxOf(chapter.startMs, minStartMs)
-        if (maxEndMs != null && startMs >= maxEndMs) return null
-        val rawEnd = chapter.endMs
-        val endMs = if (maxEndMs != null && rawEnd != null) minOf(rawEnd, maxEndMs) else rawEnd
-        if (endMs != null && endMs <= startMs) return null
-        val childMaxEnd = when {
-            endMs != null && maxEndMs != null -> minOf(endMs, maxEndMs)
-            endMs != null -> endMs
-            else -> maxEndMs
-        }
-        val clampedChildren = chapter.children.mapNotNull { child ->
-            clampChapterToBounds(child, startMs, childMaxEnd)
-        }
-        return chapter.copy(startMs = startMs, endMs = endMs, children = clampedChildren)
     }
 
     private fun resetChapterDrafts() {
