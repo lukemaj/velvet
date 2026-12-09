@@ -1,10 +1,16 @@
 # Changelog
 
-## [0.4.4] - 2026-12-09
+## [0.4.5] - 2026-12-09
 
 ### Changed
 
 - Milestone 4 skip follow-ups: read MKV/MP4 container chapters and map Kitsu ids to MyAnimeList ids for AniSkip (#19, #20)
+
+## [0.4.4] - 2026-12-09
+
+### Changed
+
+- AGENTS.md: merging to main is pre-approved when the exact head is green
 
 ## [0.4.3] - 2026-12-09
 
