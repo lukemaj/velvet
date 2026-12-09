@@ -75,6 +75,13 @@ echo "RESUME_SAVED positionMs=${SAVED_MS:-none}"
 "$SCRIPT_DIR/check-tv-idle.sh"
 
 adb -s "$TV_ADB" logcat -c
+# Stream the app's lines to a file: during 4K playback the TV's main log buffer wraps within
+# seconds, so a later `logcat -d` can no longer see the relaunch, PREPARE or 404 lines.
+RELAUNCH_LOG="$(mktemp)"
+adb -s "$TV_ADB" logcat -v monotonic -s VelvetTelemetry:I VelvetBench:I > "$RELAUNCH_LOG" 2>/dev/null &
+RELAUNCH_LOG_PID=$!
+trap 'kill "$RELAUNCH_LOG_PID" 2>/dev/null || true; rm -f "$RELAUNCH_LOG"' EXIT
+sleep 1
 # Mark the relaunch on the TV's own log clock so the resume time needs no host/TV clock sync.
 adb -s "$TV_ADB" shell log -t VelvetBench "RELAUNCH_START fixture=${FIXTURE_ID}"
 adb -s "$TV_ADB" shell am start -W --activity-clear-task -n "$ACTIVITY" \
@@ -84,7 +91,7 @@ adb -s "$TV_ADB" shell am start -W --activity-clear-task -n "$ACTIVITY" \
 
 RESUMED=0
 for _ in $(seq 1 40); do
-  LOGS="$(adb -s "$TV_ADB" logcat -d -v monotonic -s VelvetTelemetry:I VelvetBench:I 2>/dev/null || true)"
+  LOGS="$(cat "$RELAUNCH_LOG" 2>/dev/null || true)"
   if echo "$LOGS" | grep -q "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch"; then
     RESUMED=1
     break
@@ -121,8 +128,8 @@ elif (( RESUME_POS_MS - SAVED_MS > 3000 || SAVED_MS - RESUME_POS_MS > 3000 )); t
 fi
 
 # Time to resumed, visible playback: relaunch marker to VIDEO_REVEALED on the TV clock (gate: <= 3 s).
-T_START="$(echo "$LOGS" | grep "RELAUNCH_START fixture=${FIXTURE_ID}" | tail -n 1 | awk '{print $1}')"
-T_REVEAL="$(echo "$LOGS" | grep "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | awk '{print $1}')"
+T_START="$(echo "$LOGS" | grep "RELAUNCH_START fixture=${FIXTURE_ID}" | tail -n 1 | awk '{print $1}' || true)"
+T_REVEAL="$(echo "$LOGS" | grep "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | awk '{print $1}' || true)"
 RESUME_MS="$(python3 -c "print(int(round((float('${T_REVEAL}') - float('${T_START}')) * 1000)))" 2>/dev/null || echo -1)"
 echo "RESUME_TIME relaunch_to_reveal_ms=${RESUME_MS} gate_ms=3000"
 if [[ "$RESUME_MS" -lt 0 || "$RESUME_MS" -gt 3000 ]]; then

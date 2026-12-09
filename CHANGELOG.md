@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.5] - 2026-12-09
+
+### Changed
+
+- Process-death proof streams the relaunch log so the TV's wrapping log buffer cannot hide the 404, PREPARE and relaunch marker lines
+
 ## [0.1.4] - 2026-12-09
 
 ### Changed
