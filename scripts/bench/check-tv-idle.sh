@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Public-safe idle check for a physical Google TV over ADB.
+# Usage: TV_ADB=<host:port> ./scripts/bench/check-tv-idle.sh
+# Exits 0 only if nobody appears to be actively using the TV.
+
+if [[ -z "${TV_ADB:-}" ]]; then
+  echo "ERROR: TV_ADB environment variable is required (e.g. TV_ADB=<host:port>)." >&2
+  exit 2
+fi
+
+adb connect "$TV_ADB" >/dev/null 2>&1 || true
+
+FOCUS_OUT="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"' 2>/dev/null || true)"
+POWER_OUT="$(adb -s "$TV_ADB" shell 'dumpsys power | grep -E "mWakefulness="' 2>/dev/null || true)"
+HDMI_OUT="$(adb -s "$TV_ADB" shell 'dumpsys hdmi_control | grep -E "mActiveSource:" | head -n 5' 2>/dev/null || true)"
+MEDIA_OUT="$(adb -s "$TV_ADB" shell 'dumpsys media_session | grep -E "package=|state=PlaybackState" | head -n 40' 2>/dev/null || true)"
+
+WAKEFULNESS="$(echo "$POWER_OUT" | grep -oE 'mWakefulness=[A-Za-z]+' | head -n 1 || echo "mWakefulness=Unknown")"
+CURRENT_FOCUS="$(echo "$FOCUS_OUT" | grep 'mCurrentFocus=' | head -n 1 || true)"
+
+echo "TV_IDLE_CHECK wakefulness=${WAKEFULNESS}"
+
+# Check for any actively PLAYING media session outside Velvet debug harness.
+ACTIVE_PLAYING="$(echo "$MEDIA_OUT" | awk '
+  /package=/ { pkg=$0 }
+  /state=PlaybackState \{state=PLAYING/ {
+    if (pkg !~ /com\.velvet\.tv/) { print pkg " -> PLAYING" }
+  }
+')"
+if [[ -n "$ACTIVE_PLAYING" ]]; then
+  echo "BUSY: Active external media playback detected." >&2
+  exit 1
+fi
+
+# An HDMI device that is the CEC active source means someone is watching an input.
+ACTIVE_SOURCE="$(echo "$HDMI_OUT" | grep -oE 'mActiveSource: \(0x[0-9a-fA-F]+, 0x[0-9a-fA-F]+\)' | head -n 1 || true)"
+if [[ -n "$ACTIVE_SOURCE" ]]; then
+  ACTIVE_LOGICAL="$(echo "$ACTIVE_SOURCE" | sed -E 's/.*\((0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+)\)/\1/')"
+  ACTIVE_PHYSICAL="$(echo "$ACTIVE_SOURCE" | sed -E 's/.*\((0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+)\)/\2/')"
+  if [[ "$ACTIVE_LOGICAL" != "0x00" && "$ACTIVE_LOGICAL" != "0x0f" && "$ACTIVE_LOGICAL" != "0xff" \
+        && "$ACTIVE_PHYSICAL" != "0x0000" && "$ACTIVE_PHYSICAL" != "0xffff" ]]; then
+    echo "BUSY: HDMI-CEC active source is an external device (${ACTIVE_SOURCE})." >&2
+    exit 1
+  fi
+fi
+
+# If TV is asleep/dozing and nothing is playing, TV is idle.
+if [[ "$WAKEFULNESS" == "mWakefulness=Asleep" || "$WAKEFULNESS" == "mWakefulness=Dozing" ]]; then
+  echo "IDLE: TV is asleep/dozing with no active media playback."
+  exit 0
+fi
+
+# TV is Awake: check if an HDMI input or non-launcher user app is focused.
+if echo "$CURRENT_FOCUS" | grep -qE 'com\.tcl\.tv/com\.tcl\.tv\.TVActivity'; then
+  echo "BUSY: TV is awake on live TV / HDMI input." >&2
+  exit 1
+fi
+
+if [[ -z "$CURRENT_FOCUS" ]]; then
+  echo "BUSY: TV is awake but the focused window could not be read; refusing without evidence." >&2
+  exit 1
+fi
+
+if echo "$CURRENT_FOCUS" | grep -qE 'com\.velvet\.tv|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|StatusBar|NotificationShade|FallbackHome'; then
+  echo "IDLE: TV is awake on launcher or Velvet harness with no external media playing."
+  exit 0
+fi
+
+echo "BUSY: TV is awake in another foreground app." >&2
+exit 1

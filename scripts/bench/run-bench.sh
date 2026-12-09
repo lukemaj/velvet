@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Public-safe Milestone 1 TV benchmark runner.
+# Supplies all private URLs/hashes exclusively via runtime environment variables (never committed).
+#
+# Required env:
+#   TV_ADB=<host:port>
+#   FIXTURE_ID=<sanitized_fixture_id>
+#   SOURCE_TYPE=remote_torrent|direct_http
+# Optional env:
+#   SERVER_URL=<http://...>        (required for remote_torrent)
+#   INFO_HASH=<hash>               (required for remote_torrent)
+#   FILE_IDX=<int>                 (optional; omit for guessFileIdx)
+#   SOURCES=<csv>                  (optional tracker/dht sources)
+#   SEASON=<int> EPISODE=<int>     (optional seriesInfo)
+#   STREAM_URL=<http://...>        (required for direct_http)
+#   SUBTITLES_ENABLED=true|false   (default false)
+#   SUBTITLE_LANG=<lang>           (optional)
+#   WINDOW_SEC=<int>               (default 90)
+#   TAIL_SEC=<int>                 (default 10)
+#   SEEK_SCHEDULE_SEC=<csv>        (optional)
+#   SEEK_TARGETS_SEC=<csv>         (optional)
+#   WINDOW_AFTER_LAST_SEEK=true|false
+#   SELF_CHECK_INJECT_GAP_MS=<int> (default 0)
+#   TARGET_BUFFER_MB=<int>         (default 0 -> formula default)
+#   SHOW_HUD=true|false            (default false during clean bench runs)
+#   OUT_DIR=<dir>                  (optional local output dir outside git)
+#   CAPTURE_POST_WINDOW_PNG=0|1    (optional post-window screencap into OUT_DIR)
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Log lines match this fixture id as an exact field (pass_a2_r1 never matches pass_a2_r10).
+seen() { [[ -n "$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" "$1" "$FIXTURE_ID")" ]]; }
+PKG="com.velvet.tv.debug"
+ACTIVITY="com.velvet.tv.debug/com.velvet.tv.MainActivity"
+
+: "${TV_ADB:?TV_ADB is required}"
+: "${FIXTURE_ID:?FIXTURE_ID is required}"
+: "${SOURCE_TYPE:?SOURCE_TYPE is required}"
+
+WINDOW_SEC="${WINDOW_SEC:-90}"
+TAIL_SEC="${TAIL_SEC:-10}"
+SUBTITLES_ENABLED="${SUBTITLES_ENABLED:-false}"
+WINDOW_AFTER_LAST_SEEK="${WINDOW_AFTER_LAST_SEEK:-false}"
+SELF_CHECK_INJECT_GAP_MS="${SELF_CHECK_INJECT_GAP_MS:-0}"
+TARGET_BUFFER_MB="${TARGET_BUFFER_MB:-0}"
+SHOW_HUD="${SHOW_HUD:-false}"
+TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
+
+"$SCRIPT_DIR/check-tv-idle.sh"
+
+TMP_LOG="$(mktemp)"
+TMP_INT_LOG="$(mktemp)"
+LOG_PID=""
+INT_PID=""
+cleanup() {
+  [[ -n "$LOG_PID" ]] && kill "$LOG_PID" 2>/dev/null || true
+  [[ -n "$INT_PID" ]] && kill "$INT_PID" 2>/dev/null || true
+  rm -f "$TMP_LOG" "$TMP_INT_LOG"
+}
+trap cleanup EXIT
+
+adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+adb -s "$TV_ADB" logcat -c
+
+# Stream key tags so noisy system logs cannot rotate out Velvet or HDR/Dolby events on long runs.
+adb -s "$TV_ADB" logcat -v time VelvetTelemetry:I DolbyModule:D PictureManager2:D DispService:I THAL_Video:I '*:S' > "$TMP_LOG" 2>/dev/null &
+LOG_PID=$!
+
+# Stream interference and GC lines via single-process native logcat -e (cleanly killable, no pipeline hang).
+adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|velvet\.tv\.debug.*GC|system_server.*GC' > "$TMP_INT_LOG" 2>/dev/null &
+INT_PID=$!
+
+CMD=(adb -s "$TV_ADB" shell am start -W -n "$ACTIVITY"
+  --es fixture_id "$FIXTURE_ID"
+  --es content_key "$FIXTURE_ID"
+  --es source_type "$SOURCE_TYPE"
+  --ez subtitles_enabled "$SUBTITLES_ENABLED"
+  --ei window_sec "$WINDOW_SEC"
+  --ei tail_sec "$TAIL_SEC"
+  --ez window_after_last_seek "$WINDOW_AFTER_LAST_SEEK"
+  --ei self_check_inject_gap_ms "$SELF_CHECK_INJECT_GAP_MS"
+  --ei target_buffer_mb "$TARGET_BUFFER_MB"
+  --ez show_hud "$SHOW_HUD"
+  --ez resume_from_saved false
+  --ez telemetry_enabled true
+)
+
+[[ -n "${SERVER_URL:-}" ]] && CMD+=(--es server_url "$SERVER_URL")
+[[ -n "${INFO_HASH:-}" ]] && CMD+=(--es info_hash "$INFO_HASH")
+[[ -n "${FILE_IDX:-}" ]] && CMD+=(--ei file_idx "$FILE_IDX")
+[[ -n "${SOURCES:-}" ]] && CMD+=(--es sources "$SOURCES")
+[[ -n "${SEASON:-}" ]] && CMD+=(--ei season "$SEASON")
+[[ -n "${EPISODE:-}" ]] && CMD+=(--ei episode "$EPISODE")
+[[ -n "${STREAM_URL:-}" ]] && CMD+=(--es stream_url "$STREAM_URL")
+[[ -n "${SUBTITLE_LANG:-}" ]] && CMD+=(--es subtitle_lang "$SUBTITLE_LANG")
+[[ -n "${PREFERRED_AUDIO_MIME:-}" ]] && CMD+=(--es preferred_audio_mime "$PREFERRED_AUDIO_MIME")
+[[ -n "${SEEK_SCHEDULE_SEC:-}" ]] && CMD+=(--es seek_schedule_sec "$SEEK_SCHEDULE_SEC")
+[[ -n "${SEEK_TARGETS_SEC:-}" ]] && CMD+=(--es seek_targets_sec "$SEEK_TARGETS_SEC")
+
+echo "LAUNCHING fixture=${FIXTURE_ID} window=${WINDOW_SEC}s tail=${TAIL_SEC}s subs=${SUBTITLES_ENABLED}"
+"${CMD[@]}" >/dev/null
+
+START_TS="$(date +%s)"
+WINDOW_CLOSED_SEEN=0
+BENCH_DONE_SEEN=0
+SF_SUMMARY=""
+AUDIO_HAL_SUMMARY=""
+MEDIA_METRICS_SUMMARY=""
+INTERFERENCE_REPORT=""
+CONTAMINATED=0
+
+while true; do
+  NOW_TS="$(date +%s)"
+  ELAPSED="$((NOW_TS - START_TS))"
+  if [[ "$ELAPSED" -ge "$TIMEOUT_SEC" ]]; then
+    echo "TIMEOUT waiting for fixture=${FIXTURE_ID} after ${ELAPSED}s" >&2
+    break
+  fi
+
+  if [[ "$WINDOW_CLOSED_SEEN" -eq 0 ]] && seen WINDOW_CLOSED; then
+    WINDOW_CLOSED_SEEN=1
+    echo "WINDOW_CLOSED observed at +${ELAPSED}s; checking interference and running post-window tail checks."
+
+    # Stop interference stream BEFORE our own post-window dumps/captures so we never self-contaminate.
+    kill "$INT_PID" 2>/dev/null || true
+    wait "$INT_PID" 2>/dev/null || true
+    INT_PID=""
+    CONTAMINATED=0
+    INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
+
+    SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk '/SurfaceView\[com\.velvet\.tv\.debug.*\(BLAST\)/{p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
+    # Secondary drop cross-check required by the spec; post-window only, never inside the scored window.
+    MEDIA_METRICS_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.metrics' 2>/dev/null | LC_ALL=C grep -E 'android.media.mediacodec\.(frames-rendered|frames-dropped|codec|mime)' | tail -n 8 || true)"
+    AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | LC_ALL=C awk '/^Output thread/{p=25} p>0{print;p--}' | LC_ALL=C grep -iE 'Output thread|HAL format|Processing format|Standby:|underrun|xrun|Frames written' | head -n 25 || true)"
+
+    if [[ -n "${OUT_DIR:-}" && "${CAPTURE_POST_WINDOW_PNG:-0}" == "1" ]]; then
+      mkdir -p "$OUT_DIR"
+      adb -s "$TV_ADB" exec-out screencap -p > "${OUT_DIR}/${FIXTURE_ID}_post_window.png" || true
+    fi
+  fi
+
+  if seen BENCH_COMPLETE; then
+    BENCH_DONE_SEEN=1
+    break
+  fi
+  if seen BENCH_INCOMPLETE; then
+    echo "BENCH_INCOMPLETE: scored window ended before its configured duration (fixture=${FIXTURE_ID})." >&2
+    break
+  fi
+  if seen PLAYER_ERROR; then
+    echo "PLAYER_ERROR observed for fixture=${FIXTURE_ID}" >&2
+    break
+  fi
+  sleep 2
+done
+
+# Single end-of-run dumpsys meminfo call only (never mid-run).
+MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo ${PKG}" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
+CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b | grep ${PKG}" 2>/dev/null | head -n 1 || true)"
+TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
+TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
+HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
+
+echo "=== LOCAL RESULT (not sanitized; aggregate before publishing): ${FIXTURE_ID} ==="
+echo "MEMINFO: ${MEMINFO_LINE}"
+echo "CPU_TAIL: ${CPU_LINE}"
+echo "${INTERFERENCE_REPORT}"
+echo "SUMMARY_LINE: ${TELEMETRY_SUMMARY_LINE}"
+CUE_OK=1
+"$SCRIPT_DIR/cue-gate.sh" "$TMP_LOG" "$FIXTURE_ID" "$SUBTITLES_ENABLED" "${SEEK_SCHEDULE_SEC:-}" "$WINDOW_AFTER_LAST_SEEK" || CUE_OK=0
+echo "TELEMETRY_JSON:"
+echo "$TELEMETRY_JSON"
+echo "HDR_SYSTEMUI_SUMMARY:"
+echo "$HDR_SYS_SUMMARY"
+echo "AUDIO_HAL_TAIL:"
+echo "$AUDIO_HAL_SUMMARY"
+echo "SURFACEFLINGER_TAIL:"
+echo "$SF_SUMMARY"
+echo "MEDIA_METRICS_TAIL:"
+echo "${MEDIA_METRICS_SUMMARY:-}"
+
+if [[ -n "${OUT_DIR:-}" ]]; then
+  mkdir -p "$OUT_DIR"
+  printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
+  # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
+  grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
+fi
+
+adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+if [[ "$CONTAMINATED" -eq 1 ]]; then
+  echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
+  exit 3
+fi
+[[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 ]]

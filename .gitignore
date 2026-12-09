@@ -1,0 +1,31 @@
+# Gradle & build outputs
+.gradle/
+**/build/
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# Local machine & private config (never commit)
+local.properties
+*.local.json
+.env
+.env.*
+
+# Keystores & signing
+*.jks
+*.keystore
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Scratch & benchmark dumps (never commit raw logs or captures)
+scratch/
+bench-out/
+*.log
+*.png

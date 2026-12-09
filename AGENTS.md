@@ -1,0 +1,66 @@
+# Velvet Agent Rules
+
+Velvet is an open-source (GPL-3.0) native Kotlin Google TV client for existing Stremio addons, accounts, and user-configured remote streaming servers. Read `VISION.md`, `MISSION.md`, and `OBJECTIVE.md` before changing scope.
+
+## Build and test commands
+
+Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 35`, `minSdk = 28`, ABIs `armeabi-v7a` and `arm64-v8a`):
+
+```sh
+./gradlew testDebugUnitTest assembleDebug
+```
+
+- Run unit and contract tests (`:core:model`, `:core:stremio`, `:core:storage`, `:player`) via `./gradlew testDebugUnitTest`.
+- Test a change to controller wiring through the real `VelvetPlayerController` with Robolectric (`player/src/test/kotlin/com/velvet/player/ControllerWiringTest.kt`), not only the extracted state classes.
+- Use the Google TV emulator (`velvet_googletv_34`) for build, install, and UI-flow checks only.
+- Run all 4K Dolby Vision, HDR10+, Dolby Atmos, memory (PSS), and smoothness proofs on the physical reference Google TV.
+
+## Module boundaries
+
+| Module | Ownership |
+| --- | --- |
+| `:core:model` | Pure JVM Kotlin models (`StreamSource`, `RemoteServerConfig`, `TelemetryRedactor`). Zero Android dependencies. Local on-device P2P torrenting must stay unrepresentable. |
+| `:core:stremio` | Pure JVM Kotlin remote streaming server and Stremio protocol clients (`RemoteStreamingServerClient` matching `Stremio/stremio-video` `createTorrent.js @cba59fe`). |
+| `:core:storage` | Room SQLite persistence (resume positions, cache) and app-private runtime preferences. |
+| `:player` | Media3 playback engine pinned to match `org.jellyfin.media3:media3-ffmpeg-decoder`, `SurfaceView` rendering, HTTP/1.1 keep-alive `OkHttpDataSource`, bounded `LoadControl`, `OnFrameRenderedListener` freeze and `DecoderCounters` drop telemetry. |
+| `:app` | Google TV application shell. |
+
+Keep Media3 pinned to the exact version matching `org.jellyfin.media3:media3-ffmpeg-decoder` (currently Media3 `1.9.0` with `1.9.0+1`). Keep `android:largeHeap="false"` unless a measured benchmark justifies an experiment.
+
+## Public-repository privacy rules
+
+`lukemaj/velvet` is a public repository. Treat the following as secrets and never put them in Git, commits, Issues, PRs, committed scripts, `logcat`, telemetry output, or public APKs:
+
+- LAN or private IP addresses and local hostnames.
+- Personal names, account identifiers, credentials, tokens, or API keys.
+- Addon transport URLs, torrent `infoHash` values, magnet links, or tracker lists with tokens.
+- Personal media titles, file paths, or library contents.
+- Raw benchmark logs, `dumpsys` dumps, screenshots containing private content, or private thread links.
+
+Supply runtime server URLs and test fixtures only via `adb shell am start --es` extras, environment variables to `scripts/bench/` scripts, or app-private storage. Pass every logged stream string through `TelemetryRedactor`. Public benchmark tables report sanitized fixture IDs and aggregate numbers only.
+
+For public or distributed APKs, build with shared third-party API keys empty. Local-only builds may read keys from untracked `local.properties`, never committed.
+
+## GPL-3.0 and reuse hygiene
+
+- Permitted references (with attribution and GPL-3.0 compliance): GPL-3.0 projects (`NuvioMedia/NuvioTV`, `aradhyas8/Alder`, `sauliiin/open-Stremio`, `allecsc/Stremio-Kai`, `jellyfin/jellyfin-androidx-media`) and MIT projects (`usegreymatter/glassplayer`, `Stremio/stremio-core`).
+- Never copy code from GPL-2.0-only repositories (`damontecres/Wholphin`, `Stremio/stremio-web`) or AGPL-3.0 repositories (`torsher-app/torsher`).
+- Never use Stremio trademarked names or logos in Velvet branding or UI assets.
+- Keep third-party notices and GPL-3.0 corresponding source obligations accurate for bundled native libraries, including `media3-ffmpeg-decoder`.
+
+## Physical TV ADB benchmark protocol
+
+Before every ADB install, update, launch, or benchmark run on the reference TV:
+
+1. Check whether anyone is using the TV using `TV_ADB=<host:port> scripts/bench/check-tv-idle.sh` (verifies foreground app, wakefulness, HDMI active source, and `dumpsys media_session`). Stop immediately and report if the TV is in use.
+2. Never modify TV system settings (`settings put`, `pm disable`, picture or sound menus).
+3. Keep tunneled playback OFF (enabling it crashed `audioserver` on this firmware) and disable frame-rate switching when `display.supportedModes.size <= 1`.
+4. Never run `dumpsys meminfo` mid-playback or at start-of-soak; it triggers an explicit GC pause. Run `dumpsys meminfo` once at end-of-run only.
+5. Check `logcat` and `dumpsys` on every run for external `screencap` or `dumpsys` polling interference (`scripts/bench/check-interference.sh`). Record and repeat any contaminated run.
+6. Run post-window `SurfaceFlinger` dumps and `screencap` checks only during a 10 s tail after the scored window closes.
+7. Run the on-TV `MediaCodec.OnFrameRenderedListener` injected-gap self-check (cross-checked against `DecoderCounters.renderedOutputBufferCount`) before scoring passes.
+8. Require human confirmation on the TV's own Dolby Vision and HDR10+ indicators for pre-flight HDR/DV calibration.
+
+## Versioning and delivery
+
+Repository versions are managed by `versionctl` via `.version-policy.json`, `VERSION`, and `CHANGELOG.md`. Never edit `VERSION` manually. Releases, tags on `main`, and artifact publication require explicit human authorization.
