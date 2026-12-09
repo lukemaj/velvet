@@ -515,4 +515,39 @@ class ControllerWiringTest {
         controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
         assertTrue("re-enabling does not resurrect stale bitmap cue", shown.last().isEmpty())
     }
+
+    @Test
+    fun pauseInsidePostSeekCooldownCancelsPendingBoundarySoResumeSchedulesANewOne() {
+        started(request(windowSec = 60))
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        val gen = controller.playerGenerationForTest
+        controller.onHardwareFrameRendered(gen, System.nanoTime())
+        idle()
+
+        // Seek and enter the 2 s post-READY cooldown.
+        controller.seekTo(10_000L)
+        controller.playerListenerForTest.onPlaybackStateChanged(androidx.media3.common.Player.STATE_READY)
+        controller.onHardwareFrameRendered(gen, System.nanoTime() + 1_000_000L)
+        idle()
+        assertTrue("cooldown boundary scheduled after first post-seek frame", controller.hasPendingCooldownForTest)
+
+        // Pause inside the 2 s cooldown: cancels the old boundary runnable.
+        controller.togglePlayPause()
+        assertFalse("pause cancels the pending cooldown runnable", controller.hasPendingCooldownForTest)
+
+        // Resume and render a frame: schedules a fresh cooldown boundary for the post-resume frame.
+        controller.togglePlayPause()
+        val afterResumeNs = System.nanoTime() + 1_000_000L
+        controller.onHardwareFrameRendered(gen, afterResumeNs)
+        idle()
+        assertTrue("fresh cooldown boundary scheduled after resume", controller.hasPendingCooldownForTest)
+        assertFalse("still inside the fresh post-resume cooldown", controller.scoringEligibleForTest)
+
+        // Let the fresh post-resume cooldown boundary elapse and verify scoring opens cleanly.
+        val newBoundaryNs = afterResumeNs + EligibleIntervalMetricsTracker.DEFAULT_POST_READY_COOLDOWN_NS
+        val waitMs = ((newBoundaryNs - System.nanoTime()) / 1_000_000L + 20L).coerceAtLeast(0L)
+        if (waitMs > 0L) Thread.sleep(waitMs)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2_100L))
+        assertTrue("eligible interval opens at the fresh post-resume cooldown boundary", controller.scoringEligibleForTest)
+    }
 }

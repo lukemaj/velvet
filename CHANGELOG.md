@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.31] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 18 Gemini follow-ups: cancel pending post-seek cooldown runnable on pause and mark selfCheckGapInjected/selfCheckInjectedAtNs @Volatile
+
 ## [0.1.30] - 2026-12-09
 
 ### Changed

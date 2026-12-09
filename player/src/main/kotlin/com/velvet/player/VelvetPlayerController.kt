@@ -148,8 +148,8 @@ class VelvetPlayerController(
     private var pcmRetryCount: Int = 0
     private var pcmFallbackActive: Boolean = false
     private var expiredUrlRecoveries: Int = 0
-    private var selfCheckGapInjected: Boolean = false
-    private var selfCheckInjectedAtNs: Long = -1L
+    @Volatile private var selfCheckGapInjected: Boolean = false
+    @Volatile private var selfCheckInjectedAtNs: Long = -1L
     private val sessionGuard = PlaybackSessionGuard()
     private val startup = StartupCoordinator(StartupEffects())
     private val pcmRetry = OneShotPcmRetry(
@@ -572,6 +572,7 @@ class VelvetPlayerController(
         if (exo.playWhenReady) {
             val counters = readCounters()
             metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
+            cancelPendingCooldown()
             if (!startup.revealed) startup.onPausedStartup(System.nanoTime())
             exo.pause()
             persistResumePositionNow()
@@ -1223,6 +1224,7 @@ class VelvetPlayerController(
     internal val videoDecoderCountersForTest: DecoderCounters? get() = videoDecoderCounters
     internal val callFactoryForTest: AbortableCallFactory? get() = callFactory
     internal val transferListenerForTest: RedactedTransferListener? get() = transferListener
+    internal val hasPendingCooldownForTest: Boolean get() = pendingCooldownRunnable != null
 
     private fun subtitleViewAspect(): Float {
         val view = subtitleView ?: return 0f
