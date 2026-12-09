@@ -254,4 +254,100 @@ class SubtitleRelaunchTest {
         org.junit.Assert.assertFalse("test store closed", db.isOpen)
         org.junit.Assert.assertSame("previous store back", before, AppStores.resumeStore(context))
     }
+
+    /** Slow storage: blocks an IO thread (as a slow Room open would), not the caller's dispatcher. */
+    private suspend fun slowIo(ms: Long) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Thread.sleep(ms) }
+
+    private fun record(key: String, url: String, positionMs: Long) =
+        PlaybackResumeRecord(key, StreamSource.DirectHttp(url), positionMs, 60_000L, 1L)
+
+    /** An in-memory process store whose reads can be shaped by [read]. */
+    private fun useStore(read: suspend (com.velvet.core.storage.PlaybackResumeDao, Int) -> com.velvet.core.storage.PlaybackResumeEntity?): com.velvet.core.storage.PlaybackResumeDao {
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.velvet.core.storage.VelvetDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val dao = db.playbackResumeDao()
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val shaped = object : com.velvet.core.storage.PlaybackResumeDao by dao {
+            override suspend fun getByContentKey(contentKey: String) = read(dao, calls.getAndIncrement())
+        }
+        AppStores.useForTest(context, PlaybackResumeStore(shaped, ownedDatabase = db))
+        return dao
+    }
+
+    @Test
+    fun aRelaunchUsesOneRecordForSourceAndPosition() {
+        // The first read sees source A at 10 s; any later read would see source B at 40 s.
+        val dao = useStore { d, n -> d.getByContentKey(if (n == 0) "rowA" else "rowB") }
+        runBlocking {
+            PlaybackResumeStore(dao).save(record("rowA", "http://127.0.0.1:9/a.mp4", 10_000L))
+            PlaybackResumeStore(dao).save(record("rowB", "http://127.0.0.1:9/b.mp4", 40_000L))
+        }
+        DebugConfigStore(context).saveLastContentKey("fx")
+        Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        waitFor { prepareLine() != null }
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/a.mp4")))
+        assertTrue(prepare, prepare.contains("startPosMs=10000"))
+    }
+
+    @Test
+    fun aRelaunchLookupThatFinishesAfterOnStopStartsNothing() {
+        val dao = useStore { d, _ -> slowIo(800); d.getByContentKey("fx") }
+        runBlocking { PlaybackResumeStore(dao).save(record("fx", "http://127.0.0.1:9/a.mp4", 10_000L)) }
+        DebugConfigStore(context).saveLastContentKey("fx")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        launched.pause().stop() // Home while the lookup is still running
+        val end = System.currentTimeMillis() + 4_000L
+        while (System.currentTimeMillis() < end) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        org.junit.Assert.assertNull("nothing prepared in the background", prepareLine())
+    }
+
+    @Test
+    fun aRelaunchLookupThatFinishesWhileStartedDoesPrepare() {
+        // Control for the test above: the same slow lookup, but the activity stays started.
+        val dao = useStore { d, _ -> slowIo(800); d.getByContentKey("fx") }
+        runBlocking { PlaybackResumeStore(dao).save(record("fx", "http://127.0.0.1:9/a.mp4", 10_000L)) }
+        DebugConfigStore(context).saveLastContentKey("fx")
+        Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        waitFor { prepareLine() != null }
+        assertTrue(prepareLine().orEmpty().contains("startPosMs=10000"))
+    }
+
+    @Test
+    fun aSlowFirstRoomOpenOnAColdRelaunchStillResumes() {
+        val dao = useStore { d, _ -> slowIo(3_000); d.getByContentKey("fx") }
+        runBlocking { PlaybackResumeStore(dao).save(record("fx", "http://127.0.0.1:9/a.mp4", 10_000L)) }
+        DebugConfigStore(context).saveLastContentKey("fx")
+        Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        // Advance the main looper's clock with real time so the lookup deadline can fire.
+        val end = System.currentTimeMillis() + 8_000L
+        while (prepareLine() == null && System.currentTimeMillis() < end) {
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            Thread.sleep(100)
+        }
+        assertTrue("resumed instead of manual input", prepareLine().orEmpty().contains("startPosMs=10000"))
+    }
+
+    @Test
+    fun replacingAndRestoringTestStoresDoesNotLeak() {
+        val before = AppStores.resumeStore(context)
+        fun memoryStore(): Pair<PlaybackResumeStore, androidx.room.RoomDatabase> {
+            val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.velvet.core.storage.VelvetDatabase::class.java).allowMainThreadQueries().build()
+            return PlaybackResumeStore(db.playbackResumeDao(), ownedDatabase = db) to db
+        }
+        val (first, firstDb) = memoryStore()
+        val (second, secondDb) = memoryStore()
+        AppStores.useForTest(context, first)
+        runBlocking { first.get("warm-up") }
+        AppStores.useForTest(context, second)
+        org.junit.Assert.assertFalse("replaced test store closed", firstDb.isOpen)
+        runBlocking { second.get("warm-up") }
+        AppStores.restoreAfterTest()
+        AppStores.restoreAfterTest() // idempotent
+        org.junit.Assert.assertFalse(secondDb.isOpen)
+        org.junit.Assert.assertSame(before, AppStores.resumeStore(context))
+    }
 }

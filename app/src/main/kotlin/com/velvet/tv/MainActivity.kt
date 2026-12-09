@@ -197,10 +197,13 @@ class MainActivity : AppCompatActivity() {
         if (lastKey != null) {
             lifecycleScope.launch {
                 launchSequence.resumeThenStart(
-                    // Through the save queue: an immediate reopen after a source switch sees that switch.
-                    lookup = { controller.readResumeRecord(lastKey) },
+                    // Through the save queue (an immediate reopen after a source switch sees that switch),
+                    // patient enough for a slow first Room open on a cold relaunch.
+                    lookup = { controller.readResumeRecord(lastKey, RELAUNCH_LOOKUP_DEADLINE_MS) },
                     none = none,
-                    start = { saved ->
+                    start = start@{ saved ->
+                    // A lookup that completes after onStop must not start playback in the background.
+                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return@start
                     val serverCfg = debugConfigStore.getServerConfig()
                     val simulateExpired = extras?.getString(EXTRA_SIMULATE_EXPIRED_URL)
                     val telemetryEnabled = extras?.getBoolean(
@@ -228,6 +231,8 @@ class MainActivity : AppCompatActivity() {
                             resumeFromSaved = true,
                             telemetryEnabled = telemetryEnabled,
                         ),
+                        // One record: this row's source and its position together (no second Room read).
+                        saved,
                     )
                     },
                 )
@@ -490,6 +495,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         internal const val STATE_PLAYING_EXTRAS = "velvet_playing_extras"
+        /** A cold relaunch may wait this long for a slow first Room open before giving up on resume. */
+        internal const val RELAUNCH_LOOKUP_DEADLINE_MS = 10_000L
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SOURCE_TYPE = "source_type"
         const val EXTRA_STREAM_URL = "stream_url"

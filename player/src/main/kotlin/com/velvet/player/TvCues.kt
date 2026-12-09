@@ -37,19 +37,38 @@ internal object TvCues {
         return 0.2126 * channel(Color.red(color)) + 0.7152 * channel(Color.green(color)) + 0.0722 * channel(Color.blue(color))
     }
 
+    private fun drawsGlyph(c: Char): Boolean {
+        if (c.isWhitespace() || Character.isISOControl(c)) return false
+        // Zero-width and format characters (ZWSP, ZWNJ, ZWJ, word joiner, BOM, ...) draw nothing.
+        return Character.getType(c) != Character.FORMAT.toInt()
+    }
+
+    /** At least one pixel that is not fully transparent (an empty DVB region has none). */
+    private fun hasOpaquePixel(bitmap: android.graphics.Bitmap): Boolean {
+        val row = IntArray(bitmap.width)
+        for (y in 0 until bitmap.height) {
+            bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+            if (row.any { Color.alpha(it) != 0 }) return true
+        }
+        return false
+    }
+
     /** Whether the cue will draw something the viewer can see (used for the bench's cue count). */
     fun isVisible(cue: Cue): Boolean {
         val bitmap = cue.bitmap
         if (bitmap != null) {
             return bitmap.width > 0 && bitmap.height > 0 &&
-                (cue.size == Cue.DIMEN_UNSET || cue.size > 0f) && (cue.bitmapHeight == Cue.DIMEN_UNSET || cue.bitmapHeight > 0f)
+                (cue.size == Cue.DIMEN_UNSET || cue.size > 0f) && (cue.bitmapHeight == Cue.DIMEN_UNSET || cue.bitmapHeight > 0f) &&
+                hasOpaquePixel(bitmap)
         }
         val text = cue.text ?: return false
-        if (text.isBlank()) return false
-        if (text !is Spanned) return true
-        // Visible unless every non-blank character is covered by a fully transparent text color.
-        val hidden = text.getSpans(0, text.length, ForegroundColorSpan::class.java).filter { Color.alpha(it.foregroundColor) == 0 }
-        return text.indices.any { i -> !text[i].isWhitespace() && hidden.none { text.getSpanStart(it) <= i && i < text.getSpanEnd(it) } }
+        val hidden = (text as? Spanned)?.getSpans(0, text.length, ForegroundColorSpan::class.java)
+            ?.filter { Color.alpha(it.foregroundColor) == 0 }.orEmpty()
+        // Visible when at least one glyph draws: not whitespace, not zero-width/format, not covered by
+        // a fully transparent text color.
+        return text.indices.any { i ->
+            drawsGlyph(text[i]) && hidden.none { (text as Spanned).getSpanStart(it) <= i && i < text.getSpanEnd(it) }
+        }
     }
 
     /**

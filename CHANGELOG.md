@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.23] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 13: one resume record per relaunch, no start after onStop, cue gate counts only drawn content, patient cold-relaunch lookup, tests for surviving mutations
+
 ## [0.1.22] - 2026-12-09
 
 ### Changed

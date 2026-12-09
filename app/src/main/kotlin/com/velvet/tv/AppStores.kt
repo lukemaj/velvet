@@ -21,6 +21,8 @@ internal object AppStores {
         if (testStore == null) {
             savedOwner = owner
             savedStore = store
+        } else if (testStore !== resumeStore) {
+            testStore?.close() // a replaced test store must not leak
         }
         testStore = resumeStore
         owner = context.applicationContext
@@ -29,6 +31,7 @@ internal object AppStores {
 
     @Synchronized
     internal fun restoreAfterTest() {
+        if (testStore == null) return // idempotent
         testStore?.close()
         testStore = null
         owner = savedOwner

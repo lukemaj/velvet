@@ -107,7 +107,7 @@ class VideoPresentationTest {
 
     private fun bitmapCue(canvasW: Int, canvasH: Int): androidx.media3.common.text.Cue {
         // A 400x60 px bitmap, centred near the bottom of a canvasW x canvasH canvas (as PgsDecoder builds it).
-        val bitmap = android.graphics.Bitmap.createBitmap(400, 60, android.graphics.Bitmap.Config.ARGB_8888)
+        val bitmap = android.graphics.Bitmap.createBitmap(400, 60, android.graphics.Bitmap.Config.ARGB_8888).apply { setPixel(10, 10, Color.WHITE) }
         return androidx.media3.common.text.Cue.Builder()
             .setBitmap(bitmap)
             .setPosition(0.4f).setPositionAnchor(androidx.media3.common.text.Cue.ANCHOR_TYPE_START)
@@ -225,5 +225,30 @@ class VideoPresentationTest {
         assertEquals(cue.size * 0.75f, placed.size, 0.0001f)
         // The same canvas against the display shape alone is 6% off and would stay full screen.
         assertEquals(cue.size, TvCues.placeBitmap(cue, videoAspect = 720f * 16f / 15f / 576f, viewAspect = 16f / 9f).size, 0f)
+    }
+
+    @Test
+    fun onlyCuesThatDrawSomethingAreVisible() {
+        fun text(s: String) = androidx.media3.common.text.Cue.Builder().setText(s).build()
+        assertFalse("zero-width only", TvCues.isVisible(text("\u200B\u200D\uFEFF \u2060")))
+        org.junit.Assert.assertTrue(TvCues.isVisible(text("\u200BHi")))
+        val empty = android.graphics.Bitmap.createBitmap(20, 10, android.graphics.Bitmap.Config.ARGB_8888) // an empty DVB region
+        assertFalse(TvCues.isVisible(androidx.media3.common.text.Cue.Builder().setBitmap(empty).setSize(0.1f).setBitmapHeight(0.05f).build()))
+        val drawn = android.graphics.Bitmap.createBitmap(20, 10, android.graphics.Bitmap.Config.ARGB_8888).apply { setPixel(7, 3, Color.WHITE) }
+        org.junit.Assert.assertTrue(TvCues.isVisible(androidx.media3.common.text.Cue.Builder().setBitmap(drawn).setSize(0.1f).setBitmapHeight(0.05f).build()))
+    }
+
+    @Test
+    fun theControllerPlacesADvbCueOnAnamorphicPalVideoInsideThePicture() {
+        val subtitles = SubtitleView(context)
+        controller.attachViews(SurfaceView(context), subtitles)
+        subtitles.measure(View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY))
+        subtitles.layout(0, 0, 1920, 1080)
+        val shown = mutableListOf<List<androidx.media3.common.text.Cue>>()
+        controller.cueDisplay = { shown += it }
+        controller.playerListenerForTest.onVideoSizeChanged(VideoSize(720, 576, 16f / 15f)) // 4:3 on screen
+        val cue = bitmapCue(720, 576)
+        controller.playerListenerForTest.onCues(androidx.media3.common.text.CueGroup(listOf(cue), 0L))
+        assertEquals(cue.size * 0.75f, shown.last().single().size, 0.0001f)
     }
 }

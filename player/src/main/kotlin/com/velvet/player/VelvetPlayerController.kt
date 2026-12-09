@@ -292,7 +292,16 @@ class VelvetPlayerController(
         this.subtitleView = null
     }
 
-    fun start(request: PlaybackRequest) {
+    fun start(request: PlaybackRequest) = startWith(request, providedResume = null)
+
+    /**
+     * Starts [request] at [resumeRecord]'s position. The caller already read the record (for its
+     * source); Room is not read again, so a relaunch never pairs one row's source with another's
+     * position.
+     */
+    fun start(request: PlaybackRequest, resumeRecord: PlaybackResumeRecord) = startWith(request, providedResume = resumeRecord)
+
+    private fun startWith(request: PlaybackRequest, providedResume: PlaybackResumeRecord?) {
         releasePlayerInternal(saveResume = false)
         resetSessionMetrics(request)
 
@@ -314,7 +323,9 @@ class VelvetPlayerController(
         val flow = StartFlow(
             guard = sessionGuard,
             lookupResume = {
-                val record = if (sanitizedRequest.resumeFromSaved) {
+                val record = if (providedResume != null) {
+                    providedResume
+                } else if (sanitizedRequest.resumeFromSaved) {
                     // Reads through the save queue: a save queued just before (leave, reopen) is seen.
                     readResumeRecord(sanitizedRequest.contentKey)
                 } else {
@@ -573,8 +584,8 @@ class VelvetPlayerController(
      * leaving or switching source sees the last save). Bounded: after [RESUME_LOOKUP_DEADLINE_MS]
      * it takes what Room returns now (bounded too), else null, which starts at the requested start.
      */
-    suspend fun readResumeRecord(contentKey: String): PlaybackResumeRecord? =
-        withTimeoutOrNull(RESUME_LOOKUP_DEADLINE_MS) {
+    suspend fun readResumeRecord(contentKey: String, deadlineMs: Long = RESUME_LOOKUP_DEADLINE_MS): PlaybackResumeRecord? =
+        withTimeoutOrNull(deadlineMs) {
             runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(contentKey) } }.getOrNull()
         } ?: withTimeoutOrNull(RESUME_LOOKUP_FALLBACK_MS) { runCatching { resumeStore.get(contentKey) }.getOrNull() }
 

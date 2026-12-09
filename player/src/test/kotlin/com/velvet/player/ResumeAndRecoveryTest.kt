@@ -479,4 +479,20 @@ class ResumeAndRecoveryTest {
         pendingRecovery()()
         assertEquals(15_000L, controller.playerForTest!!.currentPosition)
     }
+
+    @Test
+    fun aStartWithTheCallersRecordUsesItsPositionWithoutReadingRoomAgain() {
+        // Room now holds another source's row at 40 s; the caller already read A's row at 10 s.
+        runBlocking { store.save(seeded.copy(source = StreamSource.DirectHttp(server.url("/b.mp4").toString()), positionMs = 40_000L)) }
+        val callersRecord = seeded.copy(source = StreamSource.DirectHttp(server.url("/a.mp4").toString()), positionMs = 10_000L)
+        controller.start(direct("a").copy(resumeFromSaved = true), callersRecord)
+        waitUntil("player built") { controller.playerForTest?.currentMediaItem != null }
+        assertEquals("/a.mp4", controller.playerForTest!!.currentMediaItem!!.localConfiguration!!.uri.path)
+        assertEquals(10_000L, controller.playerForTest!!.currentPosition)
+    }
+
+    @Test
+    fun theResumeLookupDeadlineIsTwoSeconds() {
+        assertEquals(2_000L, VelvetPlayerController.RESUME_LOOKUP_DEADLINE_MS)
+    }
 }
