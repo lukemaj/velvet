@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        resumeStore = PlaybackResumeStore.create(applicationContext)
+        resumeStore = AppStores.resumeStore(applicationContext)
         debugConfigStore = DebugConfigStore(applicationContext)
         controller = VelvetPlayerController(
             context = applicationContext,
@@ -114,7 +114,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         controller.detachViews()
         controller.release()
-        resumeStore.close()
         super.onDestroy()
     }
 

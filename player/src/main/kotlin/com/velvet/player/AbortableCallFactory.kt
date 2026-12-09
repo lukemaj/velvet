@@ -8,6 +8,7 @@ import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okio.buffer
 
 /**
  * HTTP/1.1 keep-alive OkHttp Call.Factory that attaches optional per-stream request headers
@@ -79,13 +80,14 @@ class AbortableCallFactory(
         override fun enqueue(responseCallback: okhttp3.Callback) {
             delegate.enqueue(
                 object : okhttp3.Callback {
+                    // The callback gets this tracked call, so a clone it makes is tracked too.
                     override fun onFailure(call: Call, e: java.io.IOException) {
                         activeCalls.remove(delegate)
-                        responseCallback.onFailure(call, e)
+                        responseCallback.onFailure(this@TrackedCall, e)
                     }
 
                     override fun onResponse(call: Call, response: okhttp3.Response) {
-                        responseCallback.onResponse(call, untrackOnClose(response))
+                        responseCallback.onResponse(this@TrackedCall, untrackOnClose(response))
                     }
                 },
             )
@@ -96,13 +98,24 @@ class AbortableCallFactory(
                 activeCalls.remove(delegate)
                 return response
             }
+            // Untracked when the body closes, whether through the body or its byte stream/source.
+            val call = delegate // (inside ForwardingSource, `delegate` is the wrapped Source)
+            val source = object : okio.ForwardingSource(body.source()) {
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        activeCalls.remove(call)
+                    }
+                }
+            }.buffer()
             val tracked = object : okhttp3.ResponseBody() {
                 override fun contentType() = body.contentType()
                 override fun contentLength() = body.contentLength()
-                override fun source() = body.source()
+                override fun source(): okio.BufferedSource = source
                 override fun close() {
                     try {
-                        body.close()
+                        source.close()
                     } finally {
                         activeCalls.remove(delegate)
                     }

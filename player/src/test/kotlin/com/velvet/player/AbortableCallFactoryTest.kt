@@ -71,4 +71,41 @@ class AbortableCallFactoryTrackingTest {
         factory.abortAll()
         org.junit.Assert.assertTrue(clone.isCanceled())
     }
+
+    @Test
+    fun theEnqueuePathTracksUntilTheBodyClosesAndTracksCallbackClones() {
+        server.start()
+        val factory = AbortableCallFactory()
+        val got = java.util.concurrent.CompletableFuture<Pair<okhttp3.Call, okhttp3.Response>>()
+        factory.newCall(request()).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) { got.completeExceptionally(e) }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) { got.complete(call to response) }
+        })
+        val (call, response) = got.get(10, java.util.concurrent.TimeUnit.SECONDS)
+        val clone = call.clone() // a clone of the call the callback received
+        factory.abortAll()
+        org.junit.Assert.assertTrue("open body still tracked on the enqueue path", call.isCanceled())
+        org.junit.Assert.assertTrue("callback clone tracked", clone.isCanceled())
+        response.close()
+
+        val done = java.util.concurrent.CompletableFuture<okhttp3.Call>()
+        val next = factory.newCall(request())
+        next.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) { done.completeExceptionally(e) }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) { response.close(); done.complete(call) }
+        })
+        done.get(10, java.util.concurrent.TimeUnit.SECONDS)
+        factory.abortAll()
+        org.junit.Assert.assertFalse("closed body untracked on the enqueue path", next.isCanceled())
+    }
+
+    @Test
+    fun closingTheBodysByteStreamUntracksTheCall() {
+        server.start()
+        val factory = AbortableCallFactory()
+        val call = factory.newCall(request())
+        call.execute().body!!.byteStream().close() // how a data source closes it
+        factory.abortAll()
+        org.junit.Assert.assertFalse(call.isCanceled())
+    }
 }

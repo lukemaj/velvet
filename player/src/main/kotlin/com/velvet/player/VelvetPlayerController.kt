@@ -51,10 +51,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.job
-import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -115,8 +111,6 @@ class VelvetPlayerController(
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    /** Resume writes; [release] waits (bounded) for them before the store closes. */
-    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { prettyPrint = true }
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -575,11 +569,8 @@ class VelvetPlayerController(
         persistResumePositionNow()
         releasePlayerInternal(saveResume = false)
         scope.cancel()
-        // The caller closes the store next: let the last saves (onStop's, this one) finish, bounded.
-        runBlocking {
-            withTimeoutOrNull(SAVE_DRAIN_TIMEOUT_MS) { saveScope.coroutineContext.job.children.toList().joinAll() }
-        }
-        saveScope.cancel()
+        // Pending resume saves stay queued on the process-lifetime ResumeSaveQueue: never cancelled
+        // or waited for here, so the store must outlive the activity (the app holds one per process).
     }
 
     fun buildTelemetryReport(): PlaybackTelemetryReport {
@@ -788,7 +779,9 @@ class VelvetPlayerController(
      * nor without a known position and duration (a 0 duration would corrupt the record).
      */
     private fun saveResume(positionMs: Long, durationMs: Long): Long? {
-        if (!resumeSaveArmed) return null
+        // A viewer seek is a viewer position even before the first frame; the bare requested start
+        // position is not.
+        if (!resumeSaveArmed && !viewerSought) return null
         val req = currentRequest ?: return null
         val pos = positionMs
         val dur = durationMs
@@ -802,9 +795,7 @@ class VelvetPlayerController(
             updatedAtMs = System.currentTimeMillis(),
             // No lastResolvedUrl: the stream URL always comes from the requested source.
         )
-        saveScope.launch {
-            runCatching { resumeStore.save(record) }
-        }
+        ResumeSaveQueue.enqueue { resumeStore.save(record) }
         return pos
     }
 
@@ -1291,7 +1282,6 @@ class VelvetPlayerController(
 
     companion object {
         const val TELEMETRY_TAG = "VelvetTelemetry"
-        private const val SAVE_DRAIN_TIMEOUT_MS = 500L
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
 
         init {

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.18] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 10: resume saves in one process-lifetime FIFO queue, destroy neither blocks nor cancels the last save, a seek before the first frame is saved, call tracking through enqueue callbacks and byte-stream close
+
 ## [0.1.17] - 2026-12-09
 
 ### Changed

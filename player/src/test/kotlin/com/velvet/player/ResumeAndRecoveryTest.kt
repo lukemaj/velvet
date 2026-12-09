@@ -167,9 +167,8 @@ class ResumeAndRecoveryTest {
     @Test
     fun nothingIsSavedBeforeTheFirstVisibleFrameThenSavesStampNow() {
         runBlocking { store.save(seeded) }
-        startAndLoad(direct("b"))
-        controller.seekTo(10_000L) // a start position, but no picture yet
-        controller.onStop() // Home before any frame was shown
+        startAndLoad(direct("b")) // the player holds only the requested start position, no picture yet
+        controller.onStop() // Home before any frame was shown and without a viewer seek
         Thread.sleep(200); idle()
         assertEquals("record untouched", seeded, record())
 
@@ -195,8 +194,7 @@ class ResumeAndRecoveryTest {
         waitUntil("A saved") { record()?.positionMs == 44_000L }
         val a = record()
 
-        startAndLoad(direct("b")) // switch source; B shows no frame
-        controller.seekTo(10_000L)
+        startAndLoad(direct("b")) // switch source; B shows no frame and the viewer does not seek
         controller.onStop()
         Thread.sleep(200); idle()
         assertEquals("A's record unchanged", a, record())
@@ -311,24 +309,79 @@ class ResumeAndRecoveryTest {
         assertEquals(0L, waitForRecord("save at 0") { it != null }?.positionMs)
     }
 
-    @Test
-    fun releaseWaitsForTheLastSaveBeforeTheStoreCloses() {
-        val written = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** A DAO over the real one whose writes take [delayMs] (per call, by order) before applying. */
+    private fun slowDao(vararg delayMs: Long, written: MutableList<Long>? = null): com.velvet.core.storage.PlaybackResumeDao {
         val realDao = db.playbackResumeDao()
-        val slowDao = object : com.velvet.core.storage.PlaybackResumeDao by realDao {
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        return object : com.velvet.core.storage.PlaybackResumeDao by realDao {
             override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) {
-                kotlinx.coroutines.delay(300)
+                val n = calls.getAndIncrement()
+                kotlinx.coroutines.delay(delayMs.getOrElse(n) { delayMs.lastOrNull() ?: 0L })
                 realDao.upsert(entity)
-                written.set(true)
+                written?.add(entity.positionMs)
             }
         }
+    }
+
+    private fun useStore(dao: com.velvet.core.storage.PlaybackResumeDao) {
         controller.release()
-        controller = VelvetPlayerController(ApplicationProvider.getApplicationContext(), PlaybackResumeStore(slowDao))
+        controller = VelvetPlayerController(ApplicationProvider.getApplicationContext(), PlaybackResumeStore(dao))
+    }
+
+    @Test
+    fun savesApplyInTheOrderTheViewerMadeThem() {
+        val written = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        useStore(slowDao(400L, 0L, written = written)) // the first write (30 s) is slow
         startAndLoad(direct("b"))
         showFirstFrame()
-        controller.seekTo(10_000L)
-        controller.onStop() // Home: the save starts
-        controller.release() // onDestroy right after: the store closes next
-        assertTrue("the last save finished before release returned", written.get())
+        controller.seekTo(30_000L)
+        controller.togglePlayPause() // pause at 30 s: saved
+        controller.seekTo(0L) // rewind to the start
+        controller.onStop() // leave: saved at 0
+        waitUntil("both writes") { written.size >= 2 }
+        assertEquals(listOf(30_000L, 0L), written.toList())
+        assertEquals(0L, record()?.positionMs)
+    }
+
+    @Test
+    fun destroyNeitherBlocksOnNorCancelsTheLastSave() {
+        // The store stays busy until the test lets it go, which is only after release() returned.
+        val storeFree = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val realDao = db.playbackResumeDao()
+        useStore(object : com.velvet.core.storage.PlaybackResumeDao by realDao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) {
+                storeFree.await()
+                realDao.upsert(entity)
+            }
+        })
+        startAndLoad(direct("b"))
+        showFirstFrame()
+        controller.seekTo(0L) // rewound to the start
+        controller.onStop() // the save is queued behind the busy store
+        val started = System.nanoTime()
+        controller.release() // onDestroy
+        val releaseMs = (System.nanoTime() - started) / 1_000_000
+        // The old code waited up to 500 ms for the save, then cancelled it.
+        assertTrue("release did not wait for the save ($releaseMs ms)", releaseMs < 450)
+        storeFree.complete(Unit)
+        assertEquals(0L, waitForRecord("the last save lands") { it != null }?.positionMs)
+    }
+
+    @Test
+    fun aSeekBeforeTheFirstFrameThenHomeSavesThatPosition() {
+        startAndLoad(direct("b"))
+        controller.seekTo(25_000L) // a viewer position, before any picture
+        controller.onStop()
+        assertEquals(25_000L, waitForRecord("save at 25 s") { it != null }?.positionMs)
+    }
+
+    @Test
+    fun aViewerSeekBeforeThe404WinsOverTheRequestedStart() {
+        runBlocking { store.save(seeded.copy(positionMs = 40_000L)) } // what Room would offer
+        startAndLoad(gatedTorrent()) // no frame yet
+        controller.seekTo(20_000L) // the viewer seeks before anything is shown
+        pendingRecovery()()
+        assertEquals(20_000L, controller.playerForTest!!.currentPosition)
     }
 }
