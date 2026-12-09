@@ -375,5 +375,17 @@ class MappingTest {
 
         assertEquals(v1.refreshKey, v2Reordered.refreshKey)
         assertEquals(false, v1.refreshKey == differentRelease.refreshKey)
+
+        // Two rows sharing the exact same stream and labels but differing in subtitles get distinct refreshKeys.
+        val withSub = AddonStream(
+            addonId = "harbor",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release A",
+            source = StreamSource.DirectHttp("https://cdn.invalid/file.mp4?token=expired"),
+            subtitles = listOf(com.velvet.core.model.ExternalSubtitle("sub1", "pol", "https://subs.invalid/pl.srt", label = "Polish")),
+            behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
+        ).toSourceOption(1)
+        assertEquals(false, v1.refreshKey == withSub.refreshKey)
     }
 }

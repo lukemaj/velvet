@@ -70,7 +70,15 @@ class AppNavigator(
         private set
     private var nextId = 0
     private var pendingLink: PlayLink? = null
+    private var pendingLinkRoot: RealData.Root? = null
     private var started = true
+
+    private fun cancelPendingLink() {
+        linkJob?.cancel()
+        linkJob = null
+        pendingLink = null
+        pendingLinkRoot = null
+    }
 
     val top: Entry? get() = stack.lastOrNull()
 
@@ -106,6 +114,7 @@ class AppNavigator(
         rootShown = root
         // The account found at start is synced here; one that appears later, by the adapter.
         if (first && gate == RealData.Gate.SignedIn) real?.sync()
+        val initialLink = if (first && gate == RealData.Gate.SignedIn) pendingLink else null
         resetTo { scope ->
             when (gate) {
                 RealData.Gate.SignedIn -> HomeState(data, this, scope)
@@ -113,20 +122,23 @@ class AppNavigator(
                 else -> SignInState(account!!, this, scope)
             }
         }
-        if (first && gate == RealData.Gate.SignedIn) pendingLink?.let(::openPlayback)
+        if (initialLink != null) openPlayback(initialLink)
     }
 
     private fun resetTo(build: (CoroutineScope) -> KeyTarget) {
+        cancelPendingLink()
         while (stack.isNotEmpty()) dispose(stack.removeAt(stack.lastIndex))
         push(build)
     }
 
     private fun popToRoot() {
+        cancelPendingLink()
         popping = true
         while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
     }
 
     private fun push(build: (CoroutineScope) -> KeyTarget) {
+        cancelPendingLink()
         // Not the immediate dispatcher: what a screen starts in its constructor runs after the
         // screen is on the stack, so a screen that gives up at once can still be closed.
         val scope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main)
@@ -140,6 +152,7 @@ class AppNavigator(
     }
 
     private fun pop(): Boolean {
+        cancelPendingLink()
         if (stack.size < 2) return false
         popping = true
         dispose(stack.removeAt(stack.lastIndex))
@@ -147,6 +160,7 @@ class AppNavigator(
     }
 
     fun onKey(key: RemoteKey): Boolean {
+        if (key == RemoteKey.Back) cancelPendingLink()
         val entry = top ?: return false
         if (entry.state.onRemoteKey(key)) return true
         return key == RemoteKey.Back && pop()
@@ -154,6 +168,8 @@ class AppNavigator(
 
     fun onStop() {
         started = false
+        // Pause any in-flight Watch Next episode lookup without dropping pendingLink,
+        // so returning in onStart() resolves and opens it without ever playing while stopped.
         linkJob?.cancel()
         linkJob = null
         (top?.state as? PlayerState)?.onStop()
@@ -162,6 +178,15 @@ class AppNavigator(
     fun onStart() {
         started = true
         (top?.state as? PlayerState)?.onStart()
+        val link = pendingLink
+        if (link != null && linkJob == null && stack.size == 1 && stack.firstOrNull()?.state is HomeState) {
+            val expectedRoot = pendingLinkRoot
+            if (expectedRoot == null || real?.root?.value == expectedRoot) {
+                openPlayback(link)
+            } else {
+                cancelPendingLink()
+            }
+        }
     }
 
     // ---- navigation the screens ask for ----
@@ -278,8 +303,7 @@ class AppNavigator(
 
     /** The activity is going away: release every screen, players first among them. */
     fun dispose() {
-        linkJob?.cancel()
-        linkJob = null
+        cancelPendingLink()
         while (stack.isNotEmpty()) dispose(stack.removeAt(stack.lastIndex))
     }
 
@@ -287,12 +311,13 @@ class AppNavigator(
 
     /** A Watch Next card or another deep link. */
     fun openPlayback(link: PlayLink) {
+        // Any newer link supersedes an older pending episode lookup.
+        cancelPendingLink()
         // Before the first screen is up the link waits; before sign-in it has nowhere to play from.
         if (stack.isEmpty()) {
             pendingLink = link
             return
         }
-        pendingLink = null
         if (stack.firstOrNull()?.state !is HomeState) return
         if (!knowsTitle(link.titleId)) {
             // A card from an older build, or a link that was never ours.
@@ -304,13 +329,19 @@ class AppNavigator(
         if (link.season != null || videoId == null || real == null) return play(link.titleId, link.season, link.episode, null)
         // The card names its episode by the addon's own id. The title's episode list says
         // which season and episode that is; without them the player would not know what to play.
-        linkJob?.cancel()
         // The account the card was opened under. The lookup takes a while; if another account
         // has taken its place by then, the card was not this one's and opens nothing.
         val openedUnder = real.root.value
+        pendingLink = link
+        pendingLinkRoot = openedUnder
+        if (!started) return
         linkJob = appScope.launch {
             val found = real.episodeFor(link.titleId, videoId)
-            if (!started || stack.size != 1 || real.root.value != openedUnder) return@launch
+            if (pendingLink !== link || stack.size != 1 || real.root.value != openedUnder) return@launch
+            if (!started) return@launch
+            pendingLink = null
+            pendingLinkRoot = null
+            linkJob = null
             if (found == null) toast.show("This episode is no longer available") else play(link.titleId, found.season, found.episode, null)
         }
     }

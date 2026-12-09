@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.7] - 2026-12-09
+
+### Changed
+
+- Milestone 3 pre-merge fixes: resume pending Watch Next episode on onStart, supersede pending lookups on Back/navigation, preserve chosen row for shared-stream options, and guard PlayerState start against post-release engine creation
+
 ## [0.3.6] - 2026-12-09
 
 ### Changed
