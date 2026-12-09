@@ -43,13 +43,13 @@ fun startPosition(local: SavedPosition?, requested: SavedPosition?, durationMs: 
 }
 
 /**
- * The key a resume record is stored under: account, title, the exact source
- * and the streaming server. A record found under it was made by the same
- * account from the same source through the same server, so its resolved
- * address is still the right one, and another account never reads it.
+ * The key a resume record is stored under: title, the exact source and the
+ * streaming server. A record found under it was made from the same source
+ * through the same server. It names no account: this TV holds one account's
+ * records at a time, and all of them are wiped when the account changes.
  */
-fun resumeKey(accountScope: String, titleKey: String, source: StreamSource, server: RemoteServerConfig?): String =
-    listOf(accountScope, titleKey, sourceFingerprint(source), shortHash(server?.baseUrl.orEmpty())).joinToString("|")
+fun resumeKey(titleKey: String, source: StreamSource, server: RemoteServerConfig?): String =
+    listOf(titleKey, sourceFingerprint(source), shortHash(server?.baseUrl.orEmpty())).joinToString("|")
 
 private fun shortHash(text: String): String =
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }

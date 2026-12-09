@@ -61,6 +61,8 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
@@ -82,13 +84,9 @@ class RealData(
     private val sourcePicks: SourcePicks = InMemorySourcePicks(),
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val work: CoroutineDispatcher = Dispatchers.Default,
-    /**
-     * Called when an account leaves this TV for good, with that account's scope:
-     * what the app stored for it outside this class goes too. Only that account's
-     * data: by the time the clean-up runs, another account may already be storing its own.
-     */
-    private val onAccountGone: (String) -> Unit = {},
-    /** Which account's data this TV holds, remembered across restarts. */
+    /** Everything the app keeps on this TV outside this class. Wiped whole at every account boundary. */
+    private val local: LocalData = LocalData { true },
+    /** Whose data this TV holds, remembered across restarts. */
     private val owner: AccountOwner = InMemoryAccountOwner(),
 ) {
     // What screens have been shown, kept so a later toggle or progress report
@@ -102,24 +100,29 @@ class RealData(
         private set
 
     /**
-     * Names the signed-in account without revealing it: a short hash of its id.
-     * Resume records carry it, so one account never resumes from another's.
+     * One stay of an account on this TV, or a stretch with none. [number] grows
+     * with every change, so work begun in an earlier one can tell it is no longer wanted.
      */
-    @Volatile
-    var accountScope: String = NO_ACCOUNT
-        private set
-
-    /**
-     * One stay of one account on this TV, or of none. [number] grows with every
-     * change, so work begun for an earlier stay can tell it is no longer wanted.
-     */
-    private data class AccountSession(val number: Int, val scope: String, val replacedAnother: Boolean)
+    private data class AccountSession(val number: Int, val signedIn: Boolean)
 
     private val session = MutableStateFlow<AccountSession?>(null)
 
     // Counts account changes. Work carries the number it started under and is dropped when it differs.
     @Volatile
     private var epoch = 0
+
+    // The account now signed in, as a short hash of its id, or NO_ACCOUNT.
+    private var current = NO_ACCOUNT
+
+    /**
+     * True while this class knows whose TV this is. While it does not (nobody is
+     * signed in, or the stored credentials would not open), nothing that belongs
+     * to an account is shown, read or stored.
+     */
+    val accountKnown: Boolean get() = session.value?.signedIn == true
+
+    // Account changes are taken one at a time: a wipe always finishes before the next account begins.
+    private val boundary = Mutex()
 
     // Says the launcher's Watch Next row should be brought up to date: after a sync, and when
     // playback pauses or ends. Carries the epoch of the work that asked.
@@ -131,51 +134,62 @@ class RealData(
     /**
      * Takes everything held in memory for the account out of sight: titles seen,
      * their details, their sources, open play sessions, playback reports still
-     * waiting. The launcher's row is emptied, and nothing begun before this call
-     * can fill it again. Nothing stored is deleted: the same account may be back.
+     * waiting. Every screen and the launcher's row go empty, and nothing begun
+     * before this call can put anything back.
      */
     private fun hide() {
-        val next = ++epoch
-        previews.clear()
-        metas.clear()
-        sourceCache.clear()
-        sessions.clear()
-        accountScope = NO_ACCOUNT
-        session.value = AccountSession(next, NO_ACCOUNT, replacedAnother = true)
+        synchronized(caches) {
+            val next = ++epoch
+            previews.clear()
+            metas.clear()
+            sourceCache.clear()
+            sessions.clear()
+            current = NO_ACCOUNT
+            session.value = AccountSession(next, signedIn = false)
+        }
     }
 
-    /** Deletes what this TV stored for the account that is gone for good, and for no other. */
-    private fun purge(departing: String) {
-        owner.scope = null
-        onAccountGone(departing)
+    // Guards the caches against a write that started under an earlier account.
+    private val caches = Any()
+
+    /** Writes into a cache only if the account is still the one the work started under. */
+    private inline fun commit(startedIn: Int, write: () -> Unit) {
+        synchronized(caches) { if (startedIn == epoch) write() }
     }
 
     /**
-     * The viewer signed out. Only this, and another account taking the place of
-     * the one this TV last knew, delete stored data. An account that merely
-     * cannot be read for a while (its stored credentials failed to open) is
-     * hidden and keeps its data.
+     * An account boundary: this TV keeps nothing across it. Everything in memory
+     * is hidden, then everything stored is wiped, and only when that is done is
+     * [newOwner] written down as the one whose data this TV holds. Until then the
+     * record says a wipe is due, so a wipe that failed or was cut short is done
+     * again at the next start.
      */
-    fun signedOut() {
-        // Whose data goes is settled before anything is cleared.
-        val departing = owner.scope ?: accountScope.takeIf { it != NO_ACCOUNT }
+    private suspend fun wipeFor(newOwner: String?) {
         hide()
-        if (departing != null) purge(departing)
+        owner.scope = AccountOwner.WIPE_DUE
+        val clean = withContext(io) { runCatching { local.wipe() }.getOrDefault(false) }
+        if (clean) owner.scope = newOwner
     }
+
+    /**
+     * The viewer signed out. Returns when this TV holds nothing of the account
+     * any more; only then may a sign-in screen be shown.
+     */
+    suspend fun signedOut() = boundary.withLock { wipeFor(null) }
 
     /**
      * A flow of something that belongs to the account, as the screens may see
-     * it. While no account is known it is [nothing]; when another account takes
-     * over, a screen that is open is emptied at once and then gets the new
-     * account's own.
+     * it. While no account is known it is [nothing]. The flow is built for one
+     * account session and is given that session's number.
      */
-    private fun <T> owned(nothing: T, ofAccount: Flow<T>): Flow<T> = session.filterNotNull().flatMapLatest { current ->
-        if (current.scope == NO_ACCOUNT) flowOf(nothing) else ofAccount.onStart { emit(nothing) }
+    private fun <T> owned(nothing: T, ofAccount: (Int) -> Flow<T>): Flow<T> = session.filterNotNull().flatMapLatest { now ->
+        if (!now.signedIn) flowOf(nothing) else ofAccount(now.number).onStart { emit(nothing) }
     }
 
-    private fun seen(preview: MetaPreview): Title {
+    /** Remembers a title a screen is about to show, if the account is still the one it was loaded for. */
+    private fun seen(preview: MetaPreview, startedIn: Int): Title {
         val title = preview.toTitle()
-        previews.putIfAbsent(title.id, preview)
+        commit(startedIn) { previews.putIfAbsent(title.id, preview) }
         return title
     }
 
@@ -188,7 +202,7 @@ class RealData(
             serverConfig = runCatching { client.account.getRemoteServerConfig() }.getOrNull()
             if (!client.account.observeAccountState().first().stremioSignedIn) return@launch
             // The account this sync is for, once this class has taken note of it.
-            val startedIn = session.filterNotNull().first { it.scope != NO_ACCOUNT }.number
+            val startedIn = session.filterNotNull().first { it.signedIn }.number
             runCatching { client.account.refreshAddons() }
             runCatching { client.library.syncWithRemote() }
             runCatching { client.watchlist.syncWatchlistAndLists() }
@@ -210,7 +224,7 @@ class RealData(
     }
 
     /** One row per catalog, appearing as each loads. A catalog that fails or is empty is left out. */
-    private fun catalogRows(limit: Int, withType: Boolean, pick: (CatalogRef) -> Boolean): Flow<List<HomeRow.Posters>> =
+    private fun catalogRows(limit: Int, withType: Boolean, startedIn: Int, pick: (CatalogRef) -> Boolean): Flow<List<HomeRow.Posters>> =
         client.catalogs.observeHomeCatalogs()
             .map { refs -> refs.filter { it.catalogId !in FEED_CATALOGS && pick(it) }.take(limit) }
             .distinctUntilChanged()
@@ -225,7 +239,7 @@ class RealData(
                             val row = HomeRow.Posters(
                                 id = "${ref.addonId}|${ref.type}|${ref.catalogId}",
                                 heading = if (withType) "${ref.name} · ${typeLabel(ref.type)}" else ref.name,
-                                items = items.map(::seen).uniqueTitles().take(ROW_ITEMS),
+                                items = items.map { seen(it, startedIn) }.uniqueTitles().take(ROW_ITEMS),
                             )
                             send(synchronized(slots) { slots[i] = row; slots.filterNotNull() })
                         }
@@ -235,12 +249,14 @@ class RealData(
             }
             .flowOn(io)
 
-    private val continueRow: Flow<HomeRow?> = owned(null, client.library.observeContinueWatching().map { items ->
-        items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
-            list.forEach { previews.putIfAbsent(ContentKey(it.type, it.id).titleId, it.toPreview()) }
-            HomeRow.ContinueWatching("continue", "Continue Watching", list.map(StremioLibraryItem::toContinueItem))
+    private val continueRow: Flow<HomeRow?> = owned(null) { startedIn ->
+        client.library.observeContinueWatching().map { items ->
+            items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
+                list.forEach { seen(it.toPreview(), startedIn) }
+                HomeRow.ContinueWatching("continue", "Continue Watching", list.map(StremioLibraryItem::toContinueItem))
+            }
         }
-    })
+    }
 
     private val continueWatching: Flow<List<ContinueItem>> = client.library.observeContinueWatching()
         .map { items -> items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
@@ -248,38 +264,50 @@ class RealData(
 
     /**
      * What the launcher's Watch Next row should hold, each time it should change.
-     * Signed out, or right after one account replaced another, that is nothing.
-     * While an account is signed in it is that account's Continue Watching, sent
-     * when a sync or a play that began under the same account has settled. Work
-     * begun under an earlier account is ignored, so it cannot put its titles back.
-     * Collect with `collectLatest`, so a newer list always replaces an older one.
+     * While no account is known that is nothing. While one is signed in it is
+     * that account's Continue Watching, sent when a sync or a play that began
+     * under the same account has settled. Work begun under an earlier account is
+     * ignored, so it cannot put its titles back. Collect with `collectLatest`,
+     * so a newer list always replaces an older one.
      */
-    val watchNext: Flow<List<ContinueItem>> = session.filterNotNull().flatMapLatest { current ->
+    val watchNext: Flow<List<ContinueItem>> = session.filterNotNull().flatMapLatest { now ->
         flow {
-            if (current.replacedAnother || current.scope == NO_ACCOUNT) emit(emptyList())
-            if (current.scope != NO_ACCOUNT) {
-                watchNextDue.filter { it == current.number }.collect { emit(continueWatching.first()) }
+            if (!now.signedIn) emit(emptyList())
+            else watchNextDue.filter { it == now.number }.collect { emit(continueWatching.first()) }
+        }
+    }
+
+    private val watchlistRow: Flow<HomeRow?> = owned(null) { startedIn ->
+        client.watchlist.observeWatchlist().map { items ->
+            items.takeIf { it.isNotEmpty() }?.let { list ->
+                HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview(), startedIn) }.uniqueTitles().take(ROW_ITEMS))
             }
         }
     }
 
-    private val watchlistRow: Flow<HomeRow?> = owned(null, client.watchlist.observeWatchlist().map { items ->
-        items.takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
-    })
+    private val personalListRows: Flow<List<HomeRow>> = owned(emptyList()) { startedIn ->
+        client.watchlist.observeHomePersonalLists().flatMapLatest { lists ->
+            if (lists.isEmpty()) flowOf(emptyList())
+            else combine(lists.map { list ->
+                client.watchlist.observePersonalListItems(list.id).map { items ->
+                    items.takeIf { it.isNotEmpty() }?.let {
+                        HomeRow.Posters("list:${list.id}", list.name, it.map { i -> seen(i.toPreview(), startedIn) }.uniqueTitles().take(ROW_ITEMS))
+                    }
+                }
+            }) { rows -> rows.filterNotNull() }
+        }
+    }
 
-    private val personalListRows: Flow<List<HomeRow>> = owned(emptyList(), client.watchlist.observeHomePersonalLists().flatMapLatest { lists ->
-        if (lists.isEmpty()) flowOf(emptyList())
-        else combine(lists.map { list ->
-            client.watchlist.observePersonalListItems(list.id).map { items ->
-                items.takeIf { it.isNotEmpty() }?.let { HomeRow.Posters("list:${list.id}", list.name, it.map { i -> seen(i.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
-            }
-        }) { rows -> rows.filterNotNull() }
-    })
+    private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = owned(null) { startedIn ->
+        client.library.observeLibrary().map { items ->
+            items.filter { it.isInLibrary && it.type == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
+                ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview(), startedIn) }.uniqueTitles()) }
+        }
+    }
 
-    private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = owned(null, client.library.observeLibrary().map { items ->
-        items.filter { it.isInLibrary && it.type == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
-            ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview()) }.uniqueTitles()) }
-    })
+    /** One section's addon catalogs, for the account now signed in; none while no account is known. */
+    private fun sectionCatalogs(type: String): Flow<List<HomeRow>> =
+        owned<List<HomeRow>>(emptyList()) { startedIn -> catalogRows(limit = 12, withType = false, startedIn = startedIn) { it.type == type } }
 
     // One load of the Home catalogs serves the hero, the rows and Search's first page. It
     // stops five seconds after the last of them stops listening and then forgets what it
@@ -291,7 +319,7 @@ class RealData(
     // empty list, never the previous account's rows.
     private val sessionCatalogs: Flow<Pair<Int, List<HomeRow.Posters>>> =
         session.filterNotNull().flatMapLatest { current ->
-            val rows = if (current.scope == NO_ACCOUNT) flowOf(emptyList()) else catalogRows(limit = 10, withType = true) { true }
+            val rows = if (!current.signedIn) flowOf(emptyList()) else catalogRows(limit = 10, withType = true, startedIn = current.number) { true }
             // A screen that is already open is emptied at once; it does not wait for the new rows.
             rows.onStart { emit(emptyList()) }.map { current.number to it }
         }.shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L), replay = 1)
@@ -308,8 +336,8 @@ class RealData(
             Section.Home -> combine(continueRow, watchlistRow, personalListRows, homeCatalogs) { cw, wl, lists, catalogs ->
                 listOfNotNull(cw, wl) + lists + catalogs
             }
-            Section.Movies -> catalogRows(limit = 12, withType = false) { it.type == "movie" }.map { it }
-            Section.Series -> catalogRows(limit = 12, withType = false) { it.type == "series" }.map { it }
+            Section.Movies -> sectionCatalogs("movie")
+            Section.Series -> sectionCatalogs("series")
             Section.Library -> combine(continueRow, watchlistRow, libraryRow("movie", "Movies"), libraryRow("series", "Series"), personalListRows) { cw, wl, m, s, lists ->
                 listOfNotNull(cw, wl, m, s) + lists
             }
@@ -319,15 +347,13 @@ class RealData(
     // ---- watchlist and watched ----
 
     private val watchState = object : WatchStateRepository {
-        override val watchlist: StateFlow<Set<String>> = owned(
-            emptySet<String>(),
-            client.watchlist.observeWatchlist().map { items -> items.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> },
-        ).flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
+        override val watchlist: StateFlow<Set<String>> = owned(emptySet<String>()) {
+            client.watchlist.observeWatchlist().map { items -> items.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
+        }.flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
-        override val watched: StateFlow<Set<String>> = owned(
-            emptySet<String>(),
-            client.library.observeLibrary().map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> },
-        ).flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
+        override val watched: StateFlow<Set<String>> = owned(emptySet<String>()) {
+            client.library.observeLibrary().map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
+        }.flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
         // The sets above follow the data layer, which keeps a change only when it was
         // saved (or, for Trakt, queued). So a failed change leaves the screen as it was.
@@ -350,15 +376,26 @@ class RealData(
 
     // ---- titles ----
 
-    private suspend fun meta(key: ContentKey): MetaItem? = metas[key.titleId] ?: withContext(io) {
-        runCatching { client.meta.getMeta(key.type, key.id) }.getOrNull()?.also {
-            metas[key.titleId] = it
-            previews[key.titleId] = it.toPreview()
+    private suspend fun meta(key: ContentKey): MetaItem? {
+        metas[key.titleId]?.let { return it }
+        val startedIn = epoch
+        return withContext(io) {
+            runCatching { client.meta.getMeta(key.type, key.id) }.getOrNull()?.also {
+                commit(startedIn) {
+                    metas[key.titleId] = it
+                    previews[key.titleId] = it.toPreview()
+                }
+            }
         }
     }
 
-    private suspend fun libraryItem(key: ContentKey): StremioLibraryItem? =
-        withContext(io) { runCatching { client.library.observeItem(key.id).first() }.getOrNull() }
+    // What the account's library says about a title: progress, the position to resume at.
+    // Nothing while no account is known, whatever the data layer may still hold.
+    private suspend fun libraryItem(key: ContentKey): StremioLibraryItem? {
+        val startedIn = epoch
+        val item = withContext(io) { runCatching { client.library.observeItem(key.id).first() }.getOrNull() }
+        return item.takeIf { accountKnown && startedIn == epoch }
+    }
 
     private val titles = object : TitleRepository {
         override suspend fun details(titleId: String): TitleDetails? {
@@ -381,10 +418,13 @@ class RealData(
             // A movie and an episode can carry the same addon id; their streams are not the same.
             val cacheKey = "${key.type}|$videoId"
             sourceCache[cacheKey]?.let { return it }
+            // The lookup and the reading of its answer take a while. If the account changes
+            // meanwhile, what comes back belongs to the earlier one and is not kept.
+            val startedIn = epoch
             val streams = withContext(io) { runCatching { client.streams.getStreams(key.type, videoId).items }.getOrNull().orEmpty() }
             // Reading a long source list is text work; it stays off the main thread.
             val found = withContext(work) { streams.mapIndexed { i, stream -> stream.toSourceOption(i) } }
-            if (found.isNotEmpty()) sourceCache[cacheKey] = found
+            if (found.isNotEmpty()) commit(startedIn) { sourceCache[cacheKey] = found }
             return found
         }
 
@@ -422,9 +462,10 @@ class RealData(
         }
 
         override suspend fun search(query: String): SearchResults {
+            val startedIn = epoch
             val found = withContext(io) {
                 runCatching { client.search.search(query).items }.getOrNull().orEmpty()
-            }.map(::seen).uniqueTitles()
+            }.map { seen(it, startedIn) }.uniqueTitles()
             return SearchResults(query, found.take(4), found.drop(4).take(24))
         }
     }
@@ -540,27 +581,30 @@ class RealData(
             var first = true
             client.account.observeAccountState().collect { state ->
                 val now = state.stremioUser?.id?.takeIf { state.stremioSignedIn }?.let(::accountScopeOf) ?: NO_ACCOUNT
-                if (now == NO_ACCOUNT) {
-                    // No user can be read. That is a sign-out, or stored credentials that would
-                    // not open just now; this class cannot tell which. Either way nothing of the
-                    // account may be shown, and nothing stored is deleted: [signedOut] does that.
-                    if (first) session.value = AccountSession(epoch, NO_ACCOUNT, replacedAnother = false)
-                    else if (accountScope != NO_ACCOUNT) hide()
-                } else {
-                    // A different account than the one this TV last held data for: that data goes.
-                    val last = owner.scope
-                    val tookOver = last != null && last != now
-                    if (tookOver) purge(last!!)
-                    owner.scope = now
-                    if (now != accountScope) {
-                        // The first account seen after start keeps what Home may have loaded already.
-                        if (!first) hide()
-                        accountScope = now
-                        // Found at start in place of the account this TV last held: the launcher
-                        // still shows that one's titles, and must be emptied before the new sync.
-                        session.value = AccountSession(epoch, now, replacedAnother = !first || tookOver)
-                        // An account that appears while the app runs is synced here, whoever signed it in.
-                        if (!first) sync()
+                boundary.withLock {
+                    // A wipe that failed or was cut short last time is finished before anything else.
+                    if (first && owner.scope == AccountOwner.WIPE_DUE) wipeFor(null)
+                    if (now == NO_ACCOUNT) {
+                        // No user can be read. That is a sign-out, or stored credentials that would
+                        // not open just now; this class cannot tell which. Either way nothing of
+                        // the account is shown. Nothing stored is wiped here: [signedOut] does that,
+                        // and the same account coming back finds its data.
+                        if (first) session.value = AccountSession(epoch, signedIn = false)
+                        else if (current != NO_ACCOUNT) hide()
+                    } else {
+                        val held = owner.scope
+                        // A clean TV takes its first owner as it is. Anyone else's data, or a
+                        // wipe still due, goes before this account is shown anything.
+                        if (held == null) owner.scope = now
+                        else if (held != now) wipeFor(now)
+                        if (now != current) {
+                            synchronized(caches) {
+                                current = now
+                                session.value = AccountSession(epoch, signedIn = true)
+                            }
+                            // An account that appears while the app runs is synced here, whoever signed it in.
+                            if (!first) sync()
+                        }
                     }
                 }
                 first = false
@@ -590,11 +634,29 @@ class RealData(
     }
 }
 
-/** Remembers which account's stored data this TV holds: a short hash of its id, or null for none. */
+/**
+ * Whose data this TV holds, remembered across restarts: a short hash of the
+ * account's id, null for a TV that holds nothing, or [WIPE_DUE] from the
+ * moment a wipe begins until it has fully succeeded.
+ */
 interface AccountOwner {
     var scope: String?
+
+    companion object {
+        const val WIPE_DUE = "wipe-due"
+    }
 }
 
 class InMemoryAccountOwner : AccountOwner {
     override var scope: String? = null
+}
+
+/**
+ * Everything the app keeps on this TV outside the data adapter: resume
+ * positions, remembered source choices, the launcher's Watch Next cards.
+ * [wipe] removes all of it, whoever it belonged to, and says whether every
+ * part is really gone.
+ */
+fun interface LocalData {
+    suspend fun wipe(): Boolean
 }

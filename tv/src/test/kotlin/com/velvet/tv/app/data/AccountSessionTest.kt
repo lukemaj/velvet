@@ -13,6 +13,7 @@ import com.velvet.tv.app.data.Fixture.Companion.noUser
 import com.velvet.tv.app.data.Fixture.Companion.signedInAs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -21,25 +22,172 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** What the adapter shows, keeps and deletes as accounts come and go, and how changes the viewer makes are answered. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccountSessionTest {
+    /** The app's stored data, stood in for: counts wipes, can be made to fail or to take its time. */
+    private class Stored : LocalData {
+        var wipes = 0
+        var fails = false
+        var gate: CompletableDeferred<Unit>? = null
+
+        override suspend fun wipe(): Boolean {
+            gate?.await()
+            wipes++
+            return !fails
+        }
+    }
+
+    private suspend fun Fixture.continueWatchingHeldStill() {
+        // Whatever the data layer does when an account leaves, these titles stay offered to
+        // the adapter, so only the adapter can keep them off the screens and the launcher.
+        library.continuing.value = fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
+        assertTrue("the fixture needs something in Continue Watching", library.continuing.value.isNotEmpty())
+    }
+
+    // ---- the account boundary ----
+
+    @Test
+    fun signingOutWipesTheTvBeforeItReturns() = runTest {
+        val stored = Stored()
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), local = stored)
+        assertEquals("the TV knows whose data it holds", false, f.owner.scope == null)
+        assertEquals(0, stored.wipes)
+
+        f.account.value = noUser
+        f.real.signedOut()
+
+        assertEquals("by the time the sign-in screen may be shown", 1, stored.wipes)
+        assertNull("and the TV is on record as holding nobody's data", f.owner.scope)
+        assertFalse(f.real.accountKnown)
+    }
+
+    @Test
+    fun theSameAccountSigningInAgainStartsOnACleanTv() = runTest {
+        val stored = Stored()
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), local = stored)
+        val scopeOfA = f.owner.scope
+        f.account.value = noUser
+        f.real.signedOut()
+
+        f.account.value = signedInAs("user-a")
+
+        // Wiped once, at the sign-out. Nothing was kept for the return, and nothing more is wiped.
+        assertEquals(1, stored.wipes)
+        assertEquals(scopeOfA, f.owner.scope)
+        assertTrue(f.real.accountKnown)
+    }
+
+    @Test
+    fun anotherUserFoundAtStartIsShownNothingUntilTheWipeIsDone() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        // The TV last held user A's data. The app starts and finds user B signed in. The wipe takes a while.
+        val stored = Stored().apply { gate = CompletableDeferred() }
+        val owner = InMemoryAccountOwner().apply { scope = "scope-of-user-a" }
+        val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = signedInAs("user-b"))
+        f.continueWatchingHeldStill()
+        val home = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
+        runCurrent()
+
+        assertFalse("B is not let in while A's data is still on the TV", f.real.accountKnown)
+        assertEquals(emptyList<HomeRow>(), home.lastOrNull().orEmpty())
+        assertEquals("the record says a wipe is due, not that B owns the TV", AccountOwner.WIPE_DUE, owner.scope)
+
+        stored.gate!!.complete(Unit)
+        runCurrent()
+
+        assertEquals(1, stored.wipes)
+        assertTrue(f.real.accountKnown)
+        assertTrue(home.last().any { it is HomeRow.ContinueWatching })
+        assertTrue("only now is B on record as the owner", owner.scope != null && owner.scope != AccountOwner.WIPE_DUE && owner.scope != "scope-of-user-a")
+    }
+
+    @Test
+    fun oneUserStraightAfterAnotherIsABoundaryToo() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored()
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        f.continueWatchingHeldStill()
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+        f.real.sync()
+        assertTrue(published.last().isNotEmpty())
+
+        // B is reported directly after A, with no moment without a user. B's sync is held.
+        val syncOfB = CompletableDeferred<Unit>()
+        f.library.syncGates += syncOfB
+        val publishedForA = published.size
+        f.account.value = signedInAs("user-b")
+
+        // The wipe is what takes A's cards off the launcher; it ran before B was let in.
+        assertEquals(1, stored.wipes)
+        assertTrue(f.real.accountKnown)
+        assertTrue("nothing is published for B before B's own sync", published.drop(publishedForA).all { it.isEmpty() })
+        syncOfB.complete(Unit)
+        assertTrue(published.size > publishedForA && published.last().isNotEmpty())
+    }
+
+    @Test
+    fun aWipeThatFailedIsDoneAgainAtTheNextStart() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = InMemoryAccountOwner()
+        val stored = Stored().apply { fails = true }
+        val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner)
+        f.account.value = noUser
+        f.real.signedOut()
+        assertEquals(1, stored.wipes)
+        assertEquals("the failure is on record", AccountOwner.WIPE_DUE, owner.scope)
+
+        // The app starts again; nobody is signed in. The wipe is tried again, and now works.
+        stored.fails = false
+        Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
+        assertEquals(2, stored.wipes)
+        assertNull(owner.scope)
+
+        // A start after that has nothing left to do.
+        Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
+        assertEquals(2, stored.wipes)
+    }
+
+    @Test
+    fun credentialsThatCannotBeReadForAWhileHideTheAccountAndWipeNothing() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored()
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        f.continueWatchingHeldStill()
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+        f.real.sync()
+        assertTrue(published.last().isNotEmpty())
+        val ownerBefore = f.owner.scope
+
+        // The data layer reports no user. Nobody signed out.
+        f.account.value = noUser
+        assertFalse(f.real.accountKnown)
+        assertEquals("the launcher shows nothing of the account", emptyList<ContinueItem>(), published.last())
+        assertEquals("nothing stored is wiped", 0, stored.wipes)
+
+        // The same user is readable again.
+        f.account.value = signedInAs("user-a")
+        assertEquals(0, stored.wipes)
+        assertEquals(ownerBefore, f.owner.scope)
+        assertTrue("and its titles are back on the launcher", published.last().isNotEmpty())
+    }
+
     // ---- the launcher row ----
 
     @Test
-    fun signingOutEmptiesWatchNextAndWorkFromBeforeCannotFillItAgain() = runTest {
+    fun workBegunBeforeASignOutCannotFillTheLauncherAgain() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val f = Fixture(backgroundScope, dispatcher)
-        // Held still: whatever the data layer does on sign-out, these titles stay offered to
-        // the adapter, so only the adapter can keep them off the launcher.
-        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
-        assertTrue("the fixture needs something in Continue Watching", f.library.continuing.value.isNotEmpty())
+        f.continueWatchingHeldStill()
         val published = mutableListOf<List<ContinueItem>>()
         backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
-
         f.real.sync()
         assertTrue("a signed-in account's titles are published", published.last().isNotEmpty())
 
@@ -63,62 +211,7 @@ class AccountSessionTest {
         assertTrue(published.last().isNotEmpty())
     }
 
-    @Test
-    fun anotherUserFoundAtStartEmptiesTheLauncherBeforeItsOwnSyncHasRun() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        // The TV last held user A's data. The app starts and finds user B signed in.
-        val owner = InMemoryAccountOwner().apply { scope = "scope-of-user-a" }
-        val f = Fixture(backgroundScope, dispatcher, owner = owner, startAs = signedInAs("user-b"))
-        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
-        val published = mutableListOf<List<ContinueItem>>()
-        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
-
-        // B's first sync is on its way and has not finished.
-        val firstSync = CompletableDeferred<Unit>()
-        f.library.syncGates += firstSync
-        f.real.sync()
-        assertEquals("A's cards are taken off without waiting for B's sync", listOf(emptyList<ContinueItem>()), published)
-
-        firstSync.complete(Unit)
-        assertTrue(published.last().isNotEmpty())
-    }
-
-    @Test
-    fun theSameUserFoundAtStartKeepsItsLauncherRowUntilItsSyncHasRun() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        val owner = InMemoryAccountOwner()
-        Fixture(backgroundScope, dispatcher, owner = owner)
-        // Start again as the same user: nothing is published until there is something new to show.
-        val f = Fixture(backgroundScope, dispatcher, owner = owner)
-        val published = mutableListOf<List<ContinueItem>>()
-        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
-        assertEquals(emptyList<List<ContinueItem>>(), published)
-    }
-
-    @Test
-    fun oneUserStraightAfterAnotherEmptiesTheLauncherAndDeletesTheFirstOnesData() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        val deletedFor = mutableListOf<String>()
-        val f = Fixture(backgroundScope, dispatcher, onAccountGone = { deletedFor += it })
-        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
-        val published = mutableListOf<List<ContinueItem>>()
-        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
-        f.real.sync()
-        assertTrue(published.last().isNotEmpty())
-        val scopeOfA = f.real.accountScope
-
-        // B is reported directly after A: no moment without a user in between. B's sync is held.
-        val syncOfB = CompletableDeferred<Unit>()
-        f.library.syncGates += syncOfB
-        f.account.value = signedInAs("user-b")
-
-        assertEquals(emptyList<ContinueItem>(), published.last())
-        assertEquals("exactly A's data is deleted", listOf(scopeOfA), deletedFor)
-        syncOfB.complete(Unit)
-        assertTrue(published.last().isNotEmpty())
-    }
-
-    // ---- Home ----
+    // ---- what the screens show ----
 
     @Test
     fun aNewSubscriberNeverSeesThePreviousAccountsCatalogWhileTheNextOnesIsOnItsWay() = runTest {
@@ -150,93 +243,50 @@ class AccountSessionTest {
     }
 
     @Test
-    fun anOpenHomeLosesEveryRowOfTheAccountWhenItCanNoLongerBeRead() = runTest {
+    fun whileNoAccountIsKnownEveryBrowsingSectionIsEmpty() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val f = Fixture(backgroundScope, dispatcher)
-        // Held still, as above: only the adapter can take these off the screen.
-        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
-        val home = mutableListOf<List<HomeRow>>()
-        val library = mutableListOf<List<HomeRow>>()
-        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
-        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Library).collect { library += it } }
+        f.continueWatchingHeldStill()
+        val shown = Section.entries.associateWith { mutableListOf<List<HomeRow>>() }
+        Section.entries.forEach { section ->
+            backgroundScope.launch(dispatcher) { f.real.data.home.rows(section).collect { shown.getValue(section) += it } }
+        }
         runCurrent()
-        assertTrue("Home shows Continue Watching", home.last().any { it is HomeRow.ContinueWatching })
-        assertTrue("and the watchlist", home.last().any { it.id == "watchlist" })
-        assertTrue(library.last().isNotEmpty())
+        Section.entries.forEach { assertTrue("$it shows rows for a signed-in account", shown.getValue(it).last().isNotEmpty()) }
+        assertTrue(shown.getValue(Section.Home).last().any { it is HomeRow.ContinueWatching })
         assertTrue(f.real.data.watchState.watchlist.value.isNotEmpty())
 
-        // No user can be read any more. Nobody signed out, and the data layer still offers the rows.
+        // No user can be read any more. Nobody signed out, and the data layer still offers everything.
         f.account.value = noUser
         runCurrent()
 
-        assertEquals("Home", emptyList<HomeRow>(), home.last())
-        assertEquals("Library", emptyList<HomeRow>(), library.last())
+        Section.entries.forEach { assertEquals("$it", emptyList<HomeRow>(), shown.getValue(it).last()) }
         assertEquals(emptySet<String>(), f.real.data.watchState.watchlist.value)
         assertEquals(emptySet<String>(), f.real.data.watchState.watched.value)
 
         // The same user is readable again: the rows are back.
         f.account.value = signedInAs("user-a")
         runCurrent()
-        assertTrue(home.last().any { it is HomeRow.ContinueWatching })
-    }
-
-    // ---- what is deleted, and when ----
-
-    @Test
-    fun credentialsThatCannotBeReadForAWhileHideTheAccountAndDeleteNothing() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        var deleted = 0
-        val f = Fixture(backgroundScope, dispatcher, onAccountGone = { deleted++ })
-        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
-        val published = mutableListOf<List<ContinueItem>>()
-        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
-        f.real.sync()
-        assertTrue(published.last().isNotEmpty())
-        val scopeBefore = f.real.accountScope
-
-        // The data layer reports no user. Nobody signed out.
-        f.account.value = noUser
-        assertEquals("the launcher shows nothing of the account", emptyList<ContinueItem>(), published.last())
-        assertNotEquals("resume records of the account are out of reach", scopeBefore, f.real.accountScope)
-        assertEquals("nothing stored is deleted", 0, deleted)
-
-        // The same user is readable again.
-        f.account.value = signedInAs("user-a")
-        assertEquals(0, deleted)
-        assertEquals(scopeBefore, f.real.accountScope)
-        assertTrue("and its titles are back on the launcher", published.last().isNotEmpty())
+        Section.entries.forEach { assertTrue("$it", shown.getValue(it).last().isNotEmpty()) }
     }
 
     @Test
-    fun signingOutDeletesWhatWasStoredForTheAccount() = runTest {
-        var deleted = 0
-        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), onAccountGone = { deleted++ })
-        f.account.value = noUser
-        assertEquals(0, deleted)
-        f.real.signedOut()
-        assertEquals(1, deleted)
-        // The same person signing in again finds nothing to delete a second time.
-        f.account.value = signedInAs("user-a")
-        assertEquals(1, deleted)
-    }
+    fun whileNoAccountIsKnownATitleShowsNoProgressAndPlaysFromTheStart() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val inProgress = f.fake.library.observeContinueWatching().first().first { it.progressFraction > 0f && it.state.timeOffsetMs > 0L }
+        val id = ContentKey(inProgress.type, inProgress.id).titleId
+        val titles = f.real.data.titles
+        assertTrue("signed in, Details shows how far the title was watched", titles.details(id)?.progress != null)
+        assertTrue("and Play resumes there", (titles.playback(id, null, null)?.startPositionMs ?: 0L) > 0L)
 
-    @Test
-    fun anotherUserInPlaceOfTheLastKnownOneDeletesThatOnesData() = runTest {
-        var deleted = 0
-        val owner = InMemoryAccountOwner()
-        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), onAccountGone = { deleted++ }, owner = owner)
-        // Unreadable in between, so no sign-out was ever seen.
+        // Nobody is known to be signed in, and the data layer still holds the library item.
         f.account.value = noUser
-        f.account.value = signedInAs("user-b")
-        assertEquals(1, deleted)
 
-        // The same holds across a restart: the TV remembers whose data it holds.
-        var deletedAfterRestart = 0
-        Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), onAccountGone = { deletedAfterRestart++ }, owner = owner, startAs = signedInAs("user-c"))
-        assertEquals(1, deletedAfterRestart)
-        var deletedForSameUser = 0
-        Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), onAccountGone = { deletedForSameUser++ }, owner = owner, startAs = signedInAs("user-c"))
-        assertEquals(0, deletedForSameUser)
+        // The title can still be opened, from Search for one, and played from the beginning.
+        assertNull(titles.details(id)?.progress)
+        val play = titles.playback(id, null, null)
+        assertEquals(0L, play?.startPositionMs)
+        assertEquals(0L, play?.startPositionAtMs)
     }
 
     // ---- sources ----
@@ -270,6 +320,50 @@ class AccountSessionTest {
 
         assertTrue(forB.isNotEmpty())
         assertNotEquals(forA, forB)
+    }
+
+    @Test
+    fun aSourceLookupAnsweredAfterTheAccountChangedIsNotKeptForTheNextOne() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        val titles = f.real.data.titles
+        // A opens a title; the addons take their time.
+        f.streamsGate = CompletableDeferred()
+        val forA = backgroundScope.async(dispatcher) { titles.sources("movie:tt0000001", null, null) }
+
+        // Meanwhile B takes over. Only then does A's answer arrive.
+        f.account.value = signedInAs("user-b")
+        f.streamsVariant = "-of-b"
+        f.streamsGate!!.complete(Unit)
+        val lateForA = forA.await().mapNotNull { it.stream }.map(::sourceFingerprint)
+        assertTrue(lateForA.isNotEmpty())
+
+        // B opens the same title and must get B's own answer, not what was just read for A.
+        f.streamsGate = null
+        val forB = titles.sources("movie:tt0000001", null, null).mapNotNull { it.stream }.map(::sourceFingerprint)
+        assertTrue(forB.isNotEmpty())
+        assertNotEquals(lateForA, forB)
+    }
+
+    @Test
+    fun titleDetailsAnsweredAfterTheAccountChangedAreNotKeptForTheNextOne() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        val titles = f.real.data.titles
+        val id = f.fake.library.observeLibrary().first().first().let { ContentKey(it.type, it.id).titleId }
+        // A opens a title; the addon takes its time.
+        f.metaGate = CompletableDeferred()
+        val forA = backgroundScope.async(dispatcher) { titles.details(id) }
+
+        // Meanwhile B takes over, whose addons describe the title differently. Only then does A's answer arrive.
+        f.account.value = signedInAs("user-b")
+        f.metaVariant = " (B)"
+        f.metaGate!!.complete(Unit)
+        val lateForA = forA.await()!!.title.name
+        assertFalse(lateForA.endsWith(" (B)"))
+
+        f.metaGate = null
+        assertEquals("$lateForA (B)", titles.details(id)?.title?.name)
     }
 
     // ---- changes the viewer makes ----

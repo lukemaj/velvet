@@ -5,12 +5,16 @@ import com.velvet.core.data.CatalogRepository
 import com.velvet.core.data.LibraryRepository
 import com.velvet.core.data.LibrarySyncOutcome
 import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.MetaRepository
+import com.velvet.core.model.MetaItem
 import com.velvet.core.data.StreamRepository
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.model.AccountState
+import com.velvet.core.model.AddonStream
+import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.StremioLibraryItem
@@ -89,8 +93,8 @@ internal class SteeredWatchlist(private val real: WatchlistRepository) : Watchli
 internal class Fixture(
     scope: CoroutineScope,
     dispatcher: CoroutineDispatcher,
-    onAccountGone: (String) -> Unit = {},
-    owner: AccountOwner = InMemoryAccountOwner(),
+    local: LocalData = LocalData { true },
+    val owner: AccountOwner = InMemoryAccountOwner(),
     startAs: AccountState = signedInAs("user-a"),
 ) {
     val fake = FakeVelvetDataClient()
@@ -103,6 +107,15 @@ internal class Fixture(
     /** Makes the addons answer with other streams for the same title, as they do for another account. */
     var streamsVariant = ""
 
+    /** When set, a stream lookup that has already been sent waits here for its answer. */
+    var streamsGate: CompletableDeferred<Unit>? = null
+
+    /** When set, a lookup of a title's details that has already been sent waits here for its answer. */
+    var metaGate: CompletableDeferred<Unit>? = null
+
+    /** Added to every title name the addons answer with, as another account's addons may describe a title differently. */
+    var metaVariant = ""
+
     /** False while the list of catalogs is still on its way. */
     val catalogsArrived = MutableStateFlow(true)
 
@@ -112,8 +125,20 @@ internal class Fixture(
         override val account: AccountRepository = object : AccountRepository by fake.account {
             override fun observeAccountState(): Flow<AccountState> = this@Fixture.account
         }
+        override val meta: MetaRepository = object : MetaRepository {
+            override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? {
+                val variant = metaVariant
+                metaGate?.await()
+                return fake.meta.getMeta(type, id, forceRefresh)?.let { it.copy(name = it.name + variant) }
+            }
+        }
         override val streams: StreamRepository = object : StreamRepository by fake.streams {
-            override suspend fun getStreams(type: String, id: String) = fake.streams.getStreams(type, id + streamsVariant)
+            override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
+                // The question goes out as the account is now; the answer may come much later.
+                val asked = id + streamsVariant
+                streamsGate?.await()
+                return fake.streams.getStreams(type, asked)
+            }
         }
         override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
             override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
@@ -121,7 +146,7 @@ internal class Fixture(
         }
     }
 
-    val real = RealData(client, scope, io = dispatcher, work = dispatcher, onAccountGone = onAccountGone, owner = owner)
+    val real = RealData(client, scope, io = dispatcher, work = dispatcher, local = local, owner = owner)
 
     companion object {
         fun signedInAs(userId: String) = AccountState(stremioSignedIn = true, stremioUser = StremioUser(id = userId, traktLinked = false))
@@ -131,5 +156,4 @@ internal class Fixture(
     }
 }
 
-internal fun adapter(scope: CoroutineScope, dispatcher: CoroutineDispatcher, onAccountGone: (String) -> Unit = {}, owner: AccountOwner = InMemoryAccountOwner()) =
-    Fixture(scope, dispatcher, onAccountGone, owner)
+internal fun adapter(scope: CoroutineScope, dispatcher: CoroutineDispatcher) = Fixture(scope, dispatcher)

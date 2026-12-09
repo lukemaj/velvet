@@ -182,8 +182,11 @@ class AppNavigator(
 
     override fun signedOut() {
         val accountRepo = account ?: return
-        real?.signedOut()
-        resetTo { SignInState(accountRepo, this, it) }
+        // The sign-in screen comes up only once this TV holds nothing of the account that left.
+        appScope.launch {
+            real?.signedOut()
+            resetTo { SignInState(accountRepo, this@AppNavigator, it) }
+        }
     }
 
     override fun accountChanged() {

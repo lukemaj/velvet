@@ -42,6 +42,7 @@ import com.velvet.feature.details.DetailsScreen
 import com.velvet.feature.details.DetailsState
 import com.velvet.feature.home.HomeScreen
 import com.velvet.feature.home.HomeState
+import com.velvet.feature.player.NoResumeRows
 import com.velvet.feature.player.PlaybackDeps
 import com.velvet.feature.player.PlayerScreen
 import com.velvet.feature.player.PlayerState
@@ -80,7 +81,7 @@ class MainActivity : ComponentActivity() {
                 if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
             }
             navigator = AppNavigator(
-                data, PlaybackDeps(applicationContext, graph.resumeRows, serverConfig = { null }, accountScope = { "demo" }, background = graph.background),
+                data, PlaybackDeps(applicationContext, { graph.resumeRows }, serverConfig = { null }, background = graph.background),
                 activityJob, knowsTitle = { FakeCatalog.title(it) != null },
             )
             if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
@@ -94,8 +95,10 @@ class MainActivity : ComponentActivity() {
             navigator = AppNavigator(
                 data,
                 PlaybackDeps(
-                    applicationContext, graph.resumeRows, serverConfig = { real.serverConfig },
-                    accountScope = { real.accountScope }, background = graph.background,
+                    applicationContext,
+                    // Positions are the signed-in account's. With nobody known, none are read or kept.
+                    resumeRows = { if (real.accountKnown) graph.resumeRows else NoResumeRows },
+                    serverConfig = { real.serverConfig }, background = graph.background,
                 ),
                 activityJob, knowsTitle = { ContentKey.parse(it) != null }, watchlist = graph.client.watchlist,
                 account = graph.client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),

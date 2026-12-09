@@ -38,6 +38,9 @@ class WatchNextProviderTest {
         /** A provider that is busy or restarting answers a query with no cursor at all. */
         var readsFail = false
 
+        /** A provider that refuses a delete, as one does when the app lost its permission or the provider died. */
+        var deletesFail = false
+
         override fun onCreate() = true
 
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, sort: String?): Cursor? {
@@ -62,6 +65,7 @@ class WatchNextProviderTest {
         }
 
         override fun delete(uri: Uri, selection: String?, args: Array<out String>?): Int {
+            if (deletesFail) throw SecurityException("refused")
             // The table's own address means every row of the calling app; a row's address means that row.
             if (uri == TvContractCompat.WatchNextPrograms.CONTENT_URI) return rows.size.also { rows.clear() }
             return if (rows.remove(ContentUris.parseId(uri)) != null) 1 else 0
@@ -130,5 +134,18 @@ class WatchNextProviderTest {
         sync(emptyList())
 
         assertEquals(emptyList<String>(), launcher.titles())
+    }
+
+    @Test
+    fun clearingTakesEveryCardOffAndSaysSoHonestly() {
+        sync(two)
+        launcher.readsFail = true
+        assertEquals("it needs no reading first", true, runBlocking { publisher.clear() })
+        assertEquals(emptyList<String>(), launcher.titles())
+
+        sync(two.take(1).also { launcher.readsFail = false })
+        launcher.deletesFail = true
+        assertEquals("a refused delete is reported, not passed off as done", false, runBlocking { publisher.clear() })
+        assertEquals(listOf("movie:one"), launcher.titles())
     }
 }

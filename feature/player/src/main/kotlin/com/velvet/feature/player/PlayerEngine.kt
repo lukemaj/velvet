@@ -141,11 +141,14 @@ private fun displayModeCount(context: Context): Int {
 /** What the app provides so real streams can play. */
 class PlaybackDeps(
     val context: Context,
-    /** The resume table as the app keeps it. Each engine reads and writes it through its own [RememberingResumeDao]. */
-    val resumeRows: PlaybackResumeDao,
+    /**
+     * The resume table for the engine about to start, as the app keeps it. Asked
+     * for at each start: while no account is known the app hands out
+     * [NoResumeRows], so nothing is read or kept. Each engine reads and writes
+     * through its own [RememberingResumeDao].
+     */
+    val resumeRows: () -> PlaybackResumeDao,
     val serverConfig: () -> RemoteServerConfig?,
-    /** Identifies the signed-in account without naming it. Part of every resume key. */
-    val accountScope: () -> String = { "none" },
     /** Outlives a screen: the last position is written here after a player has closed. */
     val background: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 )
@@ -166,13 +169,13 @@ class ControllerEngine(
     // suspends, so there is no moment in which a release could slip in between the read
     // and the player being built. (The controller swallows the cancellation of that read
     // and would build the player after its own release.)
-    private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows))
+    private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows()))
     private val controller = VelvetPlayerController(
         context = deps.context,
         resumeStore = store,
         supportedDisplayModesCount = displayModeCount(deps.context),
     )
-    private val contentKey = resumeKey(deps.accountScope(), titleKey, stream, deps.serverConfig())
+    private val contentKey = resumeKey(titleKey, stream, deps.serverConfig())
 
     /** What the viewer wants. The player is brought in line once it is ready. */
     override var playing by mutableStateOf(true)
@@ -362,6 +365,14 @@ class RememberingResumeDao(private val rows: PlaybackResumeDao) : PlaybackResume
         written.remove(contentKey)
         rows.deleteByContentKey(contentKey)
     }
+}
+
+/** A resume table that holds nothing and keeps nothing: every play starts at the beginning and leaves no trace. */
+object NoResumeRows : PlaybackResumeDao {
+    override suspend fun upsert(entity: PlaybackResumeEntity) = Unit
+    override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? = null
+    override suspend fun getMostRecent(): PlaybackResumeEntity? = null
+    override suspend fun deleteByContentKey(contentKey: String) = Unit
 }
 
 /** Builds the engine for one source. The app's builds real playback; a test hands in its own. */

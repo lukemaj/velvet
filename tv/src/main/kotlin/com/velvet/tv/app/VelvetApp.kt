@@ -19,7 +19,6 @@ import com.velvet.tv.app.data.AccountOwner
 import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -41,59 +40,64 @@ class AppGraph(context: Context) {
     /** Keeps positions only: no source address, header or resolved URL is ever written through it. */
     val resumeRows: PlaybackResumeDao get() = resume.rows
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
-    private val sourcePicks = StoredSourcePicks(context) { real.accountScope }
+    private val sourcePicks = StoredSourcePicks(context) { real.accountKnown }
+    private val watchNext = WatchNextPublisher(context)
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
-            onAccountGone = { departing -> accountGone(departing, sourcePicks, resume, background) },
+            local = { wipeLocalData(sourcePicks, resume, watchNext) },
             owner = StoredAccountOwner(context),
         ).also { real ->
-            // The launcher's Watch Next row follows the account: emptied when it leaves, and
-            // brought up to date when it has synced and whenever playback pauses or ends. The
-            // latest list always wins; an older one still being written is abandoned.
-            val publisher = WatchNextPublisher(context)
-            scope.launch { real.watchNext.collectLatest { publisher.sync(it) } }
+            // The launcher's Watch Next row follows the account: emptied while none is known,
+            // and brought up to date when it has synced and whenever playback pauses or ends.
+            // The latest list always wins; an older one still being written is abandoned.
+            scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } }
         }
     }
 }
 
 /**
- * An account left this TV for good (it signed out, or another took its place):
- * what the app kept for that account outside the data layer goes, namely where
- * each title stopped and which sources were chosen by hand.
+ * The wipe at an account boundary: every resume position, every remembered
+ * source choice and every Watch Next card of this app, whoever they belonged
+ * to. True only when all three are gone; then, and only then, the TV may be
+ * recorded as holding the next owner's data.
  */
-fun accountGone(departing: String, picks: StoredSourcePicks, resume: ResumeStorage, background: CoroutineScope): Job {
-    // Named by the account that left, not by whoever is signed in when this gets to run.
-    return background.launch {
-        picks.clear(departing)
-        runCatching { resume.deleteFor(departing) }
-    }
+suspend fun wipeLocalData(picks: StoredSourcePicks, resume: ResumeStorage, watchNext: WatchNextPublisher): Boolean {
+    val picksGone = picks.clear()
+    val positionsGone = runCatching { resume.deleteAll() }.isSuccess
+    val cardsGone = watchNext.clear()
+    return picksGone && positionsGone && cardsGone
 }
 
-/** Which account's stored data this TV holds, kept across restarts as a short hash of the account id. */
+/** Whose stored data this TV holds, kept across restarts. See [AccountOwner]. */
 class StoredAccountOwner(context: Context) : AccountOwner {
     private val prefs = context.getSharedPreferences("account_owner", Context.MODE_PRIVATE)
     override var scope: String?
         get() = prefs.getString("scope", null)
-        set(value) = prefs.edit().putString("scope", value).apply()
+        // Written through before returning: a wipe that is about to start must be on record even if the process dies in it.
+        set(value) {
+            prefs.edit().putString("scope", value).commit()
+        }
 }
 
 /**
  * The viewer's manual source choices, kept in app-private storage so they
- * survive a restart: one short entry per account and title. An entry holds
+ * survive a restart: one short entry per title. They belong to the account
+ * signed in and go at every account boundary. An entry holds
  * two short hashes and labels, never an address.
  */
-class StoredSourcePicks(context: Context, private val accountScope: () -> String) : SourcePicks {
+class StoredSourcePicks(context: Context, private val accountKnown: () -> Boolean) : SourcePicks {
     private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
-    private fun key(titleId: String) = "${accountScope()}|$titleId"
-    override fun pickFor(titleId: String): SourcePick? = decodePick(prefs.getString(key(titleId), null))
-    override fun remember(titleId: String, pick: SourcePick) = prefs.edit().putString(key(titleId), encodePick(pick)).apply()
-    /** Forgets one account's choices. */
-    fun clear(accountScope: String) {
-        val edit = prefs.edit()
-        prefs.all.keys.filter { it.startsWith("$accountScope|") }.forEach { edit.remove(it) }
-        edit.apply()
+
+    // While nobody is known to be signed in, choices are neither read nor kept.
+    override fun pickFor(titleId: String): SourcePick? = if (accountKnown()) decodePick(prefs.getString(titleId, null)) else null
+
+    override fun remember(titleId: String, pick: SourcePick) {
+        if (accountKnown()) prefs.edit().putString(titleId, encodePick(pick)).apply()
     }
+
+    /** Forgets every choice. True once that is on disk. */
+    fun clear(): Boolean = prefs.edit().clear().commit()
 }
 
 /** A pick as one stored line: the exact stream's fingerprint, a tab, the group. */

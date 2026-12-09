@@ -10,6 +10,8 @@ import androidx.tvprovider.media.tv.WatchNextProgram
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.TitleKind
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -80,7 +82,29 @@ fun watchNextCard(item: ContinueItem): WatchNextCard {
 data class WatchNextResult(val added: Int, val updated: Int, val removed: Int, val failed: Int)
 
 class WatchNextPublisher(private val context: Context) {
-    suspend fun sync(items: List<ContinueItem>): WatchNextResult = withContext(Dispatchers.IO) {
+    // One change to the launcher's row at a time: a wipe never runs through the middle of a sync.
+    private val oneAtATime = Mutex()
+
+    /**
+     * Takes every card of this app off the launcher. True when the launcher
+     * confirmed it; false when it could not be reached, so the caller knows
+     * cards may be left.
+     */
+    suspend fun clear(): Boolean = oneAtATime.withLock {
+        withContext(Dispatchers.IO) {
+            try {
+                context.contentResolver.delete(TvContractCompat.WatchNextPrograms.CONTENT_URI, null, null)
+                true
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "watch next clear failed: ${e.javaClass.simpleName}")
+                false
+            }
+        }
+    }
+
+    suspend fun sync(items: List<ContinueItem>): WatchNextResult = oneAtATime.withLock { reconcile(items) }
+
+    private suspend fun reconcile(items: List<ContinueItem>): WatchNextResult = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val watchNext = TvContractCompat.WatchNextPrograms.CONTENT_URI
         var added = 0
