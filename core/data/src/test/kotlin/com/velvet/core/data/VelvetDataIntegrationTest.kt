@@ -6562,4 +6562,117 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    // --- Round 20 probes and missing tests ---
+
+    @Test
+    fun round20_watchedThresholdIsComparedExactlyInIntegerMilliseconds() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        // A 45-minute movie; 70 % is exactly 31:30 (1 890 000 ms).
+        val movie = MetaPreview("tt_r20_exact", "movie", "Exact Threshold")
+        val dur = 2_700_000L
+        val flags = mutableListOf<Long>()
+        val first = client.library.openPlaySession(movie, videoId = movie.id, isNewPlay = true)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(first, 0L, dur))
+        clock.addAndGet(1_890_000L)
+        client.library.recordPlaybackProgress(first, 1_890_000L, dur)
+        client.library.finishPlaybackSession(first, 1_890_000L, dur)
+        flags += remote.state("auth_u1", movie.id)!!.num("flaggedWatched")!!
+        // The next play crosses 70 % from exactly the threshold: that crossing counts.
+        val second = client.library.openPlaySession(movie, videoId = movie.id, isNewPlay = false)
+        clock.addAndGet(31_000L)
+        client.library.recordPlaybackProgress(second, 1_890_000L, dur)
+        clock.addAndGet(31_000L)
+        client.library.recordPlaybackProgress(second, 1_921_000L, dur)
+        flags += remote.state("auth_u1", movie.id)!!.num("flaggedWatched")!!
+        assertEquals(listOf(0L, 1L), flags)
+    }
+
+    @Test
+    fun round20_resumeBelowTheThresholdThatCrossesItCompletes() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        val movie = MetaPreview("tt_r20_resume", "movie", "Resume Crosses")
+        val dur = 1_000_000L
+        val first = client.library.openPlaySession(movie, videoId = movie.id, isNewPlay = true)
+        client.library.recordPlaybackProgress(first, 0L, dur)
+        clock.addAndGet(600_000L)
+        client.library.recordPlaybackProgress(first, 600_000L, dur)
+        client.library.finishPlaybackSession(first, 600_000L, dur)
+        assertEquals(0L, remote.state("auth_u1", movie.id)!!.num("flaggedWatched"))
+        val resume = client.library.openPlaySession(movie, videoId = movie.id, isNewPlay = false)
+        clock.addAndGet(31_000L)
+        client.library.recordPlaybackProgress(resume, 600_000L, dur)
+        clock.addAndGet(150_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(resume, 750_000L, dur))
+        assertEquals("Resumed at 60 %, crossed 70 % in this play", 1L, remote.state("auth_u1", movie.id)!!.num("flaggedWatched"))
+    }
+
+    @Test
+    fun round20_finishAlsoMakesAPlayedNonLibraryRowTemp() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        installR15StremioRemote()
+        val movie = MetaPreview("tt_r20_finish", "movie", "Finish Only")
+        client.watchlist.toggleWatchlist(movie, add = true)
+        client.watchlist.toggleWatchlist(movie, add = false)
+        val play = client.library.openPlaySession(movie, videoId = movie.id, isNewPlay = true)
+        // No progress tick: the finish alone writes the resume point.
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(play, 600_000L, 7_200_000L))
+        assertTrue(client.library.observeContinueWatching().first().any { it.id == movie.id })
+    }
+
+    @Test
+    fun round20_toggleAddAndProgressNeverInheritAnotherTypesOwnershipFlag() = runTest {
+        connectR15Accounts()
+        val remote = installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(
+                R15TraktWatchlist.Title("show", 9973L, imdb = null, tmdb = 9971L, name = "Owned Show"),
+                R15TraktWatchlist.Title("movie", 9972L, imdb = null, tmdb = 9971L, name = "Other Movie"),
+                R15TraktWatchlist.Title("show", 9975L, imdb = null, tmdb = 9974L, name = "Owned Show 2"),
+            ),
+        )
+        installR15TraktWatchlist(fake)
+        for (id in listOf("tmdb:9971", "tmdb:9974")) {
+            assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(MetaPreview(id, "series", "Owned"), add = true))
+            assertTrue(db.libraryItemDao().getById(id)!!.velvetAddedMirror)
+            // Another client replaced the id with an active movie row.
+            remote.putRow(id, "movie", mtimeIso = "2026-12-05T00:00:00.000Z")
+        }
+        // Toggle add of the movie (else-branch of the mirror decision).
+        assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(MetaPreview("tmdb:9971", "movie", "Other Movie"), add = true))
+        assertFalse(db.libraryItemDao().getById("tmdb:9971")!!.velvetAddedMirror)
+        // Progress write of the movie.
+        val play = client.library.openPlaySession(MetaPreview("tmdb:9974", "movie", "Other Movie 2"), videoId = "tmdb:9974", isNewPlay = true)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 10_000L, 100_000L))
+        val row = db.libraryItemDao().getById("tmdb:9974")!!
+        assertEquals("movie", row.type)
+        assertFalse(row.velvetAddedMirror)
+    }
+
+    @Test
+    fun round20_fakeClientMatchesCompletionCrossingAndTempOnPlay() = runTest {
+        val fakeClient = FakeVelvetDataClient()
+        val movie = MetaPreview("tt_fake_r20", "movie", "Fake Movie")
+        val first = fakeClient.library.openPlaySession(movie, videoId = movie.id, isNewPlay = true)
+        fakeClient.library.recordPlaybackProgress(first, 0L, 100_000L)
+        fakeClient.library.recordPlaybackProgress(first, 80_000L, 100_000L)
+        assertEquals(1, fakeClient.library.observeItem(movie.id).first()!!.state.flaggedWatched)
+        fakeClient.library.markWatched(movie, watched = false)
+        // A resume that starts past 70 % does not re-mark it watched.
+        val resume = fakeClient.library.openPlaySession(movie, videoId = movie.id, isNewPlay = false)
+        fakeClient.library.recordPlaybackProgress(resume, 80_000L, 100_000L)
+        assertEquals(0, fakeClient.library.observeItem(movie.id).first()!!.state.flaggedWatched)
+
+        // A removed (non-library) row that is played becomes temp and shows in Continue Watching.
+        val other = MetaPreview("tt_fake_r20_cw", "movie", "Fake CW")
+        val p1 = fakeClient.library.openPlaySession(other, videoId = other.id, isNewPlay = true)
+        fakeClient.library.recordPlaybackProgress(p1, 0L, 7_200_000L)
+        fakeClient.library.removeFromLibrary("movie", other.id)
+        assertFalse(fakeClient.library.observeContinueWatching().first().any { it.id == other.id })
+        val p2 = fakeClient.library.openPlaySession(other, videoId = other.id, isNewPlay = true)
+        fakeClient.library.recordPlaybackProgress(p2, 600_000L, 7_200_000L)
+        assertTrue(fakeClient.library.observeContinueWatching().first().any { it.id == other.id })
+    }
 }
