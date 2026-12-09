@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.15] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 8: a recreated activity keeps its own source, a seek during expired-URL recovery wins, resume-proof-eval matches fixture ids exactly
+
 ## [0.1.14] - 2026-12-09
 
 ### Changed

@@ -458,6 +458,7 @@ class VelvetPlayerController(
         markStartup("prepare")
         logRedacted(
             "PREPARE fixture=${request.fixtureId} subs=${request.subtitlesEnabled} subLang=${request.preferredSubtitleLanguage} " +
+                "stream=${TelemetryRedactor.redactUrl(streamUrl)} " +
                 "forcePcm=$forcePcm startPosMs=$startPositionMs modes=$supportedDisplayModesCount",
         )
         updateUiSnapshot("PREPARING")
@@ -808,7 +809,7 @@ class VelvetPlayerController(
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
                 currentResolvedUrl = freshUrl
-                saveResume(resumePos, recoveringPlayer?.duration ?: C.TIME_UNSET)
+                saveResume(latestViewerPosition(recoveringPlayer, resumePos), recoveringPlayer?.duration ?: C.TIME_UNSET)
             },
             apply = { freshUrl, resumePos ->
                 RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existingPlayer ->
@@ -816,12 +817,14 @@ class VelvetPlayerController(
                     val now = (currentRequest ?: req).copy(simulateExpiredUrl = null)
                     currentRequest = now
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
-                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
+                    // A seek made while the fresh URL was resolving wins over the position at the 404/410.
+                    val startPos = latestViewerPosition(existingPlayer, resumePos)
+                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
                     logRedacted(
                         "PREPARE fixture=${now.fixtureId} subs=${now.subtitlesEnabled} " +
-                            "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
+                            "forcePcm=$pcmFallbackActive startPosMs=$startPos modes=$supportedDisplayModesCount reusedPlayer=true",
                     )
                     updateUiSnapshot("PREPARING")
                 }
@@ -842,6 +845,10 @@ class VelvetPlayerController(
         }
         return true
     }
+
+    /** The player's current position (it follows viewer seeks even after an error), else [fallbackMs]. */
+    private fun latestViewerPosition(player: ExoPlayer?, fallbackMs: Long): Long =
+        player?.currentPosition?.takeIf { it > 0L } ?: fallbackMs.coerceAtLeast(0L)
 
     private fun handleOneShotPcmRetryIfApplicable(error: PlaybackException): Boolean {
         if (pcmFallbackActive) return false
