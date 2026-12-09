@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- Milestone 3: the Cinema TV app on the account's own data: sign-in, Home, Movies, Series, Library, Details, Search, Settings, Addons, Watch Next, and playback through the streaming server with source ranking by picture, sound and seeders and automatic retries
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
