@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0] - 2026-12-09
+
+### Added
+
+- Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
+
 ## [0.1.5] - 2026-12-09
 
 ### Changed
