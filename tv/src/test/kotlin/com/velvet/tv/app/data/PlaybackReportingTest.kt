@@ -48,7 +48,7 @@ class PlaybackReportingTest {
             f.library.calls,
         )
         // One play, opened once, as a new one: it began at the very start.
-        assertEquals(listOf("new=true video=null"), f.library.opens)
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
     }
 
     @Test
@@ -87,7 +87,7 @@ class PlaybackReportingTest {
             f.library.calls,
         )
         // It began in the middle: a resumed play, whose time already watched is kept.
-        assertEquals(listOf("new=false video=null"), f.library.opens)
+        assertEquals(listOf("new=false video=tt0000001"), f.library.opens)
     }
 
     @Test
@@ -109,7 +109,7 @@ class PlaybackReportingTest {
             f.library.calls,
         )
         // Each play has its own handle.
-        assertEquals(listOf("new=true video=null", "new=true video=null"), f.library.opens)
+        assertEquals(listOf("new=true video=tt0000001", "new=true video=tt0000001"), f.library.opens)
     }
 
     // ---- order ----
@@ -162,7 +162,7 @@ class PlaybackReportingTest {
         )
         // The write is tried again on the play that is already open: it is not opened, and so
         // not called new, a second time.
-        assertEquals(listOf("new=true video=null"), f.library.opens)
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
     }
 
     @Test
@@ -265,7 +265,7 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Stopped, 15_000L))
 
         // Still a new play, as it began: the failed attempt changes nothing about that.
-        assertEquals(listOf("new=true video=null"), f.library.opens)
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
         assertEquals(listOf("record pos=10000 seek=false", "finish pos=15000"), f.library.calls)
     }
 
@@ -328,5 +328,38 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Started, nearTheEnd))
         send.report(report(PlaybackMoment.Stopped, nearTheEnd))
         assertEquals(listOf("START at 85%", "STOP at 85%"), f.scrobbles)
+    }
+
+    @Test
+    fun aSeriesPlayedWithoutAnEpisodeNamedOpensNoPlay() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        // A series id alone is no video. The data layer refuses it; it is not sent.
+        send.report(PlaybackReport("series:tt0000002", null, null, PlaybackMoment.Started, 0L, film))
+        send.report(PlaybackReport("series:tt0000002", null, null, PlaybackMoment.Stopped, 30_000L, film))
+        assertEquals("the data layer is not even asked", emptyList<String>(), f.library.opensAskedFor)
+        assertEquals(emptyList<String>(), f.library.calls)
+
+        // With the episode named, the play is opened under the episode's id.
+        send.report(PlaybackReport("series:tt0000002", 1, 3, PlaybackMoment.Started, 0L, film))
+        assertEquals(listOf("tt0000002:1:3"), f.library.opensAskedFor)
+    }
+
+    @Test
+    fun aTitleWhoseIdIsTakenByAnotherTypeIsSaidOncePerPlay() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = adapter(backgroundScope, dispatcher)
+        val said = mutableListOf<String>()
+        backgroundScope.launch(dispatcher) { f.real.messages.collect { said += it } }
+        val send = f.real.data.playback
+        // The account holds a series under this movie's id: every write of the play is refused.
+        repeat(4) { f.library.answers += LibraryWriteResult.NotSaved("type_conflict") }
+        send.report(report(PlaybackMoment.Started, 0L))
+        assertEquals("said as soon as it is known, not only at the end", listOf("This title conflicts with another one in your library"), said)
+        send.report(report(PlaybackMoment.Progress, 10_000L))
+        send.report(report(PlaybackMoment.Progress, 20_000L))
+        send.report(report(PlaybackMoment.Stopped, 25_000L))
+
+        assertEquals("and not again", listOf("This title conflicts with another one in your library"), said)
     }
 }

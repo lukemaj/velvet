@@ -677,6 +677,9 @@ class RealData(
 
         // The data layer says this play is over: it was finished, or another play of the title took its place.
         var over = false
+
+        // The viewer has been told that this title's id is taken by another title in the library.
+        var conflictSaid = false
     }
     private val sessions = ConcurrentHashMap<String, Session>()
 
@@ -696,7 +699,9 @@ class RealData(
         if (stale()) return
         val key = ContentKey.parse(r.titleId) ?: return
         val preview = previewFor(r.titleId) ?: return
-        val videoId = videoIdOf(metas[r.titleId], key, r.season, r.episode).takeIf { r.season != null }
+        // The video this play is of: the movie itself, or the episode. A series without an
+        // episode names no video, and nothing can be written for it.
+        val videoId = playVideoId(metas[r.titleId], key, r.season, r.episode)
         val sessionKey = "${r.titleId}|${r.season}|${r.episode}"
         val ending = r.moment == PlaybackMoment.Stopped || r.moment == PlaybackMoment.Finished
         val session = if (r.moment == PlaybackMoment.Started) Session(UUID.randomUUID().toString(), r.positionMs).also { sessions[sessionKey] = it }
@@ -709,7 +714,7 @@ class RealData(
         // already watched is kept. A play that could not be opened is opened by the next write.
         suspend fun play(): PlaySessionHandle? {
             session.handle?.let { return it }
-            if (stale()) return null
+            if (stale() || videoId == null) return null
             return runCatching { client.library.openPlaySession(preview, videoId, isNewPlay = session.startedAtMs <= 0L) }
                 .getOrNull()?.also { session.handle = it }
         }
@@ -727,6 +732,12 @@ class RealData(
             if (result.kept) {
                 session.wroteLibrary = true
                 session.lastLibraryWritePositionMs = r.positionMs
+            }
+            // The account holds another title under this id. No write of this play will be
+            // kept; the viewer is told once, not at every tick.
+            if (result.isTypeConflict && !session.conflictSaid && !stale()) {
+                session.conflictSaid = true
+                messages.tryEmit(TYPE_CONFLICT)
             }
             return result
         }
@@ -754,7 +765,11 @@ class RealData(
                     // Progress is otherwise saved without a word. A stop that was lost is worth one.
                     if (!stale()) {
                         if (result == LibraryWriteResult.Offline) messages.tryEmit(PROGRESS_NOT_SAVED)
-                        if (result is LibraryWriteResult.NotSaved && !result.playIsOver) messages.tryEmit(PROGRESS_REFUSED)
+                        if (result.isTypeConflict) {
+                            if (!session.conflictSaid) messages.tryEmit(TYPE_CONFLICT)
+                        } else if (result is LibraryWriteResult.NotSaved && !result.playIsOver) {
+                            messages.tryEmit(PROGRESS_REFUSED)
+                        }
                     }
                 }
             }
@@ -907,6 +922,7 @@ class RealData(
         const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
+        const val TYPE_CONFLICT = "This title conflicts with another one in your library"
         const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
 
         fun accountScopeOf(userId: String): String =

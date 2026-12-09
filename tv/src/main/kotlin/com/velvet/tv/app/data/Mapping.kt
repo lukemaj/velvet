@@ -132,12 +132,31 @@ val LibraryWriteResult.kept: Boolean get() = this == LibraryWriteResult.Saved ||
  */
 val LibraryWriteResult.playIsOver: Boolean get() = this is LibraryWriteResult.NotSaved && reason == "play_session_closed"
 
+/**
+ * The account already holds a title of another type under this id (a movie
+ * and a series that share one), so the data layer will not write this one
+ * over it.
+ */
+val LibraryWriteResult.isTypeConflict: Boolean get() = this is LibraryWriteResult.NotSaved && reason == TYPE_CONFLICT_REASON
+private const val TYPE_CONFLICT_REASON = "type_conflict"
+
+/**
+ * The id the data layer knows a play's video by: the movie's own id, or the
+ * episode's. Null for a series with no episode named: that is no video.
+ */
+internal fun playVideoId(meta: MetaItem?, key: ContentKey, season: Int?, episode: Int?): String? = when {
+    season != null && episode != null -> videoIdOf(meta, key, season, episode)
+    key.type == "series" -> null
+    else -> key.id
+}
+
 /** How the data layer answered a change to the library, as the screens put it. */
 fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
     LibraryWriteResult.Saved, is LibraryWriteResult.SavedWithoutEpisodeBitfield -> WriteOutcome.Saved
     LibraryWriteResult.Offline -> WriteOutcome.NotSaved
     // Refused for a reason other than the network: another account took over, or the write was held back.
-    LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged, is LibraryWriteResult.NotSaved -> WriteOutcome.Refused
+    is LibraryWriteResult.NotSaved -> if (result.isTypeConflict) WriteOutcome.TypeConflict else WriteOutcome.Refused
+    LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged -> WriteOutcome.Refused
 }
 
 /** How the data layer answered a watchlist change, as the screens put it. */
@@ -145,7 +164,8 @@ fun watchlistOutcome(result: WatchlistToggleResult): WriteOutcome = when (result
     WatchlistToggleResult.Synced -> WriteOutcome.Saved
     WatchlistToggleResult.QueuedOffline -> WriteOutcome.WillSyncLater
     WatchlistToggleResult.Offline -> WriteOutcome.NotSaved
-    WatchlistToggleResult.SessionChanged, is WatchlistToggleResult.NotSaved -> WriteOutcome.Refused
+    is WatchlistToggleResult.NotSaved -> if (result.reason == TYPE_CONFLICT_REASON) WriteOutcome.TypeConflict else WriteOutcome.Refused
+    WatchlistToggleResult.SessionChanged -> WriteOutcome.Refused
     is WatchlistToggleResult.UnmappedForTrakt, is WatchlistToggleResult.UnmatchedOnTrakt -> WriteOutcome.NotOnTrakt
     // Trakt said no for good, and the data layer took the change back off the list.
     is WatchlistToggleResult.RejectedByTrakt -> WriteOutcome.RefusedByTrakt

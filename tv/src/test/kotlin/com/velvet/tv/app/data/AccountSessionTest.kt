@@ -878,6 +878,13 @@ class AccountSessionTest {
         assertEquals("Not saved", refused.notice)
         assertFalse(id in watch.watched.value)
 
+        // The account holds another title of another type under this id: that is what the viewer is told.
+        f.library.markAnswer = LibraryWriteResult.NotSaved("type_conflict")
+        val conflict = watch.setWatched(id, true)
+        assertEquals(WriteOutcome.TypeConflict, conflict)
+        assertEquals("This title conflicts with another one in your library", conflict.notice)
+        assertFalse(id in watch.watched.value)
+
         // The same call, saved, does mark it: the path under test is the one that changes the set.
         f.library.markAnswer = null
         assertEquals(WriteOutcome.Saved, watch.setWatched(id, true))
@@ -901,6 +908,10 @@ class AccountSessionTest {
 
         f.watchlist.answer = WatchlistToggleResult.NotSaved("credentials_unreadable")
         assertEquals("Not saved", watch.setOnWatchlist(id, true).notice)
+        assertFalse(id in watch.watchlist.value)
+
+        f.watchlist.answer = WatchlistToggleResult.NotSaved("type_conflict")
+        assertEquals("This title conflicts with another one in your library", watch.setOnWatchlist(id, true).notice)
         assertFalse(id in watch.watchlist.value)
 
         // The same call, saved, does put it there.

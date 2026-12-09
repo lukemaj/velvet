@@ -74,10 +74,14 @@ internal class RecordingLibrary(private val real: LibraryRepository) : LibraryRe
     /** Every play opened with the data layer: whether as a new one, and for which video. */
     val opens = mutableListOf<String>()
 
+    /** Every video a play was asked to be opened for, whether or not the data layer accepted it. */
+    val opensAskedFor = mutableListOf<String>()
+
     /** How many of the next attempts to open a play fail. */
     var opensThatFail = 0
 
-    override suspend fun openPlaySession(item: MetaPreview, videoId: String?, isNewPlay: Boolean): PlaySessionHandle {
+    override suspend fun openPlaySession(item: MetaPreview, videoId: String, isNewPlay: Boolean): PlaySessionHandle {
+        opensAskedFor += videoId
         if (opensThatFail > 0) {
             opensThatFail--
             throw java.io.IOException("open")
