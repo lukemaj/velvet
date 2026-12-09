@@ -3,8 +3,11 @@ package com.velvet.feature.account
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,6 +20,7 @@ import com.velvet.core.data.AccountRepository
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.TraktClientCredentials
+import com.velvet.ui.ColumnScroll
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.ListRow
 import com.velvet.ui.MenuHost
@@ -83,6 +87,7 @@ class SettingsState(
 
     // Declared before `focus`; it only asks for focus once a menu opens.
     val menu: MenuHost = MenuHost { focus }
+    val listState = LazyListState()
 
     val focus: ZoneFocus = ZoneFocus(
         listOf(
@@ -192,22 +197,29 @@ class SettingsState(
     }
 }
 
+internal const val SETTINGS_VISIBLE = 7
+
 @Composable
 fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
+    val rows = state.rows
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         Column(Modifier.padding(start = 60.px, top = 190.px).width(1240.px)) {
             VText("Settings", 30, Modifier.padding(start = 20.px, bottom = 14.px), weight = 700, letterSpacingEm = -0.01f)
-            state.rows.forEachIndexed { i, row ->
-                val focused by state.focus.focusedState(ROWS, i)
-                ListRow(
-                    focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
-                    modifier = Modifier.padding(top = 6.px).zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
-                ) { ink, dim, _ ->
-                    Column(Modifier.weight(1f)) {
-                        VText(row.label, 28, weight = 700, color = ink, maxLines = 1)
-                        VText(row.value, 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
+            ColumnScroll(state.focus, ROWS, state.listState, pitch = 114, visible = SETTINGS_VISIBLE)
+            LazyColumn(Modifier.height((114 * SETTINGS_VISIBLE).px), state = state.listState, userScrollEnabled = false) {
+                items(rows.size) { i ->
+                    val row = rows[i]
+                    val focused by state.focus.focusedState(ROWS, i)
+                    ListRow(
+                        focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
+                        modifier = Modifier.padding(top = 6.px).height(108.px).zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
+                    ) { ink, dim, _ ->
+                        Column(Modifier.weight(1f)) {
+                            VText(row.label, 28, weight = 700, color = ink, maxLines = 1)
+                            VText(row.value, 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
+                        }
+                        VText(row.action, 24, Modifier.padding(start = 20.px), weight = 600, color = dim, maxLines = 1)
                     }
-                    VText(row.action, 24, Modifier.padding(start = 20.px), weight = 600, color = dim, maxLines = 1)
                 }
             }
         }

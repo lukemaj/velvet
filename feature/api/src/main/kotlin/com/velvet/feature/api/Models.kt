@@ -56,6 +56,8 @@ data class WatchProgress(
     val videoId: String? = null,
     /** Where playback resumes, when the data layer says. */
     val positionMs: Long? = null,
+    /** The title's saved length in milliseconds, when the data layer knows. */
+    val durationMs: Long? = null,
 )
 
 data class ContinueItem(val title: Title, val progress: WatchProgress)

@@ -145,12 +145,13 @@ private fun BottomRow(state: DetailsState) {
         Row(Modifier.padding(start = 80.px).height(36.px).zIndex(1f), verticalAlignment = Alignment.CenterVertically) {
             if (state.isSeries) {
                 val seasonFocused by focus.focusedState(SEASON, 0)
+                val label = seasonLabel(state.season)
                 // The pill is larger than the heading line; it overhangs by its padding.
                 GlassButton(
-                    seasonFocused, Modifier.offset(x = (-18).px).zoneItem(focus, SEASON, 0, "Season ${state.season}", "Choose season"), height = 56, rest = Color.Transparent, edged = false, gap = 10,
+                    seasonFocused, Modifier.offset(x = (-18).px).zoneItem(focus, SEASON, 0, label, "Choose season"), height = 56, rest = Color.Transparent, edged = false, gap = 10,
                     padding = PaddingValues(horizontal = 18.px),
                 ) { ink ->
-                    VText("Season ${state.season}", 30, weight = 700, color = ink, letterSpacingEm = -0.01f, maxLines = 1)
+                    VText(label, 30, weight = 700, color = ink, letterSpacingEm = -0.01f, maxLines = 1)
                     VelvetIcon(VIcon.ChevronDown, 26, stroke = 2.6f, tint = ink)
                 }
                 VText("${state.episodes.size} episodes", 24, Modifier.padding(start = 4.px), weight = 500, color = VelvetColors.Dim, maxLines = 1)
@@ -159,19 +160,19 @@ private fun BottomRow(state: DetailsState) {
             }
         }
         if (state.isSeries) {
-            val now = state.episodeInProgress()
             CardRow(
-                state.episodes, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.season * 1000 + it.number },
+                state.episodes, focus, EPISODES, state.rowState, itemWidth = 316, key = { "${it.season}:${it.number}" },
                 label = { "Episode ${it.number}, ${it.name}" },
                 modifier = Modifier.padding(top = 22.px),
             ) { ep, _, focused, _ ->
+                val progress = state.episodeProgress(ep.number)
                 WideCard(
-                    ep.still, 316, 16, focused, restRing = ep.number == now,
+                    ep.still, 316, 16, focused, restRing = progress != null,
                     overlay = {
                         when {
                             // No bar for an episode whose length is not known.
-                            ep.number == now -> if (details.progress?.remainingMinutes != null) ProgressBar(
-                                details.progress?.fraction ?: 0f,
+                            progress != null -> if (progress.remainingMinutes != null) ProgressBar(
+                                progress.fraction,
                                 Modifier.align(Alignment.BottomStart).padding(start = 16.px, end = 16.px, bottom = 14.px).fillMaxWidth(),
                             )
                             state.isWatchedEpisode(ep.number) -> Box(
@@ -231,7 +232,7 @@ private fun SourceSheet(state: DetailsState, title: Title) {
         VText("Choose Source", 32, Modifier.padding(horizontal = 20.px), weight = 700)
         val cur = state.current
         val sub = if (cur != null) {
-            listOfNotNull("Season ${cur.first}", "Episode ${cur.second}", state.currentEpisodeName).joinToString(" · ")
+            listOfNotNull(seasonLabel(cur.first), "Episode ${cur.second}", state.currentEpisodeName).joinToString(" · ")
         } else {
             listOfNotNull(title.year, title.runtimeMinutes?.let(::formatRuntime)).joinToString(" · ")
         }

@@ -93,4 +93,22 @@ class SettingsStateTest {
         runCurrent()
         assertEquals(listOf("Could not disconnect Trakt", "Trakt disconnected"), nav.said)
     }
+
+    @Test
+    fun eightConnectedSettingsRowsScrollWithinThe1080pViewport() = runTest {
+        val nav = Nav()
+        val state = SettingsState(account, nav, backgroundScope)
+        runCurrent()
+        assertEquals(8, state.rows.size)
+        assertEquals("About and licenses", state.rows.last().label)
+        assertEquals(0, state.listState.firstVisibleItemIndex)
+        // Top offset (190) + heading (50) + visible rows (SETTINGS_VISIBLE * 114) must fit inside 1080 px.
+        org.junit.Assert.assertTrue(
+            "Settings list viewport must fit inside 1080p",
+            190 + 50 + SETTINGS_VISIBLE * 114 <= 1080,
+        )
+        repeat(7) { state.onRemoteKey(RemoteKey.Down) }
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("about"), nav.opened)
+    }
 }

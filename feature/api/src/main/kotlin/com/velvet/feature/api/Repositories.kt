@@ -77,6 +77,15 @@ interface TitleRepository {
     /** Stream options for a movie, or for one episode of a series. */
     suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption>
 
+    /** Drops any cached stream list for this title or episode so the next lookup asks the addons again. */
+    fun invalidateSources(titleId: String, season: Int?, episode: Int?) = Unit
+
+    /** Drops any cached stream list for this title or episode and asks the addons again. */
+    suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+        invalidateSources(titleId, season, episode)
+        return sources(titleId, season, episode)
+    }
+
     suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem?
 
     /**

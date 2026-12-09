@@ -66,4 +66,18 @@ class ShadowGeometryTest {
             assertEquals(1, buf.getInt(48 + i * 4))
         }
     }
+
+    @Test
+    fun cardRowItemModifierRaisesFocusedItemAboveNeighbours() {
+        fun zIndexOf(modifier: androidx.compose.ui.Modifier): Float? = modifier.foldIn(null as Float?) { acc, el ->
+            if (el::class.java.simpleName == "ZIndexElement") {
+                el::class.java.getDeclaredField("zIndex").apply { isAccessible = true }.getFloat(el)
+            } else {
+                acc
+            }
+        }
+        val focus = ZoneFocus(listOf(Zone("row", count = { 2 })), "row")
+        assertEquals(1f, zIndexOf(cardRowItemModifier(focus, "row", 0, "Focused", focused = true)))
+        assertEquals(0f, zIndexOf(cardRowItemModifier(focus, "row", 1, "Next", focused = false)))
+    }
 }

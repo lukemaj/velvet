@@ -1680,4 +1680,65 @@ class PlayerStartReportTest {
         advanceTimeBy(NO_PICTURE_MS + 1)
         assertEquals(listOf("c@0", "b@0", "a@0"), started)
     }
+
+    @Test
+    fun expiredSoleDirectUrlInvalidatesAndReResolvesOnFailureAndRetry() = runTest {
+        var urlVersion = 1
+        var invalidations = 0
+        var refreshes = 0
+        val startedUrls = mutableListOf<String>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        fun directOption(ver: Int) = SourceOption(
+            "d$ver", "1080p", "", "", null, "Direct",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v$ver"),
+        )
+        val base = data(mutableListOf(), accountPositionMs = 0L)
+        val titles = object : TitleRepository by base.titles {
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
+                base.titles.playback(titleId, season, episode)?.copy(sources = listOf(directOption(urlVersion)))
+            override fun invalidateSources(titleId: String, season: Int?, episode: Int?) {
+                invalidations++
+            }
+            override suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+                refreshes++
+                return listOf(directOption(urlVersion))
+            }
+        }
+        val d = VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val state = PlayerState(
+            film.id, null, null, null, d, nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                startedUrls += (stream as StreamSource.DirectHttp).url
+                SlowToDecideEngine(from.positionMs).also { engines += it }
+            },
+            serverMissing = { false },
+        )
+        runCurrent()
+        assertEquals(listOf("https://cdn.invalid/movie.mp4?token=v1"), startedUrls)
+
+        // Addon now serves a fresh token; the cached v1 URL fails with HTTP 403/410.
+        urlVersion = 2
+        engines.last().error = "ERROR_CODE_IO_BAD_HTTP_STATUS: 403"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        runCurrent()
+
+        assertEquals("cached stream list was invalidated", 1, invalidations)
+        assertEquals("addon was asked for fresh streams", 1, refreshes)
+        assertEquals(
+            listOf("https://cdn.invalid/movie.mp4?token=v1", "https://cdn.invalid/movie.mp4?token=v2"),
+            startedUrls,
+        )
+
+        // If v2 also fails (no second auto-refresh), viewer pressing retry re-resolves v3 from the addon.
+        urlVersion = 3
+        engines.last().error = "ERROR_CODE_IO_BAD_HTTP_STATUS: 410"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        runCurrent()
+        assertTrue("failure screen opened after auto-refresh also failed", state.failure != null)
+        // Source menu is open on source 0; OK retries it with fresh v3 URL.
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(2, refreshes)
+        assertEquals("https://cdn.invalid/movie.mp4?token=v3", startedUrls.last())
+    }
 }

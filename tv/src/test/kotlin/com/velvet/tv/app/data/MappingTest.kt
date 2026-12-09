@@ -319,4 +319,29 @@ class MappingTest {
             MetaPreview(id = "tt2", type = "show", name = "S").toTitle().id, ContentKey.of("series", "tt2").titleId)
         assertEquals("movie:tt1", ContentKey.of("movie", "tt1").titleId)
     }
+
+    @Test
+    fun duplicateSeasonEpisodeVideosAreDeduplicatedConsistentlyWithVideoIdOf() {
+        val videos = listOf(
+            VideoEpisode(id = "tt9:0:0:a", title = "Special A", season = 0, episode = 0),
+            VideoEpisode(id = "tt9:0:0:b", title = "Special B", season = 0, episode = 0),
+            VideoEpisode(id = "tt9:0:0:c", title = "Special C", season = 0, episode = 0),
+            VideoEpisode(id = "tt9:1:2:first", title = "Episode 2 Cut 1", season = 1, episode = 2),
+            VideoEpisode(id = "tt9:1:2:second", title = "Episode 2 Cut 2", season = 1, episode = 2),
+            VideoEpisode(id = "tt9:1:1", title = "Pilot", season = 1, episode = 1),
+        )
+        val meta = MetaItem(id = "tt9", type = "series", name = "Show", videos = videos)
+        val key = ContentKey("series", "tt9")
+
+        val specials = episodesOf(videos, 0)
+        assertEquals(1, specials.size)
+        assertEquals(0, specials.single().number)
+        assertEquals("Special A", specials.single().name)
+        assertEquals("tt9:0:0:a", videoIdOf(meta, key, 0, 0))
+
+        val season1 = episodesOf(videos, 1)
+        assertEquals(listOf(1, 2), season1.map { it.number })
+        assertEquals(listOf("Pilot", "Episode 2 Cut 1"), season1.map { it.name })
+        assertEquals("tt9:1:2:first", videoIdOf(meta, key, 1, 2))
+    }
 }

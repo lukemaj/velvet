@@ -132,6 +132,7 @@ internal fun StremioLibraryItem.toProgress(videos: List<VideoEpisode>? = null): 
         lastWatchedEpochMs = state.lastWatchedEpochMs ?: mtimeEpochMs.takeIf { it > 0L },
         videoId = state.videoId?.takeIf { isSeriesType(type) },
         positionMs = state.timeOffsetMs,
+        durationMs = state.durationMs.takeIf { it > 0L },
     )
 }
 
@@ -233,8 +234,13 @@ fun seasonsOf(videos: List<VideoEpisode>): List<Int> {
     return seasons.filter { it > 0 } + seasons.filter { it == 0 }
 }
 
+/**
+ * One episode per (season, number), keeping the first entry the addon listed for
+ * each number so the row matches [videoIdOf] and never emits duplicate keys.
+ */
 internal fun episodesOf(videos: List<VideoEpisode>, season: Int): List<Episode> =
     videos.filter { it.season == season && it.episode != null }
+        .distinctBy { it.episode }
         .sortedBy { it.episode }
         .map { Episode(season = season, number = it.episode!!, name = it.title?.takeIf { t -> t.isNotBlank() } ?: "Episode ${it.episode}", still = it.thumbnail) }
 

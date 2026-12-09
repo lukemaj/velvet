@@ -97,6 +97,7 @@ data class PlayerUiState(
     val steadyStateHttpOpens: Int = 0,
     val windowClosed: Boolean = false,
     val tailCompleted: Boolean = false,
+    val videoVisible: Boolean = false,
     val reportFilePath: String? = null,
     val lastError: String? = null,
 )
@@ -202,6 +203,7 @@ class VelvetPlayerController(
     private var revealReason: StartupVideoGate.Reason? = null
     private var windowClosed: Boolean = false
     private var tailCompleted: Boolean = false
+    private var videoVisible: Boolean = false
     private var lastSubtitleTrackAutoSelected: Boolean = false
     private var lastAudioTrackAutoSelected: Boolean = false
     private val playerErrors = mutableListOf<String>()
@@ -224,6 +226,7 @@ class VelvetPlayerController(
     /** Performs what [StartupCoordinator] decides (main thread). */
     private inner class StartupEffects : StartupCoordinator.Effects {
         override fun setCovered(covered: Boolean) {
+            if (covered) this@VelvetPlayerController.videoVisible = false
             surfaceView?.foreground = if (covered) ColorDrawable(Color.BLACK) else null
         }
 
@@ -254,6 +257,8 @@ class VelvetPlayerController(
 
         override fun videoVisible(visibleNs: Long) {
             resumeSaveArmed = true
+            this@VelvetPlayerController.videoVisible = true
+            updateUiSnapshot(_uiState.value.status)
             // First moment video is on screen after the reveal (monotonic clock, as logcat -v monotonic).
             logRedacted(
                 "VIDEO_VISIBLE fixture=${currentRequest?.fixtureId} visibleMonoS=${TelemetryNumbers.fixed(visibleNs / 1e9, 3)} " +
@@ -1106,6 +1111,7 @@ class VelvetPlayerController(
             steadyStateHttpOpens = http?.steadyStateOpens ?: 0,
             windowClosed = windowClosed,
             tailCompleted = tailCompleted,
+            videoVisible = videoVisible,
             lastError = error ?: _uiState.value.lastError,
         )
     }
@@ -1139,6 +1145,7 @@ class VelvetPlayerController(
         resumeSaveArmed = false
         viewerSought = false
         tailCompleted = false
+        videoVisible = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
         playerErrors.clear()

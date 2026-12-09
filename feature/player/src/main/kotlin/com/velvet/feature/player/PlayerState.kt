@@ -367,6 +367,11 @@ class PlayerState(
     // For a player that continues a binge: the group its sources must share. Null otherwise.
     private var bingeGroup: String? = null
 
+    // Direct URLs can carry short-lived tokens; at most one automatic re-resolution per play.
+    private var autoRefreshedDirect = false
+    private val failedDirectIndices = mutableSetOf<Int>()
+    private var refreshJob: Job? = null
+
     /**
      * Watches a source the player chose itself until it shows a picture, and
      * gives it up for the next best one when it will not: up to [SOURCE_TRIES]
@@ -427,22 +432,20 @@ class PlayerState(
     // tried in its place, and the list is shown.
     private fun tryNextSource(mayTryAnother: Boolean = true) {
         val loaded = item ?: return
+        val failedDirectUrl = (loaded.sources.getOrNull(sourceIndex)?.stream as? StreamSource.DirectHttp)?.url
+        if (failedDirectUrl != null) {
+            failedDirectIndices += sourceIndex
+            data.titles.invalidateSources(titleId, season, episode)
+        }
         if (sourceIndex !in triedByItself) triedByItself += sourceIndex
         val next = untried(loaded, withinGroup = true).firstOrNull()
         if (!mayTryAnother || next == null || triedByItself.size >= SOURCE_TRIES) {
-            // The play that was open ends here, as it does for any source that cannot start.
-            notePicture()
-            if (sessionOpen) report(PlaybackMoment.Stopped)
-            announceJob?.cancel()
-            engine?.release()
-            engine = null
-            problem = if (triedByItself.size > 1) "None of the ${triedByItself.size} sources tried would start. Choose another one." else "This source would not start."
-            hudVisible = true
-            hideJob?.cancel()
-            // The list, on the source to try next: the best one not tried yet, from any
-            // release now that the viewer chooses. With nothing else left it is on the source
-            // that failed, which OK starts again.
-            if (loaded.sources.isNotEmpty()) openSourceList(untried(loaded, withinGroup = false).firstOrNull() ?: sourceIndex)
+            if (mayTryAnother && next == null && failedDirectUrl != null && !autoRefreshedDirect) {
+                autoRefreshedDirect = true
+                refreshFailedDirectSource(loaded, preferredIndex = sourceIndex, failedUrl = failedDirectUrl, fromAutoFallback = true)
+                return
+            }
+            giveUpOnSources(loaded)
             return
         }
         nav.message("Trying another source")
@@ -460,6 +463,73 @@ class PlayerState(
         engine?.let(::announce)
         watchForPicture()
         refresh()
+    }
+
+    private fun giveUpOnSources(loaded: PlaybackItem) {
+        // The play that was open ends here, as it does for any source that cannot start.
+        notePicture()
+        if (sessionOpen) report(PlaybackMoment.Stopped)
+        announceJob?.cancel()
+        engine?.release()
+        engine = null
+        problem = if (triedByItself.size > 1) "None of the ${triedByItself.size} sources tried would start. Choose another one." else "This source would not start."
+        hudVisible = true
+        hideJob?.cancel()
+        // The list, on the source to try next: the best one not tried yet, from any
+        // release now that the viewer chooses. With nothing else left it is on the source
+        // that failed, which OK starts again.
+        if (loaded.sources.isNotEmpty()) openSourceList(untried(loaded, withinGroup = false).firstOrNull() ?: sourceIndex)
+    }
+
+    private fun refreshFailedDirectSource(loaded: PlaybackItem, preferredIndex: Int, failedUrl: String?, fromAutoFallback: Boolean) {
+        val from = carried()
+        val paused = if (fromAutoFallback) viewerPaused else false
+        val wantedPick = loaded.sources.getOrNull(preferredIndex)?.pick
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            val fresh = data.titles.refreshSources(titleId, season, episode)
+            if (fresh.isNotEmpty()) failedDirectIndices.clear()
+            val updated = if (fresh.isNotEmpty()) loaded.copy(sources = fresh) else loaded
+            item = updated
+            if (fresh.isEmpty()) {
+                if (fromAutoFallback) giveUpOnSources(updated) else startPickedSource(updated, preferredIndex.coerceIn(0, maxOf(0, updated.sources.lastIndex)), from, paused = false)
+                return@launch
+            }
+            val chosenIndex = wantedPick?.let { p -> fresh.indexOfFirst { it.pick == p }.takeIf { it >= 0 } }
+                ?: preferredIndex.coerceIn(0, fresh.lastIndex)
+            val freshUrl = (fresh.getOrNull(chosenIndex)?.stream as? StreamSource.DirectHttp)?.url
+            if (fromAutoFallback && freshUrl == failedUrl) {
+                // Addon returned the same failing URL; do not loop on it.
+                giveUpOnSources(updated)
+                return@launch
+            }
+            if (fromAutoFallback) {
+                triedByItself.clear()
+                sourceIndex = chosenIndex
+                audioIndex = 0
+                startEngine(updated, from)
+                if (problem != null) return@launch
+                if (paused && engine?.playing == true) engine?.togglePlay()
+                engine?.let(::announce)
+                watchForPicture()
+                refresh()
+            } else {
+                startPickedSource(updated, chosenIndex, from, paused = false)
+            }
+        }
+    }
+
+    private fun startPickedSource(loaded: PlaybackItem, i: Int, from: SavedPosition, paused: Boolean) {
+        viewerPaused = paused
+        sourceIndex = i
+        loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
+        audioIndex = 0
+        startEngine(loaded, from)
+        if (problem == null) engine?.let(::announce)
+        refresh()
+        // The controls fade once this source's picture is up, as after any start. A pick made
+        // from the failure screen comes here with nothing else left to start that.
+        armHide()
     }
 
     // An engine opens the play for as long as no picture has been shown: it may find a newer
@@ -650,22 +720,20 @@ class PlayerState(
         // loading included: from here on nothing is tried in its place.
         viewerChose = true
         pictureJob?.cancel()
+        refreshJob?.cancel()
         // The same source again, while it is playing or still loading, changes nothing else.
         // One that has failed or was given up is started afresh.
         if (i == sourceIndex && engine != null && failure == null) return
+        // Retrying a failed direct URL re-resolves streams from the addon in case its token expired.
+        val pickedDirect = (loaded.sources.getOrNull(i)?.stream as? StreamSource.DirectHttp)
+        if (pickedDirect != null && (i in failedDirectIndices || (i == sourceIndex && engine?.error != null))) {
+            refreshFailedDirectSource(loaded, preferredIndex = i, failedUrl = pickedDirect.url, fromAutoFallback = false)
+            return
+        }
         // The spot the viewer is at now is newer than anything stored for the other source.
         // A source that never started has no such spot: the saved position still stands.
         val from = carried()
-        viewerPaused = false
-        sourceIndex = i
-        loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
-        audioIndex = 0
-        startEngine(loaded, from)
-        if (problem == null) engine?.let(::announce)
-        refresh()
-        // The controls fade once this source's picture is up, as after any start. A pick made
-        // from the failure screen comes here with nothing else left to start that.
-        armHide()
+        startPickedSource(loaded, i, from, paused = false)
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
@@ -726,6 +794,9 @@ class PlayerState(
     fun onStop() {
         started = false
         val e = engine ?: return
+        if (e.error != null && source?.stream is StreamSource.DirectHttp) {
+            data.titles.invalidateSources(titleId, season, episode)
+        }
         stoppedAt = carried()
         // The stream had played to its end, and the app was left before that was acted on.
         // The stop reported below settles the title where it stands, at its end.
@@ -772,6 +843,10 @@ class PlayerState(
         hideJob?.cancel()
         announceJob?.cancel()
         pictureJob?.cancel()
+        refreshJob?.cancel()
+        if (engine?.error != null && source?.stream is StreamSource.DirectHttp) {
+            data.titles.invalidateSources(titleId, season, episode)
+        }
         // Leaving the player. A finished title already said so, and a stopped app already reported.
         if (sessionOpen) report(PlaybackMoment.Stopped)
         engine?.release()

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.2] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 1: wire PlayerViews AspectRatioFrameLayout, gate played report on startup cover lift, deduplicate episodes, re-resolve expired direct URLs, scroll Settings, preserve Search focus, read live episode progress, raise CardRow zIndex, label Specials, preserve durationMs on failed reopen, and use exact Watch Next position
+
 ## [0.3.1] - 2026-12-09
 
 ### Changed
