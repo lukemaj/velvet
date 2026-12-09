@@ -370,12 +370,7 @@ class PlayerState(
                 nav.message("This title is no longer available")
                 return@launch nav.close(this@PlayerState)
             }
-            val latestOriginalLanguage = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
-            val resolvedLoaded = if (latestOriginalLanguage != loaded.title.originalLanguage) {
-                loaded.copy(title = loaded.title.copy(originalLanguage = latestOriginalLanguage))
-            } else {
-                loaded
-            }
+            val resolvedLoaded = withLatestOriginalLanguage(loaded)
             item = resolvedLoaded
             skipSegments = resolvedLoaded.skipSegments
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
@@ -525,16 +520,27 @@ class PlayerState(
         refresh()
     }
 
+    private fun withLatestOriginalLanguage(loaded: PlaybackItem): PlaybackItem {
+        val latest = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
+        return if (latest != loaded.title.originalLanguage) {
+            loaded.copy(title = loaded.title.copy(originalLanguage = latest))
+        } else {
+            loaded
+        }
+    }
+
     // An engine opens the play for as long as no picture has been shown: it may find a newer
     // place on this TV, and starts a title that was at its end over. Once a picture has been
     // shown the play is under way, and every engine after that carries it on from exactly
     // where it is, whichever screen the viewer picked its source on.
     private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
+        val current = withLatestOriginalLanguage(loaded)
+        if (item !== current) item = current
         notePicture()
         // Where the play stands is kept here whatever comes of this start: a source that
         // cannot even be tried leaves the failure screen, and the play is still where it was.
         handedIn = from
-        val stream = loaded.sources.getOrNull(sourceIndex)?.stream
+        val stream = current.sources.getOrNull(sourceIndex)?.stream
         if (stream is StreamSource.RemoteTorrent && serverMissing()) {
             // This source plays through the streaming server, and none is set. Nothing will
             // play, so the play that is open ends here; it is finished while the engine that
@@ -559,13 +565,13 @@ class PlayerState(
         loadedSkipDurationMs = 0L
         lastPromptedSegment = null
         dismissSkipPrompt()
-        skipSegments = loaded.skipSegments
+        skipSegments = current.skipSegments
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         // A jump the viewer made is where they asked to be. It is not a record to be weighed
         // against this TV's, nor a resume point to be dropped for being a few seconds in.
         opensPlay = !everShown && !from.byViewer
         val start = if (opensPlay) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
-        engine = activeEngines.create(key, stream, loaded, start, false, scope)
+        engine = activeEngines.create(key, stream, current, start, false, scope)
         syncPlaybackMetadata()
     }
 

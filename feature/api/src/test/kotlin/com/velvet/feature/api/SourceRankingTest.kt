@@ -405,40 +405,55 @@ class SourceRankingTest {
 
     @Test
     fun subtitleQualifiersAndFlagsNeverCountAsAudio() {
-        // Reversed audio.SUB.subLang forms keep the audio language and strip the subtitle language(s).
-        assertEquals(setOf("ru"), parseSourceLanguages("Film.2160p.RUS.SUB.JPN.mkv"))
-        assertEquals(setOf("ja"), parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"))
-        assertEquals(setOf("de"), parseSourceLanguages("GER.SUB.ENG"))
-        assertEquals(setOf("de"), parseSourceLanguages("German.Sub.English"))
-        assertEquals(setOf("ru"), parseSourceLanguages("RUS.SUB.ENG"))
-        assertEquals(setOf("ja"), parseSourceLanguages("JPN.Sub.EN"))
-        // Consecutive subtitle languages after SUB/Subs are all stripped.
+        // Any release name with a subtitle marker and no explicit audio section is ambiguous and
+        // stays unmarked (possibly original) rather than guessing which tokens are audio vs subs.
+        assertEquals(emptySet<String>(), parseSourceLanguages("Film.2160p.RUS.SUB[JPN].mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("ENG.SUB.SRP"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Film.2160p.RUS.SUB.JPN.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("GER.SUB.ENG"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("German.Sub.English"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("RUS.SUB.ENG"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("JPN.Sub.EN"))
         assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.SUB.ENG.ITA.mkv"))
         assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.Subs.EN.FR.DE.mkv"))
-        // Non-language subtitle modifiers before an audio language stay inert.
-        assertEquals(setOf("ja"), parseSourceLanguages("Anime.1080p.Multi-Subs.JPN.mkv"))
-        // Flags in a subtitle section are ignored even without a colon after Subs.
+        assertEquals(emptySet<String>(), parseSourceLanguages("Anime.1080p.Multi-Subs.JPN.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Show.S01E01.1080p.ENG.SUB.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Show.S01E01.1080p.JPN.ENGSUB.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Film.2024.1080p.MULTi.ENG.SUB.mkv"))
+
+        // Explicit audio sections still count even when subtitle markers are present; flags and
+        // tokens outside the explicit audio section are ignored.
         assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subs 🇯🇵"))
         assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subtitles 🇯🇵 🇬🇧"))
-        // Forward qualifier still strips a lone subtitle language before SUB.
-        assertEquals(emptySet<String>(), parseSourceLanguages("Show.S01E01.1080p.ENG.SUB.mkv"))
-        assertEquals(setOf("ja"), parseSourceLanguages("Show.S01E01.1080p.JPN.ENGSUB.mkv"))
+        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS Subs 🇯🇵"))
+        assertEquals(setOf("ja", "en"), parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.Multi-Subs.mkv"))
+        assertEquals(setOf("ja", "en"), parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.SUB.FR.mkv"))
+        assertEquals(setOf("ja", "en"), parseSourceLanguages("Film.2024.1080p.MULTi.JPN-ENG.Multi-Subs.mkv"))
+        assertEquals(setOf("ja", "en"), parseSourceLanguages("Film.2024.1080p.MULTi: JPN, ENG | Subs 🇫🇷"))
 
-        // End-to-end ranking: a Russian dub with Japanese subtitles must NOT rank as Japanese audio.
-        val rusWithJpnSubs = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(
-            languages = parseSourceLanguages("Film.2160p.RUS.SUB.JPN.mkv"),
-        )
-        val rusWithJpnFlagSubs = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "11 GB").copy(
+        // Words that merely begin with "sub" are not subtitle markers and keep normal parsing.
+        assertEquals(setOf("ja"), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [JPN] 🇯🇵"))
+        assertEquals(setOf("ru"), parseSourceLanguages("The.Substance.2024.2160p.RUS.mkv"))
+
+        // End-to-end ranking for Japanese original:
+        // explicit Japanese audio (tier 2) > unmarked subtitle-marked releases (tier 1) > Russian-only dub (tier 0).
+        val rusWithJpnFlagSubs = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(
             languages = parseSourceLanguages("Audio: RUS | Subs 🇯🇵"),
         )
-        val unmarked1080 = torrent("1080p", "", "AC-3 5.1", "4 GB")
-        val jpnAudio1080 = torrent("1080p", "", "AAC 2.0", "2 GB").copy(
+        val rusSubBracketJpn = torrent("1080p", "", "AC-3 5.1", "4 GB").copy(
+            languages = parseSourceLanguages("Film.2160p.RUS.SUB[JPN].mkv"),
+        )
+        val jpnSubEng = torrent("1080p", "", "AC-3 5.1", "5 GB").copy(
             languages = parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"),
         )
+        val dualAudioJpn = torrent("1080p", "", "AAC 2.0", "2 GB").copy(
+            languages = parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.Multi-Subs.mkv"),
+        )
         assertEquals(
-            listOf(3, 2, 0, 1),
+            listOf(3, 2, 1, 0),
             rankedSourceIndices(
-                listOf(rusWithJpnSubs, rusWithJpnFlagSubs, unmarked1080, jpnAudio1080),
+                listOf(rusWithJpnFlagSubs, rusSubBracketJpn, jpnSubEng, dualAudioJpn),
                 runtimeMs = 0L,
                 originalLanguage = "ja",
             ),
