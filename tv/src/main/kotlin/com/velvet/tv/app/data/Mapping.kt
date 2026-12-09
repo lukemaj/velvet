@@ -363,25 +363,42 @@ internal fun mergeSubtitles(subtitles: List<ExternalSubtitle>): List<ExternalSub
     return merged
 }
 
+private class MergedStreamRow(
+    val primary: AddonStream,
+    val subtitles: MutableList<ExternalSubtitle>,
+    val languages: LinkedHashSet<String>,
+)
+
 /**
  * Maps addon streams into [SourceOption]s, merging rows that resolve to the
  * exact same stream fingerprint into one option whose [SourceOption.externalSubtitles]
- * is the deduplicated union of all merged rows' subtitles in order.
+ * is the deduplicated union of all merged rows' subtitles in order and whose
+ * [SourceOption.languages] is the union of all merged rows' parsed audio languages.
  */
 internal fun List<AddonStream>.toSourceOptions(): List<SourceOption> {
-    val byFingerprint = LinkedHashMap<String, Pair<AddonStream, MutableList<ExternalSubtitle>>>()
+    val byFingerprint = LinkedHashMap<String, MergedStreamRow>()
     for (stream in this) {
         val fp = com.velvet.feature.api.sourceFingerprint(stream.source)
         val taggedSubs = stream.subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = stream.addonId) else it }
+        val rowLangs = parseSourceLanguages(stream.addonName, stream.name, stream.description, stream.behaviorHints.filename)
         val existing = byFingerprint[fp]
         if (existing == null) {
-            byFingerprint[fp] = stream to taggedSubs.toMutableList()
+            byFingerprint[fp] = MergedStreamRow(
+                primary = stream,
+                subtitles = taggedSubs.toMutableList(),
+                languages = LinkedHashSet(rowLangs),
+            )
         } else {
-            existing.second += taggedSubs
+            existing.subtitles += taggedSubs
+            existing.languages += rowLangs
         }
     }
-    return byFingerprint.values.mapIndexed { index, (primary, subs) ->
-        primary.toSourceOption(index, mergeSubtitles(subs))
+    return byFingerprint.values.mapIndexed { index, merged ->
+        merged.primary.toSourceOption(
+            index = index,
+            mergedSubtitles = mergeSubtitles(merged.subtitles),
+            mergedLanguages = merged.languages.toSet(),
+        )
     }
 }
 
@@ -390,10 +407,10 @@ internal fun AddonStream.toSourceOption(
     mergedSubtitles: List<ExternalSubtitle> = mergeSubtitles(
         subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = addonId) else it },
     ),
+    mergedLanguages: Set<String> = parseSourceLanguages(addonName, name, description, behaviorHints.filename),
 ): SourceOption {
     val text = listOfNotNull(name, description, behaviorHints.filename).joinToString(" ")
     val labels = streamLabels(text, behaviorHints.videoSize)
-    val sourceLangs = parseSourceLanguages(addonName, name, description, behaviorHints.filename)
     // Nothing recognisable: show the addon's own first line so sources stay tellable apart.
     val fallback = (name ?: description).orEmpty().lineSequence().firstOrNull().orEmpty().trim().take(28)
     val torrent = source as? StreamSource.RemoteTorrent
@@ -409,7 +426,7 @@ internal fun AddonStream.toSourceOption(
         stream = source,
         bingeGroup = group,
         seeders = if (torrent != null) seedersIn(text) else null,
-        languages = sourceLangs,
+        languages = mergedLanguages,
         refreshKey = com.velvet.feature.api.stableStreamKey(
             addonId = addonId,
             addonName = addonName,
