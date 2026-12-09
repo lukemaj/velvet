@@ -45,7 +45,7 @@ class AppGraph(context: Context) {
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
-            onAccountGone = { accountGone(sourcePicks, resume, background) },
+            onAccountGone = { departing -> accountGone(departing, sourcePicks, resume, background) },
             owner = StoredAccountOwner(context),
         ).also { real ->
             // The launcher's Watch Next row follows the account: emptied when it leaves, and
@@ -59,12 +59,15 @@ class AppGraph(context: Context) {
 
 /**
  * An account left this TV for good (it signed out, or another took its place):
- * what the app kept for it outside the data layer goes, namely where each
- * title stopped and which sources were chosen by hand.
+ * what the app kept for that account outside the data layer goes, namely where
+ * each title stopped and which sources were chosen by hand.
  */
-fun accountGone(picks: StoredSourcePicks, resume: ResumeStorage, background: CoroutineScope): Job {
-    picks.clear()
-    return background.launch { runCatching { resume.deleteAll() } }
+fun accountGone(departing: String, picks: StoredSourcePicks, resume: ResumeStorage, background: CoroutineScope): Job {
+    // Named by the account that left, not by whoever is signed in when this gets to run.
+    return background.launch {
+        picks.clear(departing)
+        runCatching { resume.deleteFor(departing) }
+    }
 }
 
 /** Which account's stored data this TV holds, kept across restarts as a short hash of the account id. */
@@ -85,7 +88,12 @@ class StoredSourcePicks(context: Context, private val accountScope: () -> String
     private fun key(titleId: String) = "${accountScope()}|$titleId"
     override fun pickFor(titleId: String): SourcePick? = decodePick(prefs.getString(key(titleId), null))
     override fun remember(titleId: String, pick: SourcePick) = prefs.edit().putString(key(titleId), encodePick(pick)).apply()
-    fun clear() = prefs.edit().clear().apply()
+    /** Forgets one account's choices. */
+    fun clear(accountScope: String) {
+        val edit = prefs.edit()
+        prefs.all.keys.filter { it.startsWith("$accountScope|") }.forEach { edit.remove(it) }
+        edit.apply()
+    }
 }
 
 /** A pick as one stored line: the exact stream's fingerprint, a tab, the group. */

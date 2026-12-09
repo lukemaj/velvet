@@ -5,6 +5,7 @@ import com.velvet.core.data.CatalogRepository
 import com.velvet.core.data.LibraryRepository
 import com.velvet.core.data.LibrarySyncOutcome
 import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.StreamRepository
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
 import com.velvet.core.data.WatchlistToggleResult
@@ -88,7 +89,7 @@ internal class SteeredWatchlist(private val real: WatchlistRepository) : Watchli
 internal class Fixture(
     scope: CoroutineScope,
     dispatcher: CoroutineDispatcher,
-    onAccountGone: () -> Unit = {},
+    onAccountGone: (String) -> Unit = {},
     owner: AccountOwner = InMemoryAccountOwner(),
     startAs: AccountState = signedInAs("user-a"),
 ) {
@@ -99,6 +100,9 @@ internal class Fixture(
     /** Who the data layer says is signed in. */
     val account = MutableStateFlow(startAs)
 
+    /** Makes the addons answer with other streams for the same title, as they do for another account. */
+    var streamsVariant = ""
+
     /** False while the list of catalogs is still on its way. */
     val catalogsArrived = MutableStateFlow(true)
 
@@ -107,6 +111,9 @@ internal class Fixture(
         override val watchlist: WatchlistRepository = this@Fixture.watchlist
         override val account: AccountRepository = object : AccountRepository by fake.account {
             override fun observeAccountState(): Flow<AccountState> = this@Fixture.account
+        }
+        override val streams: StreamRepository = object : StreamRepository by fake.streams {
+            override suspend fun getStreams(type: String, id: String) = fake.streams.getStreams(type, id + streamsVariant)
         }
         override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
             override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
@@ -124,5 +131,5 @@ internal class Fixture(
     }
 }
 
-internal fun adapter(scope: CoroutineScope, dispatcher: CoroutineDispatcher, onAccountGone: () -> Unit = {}, owner: AccountOwner = InMemoryAccountOwner()) =
+internal fun adapter(scope: CoroutineScope, dispatcher: CoroutineDispatcher, onAccountGone: (String) -> Unit = {}, owner: AccountOwner = InMemoryAccountOwner()) =
     Fixture(scope, dispatcher, onAccountGone, owner)

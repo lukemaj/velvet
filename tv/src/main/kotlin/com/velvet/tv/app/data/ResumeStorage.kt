@@ -61,8 +61,15 @@ class ResumeStorage(private val database: VelvetDatabase) {
         }
     }
 
-    /** An account left this TV for good: its positions go with it. */
-    suspend fun deleteAll() = withContext(Dispatchers.IO) {
-        database.openHelper.writableDatabase.execSQL("DELETE FROM playback_resume")
+    /**
+     * An account left this TV for good: its positions go with it. Only its own:
+     * every resume key begins with the account's scope, and this may run after
+     * the next account has already saved rows.
+     */
+    suspend fun deleteFor(accountScope: String) = withContext(Dispatchers.IO) {
+        database.openHelper.writableDatabase.execSQL(
+            "DELETE FROM playback_resume WHERE substr(contentKey, 1, ?) = ?",
+            arrayOf<Any>(accountScope.length + 1, "$accountScope|"),
+        )
     }
 }

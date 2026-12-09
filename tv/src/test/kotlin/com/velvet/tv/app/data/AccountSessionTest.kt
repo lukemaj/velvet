@@ -3,6 +3,8 @@ package com.velvet.tv.app.data
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.feature.api.ContinueItem
+import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.feature.api.notice
@@ -61,6 +63,61 @@ class AccountSessionTest {
         assertTrue(published.last().isNotEmpty())
     }
 
+    @Test
+    fun anotherUserFoundAtStartEmptiesTheLauncherBeforeItsOwnSyncHasRun() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        // The TV last held user A's data. The app starts and finds user B signed in.
+        val owner = InMemoryAccountOwner().apply { scope = "scope-of-user-a" }
+        val f = Fixture(backgroundScope, dispatcher, owner = owner, startAs = signedInAs("user-b"))
+        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+
+        // B's first sync is on its way and has not finished.
+        val firstSync = CompletableDeferred<Unit>()
+        f.library.syncGates += firstSync
+        f.real.sync()
+        assertEquals("A's cards are taken off without waiting for B's sync", listOf(emptyList<ContinueItem>()), published)
+
+        firstSync.complete(Unit)
+        assertTrue(published.last().isNotEmpty())
+    }
+
+    @Test
+    fun theSameUserFoundAtStartKeepsItsLauncherRowUntilItsSyncHasRun() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = InMemoryAccountOwner()
+        Fixture(backgroundScope, dispatcher, owner = owner)
+        // Start again as the same user: nothing is published until there is something new to show.
+        val f = Fixture(backgroundScope, dispatcher, owner = owner)
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+        assertEquals(emptyList<List<ContinueItem>>(), published)
+    }
+
+    @Test
+    fun oneUserStraightAfterAnotherEmptiesTheLauncherAndDeletesTheFirstOnesData() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val deletedFor = mutableListOf<String>()
+        val f = Fixture(backgroundScope, dispatcher, onAccountGone = { deletedFor += it })
+        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+        f.real.sync()
+        assertTrue(published.last().isNotEmpty())
+        val scopeOfA = f.real.accountScope
+
+        // B is reported directly after A: no moment without a user in between. B's sync is held.
+        val syncOfB = CompletableDeferred<Unit>()
+        f.library.syncGates += syncOfB
+        f.account.value = signedInAs("user-b")
+
+        assertEquals(emptyList<ContinueItem>(), published.last())
+        assertEquals("exactly A's data is deleted", listOf(scopeOfA), deletedFor)
+        syncOfB.complete(Unit)
+        assertTrue(published.last().isNotEmpty())
+    }
+
     // ---- Home ----
 
     @Test
@@ -90,6 +147,37 @@ class AccountSessionTest {
         runCurrent()
         assertTrue(home.featured.first { it.isNotEmpty() }.isNotEmpty())
         assertTrue(seen.last().isNotEmpty())
+    }
+
+    @Test
+    fun anOpenHomeLosesEveryRowOfTheAccountWhenItCanNoLongerBeRead() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // Held still, as above: only the adapter can take these off the screen.
+        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
+        val home = mutableListOf<List<HomeRow>>()
+        val library = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Library).collect { library += it } }
+        runCurrent()
+        assertTrue("Home shows Continue Watching", home.last().any { it is HomeRow.ContinueWatching })
+        assertTrue("and the watchlist", home.last().any { it.id == "watchlist" })
+        assertTrue(library.last().isNotEmpty())
+        assertTrue(f.real.data.watchState.watchlist.value.isNotEmpty())
+
+        // No user can be read any more. Nobody signed out, and the data layer still offers the rows.
+        f.account.value = noUser
+        runCurrent()
+
+        assertEquals("Home", emptyList<HomeRow>(), home.last())
+        assertEquals("Library", emptyList<HomeRow>(), library.last())
+        assertEquals(emptySet<String>(), f.real.data.watchState.watchlist.value)
+        assertEquals(emptySet<String>(), f.real.data.watchState.watched.value)
+
+        // The same user is readable again: the rows are back.
+        f.account.value = signedInAs("user-a")
+        runCurrent()
+        assertTrue(home.last().any { it is HomeRow.ContinueWatching })
     }
 
     // ---- what is deleted, and when ----
@@ -168,6 +256,22 @@ class AccountSessionTest {
         assertEquals(movie, titles.sources("movie:shared-id", null, null))
     }
 
+    @Test
+    fun theNextAccountGetsItsOwnSourcesNotTheOnesLoadedForTheLast() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val titles = f.real.data.titles
+        val forA = titles.sources("movie:tt0000001", null, null).mapNotNull { it.stream }.map(::sourceFingerprint)
+        assertTrue(forA.isNotEmpty())
+
+        // B takes over; B's addons answer the same title with other streams.
+        f.streamsVariant = "-of-b"
+        f.account.value = signedInAs("user-b")
+        val forB = titles.sources("movie:tt0000001", null, null).mapNotNull { it.stream }.map(::sourceFingerprint)
+
+        assertTrue(forB.isNotEmpty())
+        assertNotEquals(forA, forB)
+    }
+
     // ---- changes the viewer makes ----
 
     @Test
@@ -178,7 +282,9 @@ class AccountSessionTest {
         val id = ContentKey(item.type, item.id).titleId
 
         f.library.markAnswer = LibraryWriteResult.Offline
+        runCurrent()
         val lost = watch.setWatched(id, true)
+        runCurrent()
         assertEquals(WriteOutcome.NotSaved, lost)
         assertEquals("Not saved, no connection", lost.notice)
         assertFalse("the title is not shown as watched", id in watch.watched.value)
@@ -191,6 +297,7 @@ class AccountSessionTest {
         // The same call, saved, does mark it: the path under test is the one that changes the set.
         f.library.markAnswer = null
         assertEquals(WriteOutcome.Saved, watch.setWatched(id, true))
+        runCurrent()
         assertTrue(id in watch.watched.value)
     }
 
@@ -203,6 +310,7 @@ class AccountSessionTest {
 
         f.watchlist.answer = WatchlistToggleResult.Offline
         val lost = watch.setOnWatchlist(id, true)
+        runCurrent()
         assertEquals(WriteOutcome.NotSaved, lost)
         assertEquals("Not saved, no connection", lost.notice)
         assertFalse("the title is not shown on the watchlist", id in watch.watchlist.value)
@@ -214,6 +322,7 @@ class AccountSessionTest {
         // The same call, saved, does put it there.
         f.watchlist.answer = null
         assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(id, true))
+        runCurrent()
         assertTrue(id in watch.watchlist.value)
 
         // Queued for Trakt is its own message.

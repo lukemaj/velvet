@@ -12,7 +12,10 @@ import com.velvet.tv.app.data.Fixture
 import com.velvet.tv.app.data.Fixture.Companion.noUser
 import com.velvet.tv.app.data.Fixture.Companion.signedInAs
 import com.velvet.tv.app.data.ResumeStorage
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -74,27 +77,55 @@ class AccountStorageTest {
         }
     }
 
+    /** Holds back whatever is launched on it until the test lets it go. */
+    private class HeldDispatcher : CoroutineDispatcher() {
+        private val waiting = ArrayList<Runnable>()
+        private var released = false
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            synchronized(waiting) {
+                if (!released) {
+                    waiting += block
+                    return
+                }
+            }
+            Dispatchers.IO.dispatch(context, block)
+        }
+
+        fun release() {
+            val go = synchronized(waiting) {
+                released = true
+                waiting.toList().also { waiting.clear() }
+            }
+            go.forEach { Dispatchers.IO.dispatch(EmptyCoroutineContext, it) }
+        }
+    }
+
     private class Stored(val picks: StoredSourcePicks, val jobs: MutableList<Job> = mutableListOf())
 
     /** The adapter with the app's own clean-up behind it. */
-    private fun kotlinx.coroutines.test.TestScope.app(startAs: com.velvet.core.model.AccountState = signedInAs("user-a")): Pair<Fixture, Stored> {
+    private fun kotlinx.coroutines.test.TestScope.app(
+        startAs: com.velvet.core.model.AccountState = signedInAs("user-a"),
+        background: CoroutineScope = this@AccountStorageTest.background,
+    ): Pair<Fixture, Stored> {
         lateinit var fixture: Fixture
         val stored = Stored(StoredSourcePicks(context) { fixture.real.accountScope })
         fixture = Fixture(
             backgroundScope, UnconfinedTestDispatcher(testScheduler),
-            onAccountGone = { stored.jobs += accountGone(stored.picks, resume, background) },
+            onAccountGone = { departing -> stored.jobs += accountGone(departing, stored.picks, resume, background) },
             owner = StoredAccountOwner(context), startAs = startAs,
         )
         return fixture to stored
     }
 
-    private suspend fun rowsLeft(): Int = listOf("a", "b").count { rawTable.get(it) != null }
+    /** A resume key as the player builds it: the account's scope comes first. */
+    private fun keyOf(f: Fixture, title: String) = "${f.real.accountScope}|$title|source|server"
 
     @Test
     fun signingOutDeletesResumeRowsAndRememberedPicks() = runTest {
         val (f, stored) = app()
-        seedLegacyRow("a")
-        seedLegacyRow("b")
+        val keys = listOf(keyOf(f, "movie:x"), keyOf(f, "movie:y"))
+        keys.forEach { seedLegacyRow(it) }
         stored.picks.remember("movie:x", SourcePick("ab12", "group"))
         assertNotNull(stored.picks.pickFor("movie:x"))
 
@@ -102,7 +133,7 @@ class AccountStorageTest {
         f.real.signedOut()
         stored.jobs.joinAll()
 
-        assertEquals(0, rowsLeft())
+        assertEquals(emptyList<String>(), keys.filter { rawTable.get(it) != null })
         // Read as the account that stored it, to see the entry itself is gone.
         f.account.value = signedInAs("user-a")
         assertNull(stored.picks.pickFor("movie:x"))
@@ -111,8 +142,8 @@ class AccountStorageTest {
     @Test
     fun anAccountThatCannotBeReadForAWhileKeepsItsRowsAndPicks() = runTest {
         val (f, stored) = app()
-        seedLegacyRow("a")
-        seedLegacyRow("b")
+        val keys = listOf(keyOf(f, "movie:x"), keyOf(f, "movie:y"))
+        keys.forEach { seedLegacyRow(it) }
         stored.picks.remember("movie:x", SourcePick("ab12", "group"))
 
         // No user is reported, though nobody signed out; then the same user is back.
@@ -121,14 +152,15 @@ class AccountStorageTest {
         f.account.value = signedInAs("user-a")
         stored.jobs.joinAll()
 
-        assertEquals(2, rowsLeft())
+        assertEquals(keys, keys.filter { rawTable.get(it) != null })
         assertEquals(SourcePick("ab12", "group"), stored.picks.pickFor("movie:x"))
     }
 
     @Test
     fun aDifferentUserAfterARestartFindsNothingOfTheLastOne() = runTest {
         val (first, stored) = app()
-        seedLegacyRow("a")
+        val keyOfA = keyOf(first, "movie:x")
+        seedLegacyRow(keyOfA)
         stored.picks.remember("movie:x", SourcePick("ab12", "group"))
         assertEquals("the TV knows whose data it holds", first.real.accountScope, StoredAccountOwner(context).scope)
 
@@ -136,7 +168,34 @@ class AccountStorageTest {
         val (_, afterRestart) = app(startAs = signedInAs("user-b"))
         afterRestart.jobs.joinAll()
 
-        assertEquals(0, rowsLeft())
+        assertNull(rawTable.get(keyOfA))
         assertEquals(0, context.getSharedPreferences("source_picks", Context.MODE_PRIVATE).all.size)
+    }
+
+    @Test
+    fun aCleanUpThatRunsLateDeletesOnlyTheAccountThatLeft() = runTest {
+        // The app's clean-up work is held back, as on a TV whose disk is busy.
+        val held = HeldDispatcher()
+        val (f, stored) = app(background = CoroutineScope(held))
+        val keyOfA = keyOf(f, "movie:x")
+        seedLegacyRow(keyOfA)
+        stored.picks.remember("movie:x", SourcePick("ab12", "group-a"))
+
+        // B takes A's place. The adapter asks for A's data to be deleted; that is queued.
+        f.account.value = signedInAs("user-b")
+        assertEquals(1, stored.jobs.size)
+        // Before it runs, B plays something and picks a source.
+        val keyOfB = keyOf(f, "movie:x")
+        seedLegacyRow(keyOfB)
+        stored.picks.remember("movie:x", SourcePick("cd34", "group-b"))
+        assertNotNull("the clean-up really has not run", rawTable.get(keyOfA))
+
+        held.release()
+        stored.jobs.joinAll()
+
+        assertNull("A's position is gone", rawTable.get(keyOfA))
+        assertNotNull("B's position survives", rawTable.get(keyOfB))
+        assertEquals("and so does B's pick", SourcePick("cd34", "group-b"), stored.picks.pickFor("movie:x"))
+        assertEquals("A's pick is gone", 1, context.getSharedPreferences("source_picks", Context.MODE_PRIVATE).all.size)
     }
 }

@@ -82,8 +82,12 @@ class RealData(
     private val sourcePicks: SourcePicks = InMemorySourcePicks(),
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val work: CoroutineDispatcher = Dispatchers.Default,
-    /** Called when an account leaves this TV: what the app stored for it outside this class goes too. */
-    private val onAccountGone: () -> Unit = {},
+    /**
+     * Called when an account leaves this TV for good, with that account's scope:
+     * what the app stored for it outside this class goes too. Only that account's
+     * data: by the time the clean-up runs, another account may already be storing its own.
+     */
+    private val onAccountGone: (String) -> Unit = {},
     /** Which account's data this TV holds, remembered across restarts. */
     private val owner: AccountOwner = InMemoryAccountOwner(),
 ) {
@@ -140,10 +144,10 @@ class RealData(
         session.value = AccountSession(next, NO_ACCOUNT, replacedAnother = true)
     }
 
-    /** Deletes what this TV stored for the account that is gone for good. */
-    private fun purge() {
+    /** Deletes what this TV stored for the account that is gone for good, and for no other. */
+    private fun purge(departing: String) {
         owner.scope = null
-        onAccountGone()
+        onAccountGone(departing)
     }
 
     /**
@@ -153,8 +157,20 @@ class RealData(
      * hidden and keeps its data.
      */
     fun signedOut() {
+        // Whose data goes is settled before anything is cleared.
+        val departing = owner.scope ?: accountScope.takeIf { it != NO_ACCOUNT }
         hide()
-        purge()
+        if (departing != null) purge(departing)
+    }
+
+    /**
+     * A flow of something that belongs to the account, as the screens may see
+     * it. While no account is known it is [nothing]; when another account takes
+     * over, a screen that is open is emptied at once and then gets the new
+     * account's own.
+     */
+    private fun <T> owned(nothing: T, ofAccount: Flow<T>): Flow<T> = session.filterNotNull().flatMapLatest { current ->
+        if (current.scope == NO_ACCOUNT) flowOf(nothing) else ofAccount.onStart { emit(nothing) }
     }
 
     private fun seen(preview: MetaPreview): Title {
@@ -219,12 +235,12 @@ class RealData(
             }
             .flowOn(io)
 
-    private val continueRow: Flow<HomeRow?> = client.library.observeContinueWatching().map { items ->
+    private val continueRow: Flow<HomeRow?> = owned(null, client.library.observeContinueWatching().map { items ->
         items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
             list.forEach { previews.putIfAbsent(ContentKey(it.type, it.id).titleId, it.toPreview()) }
             HomeRow.ContinueWatching("continue", "Continue Watching", list.map(StremioLibraryItem::toContinueItem))
         }
-    }
+    })
 
     private val continueWatching: Flow<List<ContinueItem>> = client.library.observeContinueWatching()
         .map { items -> items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
@@ -247,23 +263,23 @@ class RealData(
         }
     }
 
-    private val watchlistRow: Flow<HomeRow?> = client.watchlist.observeWatchlist().map { items ->
+    private val watchlistRow: Flow<HomeRow?> = owned(null, client.watchlist.observeWatchlist().map { items ->
         items.takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
-    }
+    })
 
-    private val personalListRows: Flow<List<HomeRow>> = client.watchlist.observeHomePersonalLists().flatMapLatest { lists ->
+    private val personalListRows: Flow<List<HomeRow>> = owned(emptyList(), client.watchlist.observeHomePersonalLists().flatMapLatest { lists ->
         if (lists.isEmpty()) flowOf(emptyList())
         else combine(lists.map { list ->
             client.watchlist.observePersonalListItems(list.id).map { items ->
                 items.takeIf { it.isNotEmpty() }?.let { HomeRow.Posters("list:${list.id}", list.name, it.map { i -> seen(i.toPreview()) }.uniqueTitles().take(ROW_ITEMS)) }
             }
         }) { rows -> rows.filterNotNull() }
-    }
+    })
 
-    private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = client.library.observeLibrary().map { items ->
+    private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = owned(null, client.library.observeLibrary().map { items ->
         items.filter { it.isInLibrary && it.type == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
             ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview()) }.uniqueTitles()) }
-    }
+    })
 
     // One load of the Home catalogs serves the hero, the rows and Search's first page. It
     // stops five seconds after the last of them stops listening and then forgets what it
@@ -303,13 +319,15 @@ class RealData(
     // ---- watchlist and watched ----
 
     private val watchState = object : WatchStateRepository {
-        override val watchlist: StateFlow<Set<String>> = client.watchlist.observeWatchlist()
-            .map { items -> items.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
-            .flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
+        override val watchlist: StateFlow<Set<String>> = owned(
+            emptySet<String>(),
+            client.watchlist.observeWatchlist().map { items -> items.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> },
+        ).flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
-        override val watched: StateFlow<Set<String>> = client.library.observeLibrary()
-            .map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
-            .flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
+        override val watched: StateFlow<Set<String>> = owned(
+            emptySet<String>(),
+            client.library.observeLibrary().map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> },
+        ).flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
         // The sets above follow the data layer, which keeps a change only when it was
         // saved (or, for Trakt, queued). So a failed change leaves the screen as it was.
@@ -531,13 +549,16 @@ class RealData(
                 } else {
                     // A different account than the one this TV last held data for: that data goes.
                     val last = owner.scope
-                    if (last != null && last != now) purge()
+                    val tookOver = last != null && last != now
+                    if (tookOver) purge(last!!)
                     owner.scope = now
                     if (now != accountScope) {
                         // The first account seen after start keeps what Home may have loaded already.
                         if (!first) hide()
                         accountScope = now
-                        session.value = AccountSession(epoch, now, replacedAnother = !first)
+                        // Found at start in place of the account this TV last held: the launcher
+                        // still shows that one's titles, and must be emptied before the new sync.
+                        session.value = AccountSession(epoch, now, replacedAnother = !first || tookOver)
                         // An account that appears while the app runs is synced here, whoever signed it in.
                         if (!first) sync()
                     }
