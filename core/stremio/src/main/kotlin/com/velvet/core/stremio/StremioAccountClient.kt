@@ -28,7 +28,9 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 
 data class StremioAuthSession(
     val authKey: String,
@@ -188,7 +190,7 @@ class StremioAccountClient(
             put("collection", JsonPrimitive(LIBRARY_COLLECTION))
             put("changes", buildJsonArray { changes.forEach { add(serializeLibraryItem(it)) } })
         }
-        val result = executePostResult("datastorePut", payload) as? JsonObject
+        val result = executePostResult("datastorePut", payload, oneShot = true) as? JsonObject
             ?: throw StremioAccountException("datastore_put_invalid_result")
         result.bool("success") == true
     }
@@ -209,17 +211,38 @@ class StremioAccountClient(
         return unwrapApiResult(root)
     }
 
-    private fun executePostResult(path: String, payload: JsonObject): JsonElement {
+    private fun executePostResult(
+        path: String,
+        payload: JsonObject,
+        oneShot: Boolean = false,
+    ): JsonElement {
         val url = "${apiBaseUrl.trimEnd('/')}/$path"
         val bodyStr = json.encodeToString(JsonObject.serializer(), payload)
+        val requestBody = if (oneShot) {
+            oneShotJsonBody(bodyStr)
+        } else {
+            bodyStr.toRequestBody(JSON_MEDIA_TYPE)
+        }
         val request = Request.Builder()
             .url(url)
             .header("content-type", "application/json")
-            .post(bodyStr.toRequestBody(JSON_MEDIA_TYPE))
+            .post(requestBody)
             .build()
         val raw = executeRaw(request)
         val root = parseRootObject(raw)
         return unwrapApiResult(root)
+    }
+
+    private fun oneShotJsonBody(body: String): RequestBody {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        return object : RequestBody() {
+            override fun contentType() = JSON_MEDIA_TYPE
+            override fun contentLength() = bytes.size.toLong()
+            override fun isOneShot(): Boolean = true
+            override fun writeTo(sink: BufferedSink) {
+                sink.write(bytes)
+            }
+        }
     }
 
     private fun executeRaw(request: Request): String =
@@ -397,6 +420,7 @@ class StremioAccountClient(
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 }

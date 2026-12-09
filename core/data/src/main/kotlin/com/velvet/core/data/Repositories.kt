@@ -75,6 +75,7 @@ data class OfflineQueueFlushResult(
     val failed: Int,
     val droppedAsStale: Int,
     val skippedByGuard: Int,
+    val alreadyHandled: Int = 0,
 )
 
 sealed interface ScrobbleExecutionResult {

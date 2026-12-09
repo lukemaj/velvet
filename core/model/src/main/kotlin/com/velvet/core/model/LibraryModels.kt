@@ -197,6 +197,8 @@ object LibraryProgressCalculator {
         isSeek: Boolean = false,
         isNewPlaySession: Boolean = false,
         explicitElapsedMs: Long? = null,
+        sessionTimeWatchedTargetMs: Long? = null,
+        sessionOverallTimeWatchedTargetMs: Long? = null,
     ): ProgressUpdateResult {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -204,24 +206,31 @@ object LibraryProgressCalculator {
         val switchedVideo = prevState.videoId != null && prevState.videoId != videoId
         val resetPlay = switchedVideo || isNewPlaySession
 
-        var timeWatched = if (resetPlay) 0L else prevState.timeWatchedMs
-        var overallTimeWatched = prevState.overallTimeWatchedMs
+        val baseTimeWatched = if (resetPlay) 0L else prevState.timeWatchedMs
+        val baseOverallTimeWatched = prevState.overallTimeWatchedMs
         var flaggedWatched = if (resetPlay) 0 else prevState.flaggedWatched
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield
 
-        val elapsedMs = if (explicitElapsedMs != null) {
-            explicitElapsedMs.coerceAtLeast(0L)
+        val timeWatched: Long
+        val overallTimeWatched: Long
+        if (sessionTimeWatchedTargetMs != null && sessionOverallTimeWatchedTargetMs != null) {
+            timeWatched = maxOf(baseTimeWatched, sessionTimeWatchedTargetMs.coerceAtLeast(0L))
+            overallTimeWatched = maxOf(baseOverallTimeWatched, sessionOverallTimeWatchedTargetMs.coerceAtLeast(0L))
         } else {
-            when {
-                resetPlay -> 0L
-                isSeek -> 0L
-                previousPlaybackPositionMs == null -> 0L
-                else -> (clampedPos - previousPlaybackPositionMs).coerceAtLeast(0L)
+            val elapsedMs = if (explicitElapsedMs != null) {
+                explicitElapsedMs.coerceAtLeast(0L)
+            } else {
+                when {
+                    resetPlay -> 0L
+                    isSeek -> 0L
+                    previousPlaybackPositionMs == null -> 0L
+                    else -> (clampedPos - previousPlaybackPositionMs).coerceAtLeast(0L)
+                }
             }
+            timeWatched = baseTimeWatched + elapsedMs
+            overallTimeWatched = baseOverallTimeWatched + elapsedMs
         }
-        timeWatched += elapsedMs
-        overallTimeWatched += elapsedMs
 
         val nextOffset = when {
             resetPlay -> clampedPos
@@ -281,6 +290,8 @@ object LibraryProgressCalculator {
         videoId: String? = null,
         additionalElapsedMs: Long = 0L,
         orderedVideoIds: List<String> = emptyList(),
+        sessionTimeWatchedTargetMs: Long? = null,
+        sessionOverallTimeWatchedTargetMs: Long? = null,
     ): LibraryItemState {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -289,9 +300,19 @@ object LibraryProgressCalculator {
             resolvedVideoId != null &&
             prevState.videoId != resolvedVideoId
 
+        val baseTimeWatched = if (switchedVideo) 0L else prevState.timeWatchedMs
+        val baseOverallTimeWatched = prevState.overallTimeWatchedMs
         val deltaMs = additionalElapsedMs.coerceAtLeast(0L)
-        var timeWatched = (if (switchedVideo) 0L else prevState.timeWatchedMs) + deltaMs
-        val overallTimeWatched = prevState.overallTimeWatchedMs + deltaMs
+        val timeWatched = if (sessionTimeWatchedTargetMs != null) {
+            maxOf(baseTimeWatched, sessionTimeWatchedTargetMs.coerceAtLeast(0L))
+        } else {
+            baseTimeWatched + deltaMs
+        }
+        val overallTimeWatched = if (sessionOverallTimeWatchedTargetMs != null) {
+            maxOf(baseOverallTimeWatched, sessionOverallTimeWatchedTargetMs.coerceAtLeast(0L))
+        } else {
+            baseOverallTimeWatched + deltaMs
+        }
         var flaggedWatched = if (switchedVideo) 0 else prevState.flaggedWatched
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield

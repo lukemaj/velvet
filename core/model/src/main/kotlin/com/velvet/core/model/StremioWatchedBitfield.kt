@@ -102,9 +102,9 @@ class StremioWatchedBitfield private constructor(
             System.arraycopy(inflated, 0, prevBytes, 0, inflated.size)
 
             val offset = (anchorLength - 1) - anchorVideoIdx
-            if (offset > 0) {
-                // Episodes before the anchor disappeared/shrank; pre-anchor bits can no longer be
-                // mapped to episode identities with certainty (prevents shifted-identity bit erasure).
+            if (offset != 0) {
+                // Episodes before the anchor changed (inserted or removed); pre-anchor bits can
+                // no longer be mapped to episode identities with certainty without shifting bits.
                 return null
             }
             val result = constructEmpty(videoIds)
