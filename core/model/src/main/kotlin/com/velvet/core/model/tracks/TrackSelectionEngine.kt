@@ -11,12 +11,13 @@ package com.velvet.core.model.tracks
  *   have falls through to the rules below rather than to another variant.
  * - Audio: the first language in [TrackPreferences.audioLanguages] the file offers. With none of
  *   them present, the language of the file's default track.
- * - Within that language: passthrough Atmos (E-AC-3 JOC or TrueHD) first, then the most channels,
- *   then passthrough before decoding to PCM, the default flag and track order. Commentary and
+ * - Within that language: passthrough Atmos first (E-AC-3 JOC by format in MP4, otherwise "Atmos" or
+ *   "JOC" in the label), then the most channels, then the codec (TrueHD, DTS-HD, E-AC-3, DTS, AC-3,
+ *   AAC), then passthrough before decoding to PCM, the default flag and track order. Commentary and
  *   audio-description tracks (flag or label) are never picked automatically while the file has any
- *   other track; when they are all it has, the best of them plays, since silence is worse. A
- *   remembered commentary or description pick the file lacks falls back to standard tracks only,
- *   never to the other of those roles; with no standard track the choice is left to the player.
+ *   other track; when they are all it has, the best of them plays, since silence is worse and the
+ *   subtitle rule needs an audio language. A remembered commentary or description pick the file
+ *   lacks falls back to these rules, so to a standard track whenever there is one.
  * - Subtitles, when the audio is in a spoken language (or its language is unknown): off, except a
  *   forced track in the audio's language (signs, foreign dialogue). Forced means the flag or the
  *   whole word in the label ("non-forced" is not); a commentary track is never the forced one.
@@ -73,13 +74,11 @@ object TrackSelectionEngine {
         memory: TitleTrackMemory?,
     ): AudioTrackCandidate? {
         memory?.audio?.let { remembered -> rememberedAudio(tracks, remembered)?.let { return it } }
-        // A remembered commentary or description pick this file lacks falls back to the normal
-        // rules, never to the other of the two roles.
-        val rememberedRole = memory?.audio?.role?.takeIf { it != AudioRole.STANDARD }
-        val playable = if (rememberedRole == null) tracks else tracks.filter { it.role() == AudioRole.STANDARD }
-        if (playable.isEmpty()) return null
-        // Commentary and audio description only when the file has nothing else: sound beats silence.
-        val eligible = playable.filter { it.isStandard() }.ifEmpty { playable }
+        if (tracks.isEmpty()) return null
+        // A remembered commentary or description pick this file lacks falls back to these rules:
+        // standard tracks first. Commentary and audio description only when the file has nothing
+        // else, sound beating silence, and so that the subtitle rule always knows the audio language.
+        val eligible = tracks.filter { it.isStandard() }.ifEmpty { tracks }
         val languages = listOfNotNull(memory?.audio?.language) + preferences.audioLanguages
         for (language in languages) {
             val pool = eligible.filter { LanguageCodes.same(it.language, language) }
@@ -111,6 +110,7 @@ object TrackSelectionEngine {
         pool.minWith(
             compareBy<AudioTrackCandidate> { !(it.isAtmos && it.output == AudioOutput.PASSTHROUGH) }
                 .thenByDescending { it.channelCount }
+                .thenBy { codecRank(it.codec) }
                 .thenBy { it.output != AudioOutput.PASSTHROUGH }
                 .thenBy { !it.isDefault }
                 .thenBy { it.ref },
@@ -181,6 +181,17 @@ object TrackSelectionEngine {
     private fun List<TextTrackCandidate>.preferEmbedded(predicate: (TextTrackCandidate) -> Boolean): TextTrackCandidate? {
         val hits = filter(predicate)
         return hits.firstOrNull { !it.external } ?: hits.firstOrNull()
+    }
+
+    /** At equal channels: TrueHD, DTS-HD (MA, DTS:X), E-AC-3, DTS, AC-3, AAC, then anything else. */
+    private fun codecRank(codec: String?): Int = when (codec) {
+        "audio/true-hd" -> 0
+        "audio/vnd.dts.hd", "audio/vnd.dts.uhd;profile=p2" -> 1
+        "audio/eac3", "audio/eac3-joc" -> 2
+        "audio/vnd.dts" -> 3
+        "audio/ac3" -> 4
+        "audio/mp4a-latm" -> 5
+        else -> 6
     }
 
     private fun AudioTrackCandidate.role(): AudioRole {

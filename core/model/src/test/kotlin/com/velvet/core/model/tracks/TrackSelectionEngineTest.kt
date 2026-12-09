@@ -67,6 +67,8 @@ class TrackSelectionEngineTest {
         const val EAC3 = "audio/eac3"
         const val TRUEHD = "audio/true-hd"
         const val DTS = "audio/vnd.dts.hd"
+        const val DTS_CORE = "audio/vnd.dts"
+        const val AAC = "audio/mp4a-latm"
     }
 
     // Defaults are the user's settings: audio English then Polish, spoken = the audio list,
@@ -119,9 +121,9 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(AudioMemory("en", AC3, 2, null, role = AudioRole.DESCRIPTION, ordinal = 0)),
         ),
         AudioCase(
-            "a remembered commentary pick with only description left: never description, the player decides",
+            "a remembered commentary pick with only description left: description plays (sound beats silence)",
             listOf(audio(0, "en", channels = 2, codec = AC3, describesVideo = true)),
-            AudioChoice.PlayerDefault,
+            pick(0),
             memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", role = AudioRole.COMMENTARY, ordinal = 0)),
         ),
         AudioCase(
@@ -203,6 +205,36 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase("no audio tracks: leave it to the player", emptyList(), AudioChoice.PlayerDefault),
+        AudioCase(
+            "equal channels: TrueHD before E-AC-3",
+            listOf(audio(0, "en", DECODED, channels = 8, codec = EAC3), audio(1, "en", DECODED, channels = 8, codec = TRUEHD)),
+            pick(1),
+        ),
+        AudioCase(
+            "equal channels: DTS-HD before E-AC-3, E-AC-3 before DTS",
+            listOf(audio(0, "en", codec = DTS_CORE), audio(1, "en", codec = EAC3), audio(2, "en", codec = DTS)),
+            pick(2),
+        ),
+        AudioCase(
+            "equal channels: E-AC-3 before DTS core",
+            listOf(audio(0, "en", codec = DTS_CORE), audio(1, "en", codec = EAC3)),
+            pick(1),
+        ),
+        AudioCase(
+            "equal channels: AC-3 before AAC",
+            listOf(audio(0, "en", channels = 2, codec = AAC), audio(1, "en", channels = 2, codec = AC3)),
+            pick(1),
+        ),
+        AudioCase(
+            "more channels beat a better codec",
+            listOf(audio(0, "en", channels = 2, codec = TRUEHD), audio(1, "en", channels = 6, codec = AAC)),
+            pick(1),
+        ),
+        AudioCase(
+            "an Atmos label marks Atmos when the format cannot (MKV)",
+            listOf(audio(0, "en", PASSTHROUGH, channels = 8, codec = TRUEHD), audio(1, "en", PASSTHROUGH, channels = 6, codec = EAC3, atmos = true, label = "DDP 5.1 JOC")),
+            pick(1),
+        ),
     )
 
     @Test
@@ -361,6 +393,30 @@ class TrackSelectionEngineTest {
             preferences = TrackPreferences(),
         )
         assertEquals(TrackSelection(pick(1), subPick(1)), selection)
+    }
+
+    @Test
+    fun aRememberedCommentaryPickMissingFromTheFileStillGivesAnAudioLanguageForSubtitles() {
+        // Remembered English commentary; this file has only Japanese audio description and English
+        // subtitles: the description plays, and as Japanese is not spoken, English subtitles show.
+        val selection = TrackSelectionEngine.select(
+            audio = listOf(audio(0, "ja", channels = 2, codec = AC3, describesVideo = true)),
+            text = listOf(sub(0, "en")),
+            preferences = TrackPreferences(),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", role = AudioRole.COMMENTARY, ordinal = 1)),
+        )
+        assertEquals(TrackSelection(pick(0), subPick(0)), selection)
+    }
+
+    @Test
+    fun aManualPickRecordsTheAudioRoleAndTheSubtitleCommentaryFlag() {
+        val tracks = listOf(audio(0, "en"), audio(1, "en", label = "Director's Commentary"), audio(2, "en", describesVideo = true))
+        assertEquals(
+            listOf(AudioRole.STANDARD, AudioRole.COMMENTARY, AudioRole.DESCRIPTION),
+            tracks.map { TrackSelectionEngine.rememberAudio(tracks, it).role },
+        )
+        val subs = listOf(sub(0, "en"), sub(1, "en", commentary = true), sub(2, "en", label = "Commentary track"))
+        assertEquals(listOf(false, true, true), subs.map { (TrackSelectionEngine.rememberSubtitle(subs, it) as SubtitleMemory.Track).commentary })
     }
 
     @Test

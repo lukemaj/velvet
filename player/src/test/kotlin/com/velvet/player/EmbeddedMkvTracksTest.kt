@@ -119,10 +119,10 @@ class EmbeddedMkvTracksTest {
     }
 
     @Test
-    fun atmosAndAudioDescriptionAreKnownWhenTheTracksAreFirstAnnounced() {
+    fun audioDescriptionIsKnownAtAnnouncementAndTheChoiceFollowsChannels() {
         // FFmpeg-made MKV: E-AC-3 5.1 whose first frame header was patched to a JOC (Atmos) header,
-        // TrueHD whose first major sync has the 16-channel presentation bit set, and an AAC track
-        // flagged FlagVisualImpaired. No label mentions Atmos or description.
+        // a 2-channel TrueHD track, and an AAC track flagged FlagVisualImpaired. No label mentions
+        // Atmos or description. The tracks are announced as stock Media3 announces them.
         val clip = File(dir, "atmos.mkv").apply {
             writeBytes(this@EmbeddedMkvTracksTest.javaClass.getResourceAsStream("/media/atmos-flags-16x16-2s.mkv")!!.readBytes())
         }
@@ -146,17 +146,13 @@ class EmbeddedMkvTracksTest {
         waitUntil("tracks") { firstAnnounced != null }
 
         val announced = firstAnnounced!!
-        val audioFormats = announced.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.map { it.getTrackFormat(0) }
-        assertEquals(MimeTypes.AUDIO_E_AC3_JOC, audioFormats[0].sampleMimeType)
-        assertTrue("TrueHD Atmos marked", TrueHdAtmos.isMarked(audioFormats[1]))
-        assertTrue(!TrueHdAtmos.isMarked(audioFormats[0]))
-
         val tracks = Tracks(announced.groups.map { g -> Tracks.Group(g.mediaTrackGroup, false, IntArray(g.length) { C.FORMAT_HANDLED }, BooleanArray(g.length)) })
-        val candidates = Media3TrackSelection.candidates(tracks, isPassthrough = { it.sampleMimeType == MimeTypes.AUDIO_TRUEHD })
-        assertEquals(listOf(true, true, false), candidates.audio.map { it.isAtmos })
+        val candidates = Media3TrackSelection.candidates(tracks, isPassthrough = { false })
         assertTrue("FlagVisualImpaired read", candidates.audio[2].flaggedDescribesVideo)
-        // Passthrough Atmos first: the 2-channel TrueHD Atmos beats the 6-channel E-AC-3 decoded here.
+        assertEquals(listOf(MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_AAC), candidates.audio.map { it.codec })
+        // No Atmos known yet: most channels first, so the 5.1 E-AC-3, not the description track.
         val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, TrackPreferences())
-        assertEquals(AudioChoice.Track(candidates.audio[1].ref), selection.audio)
+        assertEquals(AudioChoice.Track(candidates.audio[0].ref), selection.audio)
+
     }
 }

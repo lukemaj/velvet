@@ -31,20 +31,16 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
- * Bounds of the Atmos probe (the Matroska wrapper holding the track announcement until the first
- * E-AC-3/TrueHD frame is sniffed), with a real ExoPlayer on FFmpeg-made MKVs. "Bytes before the
- * tracks are announced" is measured at the extractor and compared with stock Media3, as a
- * deterministic stand-in for time to first frame.
- *
- * `late-eac3-64x64-12s.mkv`: 10 s of 200 kb/s video before the first E-AC-3 frame (byte 176 173),
- * whose header is patched to JOC. The reviewers' case (10 s of ~93 Mb/s video under a 64 MB load
- * control) is the same shape at scale: here the budget is scaled down to 64 KB to stay below 176 KB.
+ * Velvet's Matroska wrapper never delays the track announcement: with a real ExoPlayer on
+ * FFmpeg-made MKVs it consumes exactly the bytes stock Media3 consumes before announcing the tracks.
+ * `late-eac3-64x64-12s.mkv` has 10 s of video before its first E-AC-3 frame (byte 176 173), the
+ * case an Atmos probe would have delayed.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
-class AtmosProbeBoundsTest {
+class TrackAnnouncementTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
-    private val dir = File(context.cacheDir, "atmos-probe-test").apply { mkdirs() }
+    private val dir = File(context.cacheDir, "track-announcement-test").apply { mkdirs() }
     private val players = mutableListOf<ExoPlayer>()
 
     @After
@@ -65,7 +61,7 @@ class AtmosProbeBoundsTest {
     }
 
     private fun fixture(name: String) = File(dir, name).apply {
-        writeBytes(this@AtmosProbeBoundsTest.javaClass.getResourceAsStream("/media/$name")!!.readBytes())
+        writeBytes(this@TrackAnnouncementTest.javaClass.getResourceAsStream("/media/$name")!!.readBytes())
     }
 
     /** Wraps every extractor to note the bytes it consumed when it announced the tracks. */
@@ -127,51 +123,25 @@ class AtmosProbeBoundsTest {
 
     private fun Tracks.audioMimes() = groups.filter { it.type == C.TRACK_TYPE_AUDIO }.map { it.getTrackFormat(0).sampleMimeType }
 
-    private fun velvet(startMs: Long = 0L, budget: Long = VelvetExtractorsFactory.ATMOS_PROBE_BUDGET_BYTES) =
-        VelvetExtractorsFactory(loadStartsAtBeginning = { startMs == 0L }, atmosProbeBudgetBytes = budget)
-
     @Test
-    fun aLateEac3TrackIsAnnouncedWithinTheBudgetAndPlays() {
-        val file = fixture("late-eac3-64x64-12s.mkv")
-        val stock = prepare(file, DefaultExtractorsFactory())
-        val bounded = prepare(file, velvet(budget = 64L * 1024))
-        val extra = bounded.consumedAtAnnounce - stock.consumedAtAnnounce
-        assertTrue("read $extra bytes past stock before announcing; budget 64 KB", extra <= 64L * 1024 + 16 * 1024)
-        // The first frame lies beyond the budget: announced with the container's format.
-        assertEquals(listOf(MimeTypes.AUDIO_E_AC3), bounded.announced.audioMimes())
-
-        bounded.player.play()
-        waitUntil("playback") { bounded.player.currentPosition > 1_500 }
-
-        // Within a budget that reaches it, the frame is sniffed first and announced as JOC.
-        val probed = prepare(file, velvet())
-        assertEquals(listOf(MimeTypes.AUDIO_E_AC3_JOC), probed.announced.audioMimes())
+    fun tracksAreAnnouncedAsSoonAsStockAndPlay() {
+        for (name in listOf("late-eac3-64x64-12s.mkv", "atmos-flags-16x16-2s.mkv", "flags-subs-16x16-15s.mkv")) {
+            val file = fixture(name)
+            val stock = prepare(file, DefaultExtractorsFactory())
+            val velvet = prepare(file, VelvetExtractorsFactory())
+            assertEquals("$name: bytes before the tracks are announced", stock.consumedAtAnnounce, velvet.consumedAtAnnounce)
+        }
+        val late = prepare(fixture("late-eac3-64x64-12s.mkv"), VelvetExtractorsFactory())
+        assertEquals(listOf(MimeTypes.AUDIO_E_AC3), late.announced.audioMimes())
+        late.player.play()
+        waitUntil("playback") { late.player.currentPosition > 1_500 }
     }
 
     @Test
-    fun aResumeNeverHoldsNorReadsEarlyAudio() {
+    fun aResumeReadsWhatStockReads() {
         val file = fixture("late-eac3-64x64-12s.mkv")
         val stock = prepare(file, DefaultExtractorsFactory(), startMs = 11_000)
-        val resumed = prepare(file, velvet(startMs = 11_000), startMs = 11_000)
-        assertEquals("same bytes as stock before the tracks are announced", stock.consumedAtAnnounce, resumed.consumedAtAnnounce)
-        assertEquals(listOf(MimeTypes.AUDIO_E_AC3), resumed.announced.audioMimes())
-    }
-
-    @Test
-    fun onTimeAndAacOnlyFilesAnnounceAsSoonAsStock() {
-        val onTime = fixture("atmos-flags-16x16-2s.mkv")
-        val stockOnTime = prepare(onTime, DefaultExtractorsFactory())
-        val velvetOnTime = prepare(onTime, velvet())
-        val extra = velvetOnTime.consumedAtAnnounce - stockOnTime.consumedAtAnnounce
-        // The first audio frames are in the first cluster: a few kilobytes more than stock.
-        assertTrue("on time: $extra extra bytes of ${stockOnTime.consumedAtAnnounce}", extra in 0..16L * 1024)
-        assertEquals(MimeTypes.AUDIO_E_AC3_JOC, velvetOnTime.announced.audioMimes().first())
-
-        val aacOnly = fixture("flags-subs-16x16-15s.mkv")
-        assertEquals(
-            "AAC only: no probe",
-            prepare(aacOnly, DefaultExtractorsFactory()).consumedAtAnnounce,
-            prepare(aacOnly, velvet()).consumedAtAnnounce,
-        )
+        val resumed = prepare(file, VelvetExtractorsFactory(), startMs = 11_000)
+        assertEquals(stock.consumedAtAnnounce, resumed.consumedAtAnnounce)
     }
 }

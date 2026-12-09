@@ -50,11 +50,10 @@ object Media3TrackSelection {
                         flaggedCommentary = (format.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
                         flaggedDescribesVideo = (format.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
                         output = if (isPassthrough(format)) AudioOutput.PASSTHROUGH else AudioOutput.DECODED,
-                        // MKV E-AC-3 JOC is upgraded to AUDIO_E_AC3_JOC and TrueHD Atmos marked by
-                        // VelvetExtractorsFactory's stream sniff; a label naming Atmos also counts.
+                        // When tracks are chosen only MP4 marks E-AC-3 JOC by format (MKV's is
+                        // upgraded later, for passthrough, as it plays); otherwise the label tells.
                         isAtmos = format.sampleMimeType == MimeTypes.AUDIO_E_AC3_JOC ||
-                            TrueHdAtmos.isMarked(format) ||
-                            format.label?.contains("atmos", ignoreCase = true) == true,
+                            format.label?.let { ATMOS_LABEL.containsMatchIn(it) } == true,
                         channelCount = format.channelCount.coerceAtLeast(0),
                         codec = format.sampleMimeType,
                     )
@@ -98,6 +97,8 @@ object Media3TrackSelection {
         }
         return builder.build()
     }
+
+    private val ATMOS_LABEL = Regex("""\b(atmos|joc)\b""", RegexOption.IGNORE_CASE)
 
     private fun Tracks.overrideFor(ref: TrackRef, type: Int): TrackSelectionOverride {
         val group = groups.getOrNull(ref.groupIndex)

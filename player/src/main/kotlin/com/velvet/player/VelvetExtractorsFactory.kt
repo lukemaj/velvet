@@ -5,7 +5,6 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
 import androidx.media3.common.Format
-import androidx.media3.common.Metadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableBitArray
 import androidx.media3.common.util.ParsableByteArray
@@ -25,7 +24,7 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import java.io.IOException
 
 /**
- * Wraps Media3's [DefaultExtractorsFactory] to fix two Matroska playback issues on Google TV:
+ * Wraps Media3's [DefaultExtractorsFactory] to fix Matroska playback issues on Google TV:
  * 1. [MatroskaExtractor] tags all `A_EAC3` tracks as `audio/eac3` because Matroska lacks an MP4
  *    `dec3` box; sniffing the first E-AC-3 syncframe via [Ac3Util.parseAc3SyncframeInfo] upgrades
  *    Dolby Atmos JOC streams to `audio/eac3-joc` so the Audio HAL opens `AUDIO_FORMAT_E_AC3_JOC`.
@@ -35,21 +34,12 @@ import java.io.IOException
  * 3. [MatroskaExtractor] skips the `FlagCommentary`, `FlagHearingImpaired` and `FlagVisualImpaired`
  *    track flags; [TrackFlagsMatroskaExtractor] reads them into the format's role flags, so automatic
  *    track choice sees a flagged commentary or audio-description track.
- * 4. TrueHD carries no Atmos MIME type; the first major sync's "16-channel presentation" bit marks
- *    the format with [TrueHdAtmos] metadata.
- * On a load from the beginning both sniffs finish before the tracks are announced (`endTracks` is
- * held for at most [ATMOS_PROBE_BUDGET_BYTES] of the file), so the track list Media3 exposes, and the
- * automatic track choice made from it, already carries the Atmos fact.
+ * The tracks are announced exactly when Media3 would announce them: the JOC upgrade applies to the
+ * playing stream, so the automatic track choice ranks Atmos by label and codec instead.
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
     private val delegate: ExtractorsFactory = DefaultExtractorsFactory(),
-    /**
-     * Whether the coming load starts at the beginning of the media. Only then may the Matroska
-     * wrapper read a little ahead of announcing the tracks to sniff Atmos; a resume never does.
-     */
-    private val loadStartsAtBeginning: () -> Boolean = { true },
-    private val atmosProbeBudgetBytes: Long = ATMOS_PROBE_BUDGET_BYTES,
 ) : ExtractorsFactory {
 
     override fun createExtractors(): Array<Extractor> =
@@ -68,47 +58,22 @@ internal class VelvetExtractorsFactory(
                 // Same configuration DefaultExtractorsFactory uses by default (this factory never
                 // forwards subtitle settings to it): parsed subtitles, no extra Matroska flags.
                 val withFlags = TrackFlagsMatroskaExtractor()
-                MatroskaJocAndFormatGuardExtractor(
-                    withFlags,
-                    roleFlagsFor = { trackNumber -> withFlags.roleFlags(trackNumber) },
-                    atmosProbeBudgetBytes = if (loadStartsAtBeginning()) atmosProbeBudgetBytes else 0L,
-                )
+                MatroskaJocAndFormatGuardExtractor(withFlags) { trackNumber -> withFlags.roleFlags(trackNumber) }
             } else {
                 extractor
             }
         }
-
-    companion object {
-        /** File bytes read past the track headers, at most, before the tracks are announced. */
-        const val ATMOS_PROBE_BUDGET_BYTES = 2L * 1024 * 1024
-    }
 }
 
 @OptIn(UnstableApi::class)
 internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
     private val roleFlagsFor: (trackNumber: Int) -> Int = { 0 },
-    /** Zero: announce the tracks at once (a resume, or a load not starting at the beginning). */
-    private val atmosProbeBudgetBytes: Long = 0L,
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
-    private var downstream: ExtractorOutput? = null
-
-    // On a load from the beginning, endTracks() is held back until every E-AC-3 and TrueHD track's
-    // first frame has been sniffed, so the track list (and the automatic choice made from it)
-    // carries the Atmos fact. The hold reads at most atmosProbeBudgetBytes of the file after it
-    // began; a track whose first frame is not within that budget is announced at
-    // once with its container format, and falls back to label and channel rules. A seek before the
-    // tracks are announced (a load not starting at the beginning) never holds.
-    private var endTracksHeld = false
-    private var heldBytesRead = 0L
-    private var seekedBeforeTracks = false
-    private var tracksAnnounced = false
-
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
     override fun init(output: ExtractorOutput) {
-        downstream = output
         delegate.init(
             object : ExtractorOutput {
                 override fun track(id: Int, type: Int): TrackOutput {
@@ -116,51 +81,21 @@ internal class MatroskaJocAndFormatGuardExtractor(
                         delegate = output.track(id, type),
                         trackType = type,
                         extraRoleFlags = roleFlagsFor(id),
-                        onSampleCommitted = ::onSampleCommitted,
                     )
                     trackedOutputs.add(wrapped)
                     return wrapped
                 }
 
-                override fun endTracks() {
-                    if (atmosProbeBudgetBytes > 0 && !seekedBeforeTracks && trackedOutputs.any { it.awaitingSniff }) {
-                        endTracksHeld = true
-                        heldBytesRead = 0L
-                    } else {
-                        announceTracks()
-                    }
-                }
+                override fun endTracks() = output.endTracks()
 
                 override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
             },
         )
     }
 
-    private fun onSampleCommitted() {
-        if (endTracksHeld && trackedOutputs.none { it.awaitingSniff }) releaseEndTracks()
-    }
-
-    private fun announceTracks() {
-        tracksAnnounced = true
-        downstream?.endTracks()
-    }
-
-    private fun releaseEndTracks() {
-        if (!endTracksHeld) return
-        endTracksHeld = false
-        announceTracks()
-    }
-
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         try {
-            val before = input.position
-            delegate.read(input, seekPosition).also { result ->
-                // Bytes consumed, not position: the Matroska reader may jump to the Cues and back.
-                if (endTracksHeld) heldBytesRead += (input.position - before).coerceAtLeast(0)
-                if (endTracksHeld && (result == Extractor.RESULT_END_OF_INPUT || heldBytesRead > atmosProbeBudgetBytes)) {
-                    releaseEndTracks()
-                }
-            }
+            delegate.read(input, seekPosition)
         } catch (e: IOException) {
             for (track in trackedOutputs) {
                 track.onExtractorSeek()
@@ -169,11 +104,6 @@ internal class MatroskaJocAndFormatGuardExtractor(
         }
 
     override fun seek(position: Long, timeUs: Long) {
-        // A jump away from the beginning before the tracks are announced: no probing from here on.
-        if (!tracksAnnounced && position > 0) {
-            seekedBeforeTracks = true
-            releaseEndTracks()
-        }
         for (track in trackedOutputs) {
             track.onExtractorSeek()
         }
@@ -192,7 +122,6 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     private val delegate: TrackOutput,
     private val trackType: Int,
     private val extraRoleFlags: Int = 0,
-    private val onSampleCommitted: () -> Unit = {},
 ) : TrackOutput {
     private var lastFormat: Format? = null
     private var formatNeedsReemit: Boolean = false
@@ -200,9 +129,6 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     private var jocSniffNeeded: Boolean = false
     private var sniffBuffer: ByteArray? = null
     private var sniffLength: Int = 0
-
-    /** True while this track's first frame has yet to be sniffed for Atmos. */
-    val awaitingSniff: Boolean get() = jocSniffNeeded
 
     fun onExtractorSeek() {
         if (lastFormat != null) {
@@ -218,8 +144,7 @@ internal class Eac3JocAndFormatGuardTrackOutput(
         }
         lastFormat = format
         formatNeedsReemit = false
-        val sniffable = format.sampleMimeType == MimeTypes.AUDIO_E_AC3 || format.sampleMimeType == MimeTypes.AUDIO_TRUEHD
-        if (trackType == C.TRACK_TYPE_AUDIO && sniffable && sniffBuffer == null) {
+        if (trackType == C.TRACK_TYPE_AUDIO && format.sampleMimeType == MimeTypes.AUDIO_E_AC3 && sniffBuffer == null) {
             jocSniffNeeded = true
             sniffBuffer = ByteArray(MAX_SNIFF_BYTES)
             sniffLength = 0
@@ -271,8 +196,6 @@ internal class Eac3JocAndFormatGuardTrackOutput(
             val current = lastFormat
             val upgraded = when {
                 buf == null || current == null -> null
-                current.sampleMimeType == MimeTypes.AUDIO_TRUEHD ->
-                    if (sniffTrueHdAtmos(buf, len) && !TrueHdAtmos.isMarked(current)) TrueHdAtmos.mark(current) else null
                 len >= MIN_EAC3_HEADER_BYTES && sniffEac3MimeType(buf, len) == MimeTypes.AUDIO_E_AC3_JOC &&
                     current.sampleMimeType != MimeTypes.AUDIO_E_AC3_JOC ->
                     current.buildUpon().setSampleMimeType(MimeTypes.AUDIO_E_AC3_JOC).build()
@@ -291,7 +214,6 @@ internal class Eac3JocAndFormatGuardTrackOutput(
             lastFormat?.let { delegate.format(it) }
         }
         delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
-        onSampleCommitted()
     }
 
     private fun appendSniffBytes(src: ByteArray, offset: Int, length: Int) {
@@ -308,23 +230,6 @@ internal class Eac3JocAndFormatGuardTrackOutput(
         private const val MIN_EAC3_HEADER_BYTES = 16
         private const val READ_CHUNK_BYTES = 4096
 
-        /**
-         * True when the first TrueHD major sync (`F8 72 6F BA`) in [bytes] sets the "16-channel
-         * presentation is present" bit, the top bit of `substream_info`, 17 bytes after the sync
-         * word (layout as parsed by MediaInfoLib `File_Ac3.cpp` and FFmpeg `mlp_parse.c`).
-         */
-        internal fun sniffTrueHdAtmos(bytes: ByteArray, length: Int): Boolean {
-            val limit = minOf(length, bytes.size) - 18
-            for (i in 0 until limit.coerceAtLeast(0)) {
-                if (bytes[i] == 0xF8.toByte() && bytes[i + 1] == 0x72.toByte() &&
-                    bytes[i + 2] == 0x6F.toByte() && bytes[i + 3] == 0xBA.toByte()
-                ) {
-                    return bytes[i + 17].toInt() and 0x80 != 0
-                }
-            }
-            return false
-        }
-
         internal fun sniffEac3MimeType(bytes: ByteArray, length: Int): String? {
             if (length < MIN_EAC3_HEADER_BYTES) return null
             // Verify E-AC-3 syncword 0x0B 0x77 before invoking Ac3Util bit reader.
@@ -334,22 +239,6 @@ internal class Eac3JocAndFormatGuardTrackOutput(
             }.getOrNull()
         }
     }
-}
-
-/** Marks a TrueHD format whose stream carries a Dolby Atmos (16-channel) presentation. */
-@OptIn(UnstableApi::class)
-object TrueHdAtmos : Metadata.Entry {
-    fun isMarked(format: Format): Boolean {
-        val metadata = format.metadata ?: return false
-        return (0 until metadata.length()).any { metadata.get(it) === this }
-    }
-
-    internal fun mark(format: Format): Format =
-        format.buildUpon()
-            .setMetadata(format.metadata?.copyWithAppendedEntries(this) ?: Metadata(this))
-            .build()
-
-    override fun toString(): String = "TrueHdAtmos"
 }
 
 /**
