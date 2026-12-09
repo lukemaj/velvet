@@ -144,6 +144,7 @@ class ShiftedTextRenderer(
         current?.readUntilUs = positionUs
         current?.let { track ->
             track.timeline.removeOpenEntries().forEach { entry -> track.bytes -= entry.cues.sumOf { it.bytes.size.toLong() } }
+            track.timeline.startNewRun()
         }
         lastPositionUs = positionUs
         output(emptyList(), positionUs)

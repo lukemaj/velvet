@@ -10,6 +10,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
@@ -143,6 +146,38 @@ class TrackAnnouncementTest {
         assertEquals(listOf(MimeTypes.AUDIO_E_AC3), late.announced.audioMimes())
         late.player.play()
         waitUntil("playback") { late.player.currentPosition > 1_500 }
+    }
+
+    @Test
+    fun theCounterIncludesTheReadInProgressWhenTracksAreAnnounced() {
+        // An extractor that announces its tracks 40 bytes into a read, then reads 10 more.
+        val announcing = object : Extractor {
+            lateinit var out: ExtractorOutput
+            override fun sniff(input: ExtractorInput) = true
+            override fun init(output: ExtractorOutput) {
+                out = output
+            }
+            override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+                input.skipFully(40)
+                out.endTracks()
+                input.skipFully(10)
+                return Extractor.RESULT_END_OF_INPUT
+            }
+            override fun seek(position: Long, timeUs: Long) = Unit
+            override fun release() = Unit
+        }
+        val measuring = Measuring(object : ExtractorsFactory { override fun createExtractors() = arrayOf<Extractor>(announcing) })
+        val extractor = measuring.createExtractors().single()
+        extractor.init(
+            object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = throw UnsupportedOperationException()
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) = Unit
+            },
+        )
+        val source = ByteArrayDataSource(ByteArray(100)).apply { open(DataSpec(Uri.EMPTY)) }
+        extractor.read(DefaultExtractorInput(source, 0, 100), PositionHolder())
+        assertEquals("bytes up to the announcement, inside the read", 40L, measuring.consumedAtAnnounce)
     }
 
     @Test

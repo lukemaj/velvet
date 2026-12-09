@@ -27,14 +27,25 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
         val cues: List<T>,
     ) {
         /**
-         * Where the entry ended when the next one, which ended it, was removed (evicted, or dropped
-         * at a seek by [removeOpenEntries]). It records only that end; a seek itself never shortens
-         * an entry.
+         * The implicit end: the start of the sample read right after this one in the same
+         * contiguous read run (see [startNewRun]). Stored when that sample is read, so removing
+         * it later (eviction, or a seek dropping open entries) never changes this end, and a cue
+         * cached in another run never becomes it.
          */
-        internal var endedByRemovedNextUs: Long? = null
+        internal var nextReadStartUs: Long? = null
     }
 
     private val entries = ArrayList<Entry<T>>()
+    private var lastReadInRun: Entry<T>? = null
+
+    /**
+     * Starts a new contiguous read run (call at every seek or position reset). An implicit end
+     * (the next sample's start, in replace mode or for an entry without its own end) comes only
+     * from the sample read next in the same run, never from one cached in another run.
+     */
+    fun startNewRun() {
+        lastReadInRun = null
+    }
 
     val size: Int get() = entries.size
 
@@ -47,7 +58,9 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
      */
     fun add(startUs: Long, durationUs: Long?, cues: List<T>): Boolean {
         val entry = Entry(startUs, durationUs?.let { startUs + it }, cues)
-        if (entries.any { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }) return false
+        val held = entries.firstOrNull { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }
+        followsInRun(held ?: entry)
+        if (held != null) return false
         // Samples arrive in start order; keep that order if one arrives late.
         var index = entries.size
         while (index > 0 && entries[index - 1].startUs > startUs) index--
@@ -116,18 +129,27 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
     fun startingAfter(timeUs: Long): List<Entry<T>> = entries.filter { it.startUs > timeUs }.asReversed()
 
     /**
-     * Removes [entry]. The entry before it keeps the end it had, even when [entry] was what ended
-     * it, so removing never brings an earlier cue back on screen.
+     * Removes [entry]. Ends are stored when read, so removing never brings an earlier cue back on
+     * screen.
      */
     fun remove(entry: Entry<T>): Boolean {
-        val index = entries.indexOf(entry)
-        if (index < 0) return false
-        if (index > 0) entries[index - 1].let { previous -> previous.endedByRemovedNextUs = endOf(index - 1) }
-        entries.removeAt(index)
-        return true
+        if (lastReadInRun === entry) lastReadInRun = null
+        return entries.remove(entry)
     }
 
-    fun clear() = entries.clear()
+    /** [entry] was read now: it ends the one read before it in this run (the earliest end wins). */
+    private fun followsInRun(entry: Entry<T>) {
+        val previous = lastReadInRun
+        if (previous != null && previous !== entry && previous.startUs < entry.startUs) {
+            previous.nextReadStartUs = minOf(previous.nextReadStartUs ?: Long.MAX_VALUE, entry.startUs)
+        }
+        lastReadInRun = entry
+    }
+
+    fun clear() {
+        entries.clear()
+        lastReadInRun = null
+    }
 
     private fun covers(index: Int, t: Long): Boolean {
         val entry = entries[index]
@@ -136,14 +158,15 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
         return end == null || t < end
     }
 
-    /** An entry's end: its own, else (open-ended) the next entry's start, else unknown. */
+    /**
+     * An entry's end: its own, else (open-ended) the start of the next entry read in the same run,
+     * else unknown.
+     */
     private fun endOf(index: Int): Long? {
         val entry = entries[index]
-        val nextStart = entries.getOrNull(index + 1)?.startUs
-        val end = when (mode) {
-            Mode.REPLACE -> listOfNotNull(entry.endUs, nextStart).minOrNull()
-            Mode.MERGE -> entry.endUs ?: nextStart
+        return when (mode) {
+            Mode.REPLACE -> listOfNotNull(entry.endUs, entry.nextReadStartUs).minOrNull()
+            Mode.MERGE -> entry.endUs ?: entry.nextReadStartUs
         }
-        return listOfNotNull(end, entry.endedByRemovedNextUs).minOrNull()
     }
 }

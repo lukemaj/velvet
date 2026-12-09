@@ -128,6 +128,32 @@ class ShiftedCueTimelineTest {
     }
 
     @Test
+    fun anEndRecordedWhenItsSuccessorWasRemovedSurvivesARedelivery() {
+        val t = ShiftedCueTimeline<String>(REPLACE)
+        t.add(5_000_000, null, listOf("A"))
+        t.add(6_000_000, null, listOf("B"))
+        t.remove(t.activeAt(6_500_000, 0).single()) // evict B
+        t.startNewRun()
+        assertFalse("A delivered again is not added twice", t.add(5_000_000, null, listOf("A")))
+        assertEquals("A still ends at 6 s", emptyList<String>(), t.activeAt(7_000_000, 0).flatMap { it.cues })
+        assertEquals(listOf("A"), t.activeAt(5_500_000, 0).flatMap { it.cues })
+    }
+
+    @Test
+    fun anImplicitEndComesOnlyFromTheSampleReadNextInTheSameRun() {
+        val t = ShiftedCueTimeline<String>(REPLACE)
+        t.add(20_000_000, null, listOf("C"))
+        t.add(21_000_000, null, listOf(""))
+        t.startNewRun()
+        t.add(5_000_000, null, listOf("A")) // its end (5.7 s) not read in this run
+        assertEquals(listOf("A"), t.activeAt(12_000_000, 0).flatMap { it.cues }) // open, as far as known
+        // A and the last clear of the earlier run are the entries with no known end.
+        assertEquals(listOf("A", ""), t.removeOpenEntries().flatMap { it.cues })
+        t.startNewRun()
+        assertEquals(emptyList<String>(), t.activeAt(12_000_000, 0).flatMap { it.cues })
+    }
+
+    @Test
     fun aSeekRemovesOnlyEntriesWhoseEndIsUnknown() {
         val t = timeline(REPLACE, listOf(Sample("A", 1_000, null), Sample("B", 3_000, 1_000), Sample("C", 5_000, null)))
         assertEquals(listOf("C"), t.removeOpenEntries().flatMap { it.cues })

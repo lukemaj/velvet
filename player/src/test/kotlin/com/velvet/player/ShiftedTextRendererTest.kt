@@ -56,9 +56,9 @@ class ShiftedTextRendererTest {
             next = samples.indexOfFirst { it.startMs * 1000 >= positionUs }.let { if (it < 0) samples.size else it }
         }
 
+        /** As Media3's SampleQueue seeks within its buffer: restart at the last sample at or before the position. */
         fun seekTo(positionUs: Long) {
-            next = samples.indexOfFirst { s -> s.durationMs == null || (s.startMs + s.durationMs) * 1000 > positionUs }
-                .let { if (it < 0) samples.size else it }
+            next = samples.indexOfLast { it.startMs * 1000 <= positionUs }.coerceAtLeast(0)
         }
 
         override fun isReady() = true
@@ -362,8 +362,8 @@ class ShiftedTextRendererTest {
         renderer.render(20_500_000, 0)
         assertEquals(listOf("B"), output.onScreen)
 
-        // A fresh start: A read, its clear not; a seek to 5.4 s where the source delivers A again
-        // restores A (cut at 5.4 s by the seek, then delivered again) until its clear.
+        // A fresh start: A read, its clear not; a seek to 5.4 s where the source delivers A again:
+        // A, removed at the seek as unfinished, is added again and runs until its clear.
         val again = CuesStream(format, pgsCues).apply { bufferedUntilUs = 5_500_000 }
         val output2 = RecordingOutput()
         val renderer2 = started(format, again, cap = MAX_CAP, output = output2)
@@ -413,6 +413,39 @@ class ShiftedTextRendererTest {
         back.resetPosition(12_000_000, false)
         back.render(12_000_000, 0)
         assertEquals("A must not come back at 12 s", emptyList<String>(), backOut.onScreen)
+    }
+
+    @Test
+    fun aCueCachedInAnotherReadRunNeverEndsAnUnfinishedOne() {
+        // Read C (20 s) and its clear, seek back to 5 s, read A but not its clear (5.7 s), seek to
+        // 12 s, then to 8 s: A must not show, for PGS and tx3g, at -200, 0 and +200 ms.
+        val cues = listOf(Sample("A", 5_000, null), Sample("", 5_700, null), Sample("C", 20_000, null), Sample("", 21_000, null))
+        val failures = mutableListOf<String>()
+        for (source in listOf(MimeTypes.APPLICATION_PGS, MimeTypes.APPLICATION_TX3G)) {
+            for (offsetMs in listOf(-200L, 0L, 200L)) {
+                val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = source)
+                val stream = CuesStream(format, cues)
+                val output = RecordingOutput()
+                val renderer = started(format, stream, cap = MAX_CAP, output = output)
+                renderer.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, offsetMs)
+                fun seek(toMs: Long, bufferedToMs: Long) {
+                    stream.seekToFirstStartingAtOrAfter(toMs * 1000)
+                    stream.bufferedUntilUs = bufferedToMs * 1000
+                    renderer.resetPosition(toMs * 1000, false)
+                }
+                fun at(ms: Long) = renderer.render(ms * 1000, 0).let { output.onScreen }
+                seek(19_500, 21_500)
+                if (at(20_500 + offsetMs) != listOf("C")) failures += "$source $offsetMs: C not shown"
+                at(21_500 + offsetMs)
+                seek(5_000, 5_500)
+                if (at(5_300 + offsetMs) != listOf("A")) failures += "$source $offsetMs: A not shown at 5.3 s"
+                seek(12_000, 12_500)
+                if (at(12_000) != emptyList<String>()) failures += "$source $offsetMs: ${output.onScreen} at 12 s"
+                seek(8_000, 8_500)
+                if (at(8_000) != emptyList<String>()) failures += "$source $offsetMs: ${output.onScreen} at 8 s"
+            }
+        }
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
     }
 
     @Test
