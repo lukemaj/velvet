@@ -21,7 +21,10 @@ internal object VideoPresentation {
         return size.width * par / size.height
     }
 
-    /** White text with a black outline, no background box or window, never the stream's own styles. */
+    /**
+     * White text with a black outline, no background box or window. Embedded bold/italics are kept
+     * (TvCues strips the stream's backgrounds, window color, fonts and sizes); embedded sizes are off.
+     */
     val SUBTITLE_STYLE = CaptionStyleCompat(
         Color.WHITE,
         Color.TRANSPARENT,
@@ -36,7 +39,7 @@ internal object VideoPresentation {
 
     fun styleSubtitles(view: SubtitleView) {
         view.setStyle(SUBTITLE_STYLE)
-        view.setApplyEmbeddedStyles(false)
+        view.setApplyEmbeddedStyles(true)
         view.setApplyEmbeddedFontSizes(false)
         view.setFractionalTextSize(SUBTITLE_TEXT_SIZE_FRACTION)
     }

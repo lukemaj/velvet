@@ -99,8 +99,84 @@ class VideoPresentationTest {
         assertEquals(Color.TRANSPARENT, style.windowColor)
         assertEquals(CaptionStyleCompat.EDGE_TYPE_OUTLINE, style.edgeType)
         assertEquals(Color.BLACK, style.edgeColor)
-        assertFalse(field<Boolean>(subtitles, "applyEmbeddedStyles"))
+        org.junit.Assert.assertTrue("bold/italics kept (TvCues strips the rest)", field<Boolean>(subtitles, "applyEmbeddedStyles"))
         assertFalse(field<Boolean>(subtitles, "applyEmbeddedFontSizes"))
-        assertEquals(VideoPresentation.SUBTITLE_TEXT_SIZE_FRACTION, field<Float>(subtitles, "defaultTextSize"), 0f)
+        val size = field<Float>(subtitles, "defaultTextSize")
+        org.junit.Assert.assertTrue("10-foot size: 5-8% of the view height, was $size", size in 0.05f..0.08f)
+    }
+
+    private fun bitmapCue(canvasW: Int, canvasH: Int): androidx.media3.common.text.Cue {
+        // A 400x60 px bitmap, centred near the bottom of a canvasW x canvasH canvas (as PgsDecoder builds it).
+        val bitmap = android.graphics.Bitmap.createBitmap(400, 60, android.graphics.Bitmap.Config.ARGB_8888)
+        return androidx.media3.common.text.Cue.Builder()
+            .setBitmap(bitmap)
+            .setPosition(0.4f).setPositionAnchor(androidx.media3.common.text.Cue.ANCHOR_TYPE_START)
+            .setLine(0.85f, androidx.media3.common.text.Cue.LINE_TYPE_FRACTION).setLineAnchor(androidx.media3.common.text.Cue.ANCHOR_TYPE_START)
+            .setSize(400f / canvasW).setBitmapHeight(60f / canvasH)
+            .build()
+    }
+
+    @Test
+    fun aBitmapCueAuthoredForAPillarboxed4x3FrameIsDrawnInsideIt() {
+        val cue = bitmapCue(1440, 1080) // 4:3 canvas = the 4:3 video
+        val placed = TvCues.placeBitmap(cue, videoAspect = 4f / 3f, viewAspect = 16f / 9f)
+        // The 4:3 frame is 75% of a 16:9 screen's width, starting at 12.5%.
+        assertEquals(cue.size * 0.75f, placed.size, 0.0001f)
+        assertEquals(0.125f + 0.4f * 0.75f, placed.position, 0.0001f)
+        assertEquals(cue.bitmapHeight, placed.bitmapHeight, 0.0001f)
+        assertEquals(0.85f, placed.line, 0.0001f)
+    }
+
+    @Test
+    fun aFullFrameCanvasOverCroppedScopeVideoStaysFullScreen() {
+        val cue = bitmapCue(1920, 1080) // the usual 16:9 canvas over a 2.39:1 cropped encode
+        val placed = TvCues.placeBitmap(cue, videoAspect = 3840f / 1606f, viewAspect = 16f / 9f)
+        assertEquals(cue.size, placed.size, 0f)
+        assertEquals(cue.position, placed.position, 0f)
+        assertEquals(cue.line, placed.line, 0f)
+        // A scope canvas over scope video goes into the letterboxed frame instead.
+        val scope = TvCues.placeBitmap(bitmapCue(1920, 803), videoAspect = 1920f / 803f, viewAspect = 16f / 9f)
+        assertEquals(0.85f * (1080f * 1920f / 803f / 1920f).let { 1f / it } + (1f - 803f / 1080f) / 2f, scope.line, 0.002f)
+    }
+
+    @Test
+    fun theControllerPlacesBitmapCuesAndCleansTextCues() {
+        val subtitles = SubtitleView(context)
+        controller.attachViews(SurfaceView(context), subtitles)
+        subtitles.measure(View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY))
+        subtitles.layout(0, 0, 1920, 1080)
+        val shown = mutableListOf<List<androidx.media3.common.text.Cue>>()
+        controller.cueDisplay = { shown += it }
+        controller.playerListenerForTest.onVideoSizeChanged(VideoSize(1440, 1080))
+
+        val text = android.text.SpannableString("Bold italic")
+        text.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD_ITALIC), 0, 4, 0)
+        text.setSpan(android.text.style.BackgroundColorSpan(Color.BLACK), 0, 4, 0)
+        val textCue = androidx.media3.common.text.Cue.Builder().setText(text).setWindowColor(Color.BLACK).build()
+        controller.playerListenerForTest.onCues(androidx.media3.common.text.CueGroup(listOf(bitmapCue(1440, 1080), textCue), 0L))
+
+        val (bitmap, cleaned) = shown.last()
+        assertEquals(400f / 1440f * 0.75f, bitmap.size, 0.0001f)
+        assertFalse(cleaned.windowColorSet)
+        assertEquals(0, (cleaned.text as android.text.Spanned).getSpans(0, 4, android.text.style.BackgroundColorSpan::class.java).size)
+    }
+
+    @Test
+    fun cleaningKeepsBoldAndItalicsAndStripsBackgroundsFontsAndSizes() {
+        val text = android.text.SpannableString("Bold italic plain")
+        text.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, 4, 0)
+        text.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.ITALIC), 5, 11, 0)
+        text.setSpan(android.text.style.BackgroundColorSpan(Color.BLACK), 0, 17, 0)
+        text.setSpan(android.text.style.AbsoluteSizeSpan(40), 0, 17, 0)
+        text.setSpan(android.text.style.RelativeSizeSpan(2f), 0, 4, 0)
+        text.setSpan(android.text.style.TypefaceSpan("serif"), 0, 17, 0)
+        val cue = androidx.media3.common.text.Cue.Builder().setText(text).setWindowColor(Color.BLACK)
+            .setTextSize(0.1f, androidx.media3.common.text.Cue.TEXT_SIZE_TYPE_FRACTIONAL).build()
+
+        val cleaned = TvCues.clean(cue)
+        val spans = (cleaned.text as android.text.Spanned).getSpans(0, 17, Any::class.java).map { it::class.java.simpleName }
+        assertEquals(listOf("StyleSpan", "StyleSpan"), spans)
+        assertFalse(cleaned.windowColorSet)
+        assertEquals(androidx.media3.common.text.Cue.TYPE_UNSET, cleaned.textSizeType)
     }
 }

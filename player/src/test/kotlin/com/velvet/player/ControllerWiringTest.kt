@@ -220,7 +220,11 @@ class ControllerWiringTest {
             assertTrue(resolving.uiState.value.subtitlesEnabled)
 
             lookupDone.complete(Unit)
-            idle()
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (resolving.trackSelectorForTest == null && System.currentTimeMillis() < deadline) {
+                idle()
+                Thread.sleep(10)
+            }
             val params = resolving.trackSelectorForTest!!.parameters
             assertFalse("text enabled in the built player", params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
         } finally {

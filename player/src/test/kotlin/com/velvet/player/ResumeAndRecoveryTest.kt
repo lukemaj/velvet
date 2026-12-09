@@ -50,6 +50,7 @@ class ResumeAndRecoveryTest {
     private lateinit var server: MockWebServer
     /** While set, torrent resolution (POST /create) is held open: a recovery stays pending. */
     @Volatile private var createGate: java.util.concurrent.CountDownLatch? = null
+    private val heldGate = java.util.concurrent.CountDownLatch(1)
     private lateinit var db: VelvetDatabase
     private lateinit var store: PlaybackResumeStore
     private lateinit var controller: VelvetPlayerController
@@ -59,6 +60,9 @@ class ResumeAndRecoveryTest {
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path.orEmpty().startsWith("/held")) {
+                    heldGate.await(10, java.util.concurrent.TimeUnit.SECONDS) // response headers held back
+                }
                 if (request.path.orEmpty().substringBefore('?').endsWith("/create")) {
                     createGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                     return MockResponse().setBody("{}")
@@ -82,6 +86,8 @@ class ResumeAndRecoveryTest {
 
     @After
     fun tearDown() {
+        heldGate.countDown()
+        ResumeSaveQueue.writeTimeoutMs = 5_000L
         controller.release()
         db.close()
         server.shutdown()
@@ -251,10 +257,10 @@ class ResumeAndRecoveryTest {
     @Test
     fun anUnknownDurationIsNeverSaved() {
         runBlocking { store.save(seeded) }
-        // A source that never loads: a frame is shown, but the duration stays unknown.
+        // A source that never loads: a frame is shown, but the duration stays unknown, and the
+        // viewer did not seek (only viewer-caused saves may carry the stored duration).
         controller.start(direct("b").copy(source = StreamSource.DirectHttp("http://127.0.0.1:9/b.mp4")))
         idle()
-        controller.seekTo(10_000L)
         showFirstFrame()
         controller.onStop()
         Thread.sleep(200); idle()
@@ -359,12 +365,15 @@ class ResumeAndRecoveryTest {
         showFirstFrame()
         controller.seekTo(0L) // rewound to the start
         controller.onStop() // the save is queued behind the busy store
-        val started = System.nanoTime()
-        controller.release() // onDestroy
-        val releaseMs = (System.nanoTime() - started) / 1_000_000
-        // The old code waited up to 500 ms for the save, then cancelled it.
-        assertTrue("release did not wait for the save ($releaseMs ms)", releaseMs < 450)
-        storeFree.complete(Unit)
+        try {
+            val started = System.nanoTime()
+            controller.release() // onDestroy
+            val releaseMs = (System.nanoTime() - started) / 1_000_000
+            // The old code waited up to 500 ms for the save, then cancelled it.
+            assertTrue("release did not wait for the save ($releaseMs ms)", releaseMs < 450)
+        } finally {
+            storeFree.complete(Unit) // never leave a stuck write in the shared queue
+        }
         assertEquals(0L, waitForRecord("the last save lands") { it != null }?.positionMs)
     }
 
@@ -383,5 +392,48 @@ class ResumeAndRecoveryTest {
         controller.seekTo(20_000L) // the viewer seeks before anything is shown
         pendingRecovery()()
         assertEquals(20_000L, controller.playerForTest!!.currentPosition)
+    }
+
+    @Test
+    fun reopeningRightAfterLeavingStartsAtTheLastSave() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        useStore(slowDao(400L)) // the leave-time save is slow to land
+        startAndLoad(direct("b"))
+        showFirstFrame()
+        controller.seekTo(5_000L)
+        controller.onStop() // leave at 5 s (queued)
+        controller.start(direct("b").copy(resumeFromSaved = true)) // reopen at once
+        waitUntil("player built") { controller.playerForTest?.currentMediaItem != null }
+        assertEquals("resumes at the last save, not the row before it", 5_000L, controller.playerForTest!!.currentPosition)
+    }
+
+    @Test
+    fun aRewindBeforeTheDurationIsKnownIsSavedWithTheStoredDuration() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        // Resume at 30 s on a source whose response headers are held: the duration stays unknown.
+        controller.start(direct("held").copy(resumeFromSaved = true))
+        waitUntil("player built") { controller.playerForTest?.currentMediaItem != null }
+        assertEquals(30_000L, controller.playerForTest!!.currentPosition)
+        controller.seekTo(0L) // the viewer rewinds
+        controller.onStop() // Home
+        val saved = waitForRecord("save at 0") { it?.positionMs == 0L }!!
+        assertEquals(0L, saved.positionMs)
+        assertEquals("carries the stored duration, never 0", 60_000L, saved.durationMs)
+    }
+
+    @Test
+    fun aStuckWriteCannotBlockLaterSaves() {
+        ResumeSaveQueue.writeTimeoutMs = 300L
+        val stuck = kotlinx.coroutines.CompletableDeferred<Unit>()
+        ResumeSaveQueue.enqueue { stuck.await() } // never completes on its own
+        try {
+            startAndLoad(direct("b"))
+            showFirstFrame()
+            controller.seekTo(12_000L)
+            controller.onStop()
+            assertEquals(12_000L, waitForRecord("the later save lands") { it != null }?.positionMs)
+        } finally {
+            stuck.complete(Unit)
+        }
     }
 }

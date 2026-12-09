@@ -314,7 +314,8 @@ class VelvetPlayerController(
             guard = sessionGuard,
             lookupResume = {
                 val record = if (sanitizedRequest.resumeFromSaved) {
-                    runCatching { resumeStore.get(sanitizedRequest.contentKey) }.getOrNull()
+                    // Reads through the save queue: a save queued just before (leave, reopen) is seen.
+                    runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(sanitizedRequest.contentKey) } }.getOrNull()
                 } else {
                     null
                 }
@@ -787,8 +788,11 @@ class VelvetPlayerController(
         val req = currentRequest ?: return null
         val pos = positionMs
         val dur = durationMs
-        // 0 is a real position (the viewer rewound to the start); only an unknown duration is skipped.
-        if (pos < 0L || dur <= 0L) return null
+        // 0 is a real position (the viewer rewound to the start). A save without a known duration is
+        // kept only when the viewer caused it (a seek); it then carries the content's stored duration.
+        if (pos < 0L) return null
+        val viewerCaused = viewerSought
+        if (dur <= 0L && !viewerCaused) return null
         val record = PlaybackResumeRecord(
             contentKey = req.contentKey,
             source = req.source,
@@ -797,7 +801,11 @@ class VelvetPlayerController(
             updatedAtMs = System.currentTimeMillis(),
             // No lastResolvedUrl: the stream URL always comes from the requested source.
         )
-        ResumeSaveQueue.enqueue { resumeStore.save(record) }
+        ResumeSaveQueue.enqueue {
+            val duration = if (dur > 0L) dur else resumeStore.get(record.contentKey)?.durationMs?.takeIf { it > 0L }
+            // Never store a 0 duration: with no known duration anywhere there is nothing to save.
+            if (duration != null) resumeStore.save(record.copy(durationMs = duration))
+        }
         return pos
     }
 
@@ -820,7 +828,7 @@ class VelvetPlayerController(
         val flow = ExpiredUrlRecoveryFlow(
             guard = sessionGuard,
             savedPosition = {
-                savedPos ?: runCatching { resumeStore.get(req.contentKey)?.positionMs }.getOrNull() ?: 0L
+                savedPos ?: runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(req.contentKey)?.positionMs } }.getOrNull() ?: 0L
             },
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
@@ -1127,6 +1135,11 @@ class VelvetPlayerController(
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 
+    private fun subtitleViewAspect(): Float {
+        val view = subtitleView ?: return 0f
+        return if (view.width > 0 && view.height > 0) view.width.toFloat() / view.height else 0f
+    }
+
     /** Last known display aspect ratio of the playing stream (0 = unknown). */
     private var videoAspectRatio: Float = 0f
 
@@ -1194,7 +1207,7 @@ class VelvetPlayerController(
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            cueDisplay(cueGroup.cues)
+            cueDisplay(TvCues.forDisplay(cueGroup.cues, videoAspectRatio, subtitleViewAspect()))
             val hasVisibleCue = cueGroup.cues.any { !it.text.isNullOrBlank() || it.bitmap != null }
             if (hasVisibleCue) {
                 subtitleCuesObserved++

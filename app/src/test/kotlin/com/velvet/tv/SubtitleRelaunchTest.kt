@@ -190,4 +190,19 @@ class SubtitleRelaunchTest {
         val frame = surface.parent as androidx.media3.ui.AspectRatioFrameLayout
         org.junit.Assert.assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT, frame.resizeMode)
     }
+
+    @Test
+    fun destroyingTheActivityLeavesTheSharedResumeStoreOpen() {
+        // The process store is an in-memory database the test can inspect.
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.velvet.core.storage.VelvetDatabase::class.java)
+            .allowMainThreadQueries().build()
+        AppStores.useForTest(context, PlaybackResumeStore(db.playbackResumeDao(), ownedDatabase = db))
+        runBlocking { AppStores.resumeStore(context).get("warm-up") } // Room opens lazily on first use
+        org.junit.Assert.assertTrue(db.isOpen)
+
+        Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup().pause().stop().destroy()
+
+        // Queued saves outlive the activity, so onDestroy must not close the per-process store.
+        org.junit.Assert.assertTrue("shared store still open after onDestroy", db.isOpen)
+    }
 }

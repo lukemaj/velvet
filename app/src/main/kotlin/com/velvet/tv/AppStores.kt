@@ -11,6 +11,13 @@ internal object AppStores {
     private var owner: Context? = null
     private var store: PlaybackResumeStore? = null
 
+    /** Tests supply the process store. */
+    @Synchronized
+    internal fun useForTest(context: Context, resumeStore: PlaybackResumeStore) {
+        owner = context.applicationContext
+        store = resumeStore
+    }
+
     @Synchronized
     fun resumeStore(context: Context): PlaybackResumeStore {
         val app = context.applicationContext

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.21] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 11: resume lookups read through the save queue, viewer seeks saved before the duration is known, bitmap subtitles placed in the video frame when their canvas matches it, bold/italics kept, per-write timeout
+
 ## [0.1.20] - 2026-12-09
 
 ### Changed
