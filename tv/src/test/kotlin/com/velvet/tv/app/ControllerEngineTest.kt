@@ -14,7 +14,6 @@ import androidx.media3.ui.SubtitleView
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.StreamSource
 import com.velvet.feature.player.ControllerEngine
-import com.velvet.feature.player.FIRST_FRAME_STATUS
 import com.velvet.feature.player.PlaybackDeps
 import com.velvet.feature.player.SavedPosition
 import com.velvet.feature.player.StreamController
@@ -100,7 +99,7 @@ class ControllerEngineTest {
 
         // Media3's onRenderedFirstFrame sets PLAYING while the black startup cover is still up:
         // the viewer has not seen a picture yet.
-        player.uiState.value = player.uiState.value.copy(status = FIRST_FRAME_STATUS, videoVisible = false)
+        player.uiState.value = player.uiState.value.copy(status = "PLAYING", videoVisible = false)
         runCurrent()
         assertFalse("covered first frame is not a visible picture", engine.hasPlayed)
 
@@ -118,7 +117,7 @@ class ControllerEngineTest {
         runCurrent()
         // Video becomes visible and, in the same breath, a rebuffer or rebuild puts
         // another state in its place. A reader that waits its turn sees only the last one.
-        player.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY, videoVisible = true)
+        player.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, videoVisible = true)
         player.uiState.value = PlayerUiState(status = "BUFFERING", playbackState = Player.STATE_BUFFERING, videoVisible = false)
         assertTrue("the picture was shown, and that is not forgotten", engine.hasPlayed)
         runCurrent()
@@ -319,7 +318,7 @@ class ControllerEngineTest {
 
         // The stream is 65 minutes; it plays to the 44th, and the viewer leaves.
         player.built = true
-        player.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY, positionMs = 44 * minute, durationMs = 65 * minute, videoVisible = true)
+        player.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, positionMs = 44 * minute, durationMs = 65 * minute, videoVisible = true)
         runCurrent()
         engine.release()
         runCurrent()
@@ -340,7 +339,7 @@ class ControllerEngineTest {
         val unmeasured = engine(other, startMs = 0L, catalogMs = 52 * minute)
         runCurrent()
         other.built = true
-        other.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY, positionMs = 10 * minute, durationMs = 0L, videoVisible = true)
+        other.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, positionMs = 10 * minute, durationMs = 0L, videoVisible = true)
         runCurrent()
         unmeasured.release()
         runCurrent()

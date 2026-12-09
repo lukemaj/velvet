@@ -93,19 +93,40 @@ class PlayerViewsPresentationTest {
         controller.attachViews(views.surface, views.subtitles)
         val listener = playerListener(controller)
 
-        // 2.39:1 scope stream letterboxes via VelvetPlayerController.applyVideoAspect instead of stretching to 1080 tall.
+        // 16:9 stream fills the 1920x1080 container with zero bars.
+        listener.onVideoSizeChanged(VideoSize(1920, 1080))
+        layOut(views.container)
+        assertEquals(1920, views.surface.measuredWidth)
+        assertEquals(1080, views.surface.measuredHeight)
+        assertEquals(0, views.videoFrame.left)
+        assertEquals(0, views.videoFrame.top)
+        assertEquals(1920, views.videoFrame.right)
+        assertEquals(1080, views.videoFrame.bottom)
+        assertEquals(1920, views.subtitles.width)
+        assertEquals(1080, views.subtitles.height)
+
+        // 2.39:1 scope stream letterboxes centered inside 1920x1080 instead of stretching to 1080 tall.
         listener.onVideoSizeChanged(VideoSize(3840, 1606))
         layOut(views.container)
         assertEquals(1920, views.surface.measuredWidth)
         assertEquals(803f, views.surface.measuredHeight.toFloat(), 1f)
+        assertEquals(0, views.videoFrame.left)
+        assertEquals(1920, views.videoFrame.right)
+        val expectedLetterboxTop = (1080 - views.videoFrame.height) / 2
+        assertEquals("2.39:1 frame is vertically centered", expectedLetterboxTop, views.videoFrame.top)
+        assertEquals(expectedLetterboxTop + views.videoFrame.height, views.videoFrame.bottom)
         assertEquals(1920, views.subtitles.width)
         assertEquals(1080, views.subtitles.height)
 
-        // 4:3 stream pillarboxes inside 1920x1080 while subtitles remain 1920x1080 and bitmap cues map into the 4:3 video frame.
+        // 4:3 stream pillarboxes centered inside 1920x1080 while subtitles remain 1920x1080 and bitmap cues map into the 4:3 video frame.
         listener.onVideoSizeChanged(VideoSize(1440, 1080))
         layOut(views.container)
         assertEquals(1440f, views.surface.measuredWidth.toFloat(), 1f)
         assertEquals(1080, views.surface.measuredHeight)
+        assertEquals("4:3 frame is horizontally centered", 240, views.videoFrame.left)
+        assertEquals(1680, views.videoFrame.right)
+        assertEquals(0, views.videoFrame.top)
+        assertEquals(1080, views.videoFrame.bottom)
         assertEquals(1920, views.subtitles.width)
         assertEquals(1080, views.subtitles.height)
 

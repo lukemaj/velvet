@@ -323,6 +323,8 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
     val labels = streamLabels(text, behaviorHints.videoSize)
     // Nothing recognisable: show the addon's own first line so sources stay tellable apart.
     val fallback = (name ?: description).orEmpty().lineSequence().firstOrNull().orEmpty().trim().take(28)
+    val torrent = source as? StreamSource.RemoteTorrent
+    val group = behaviorHints.bingeGroup ?: source.bingeGroup
     return SourceOption(
         id = "s$index",
         quality = labels.quality.ifEmpty { if (labels.dynamicRange.isEmpty()) fallback.ifEmpty { "Source ${index + 1}" } else "" },
@@ -332,8 +334,20 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
         addonName = addonName,
         decodesToPcm = labels.decodesToPcm,
         stream = source,
-        bingeGroup = behaviorHints.bingeGroup ?: source.bingeGroup,
-        seeders = if (source is StreamSource.RemoteTorrent) seedersIn(text) else null,
+        bingeGroup = group,
+        seeders = if (torrent != null) seedersIn(text) else null,
+        refreshKey = com.velvet.feature.api.stableStreamKey(
+            addonId = addonId,
+            addonName = addonName,
+            name = name,
+            description = description,
+            filename = behaviorHints.filename,
+            videoHash = behaviorHints.videoHash,
+            bingeGroup = group,
+            sizeBytes = labels.sizeBytes,
+            infoHash = torrent?.infoHash,
+            fileIdx = torrent?.fileIdx,
+        ),
     )
 }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.3] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 2: cancel/guard direct-URL refresh on stop, keep failed direct URLs uncached for manual retry, match refreshed direct sources by stable non-URL identity with ranking fallback, remove unused FIRST_FRAME_STATUS, and add composable screen regression tests
+
 ## [0.3.2] - 2026-12-09
 
 ### Changed

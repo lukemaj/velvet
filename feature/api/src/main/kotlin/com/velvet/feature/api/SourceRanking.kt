@@ -167,6 +167,84 @@ fun sourceFingerprint(source: StreamSource): String {
     return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
 }
 
+/**
+ * Stable non-URL identity for a stream across addon refreshes where signed
+ * HTTP URLs rotate and list order can shift.
+ */
+fun stableStreamKey(
+    addonId: String,
+    addonName: String,
+    name: String?,
+    description: String?,
+    filename: String?,
+    videoHash: String?,
+    bingeGroup: String?,
+    sizeBytes: Long?,
+    infoHash: String? = null,
+    fileIdx: Int? = null,
+): String {
+    val identity = listOf(
+        addonId.trim(),
+        addonName.trim(),
+        name.orEmpty().trim(),
+        description.orEmpty().trim(),
+        filename.orEmpty().trim(),
+        videoHash.orEmpty().trim(),
+        bingeGroup.orEmpty().trim(),
+        sizeBytes?.toString().orEmpty(),
+        infoHash.orEmpty().lowercase(),
+        fileIdx?.toString().orEmpty(),
+    ).joinToString("\u0000")
+    return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+}
+
+private fun sameStreamKind(a: StreamSource?, b: StreamSource?): Boolean = when {
+    a is StreamSource.DirectHttp && b is StreamSource.DirectHttp -> true
+    a is StreamSource.RemoteTorrent && b is StreamSource.RemoteTorrent -> true
+    else -> a == null && b == null
+}
+
+/**
+ * Finds the refreshed counterpart of [wanted] in [fresh] without relying on
+ * the old URL (which may have rotated) or the old list index (which shifts
+ * when an addon inserts or reorders entries). Falls back to source ranking
+ * when no stable match exists.
+ */
+fun matchRefreshedSourceIndex(wanted: SourceOption, fresh: List<SourceOption>, runtimeMs: Long): Int {
+    if (fresh.isEmpty()) return -1
+    if (wanted.refreshKey != null) {
+        val byKey = fresh.indexOfFirst { it.refreshKey == wanted.refreshKey }
+        if (byKey >= 0) return byKey
+    }
+    if (wanted.stream is StreamSource.RemoteTorrent) {
+        val fp = sourceFingerprint(wanted.stream)
+        val byTorrent = fresh.indexOfFirst { it.stream?.let(::sourceFingerprint) == fp }
+        if (byTorrent >= 0) return byTorrent
+    }
+    val byMetadata = fresh.indexOfFirst { candidate ->
+        sameStreamKind(wanted.stream, candidate.stream) &&
+            candidate.addonName == wanted.addonName &&
+            candidate.bingeGroup == wanted.bingeGroup &&
+            candidate.quality == wanted.quality &&
+            candidate.dynamicRange == wanted.dynamicRange &&
+            candidate.audio == wanted.audio &&
+            candidate.sizeBytes == wanted.sizeBytes &&
+            candidate.decodesToPcm == wanted.decodesToPcm
+    }
+    if (byMetadata >= 0) return byMetadata
+    val byGroupSameKind = fresh.indexOfFirst { candidate ->
+        sameStreamKind(wanted.stream, candidate.stream) &&
+            candidate.addonName == wanted.addonName &&
+            candidate.pickKey == wanted.pickKey
+    }
+    if (byGroupSameKind >= 0) return byGroupSameKind
+    val byGroup = fresh.indexOfFirst { candidate ->
+        candidate.addonName == wanted.addonName && candidate.pickKey == wanted.pickKey
+    }
+    if (byGroup >= 0) return byGroup
+    return defaultSourceIndex(fresh, runtimeMs)
+}
+
 /** A viewer's manual choice: the exact stream, and the group that finds its like in another episode. */
 data class SourcePick(val exact: String?, val group: String)
 

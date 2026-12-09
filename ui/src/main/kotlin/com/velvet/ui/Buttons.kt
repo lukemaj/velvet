@@ -29,6 +29,9 @@ import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.zIndex
 
@@ -198,11 +201,15 @@ fun Chip(label: String, modifier: Modifier = Modifier, large: Boolean = false, c
 /** A thin progress track with a white fill. */
 @Composable
 fun ProgressBar(fraction: Float, modifier: Modifier = Modifier) {
+    val clamped = fraction.coerceIn(0f, 1f)
     Box(
-        modifier.height(6.px).drawBehind {
-            val r = size.height / 2f
-            drawRoundRect(VelvetColors.white(0.3f), cornerRadius = CornerRadius(r, r))
-            drawRoundRect(Color.White, size = Size(size.width * fraction.coerceIn(0f, 1f), size.height), cornerRadius = CornerRadius(r, r))
-        },
+        modifier
+            .height(6.px)
+            .semantics { progressBarRangeInfo = ProgressBarRangeInfo(clamped, 0f..1f) }
+            .drawBehind {
+                val r = size.height / 2f
+                drawRoundRect(VelvetColors.white(0.3f), cornerRadius = CornerRadius(r, r))
+                drawRoundRect(Color.White, size = Size(size.width * clamped, size.height), cornerRadius = CornerRadius(r, r))
+            },
     )
 }

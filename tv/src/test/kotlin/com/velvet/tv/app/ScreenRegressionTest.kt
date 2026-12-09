@@ -1,0 +1,249 @@
+package com.velvet.tv.app
+
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import com.velvet.core.data.fake.FakeVelvetDataClient
+import com.velvet.core.model.AccountState
+import com.velvet.core.model.StremioUser
+import com.velvet.feature.account.AccountNavigator
+import com.velvet.feature.account.SettingsScreen
+import com.velvet.feature.account.SettingsState
+import com.velvet.feature.account.TextEntrySpec
+import com.velvet.ui.KeyTarget
+import com.velvet.feature.api.Episode
+import com.velvet.feature.api.HomeRepository
+import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.SearchRepository
+import com.velvet.feature.api.SearchResults
+import com.velvet.feature.api.Section
+import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleDetails
+import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
+import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.WatchProgress
+import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.feature.details.DetailsNavigator
+import com.velvet.feature.details.DetailsScreen
+import com.velvet.feature.details.DetailsState
+import com.velvet.ui.CardRow
+import com.velvet.ui.PosterCard
+import com.velvet.ui.RemoteKey
+import com.velvet.ui.Tab
+import com.velvet.ui.Zone
+import com.velvet.ui.ZoneFocus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Composable-level regression tests on a real 1920x1080 TV surface (`w960dp-h540dp-xhdpi`).
+ * Each test renders the actual screen composable so reverting the UI code breaks the test.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w960dp-h540dp-xhdpi")
+class ScreenRegressionTest {
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private fun withActivity(content: @androidx.compose.runtime.Composable () -> Unit, block: () -> Unit) {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent { Box(Modifier.fillMaxSize()) { content() } }
+            compose.waitForIdle()
+            block()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun settingsScreenWithTraktConnectedScrollsRowEightInto1080pViewport() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val fake = FakeVelvetDataClient()
+            val account = object : com.velvet.core.data.AccountRepository by fake.account {
+                override fun observeAccountState(): Flow<AccountState> = flowOf(
+                    AccountState(
+                        stremioSignedIn = true,
+                        stremioUser = StremioUser(id = "u1", email = "viewer@example.invalid", traktLinked = true),
+                        traktCredentialsConfigured = true,
+                        traktConnected = true,
+                    ),
+                )
+            }
+            val nav = object : AccountNavigator {
+                override fun close(screen: KeyTarget) = Unit
+                override fun openTab(tab: Tab) = Unit
+                override fun openTextEntry(spec: TextEntrySpec) = Unit
+                override fun openAddons() = Unit
+                override fun openTraktConnect() = Unit
+                override fun openTraktLists() = Unit
+                override fun openAbout() = Unit
+                override fun accountChanged() = Unit
+                override fun signedIn() = Unit
+                override fun signOut() = Unit
+                override fun serverChanged() = Unit
+                override fun message(text: String) = Unit
+            }
+            val state = SettingsState(account, nav, scope)
+            withActivity(content = { SettingsScreen(state) }) {
+                compose.waitUntil(3_000L) { state.rows.size == 8 }
+                compose.waitForIdle()
+                assertEquals(8, state.rows.size)
+                repeat(7) { state.onRemoteKey(RemoteKey.Down) }
+                compose.mainClock.advanceTimeBy(1_000L)
+                compose.waitForIdle()
+
+                val aboutNode = compose.onNodeWithText("About and licenses").fetchSemanticsNode()
+                val bounds = aboutNode.boundsInRoot
+                assertTrue("row 8 must scroll inside 1080p viewport, was bottom=${bounds.bottom}", bounds.bottom <= 1080f)
+                assertTrue("row 8 must stay below top edge, was top=${bounds.top}", bounds.top >= 0f)
+                assertTrue("LazyColumn scrolled down to reveal row 8", state.listState.firstVisibleItemIndex > 0)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun detailsScreenShowsLiveEpisodeProgressAndSpecialsHeading() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val series = Title("series:tt7", "Fixture Series", TitleKind.Series, year = "2026")
+            val openingSnapshot = WatchProgress(season = 1, episode = 1, fraction = 0.25f, remainingMinutes = 30)
+            val watchFlow = MutableStateFlow(TitleWatch(progress = openingSnapshot))
+            val episodesBySeason = mapOf(
+                1 to listOf(
+                    Episode(1, 1, "Pilot", runtimeMinutes = 40),
+                    Episode(1, 2, "Second", runtimeMinutes = 40),
+                ),
+                0 to listOf(
+                    Episode(0, 1, "Holiday Special", runtimeMinutes = 25),
+                ),
+            )
+            val data = VelvetData(
+                home = object : HomeRepository {
+                    override val featured: Flow<List<Title>> = flowOf(emptyList())
+                    override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+                },
+                watchState = object : WatchStateRepository {
+                    override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                    override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                    override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                    override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+                },
+                titles = object : TitleRepository {
+                    override suspend fun details(titleId: String) = TitleDetails(series, seasons = listOf(1, 0), progress = openingSnapshot, related = emptyList())
+                    override suspend fun episodes(titleId: String, season: Int) = episodesBySeason[season].orEmpty()
+                    override suspend fun sources(titleId: String, season: Int?, episode: Int?) = emptyList<SourceOption>()
+                    override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
+                    override fun watch(titleId: String): Flow<TitleWatch> = watchFlow
+                },
+                search = object : SearchRepository {
+                    override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                    override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                },
+            )
+            val nav = object : DetailsNavigator {
+                override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) = Unit
+                override fun openDetails(titleId: String) = Unit
+                override fun close(screen: KeyTarget) = Unit
+                override fun message(text: String) = Unit
+            }
+            val state = DetailsState(series.id, data, nav, scope)
+            withActivity(content = { DetailsScreen(state, data.watchState) }) {
+                // Live watch moves to episode 2 at 75% while details.progress stays on episode 1 at 25%.
+                watchFlow.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.75f, remainingMinutes = 10))
+                compose.waitForIdle()
+
+                fun progressOf(node: androidx.compose.ui.semantics.SemanticsNode): Float? {
+                    if (SemanticsProperties.ProgressBarRangeInfo in node.config) {
+                        return node.config[SemanticsProperties.ProgressBarRangeInfo].current
+                    }
+                    return node.children.firstNotNullOfOrNull(::progressOf)
+                }
+
+                val ep1Node = compose.onNodeWithContentDescription("Episode 1, Pilot").fetchSemanticsNode()
+                val ep2Node = compose.onNodeWithContentDescription("Episode 2, Second").fetchSemanticsNode()
+                assertEquals("episode 1 no longer renders a progress bar", null, progressOf(ep1Node))
+                val ep2Progress = progressOf(ep2Node)
+                assertNotNull("episode 2 renders a live progress bar", ep2Progress)
+                assertEquals("episode 2 renders live 0.75f instead of stale 0.25f", 0.75f, ep2Progress!!, 0.001f)
+
+                // Switch to season 0 (Specials): rendered heading says "Specials", never "Season 0".
+                state.onRemoteKey(RemoteKey.Down) // SEASON button
+                state.onRemoteKey(RemoteKey.Enter) // open season menu
+                state.onRemoteKey(RemoteKey.Down) // season 0
+                state.onRemoteKey(RemoteKey.Enter) // select season 0
+                compose.waitForIdle()
+
+                compose.onNodeWithText("Specials").assertExists()
+                compose.onNodeWithText("Season 0").assertDoesNotExist()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cardRowRaisesFocusedItemContainerZIndexAboveRightNeighbour() {
+        val items = listOf(
+            Title("movie:1", "First Film", TitleKind.Movie),
+            Title("movie:2", "Second Film", TitleKind.Movie),
+        )
+        val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
+        val rowState = LazyListState()
+
+        withActivity(content = {
+            CardRow(items, focus, "row", rowState, itemWidth = 190, key = { it.id }, label = { it.name }) { title, _, focused, after ->
+                PosterCard(title, focused, after)
+            }
+        }) {
+            fun zIndexOnNode(description: String): Float? {
+                val node = compose.onNodeWithContentDescription(description).fetchSemanticsNode()
+                for (info in node.layoutInfo.getModifierInfo()) {
+                    val mod = info.modifier
+                    if (mod::class.java.simpleName == "ZIndexElement") {
+                        return mod::class.java.getDeclaredField("zIndex").apply { isAccessible = true }.getFloat(mod)
+                    }
+                }
+                return null
+            }
+
+            assertEquals("focused CardRow item Box must have zIndex 1f on LazyRow child", 1f, zIndexOnNode("First Film"))
+            assertEquals("unfocused right neighbour must stay at zIndex 0f", 0f, zIndexOnNode("Second Film"))
+
+            focus.handle(RemoteKey.Right)
+            compose.waitForIdle()
+            assertEquals(0f, zIndexOnNode("First Film"))
+            assertEquals(1f, zIndexOnNode("Second Film"))
+        }
+    }
+}
