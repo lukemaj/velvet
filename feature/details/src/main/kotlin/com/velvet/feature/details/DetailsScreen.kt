@@ -29,7 +29,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.zIndex
+import com.velvet.feature.api.LogoStyle
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.formatRuntime
@@ -44,6 +46,7 @@ import com.velvet.ui.ListRow
 import com.velvet.ui.Motion
 import com.velvet.ui.PopupMenu
 import com.velvet.ui.ProgressBar
+import com.velvet.ui.RatingChip
 import com.velvet.ui.TitleAction
 import com.velvet.ui.TitleLogo
 import com.velvet.ui.VIcon
@@ -58,6 +61,21 @@ import com.velvet.ui.px
 import com.velvet.ui.zoneItem
 
 private const val SHEET_VISIBLE = 7
+internal const val DETAILS_HERO_TEST_TAG = "details_hero"
+internal const val DETAILS_RATINGS_TEST_TAG = "details_ratings"
+internal const val DETAILS_BUTTONS_TEST_TAG = "details_buttons"
+internal const val DETAILS_BOTTOM_ROW_TEST_TAG = "details_bottom_row"
+
+internal fun detailsLogoSize(title: Title): Float {
+    val base = when {
+        title.name.length <= 16 -> 120f
+        title.name.length <= 28 -> 96f
+        title.name.length <= 44 -> 78f
+        else -> 64f
+    }
+    // Condensed scales optically by 1.2x, so cap it so even 2-line <=16-char Condensed titles clear BottomRow.
+    return if (title.logoStyle == LogoStyle.Condensed) minOf(base, 96f) else base
+}
 
 private fun Modifier.detailsScrim(): Modifier = drawWithContent {
     drawContent()
@@ -86,9 +104,17 @@ fun DetailsScreen(state: DetailsState, watchState: WatchStateRepository, modifie
 @Composable
 private fun Hero(state: DetailsState, title: Title, watchState: WatchStateRepository) {
     val focus = state.focus
-    Column(Modifier.padding(start = 80.px, top = 132.px).width(1040.px)) {
-        TitleLogo(title, 120f, maxWidth = 1040, maxLines = 2)
-        Row(Modifier.padding(top = 26.px), horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
+    val ratingChips = title.ratings.chips()
+    val hasRatings = ratingChips.isNotEmpty()
+    // When rating chips show, compact vertical spacing and 2-line synopsis keep Hero clear of
+    // BottomRow (y = 706, with Season pill overhanging to y = 696) even for 2-line fallback titles.
+    Column(Modifier.padding(start = 80.px, top = 132.px).width(1040.px).testTag(DETAILS_HERO_TEST_TAG)) {
+        TitleLogo(title, detailsLogoSize(title), maxWidth = 1040, maxLines = 2)
+        Row(
+            Modifier.padding(top = (if (hasRatings) 18 else 26).px).wrapContentWidth(Alignment.Start, unbounded = true),
+            horizontalArrangement = Arrangement.spacedBy(12.px),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             VText(
                 title.metaLine(title.year), 26,
                 Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1,
@@ -96,13 +122,30 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
             title.badges.forEach { Chip(it) }
             title.ageRating?.let { Chip(it) }
         }
+        if (hasRatings) {
+            Row(
+                Modifier
+                    .padding(top = 10.px)
+                    .wrapContentWidth(Alignment.Start, unbounded = true)
+                    .testTag(DETAILS_RATINGS_TEST_TAG),
+                horizontalArrangement = Arrangement.spacedBy(10.px),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ratingChips.forEach { RatingChip(it) }
+            }
+        }
         VText(
-            title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 900.px),
-            color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3,
+            title.synopsis, 28,
+            Modifier.padding(top = (if (hasRatings) 12 else 16).px).widthIn(max = 900.px),
+            color = VelvetColors.white(0.82f), lineHeight = 1.4f,
+            maxLines = if (hasRatings) 2 else 3,
         )
         Row(
             // The buttons may run past the text column, so an open label is never squeezed.
-            Modifier.padding(top = 28.px).wrapContentWidth(Alignment.Start, unbounded = true),
+            Modifier
+                .padding(top = (if (hasRatings) 24 else 28).px)
+                .wrapContentWidth(Alignment.Start, unbounded = true)
+                .testTag(DETAILS_BUTTONS_TEST_TAG),
             horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically,
         ) {
             val play by focus.focusedState(BUTTONS, 0)
@@ -141,7 +184,7 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
 private fun BottomRow(state: DetailsState) {
     val details = state.details ?: return
     val focus = state.focus
-    Column(Modifier.offset(y = 706.px)) {
+    Column(Modifier.offset(y = 706.px).testTag(DETAILS_BOTTOM_ROW_TEST_TAG)) {
         Row(Modifier.padding(start = 80.px).height(36.px).zIndex(1f), verticalAlignment = Alignment.CenterVertically) {
             if (state.isSeries) {
                 val seasonFocused by focus.focusedState(SEASON, 0)

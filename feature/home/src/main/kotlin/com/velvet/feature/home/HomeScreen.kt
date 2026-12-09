@@ -35,6 +35,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.zIndex
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Title
@@ -48,6 +49,7 @@ import com.velvet.ui.CircleButton
 import com.velvet.ui.ContinueCard
 import com.velvet.ui.Motion
 import com.velvet.ui.PosterCard
+import com.velvet.ui.RatingChip
 import com.velvet.ui.Tab
 import com.velvet.ui.TitleAction
 import com.velvet.ui.TitleLogo
@@ -59,6 +61,12 @@ import com.velvet.ui.WhitePill
 import com.velvet.ui.focusedState
 import com.velvet.ui.px
 import com.velvet.ui.zoneItem
+
+internal const val HOME_TOP_BAR_TEST_TAG = "home_top_bar"
+internal const val HOME_HERO_LOGO_TEST_TAG = "home_hero_logo"
+internal const val HOME_HERO_RATINGS_TEST_TAG = "home_hero_ratings"
+internal const val HOME_HERO_BUTTONS_TEST_TAG = "home_hero_buttons"
+internal const val HOME_FIRST_ROW_TEST_TAG = "home_first_row"
 
 /** The three scrims over a backdrop, drawn as flat gradients on top of it. */
 internal fun Modifier.heroScrim(): Modifier = drawWithContent {
@@ -91,11 +99,11 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
             rows.forEachIndexed { i, row ->
                 // Only rows near the focused one are composed.
                 if (i in (focusedRow - 1)..(focusedRow + 3)) {
-                    RowSection(state, row, top = tops[i], above = i < focusedRow)
+                    RowSection(state, row, top = tops[i], above = i < focusedRow, first = i == 0)
                 }
             }
         }
-        TopBar(state.tab, state.focus)
+        TopBar(state.tab, state.focus, Modifier.testTag(HOME_TOP_BAR_TEST_TAG))
     }
 }
 
@@ -141,20 +149,50 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
     }
     val title = state.featured.getOrNull(shown) ?: return
     val focus = state.focus
+    val ratingChips = state.ratingsFor(title).chips()
+    val hasRatings = ratingChips.isNotEmpty()
     // Anchored by its bottom edge, so a two-line title grows upward.
+    // When rating chips show, compact vertical spacing and 1-line synopsis reclaim the row height
+    // so TitleLogo never intrudes into the TopBar (y = 48..124).
     Box(Modifier.padding(start = 80.px).width(900.px).height(535.px), contentAlignment = Alignment.BottomStart) {
         Column {
             Column(Modifier.graphicsLayer { alpha = textAlpha.value }) {
-                TitleLogo(title, logoSize(title), maxLines = 2)
-                MetaLine(title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year), title, Modifier.padding(top = 26.px))
+                TitleLogo(
+                    title,
+                    logoSize(title),
+                    Modifier.testTag(HOME_HERO_LOGO_TEST_TAG),
+                    maxLines = if (title.name.length <= 12) 1 else 2,
+                )
+                MetaLine(
+                    title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year),
+                    title,
+                    Modifier.padding(top = (if (hasRatings) 18 else 26).px),
+                )
+                if (hasRatings) {
+                    Row(
+                        Modifier
+                            .padding(top = 10.px)
+                            .wrapContentWidth(Alignment.Start, unbounded = true)
+                            .testTag(HOME_HERO_RATINGS_TEST_TAG),
+                        horizontalArrangement = Arrangement.spacedBy(10.px),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ratingChips.forEach { RatingChip(it) }
+                    }
+                }
                 VText(
-                    title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 760.px),
-                    color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 2,
+                    title.synopsis, 28,
+                    Modifier.padding(top = (if (hasRatings) 12 else 16).px).widthIn(max = 760.px),
+                    color = VelvetColors.white(0.82f), lineHeight = 1.4f,
+                    maxLines = if (hasRatings) 1 else 2,
                 )
             }
             Row(
                 // The buttons may run past the text column, so an open label is never squeezed.
-                Modifier.padding(top = 28.px).wrapContentWidth(Alignment.Start, unbounded = true),
+                Modifier
+                    .padding(top = (if (hasRatings) 24 else 28).px)
+                    .wrapContentWidth(Alignment.Start, unbounded = true)
+                    .testTag(HOME_HERO_BUTTONS_TEST_TAG),
                 horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically,
             ) {
                 val onList by watchState.watchlist.collectAsState()
@@ -176,8 +214,16 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
 }
 
 @Composable
-internal fun MetaLine(text: String, title: Title, modifier: Modifier = Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
+internal fun MetaLine(
+    text: String,
+    title: Title,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier.wrapContentWidth(Alignment.Start, unbounded = true),
+        horizontalArrangement = Arrangement.spacedBy(12.px),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         VText(text, 26, Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1)
         title.badges.forEach { Chip(it) }
         title.ageRating?.let { Chip(it) }
@@ -203,9 +249,14 @@ private fun Dots(state: HomeState) {
 }
 
 @Composable
-private fun RowSection(state: HomeState, row: HomeRow, top: Int, above: Boolean) {
+private fun RowSection(state: HomeState, row: HomeRow, top: Int, above: Boolean, first: Boolean = false) {
     val alpha by animateFloatAsState(if (above) 0f else 1f, Motion.fade(), label = "row")
-    Column(Modifier.offset(y = top.px).graphicsLayer { this.alpha = alpha }) {
+    Column(
+        Modifier
+            .offset(y = top.px)
+            .graphicsLayer { this.alpha = alpha }
+            .let { if (first) it.testTag(HOME_FIRST_ROW_TEST_TAG) else it },
+    ) {
         VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
         val zone = rowZone(row.id)
         when (row) {

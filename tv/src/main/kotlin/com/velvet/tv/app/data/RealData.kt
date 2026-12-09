@@ -659,6 +659,83 @@ class RealData(
                 .distinctUntilChanged().flowOn(io)
         }
 
+        override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+            val key = ContentKey.parse(titleId) ?: return null
+            val startedIn = epoch
+            val cachedMeta = metas[key.titleId]
+            val cachedPreview = previews[key.titleId]
+            val resolvedMeta = cachedMeta
+                ?: if (com.velvet.feature.api.formatImdbRating(cachedPreview?.imdbRating) == null) meta(key) else null
+            val cinemetaImdb = com.velvet.feature.api.formatImdbRating(resolvedMeta?.imdbRating ?: cachedPreview?.imdbRating)
+
+            // Always delegate to client.meta so its 24 h TTL cache (not unexpiring in-memory maps)
+            // governs freshness for both direct Trakt and MDBList lookups.
+            val (traktRating, mdbRatings) = kotlinx.coroutines.coroutineScope {
+                val traktJob = async(io) {
+                    try {
+                        client.meta.getTraktRating(addonType(key), key.id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                val mdbJob = async(io) {
+                    try {
+                        client.meta.getMdbListRatings(addonType(key), key.id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                traktJob.await() to mdbJob.await()
+            }
+            if (traktRating != null || mdbRatings != null) {
+                commit(startedIn) {
+                    metas[key.titleId]?.let { m ->
+                        metas[key.titleId] = m.copy(
+                            traktRating = traktRating?.rating ?: m.traktRating,
+                            traktVotes = traktRating?.votes ?: m.traktVotes,
+                            mdbListRatings = mdbRatings ?: m.mdbListRatings,
+                        )
+                    }
+                    previews[key.titleId]?.let { p ->
+                        previews[key.titleId] = p.copy(
+                            traktRating = traktRating?.rating ?: p.traktRating,
+                            traktVotes = traktRating?.votes ?: p.traktVotes,
+                            mdbListRatings = mdbRatings ?: p.mdbListRatings,
+                        )
+                    }
+                }
+            }
+            // Direct Trakt API stays first when configured; fall back to MDBList "trakt" otherwise.
+            val directTrakt = com.velvet.feature.api.formatTraktRating(traktRating?.rating, traktRating?.votes)
+            val mdbTrakt = com.velvet.feature.api.formatTraktRating(mdbRatings?.trakt, mdbRatings?.traktVotes)
+            val trakt = directTrakt ?: mdbTrakt
+            val votes = when {
+                directTrakt != null -> traktRating?.votes
+                mdbTrakt != null -> mdbRatings?.traktVotes
+                else -> null
+            }
+            val rtCritics = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.rtCritics)
+            val rtAudience = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.rtAudience)
+            // MDBList IMDb when configured/present, else fall back to Cinemeta's imdbRating.
+            val imdb = com.velvet.feature.api.formatImdbRating(mdbRatings?.imdb) ?: cinemetaImdb
+            val metacritic = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.metacritic)
+            val fetchedAtMs = listOfNotNull(traktRating?.fetchedAtMs, mdbRatings?.fetchedAtMs).minOrNull()
+            val result = com.velvet.feature.api.TitleRatings(
+                trakt = trakt,
+                traktVotes = votes,
+                rtCritics = rtCritics,
+                rtAudience = rtAudience,
+                imdb = imdb,
+                metacritic = metacritic,
+                fetchedAtMs = fetchedAtMs,
+            )
+            return result.takeIf { it.chips().isNotEmpty() }
+        }
+
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {
             val key = ContentKey.parse(titleId) ?: return emptyList()
             return episodesOf(meta(key)?.videos.orEmpty(), season)

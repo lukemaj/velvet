@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.2] - 2026-12-09
+
+### Changed
+
+- Milestone 4 ratings: forward-merge feat/m4-ui-wiring (v0.4.1) and verify ratings with live episode progress
+
 ## [0.4.1] - 2026-12-09
 
 ### Changed

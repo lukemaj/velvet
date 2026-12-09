@@ -26,9 +26,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The Home hero's buttons, over stand-in data. */
@@ -138,5 +140,239 @@ class HomeStateTest {
         state.onRemoteKey(RemoteKey.Enter)
         runCurrent()
         assertEquals(listOf(second.id to false), calls)
+    }
+
+    @Test
+    fun heroRatingsLoadAsynchronouslyInPreferredOrderAndHideWhenMissing() = runTest {
+        val gate = CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        val ratedHero = first.copy(ratings = com.velvet.feature.api.TitleRatings(imdb = "9.3"))
+        val unratedHero = second.copy(ratings = com.velvet.feature.api.TitleRatings())
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(ratedHero, unratedHero))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? =
+                    if (titleId == ratedHero.id) gate.await() else null
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(customData, nav, backgroundScope, heroRatingsDebounceMs = 0L)
+        runCurrent()
+
+        // Hero is available immediately with IMDb chip while remote ratings are still pending.
+        assertEquals(ratedHero, state.currentFeatured)
+        assertEquals(listOf("IMDb 9.3"), state.ratingsFor(ratedHero).chips())
+
+        gate.complete(
+            com.velvet.feature.api.TitleRatings(
+                trakt = "8.7",
+                traktVotes = 9200,
+                rtCritics = 96,
+                rtAudience = 90,
+                imdb = "9.3",
+                metacritic = 85,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            listOf("Trakt 8.7", "Tomatometer 96%", "Popcornmeter 90%", "IMDb 9.3", "Metacritic 85"),
+            state.ratingsFor(ratedHero).chips(),
+        )
+
+        // Second hero has no IMDb or remote ratings -> chips stay hidden.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        assertEquals(unratedHero, state.currentFeatured)
+        assertEquals(emptyList<String>(), state.ratingsFor(unratedHero).chips())
+    }
+
+    @Test
+    fun rapidlyScrubbingHomeHeroDebouncesRatingsToOnlyTheFocusedSlide() = runTest {
+        val third = Title("movie:third", "Third", TitleKind.Movie)
+        val asked = mutableListOf<String>()
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second, third))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+                    asked += titleId
+                    return com.velvet.feature.api.TitleRatings(trakt = "8.5", traktVotes = 100)
+                }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(customData, nav, backgroundScope, heroRatingsDebounceMs = HomeState.HERO_RATINGS_DEBOUNCE_MS)
+        runCurrent()
+        assertEquals("no rating call before debounce dwell", emptyList<String>(), asked)
+
+        // Scrub quickly from slide 0 -> slide 1 -> slide 2 within 100 ms each.
+        advanceTimeBy(100L)
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) } // moves to second
+        runCurrent()
+        advanceTimeBy(100L)
+        state.onRemoteKey(RemoteKey.Right) // edge right moves to third
+        runCurrent()
+        assertEquals("intermediate slides skipped during fast scrub", emptyList<String>(), asked)
+
+        // Dwell on slide 2 past debounce -> only slide 2 is queried.
+        advanceTimeBy(HomeState.HERO_RATINGS_DEBOUNCE_MS + 10L)
+        runCurrent()
+        assertEquals(listOf(third.id), asked)
+        assertEquals(listOf("Trakt 8.5"), state.ratingsFor(third).chips())
+    }
+
+    @Test
+    fun cancelledHeroRatingsLookupRetriesWhenSlideIsRevisited() = runTest {
+        val firstLookupStarted = CompletableDeferred<Unit>()
+        val firstLookupGate = CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        var firstAttempts = 0
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+                    if (titleId == first.id) {
+                        firstAttempts++
+                        if (firstAttempts == 1) {
+                            firstLookupStarted.complete(Unit)
+                            return firstLookupGate.await()
+                        }
+                        return com.velvet.feature.api.TitleRatings(trakt = "8.9", traktVotes = 500)
+                    }
+                    return com.velvet.feature.api.TitleRatings(imdb = "7.4")
+                }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(customData, nav, backgroundScope, heroRatingsDebounceMs = 0L)
+        runCurrent()
+        assertTrue("first slide lookup started", firstLookupStarted.isCompleted)
+        assertEquals(1, firstAttempts)
+
+        // Move to second slide while first slide's lookup is still in flight -> cancels first lookup.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        assertEquals(second, state.currentFeatured)
+
+        // Move back to first slide (across the 4 hero buttons to the left edge) -> cancelled lookup must retry.
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals(first, state.currentFeatured)
+        assertEquals("cancelled lookup must retry when revisiting slide", 2, firstAttempts)
+        assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
+    }
+
+    @Test
+    fun heroRatingsRefreshesAfterTtlExpiresWhenSlideIsRevisited() = runTest {
+        var nowMs = 1_000_000L
+        var providerTrakt = "7.0"
+        var firstCalls = 0
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? =
+                    if (titleId == first.id) {
+                        firstCalls++
+                        com.velvet.feature.api.TitleRatings(trakt = providerTrakt, traktVotes = 1000)
+                    } else {
+                        null
+                    }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(
+            customData,
+            nav,
+            backgroundScope,
+            heroRatingsDebounceMs = 0L,
+            clockMs = { nowMs },
+        )
+        runCurrent()
+        assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
+        assertEquals(1, firstCalls)
+
+        // Move away and revisit BEFORE TTL expires -> cached score reused, no re-request.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        nowMs += HomeState.HERO_RATINGS_TTL_MS - 1_000L
+        providerTrakt = "8.9"
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals(1, firstCalls)
+        assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
+
+        // Move away, advance clock past 24 h TTL, and revisit -> re-requests and displays 8.9.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        nowMs += 2_000L
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals(2, firstCalls)
+        assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
+    }
+
+    @Test
+    fun heroRatingsExpiresFromOriginalFetchTimeNotHomeReadTime() = runTest {
+        val hourMs = 60L * 60L * 1000L
+        val originalFetchAt = 1_000_000L
+        // Home opens at hour 23 and reads a 23-hour-old cached Trakt 7.0 (fetchedAtMs = originalFetchAt).
+        var nowMs = originalFetchAt + 23L * hourMs
+        var calls = 0
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+                    if (titleId != first.id) return null
+                    calls++
+                    return if (nowMs - originalFetchAt < HomeState.HERO_RATINGS_TTL_MS) {
+                        com.velvet.feature.api.TitleRatings(trakt = "7.0", traktVotes = 500, fetchedAtMs = originalFetchAt)
+                    } else {
+                        com.velvet.feature.api.TitleRatings(trakt = "8.9", traktVotes = 900, fetchedAtMs = nowMs)
+                    }
+                }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(
+            customData,
+            nav,
+            backgroundScope,
+            heroRatingsDebounceMs = 0L,
+            clockMs = { nowMs },
+        )
+        runCurrent()
+        assertEquals(1, calls)
+        assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
+
+        // At hour 25 (only 2 hours after Home read it, but 25 hours after original fetch), revisit slide 0.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        nowMs = originalFetchAt + 25L * hourMs
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals("must re-request at hour 25 based on original fetch time", 2, calls)
+        assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
     }
 }

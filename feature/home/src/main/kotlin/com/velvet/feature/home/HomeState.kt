@@ -6,9 +6,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.LogoStyle
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRatings
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.notice
 import com.velvet.ui.KeyTarget
@@ -19,7 +21,9 @@ import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -43,6 +47,11 @@ class HomeState(
     private val scope: CoroutineScope,
     /** Home has the hero; the other sections are rows only. */
     val section: Section = Section.Home,
+    /** Dwell delay before querying remote ratings for a focused hero slide, avoiding bursts when scrubbing. */
+    private val heroRatingsDebounceMs: Long = HERO_RATINGS_DEBOUNCE_MS,
+    /** How long a fetched hero rating stays fresh before revisiting the slide re-checks the repository. */
+    private val heroRatingsTtlMs: Long = HERO_RATINGS_TTL_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : KeyTarget {
     val tab: Tab = when (section) {
         Section.Home -> Tab.Home
@@ -72,6 +81,13 @@ class HomeState(
     // The saved watched flag of one title, as last read: the title's id and the flag.
     private var heroWatch by mutableStateOf<Pair<String, Boolean>?>(null)
 
+    // Asynchronously enriched ratings per featured title id (never blocks Home hero load).
+    private var heroRatings by mutableStateOf<Map<String, TitleRatings>>(emptyMap())
+    private val requestedRatingsAtMs = HashMap<String, Long>()
+
+    /** Ratings for [title], merging any asynchronously loaded Trakt/meta ratings over catalog values. */
+    fun ratingsFor(title: Title): TitleRatings = title.ratings.mergeWith(heroRatings[title.id])
+
     // The flag of the title the hero shows now. Null while its lookup has not arrived: what
     // is held then is nothing, or an earlier title's flag.
     private val featuredWatched: Boolean? get() = heroWatch?.takeIf { it.first == currentFeatured?.id }?.second
@@ -100,8 +116,29 @@ class HomeState(
                 featuredId.flatMapLatest { id -> if (id == null) flowOf(null) else data.titles.watch(id).map { id to it.watched } }.collect { heroWatch = it }
             }
             scope.launch {
+                featuredId.collectLatest { id ->
+                    if (id == null) return@collectLatest
+                    val fetchedAt = requestedRatingsAtMs[id]
+                    if (fetchedAt != null && (clockMs() - fetchedAt) < heroRatingsTtlMs) return@collectLatest
+                    if (heroRatingsDebounceMs > 0L) delay(heroRatingsDebounceMs)
+                    val loaded = try {
+                        data.titles.ratings(id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    requestedRatingsAtMs[id] = loaded?.fetchedAtMs ?: clockMs()
+                    heroRatings = if (loaded != null) heroRatings + (id to loaded) else heroRatings - id
+                }
+            }
+            scope.launch {
                 data.home.featured.collect {
                     val hadHero = featured.isNotEmpty()
+                    if (it.isEmpty()) {
+                        heroRatings = emptyMap()
+                        requestedRatingsAtMs.clear()
+                    }
                     featured = it
                     featuredIndex = featuredIndex.coerceIn(0, maxOf(0, it.size - 1))
                     featuredId.value = currentFeatured?.id
@@ -201,6 +238,14 @@ class HomeState(
         }
         return focus.handle(key)
     }
+
+    companion object {
+        /** Short dwell on a hero slide before firing remote rating lookups. */
+        const val HERO_RATINGS_DEBOUNCE_MS = 350L
+
+        /** Matches the 24 h ratings cache TTL so revisiting a slide re-checks freshness. */
+        const val HERO_RATINGS_TTL_MS = 24L * 60L * 60L * 1000L
+    }
 }
 
 internal val HomeRow.size: Int
@@ -229,12 +274,20 @@ internal fun rowTops(rows: List<HomeRow>, firstTop: Int): IntArray {
  * The hero wordmark's size by name length, so even a long name fits the hero's
  * width in two left-aligned lines.
  */
-internal fun logoSize(title: Title): Float = when {
-    title.name.length <= 12 -> 128f
-    title.name.length <= 18 -> 100f
-    title.name.length <= 30 -> 84f
-    title.name.length <= 44 -> 68f
-    else -> 56f
+internal fun logoSize(title: Title): Float {
+    val base = when {
+        title.name.length <= 12 -> 128f
+        title.name.length <= 18 -> 74f
+        title.name.length <= 30 -> 70f
+        title.name.length <= 44 -> 64f
+        else -> 56f
+    }
+    // Condensed scales optically by 1.2x, so cap 2-line Condensed titles so they stay below TopBar.
+    return if (title.name.length > 12 && title.logoStyle == LogoStyle.Condensed) {
+        minOf(base, 60f)
+    } else {
+        base
+    }
 }
 
 internal val Title.isSeries: Boolean get() = kind == TitleKind.Series

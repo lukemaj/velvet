@@ -74,7 +74,13 @@ class AppGraph(context: Context) {
     /** In demo mode there is no account: positions are kept for as long as the app runs, and never stored. */
     val demoResumeRows: PlaybackResumeDao = TemporaryResumeRows()
     private val resumeTables: ResumeTables by lazy { ResumeTables(resume.rows, open = { real.localStoresOpen }, session = { real.sessionNumber }) }
-    val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
+    val client: DefaultVelvetDataClient by lazy {
+        DefaultVelvetDataClient.create(
+            context = context,
+            defaultTraktClientId = BuildConfig.TRAKT_CLIENT_ID,
+            mdbListApiKey = BuildConfig.MDBLIST_API_KEY,
+        )
+    }
     private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val watchNext = WatchNextPublisher(context)
     private val trackPreferencesStorage by lazy { TrackPreferencesStorage(context) }

@@ -197,6 +197,10 @@ internal class Fixture(
     val metaAskedWith = mutableListOf<String>()
     val streamsAskedWith = mutableListOf<String>()
 
+    /** Optional ratings providers for tests steering Trakt and MDBList cache/expiry behavior. */
+    var traktRatingProvider: (suspend (type: String, id: String) -> com.velvet.core.model.TraktRating?)? = null
+    var mdbListRatingsProvider: (suspend (type: String, id: String) -> com.velvet.core.model.MdbListRatings?)? = null
+
     /** False while the list of catalogs is still on its way. */
     val catalogsArrived = MutableStateFlow(true)
 
@@ -240,6 +244,12 @@ internal class Fixture(
                 metaGate?.await()
                 return fake.meta.getMeta(type, id, forceRefresh)?.let { it.copy(name = it.name + variant) }
             }
+
+            override suspend fun getTraktRating(type: String, id: String): com.velvet.core.model.TraktRating? =
+                traktRatingProvider?.invoke(type, id)
+
+            override suspend fun getMdbListRatings(type: String, id: String): com.velvet.core.model.MdbListRatings? =
+                mdbListRatingsProvider?.invoke(type, id)
         }
         override val search: com.velvet.core.data.SearchRepository = object : com.velvet.core.data.SearchRepository {
             override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> {

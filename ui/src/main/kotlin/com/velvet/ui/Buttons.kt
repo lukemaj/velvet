@@ -198,6 +198,27 @@ fun Chip(label: String, modifier: Modifier = Modifier, large: Boolean = false, c
     }
 }
 
+/** Small, quiet rating chip in Direction B's style ("IMDb 9.3", "Trakt 8.7"). */
+@Composable
+fun RatingChip(label: String, modifier: Modifier = Modifier) {
+    Chip(
+        label = label,
+        modifier = modifier,
+        color = VelvetColors.white(0.86f),
+        borderColor = VelvetColors.white(0.34f),
+    ) {
+        VText(
+            label,
+            20,
+            weight = 600,
+            color = VelvetColors.white(0.86f),
+            letterSpacingEm = 0.02f,
+            maxLines = 1,
+            tabularNumbers = true,
+        )
+    }
+}
+
 /** A thin progress track with a white fill. */
 @Composable
 fun ProgressBar(fraction: Float, modifier: Modifier = Modifier) {

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -6,6 +8,21 @@ plugins {
 }
 
 val repoVersion: String = rootProject.file("VERSION").readText().trim()
+
+// Local-only third-party API keys (never committed; empty in public/CI builds).
+val localProps: Properties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun optionalLocalKey(propName: String, envName: String): String =
+    (localProps.getProperty(propName) ?: System.getenv(envName) ?: "")
+        .trim()
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+
+val traktClientId: String = optionalLocalKey("velvet.trakt.clientId", "VELVET_TRAKT_CLIENT_ID")
+val mdbListApiKey: String = optionalLocalKey("velvet.mdblist.apiKey", "VELVET_MDBLIST_API_KEY")
 
 android {
     // The code lives in com.velvet.tv.app so it cannot be mistaken for the
@@ -20,6 +37,9 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = repoVersion
+
+        buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientId\"")
+        buildConfigField("String", "MDBLIST_API_KEY", "\"$mdbListApiKey\"")
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -49,6 +69,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     testOptions {

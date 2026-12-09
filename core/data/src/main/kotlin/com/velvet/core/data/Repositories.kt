@@ -6,6 +6,7 @@ import com.velvet.core.model.AddonStream
 import com.velvet.core.model.CatalogPage
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.ExternalSubtitle
+import com.velvet.core.model.MdbListRatings
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.PersonalList
@@ -21,6 +22,7 @@ import com.velvet.core.model.SubtitleTrackDescriptor
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.model.TraktDeviceCode
 import com.velvet.core.model.TraktMediaIds
+import com.velvet.core.model.TraktRating
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
 import com.velvet.core.model.WatchlistItem
@@ -140,6 +142,27 @@ interface MetaRepository {
         id: String,
         forceRefresh: Boolean = false,
     ): MetaItem?
+
+    /**
+     * Fetches the Trakt community rating for ([type], [id]) and caches it on the stored
+     * [MetaItem] row in Room (~24 h). Returns null with no network call when no Trakt client ID is
+     * configured or [id] is not an IMDb ID.
+     */
+    suspend fun getTraktRating(
+        type: String,
+        id: String,
+    ): TraktRating? = null
+
+    /**
+     * Fetches Rotten Tomatoes (Tomatometer + Popcornmeter), IMDb, and Metacritic scores from
+     * MDBList for ([type], [id]) and caches them on the stored [MetaItem] row in Room (~24 h).
+     * Returns null with no network call when no MDBList API key is configured or [id] is not an
+     * IMDb ID.
+     */
+    suspend fun getMdbListRatings(
+        type: String,
+        id: String,
+    ): MdbListRatings? = null
 }
 
 interface StreamRepository {

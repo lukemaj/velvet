@@ -158,4 +158,42 @@ class TraktClientTest {
         assertEquals(1, counts.notFoundMovies)
         assertEquals(1, counts.totalNotFound)
     }
+
+    @Test
+    fun fetchRatingsParsesMovieAndShowWithoutUserAuth() = runTest {
+        apiServer.enqueue(MockResponse().setBody("""{"rating":8.74215,"votes":42150}"""))
+        apiServer.enqueue(MockResponse().setBody("""{"rating":9.12,"votes":18900}"""))
+
+        val movie = client.fetchRatings("client-key-1", "movie", "tt1234567")
+        org.junit.Assert.assertNotNull(movie)
+        assertEquals(8.74215, movie!!.rating, 0.0001)
+        assertEquals(42150, movie.votes)
+        val movieReq = apiServer.takeRequest()
+        assertEquals("/movies/tt1234567/ratings", movieReq.path)
+        assertEquals("client-key-1", movieReq.getHeader("trakt-api-key"))
+        assertEquals("2", movieReq.getHeader("trakt-api-version"))
+        assertEquals(null, movieReq.getHeader("authorization"))
+
+        val show = client.fetchRatings("client-key-1", "series", "tt7654321")
+        org.junit.Assert.assertNotNull(show)
+        assertEquals(9.12, show!!.rating, 0.0001)
+        assertEquals(18900, show.votes)
+        val showReq = apiServer.takeRequest()
+        assertEquals("/shows/tt7654321/ratings", showReq.path)
+    }
+
+    @Test
+    fun fetchRatingsMakesNoRequestWhenClientIdBlankOrIdInvalidAndHandles404OrZeroVotes() = runTest {
+        assertEquals(null, client.fetchRatings("", "movie", "tt1234567"))
+        assertEquals(null, client.fetchRatings("   ", "series", "tt1234567"))
+        assertEquals(null, client.fetchRatings("client-key-1", "movie", "kitsu:55"))
+        assertEquals(null, client.fetchRatings("client-key-1", "channel", "tt1234567"))
+        assertEquals("no HTTP request sent when unconfigured or non-IMDb", 0, apiServer.requestCount)
+
+        apiServer.enqueue(MockResponse().setResponseCode(404))
+        assertEquals(null, client.fetchRatings("client-key-1", "movie", "tt9999999"))
+
+        apiServer.enqueue(MockResponse().setBody("""{"rating":8.5,"votes":0}"""))
+        assertEquals(null, client.fetchRatings("client-key-1", "movie", "tt8888888"))
+    }
 }

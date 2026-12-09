@@ -99,6 +99,35 @@ data class AddonDescriptor(
 }
 
 @Serializable
+data class TraktRating(
+    val rating: Double,
+    val votes: Int,
+    /** Epoch ms when this rating was originally fetched from Trakt, when known. */
+    val fetchedAtMs: Long? = null,
+)
+
+@Serializable
+data class MdbListRatings(
+    /** Trakt community score out of 10 (e.g. 8.7), used when no direct Trakt client ID is configured. */
+    val trakt: Double? = null,
+    /** Trakt community vote count reported by MDBList, if present. */
+    val traktVotes: Int? = null,
+    /** Rotten Tomatoes critics Tomatometer percentage (0..100). */
+    val rtCritics: Int? = null,
+    /** Rotten Tomatoes audience Popcornmeter percentage (0..100). */
+    val rtAudience: Int? = null,
+    /** IMDb score out of 10 (e.g. 8.4). */
+    val imdb: Double? = null,
+    /** Metacritic Metascore (0..100). */
+    val metacritic: Int? = null,
+    /** Epoch ms when these ratings were originally fetched from MDBList, when known. */
+    val fetchedAtMs: Long? = null,
+) {
+    val isEmpty: Boolean
+        get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null
+}
+
+@Serializable
 data class MetaPreview(
     val id: String,
     val type: String,
@@ -110,6 +139,9 @@ data class MetaPreview(
     val description: String? = null,
     val releaseInfo: String? = null,
     val imdbRating: String? = null,
+    val traktRating: Double? = null,
+    val traktVotes: Int? = null,
+    val mdbListRatings: MdbListRatings? = null,
     val genres: List<String> = emptyList(),
 ) {
     override fun toString(): String =
@@ -150,6 +182,11 @@ data class MetaItem(
     val runtime: String? = null,
     val releasedIso: String? = null,
     val imdbRating: String? = null,
+    val traktRating: Double? = null,
+    val traktVotes: Int? = null,
+    val traktRatingFetchedAtMs: Long? = null,
+    val mdbListRatings: MdbListRatings? = null,
+    val mdbListFetchedAtMs: Long? = null,
     val genres: List<String> = emptyList(),
     val cast: List<String> = emptyList(),
     val directors: List<String> = emptyList(),
@@ -168,6 +205,9 @@ data class MetaItem(
         description = description,
         releaseInfo = releaseInfo,
         imdbRating = imdbRating,
+        traktRating = traktRating,
+        traktVotes = traktVotes,
+        mdbListRatings = mdbListRatings,
         genres = genres,
     )
 
