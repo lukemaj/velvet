@@ -79,4 +79,44 @@ class VelvetExtractorsFactoryTest {
         assertEquals(MimeTypes.VIDEO_DOLBY_VISION, recorder.formats[1].sampleMimeType)
         assertEquals(1, recorder.metadataCount)
     }
+
+    /** A TrueHD access unit start: 4-byte unit header, then a major sync per MediaInfoLib/FFmpeg. */
+    private fun trueHdAccessUnit(substreamInfo: Int): ByteArray = byteArrayOf(
+        0x10, 0x00, 0x00, 0x00, // check nibble + access unit length, input timing
+        0xF8.toByte(), 0x72, 0x6F, 0xBA.toByte(), // format_sync, TrueHD
+        0x00, 0x00, 0x00, 0x00, // format_info
+        0xB7.toByte(), 0x52, // signature
+        0x00, 0x00, 0x00, 0x00, // flags, reserved
+        0x80.toByte(), 0x00, // variable_rate, peak_data_rate
+        0x40, // substreams = 4, extended_substream_info = 0
+        substreamInfo.toByte(), // top bit: 16-channel presentation present
+        0x00, 0x00, 0x00, 0x00,
+    )
+
+    @Test
+    fun marksTrueHdWithASixteenChannelPresentationAsAtmos() {
+        data class Case(val name: String, val bytes: ByteArray, val atmos: Boolean)
+        val cases = listOf(
+            Case("16-channel presentation present", trueHdAccessUnit(0x80), true),
+            Case("7.1 TrueHD without Atmos", trueHdAccessUnit(0x48), false),
+            Case("no major sync in the sample", ByteArray(24) { 0x11 }, false),
+        )
+        for (case in cases) {
+            val recorder = RecordingTrackOutput()
+            val guarded = Eac3JocAndFormatGuardTrackOutput(recorder, C.TRACK_TYPE_AUDIO)
+            guarded.format(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_TRUEHD).setChannelCount(8).build())
+            guarded.sampleData(ParsableByteArray(case.bytes), case.bytes.size, TrackOutput.SAMPLE_DATA_PART_MAIN)
+            guarded.sampleMetadata(0L, C.BUFFER_FLAG_KEY_FRAME, case.bytes.size, 0, null)
+            assertEquals(case.name, case.atmos, TrueHdAtmos.isMarked(recorder.formats.last()))
+            assertEquals(case.name, MimeTypes.AUDIO_TRUEHD, recorder.formats.last().sampleMimeType)
+        }
+    }
+
+    @Test
+    fun addsMatroskaRoleFlagsToTheTrackFormat() {
+        val recorder = RecordingTrackOutput()
+        val guarded = Eac3JocAndFormatGuardTrackOutput(recorder, C.TRACK_TYPE_AUDIO, extraRoleFlags = C.ROLE_FLAG_COMMENTARY)
+        guarded.format(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).setRoleFlags(C.ROLE_FLAG_MAIN).build())
+        assertEquals(C.ROLE_FLAG_MAIN or C.ROLE_FLAG_COMMENTARY, recorder.formats.single().roleFlags)
+    }
 }
