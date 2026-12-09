@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.subtitles.SubtitleOffsetSteps
@@ -195,6 +196,7 @@ class PlayerState(
     private var lastPromptedSegment: SkipSegment? = null
     private var loadedSkipEngine: PlayerEngine? = null
     private var loadedSkipDurationMs: Long = 0L
+    private var loadedSkipChapters: List<ContainerChapter> = emptyList()
     private var lastSyncedOffsetKey: SubtitleOffsetKey? = null
     private var lastSyncedOffsetEngine: PlayerEngine? = null
     private var pendingSubtitlePick: Pair<PlayerEngine, com.velvet.core.model.tracks.TrackRef?>? = null
@@ -670,6 +672,7 @@ class PlayerState(
         skipLoadJob?.cancel()
         loadedSkipEngine = null
         loadedSkipDurationMs = 0L
+        loadedSkipChapters = emptyList()
         lastPromptedSegment = null
         dismissSkipPrompt()
         skipSegments = current.skipSegments
@@ -709,18 +712,33 @@ class PlayerState(
         val loaded = item ?: return
         val dur = e.measuredDurationMs
         if (dur <= 0L) return
-        if (e === loadedSkipEngine && dur == loadedSkipDurationMs) return
+        val chapters = e.chapters
+        if (e === loadedSkipEngine && dur == loadedSkipDurationMs && chapters == loadedSkipChapters) return
         val ep = if (season != null && episode != null) SkipQuery.Episode(season!!, episode!!) else null
         val anime = loaded.malId?.let { SkipQuery.AnimeEpisode(it, episode ?: 1) }
-        if (loaded.imdbId == null && anime == null) {
+        val kitsu = if (anime == null) {
+            loaded.kitsuId?.let { SkipQuery.KitsuEpisode(it, loaded.kitsuEpisode ?: episode ?: 1) }
+        } else {
+            null
+        }
+        if (loaded.imdbId == null && anime == null && kitsu == null && chapters.isEmpty()) {
             loadedSkipEngine = e
             loadedSkipDurationMs = dur
+            loadedSkipChapters = chapters
             return
         }
         loadedSkipEngine = e
         loadedSkipDurationMs = dur
+        loadedSkipChapters = chapters
         skipLoadJob?.cancel()
-        val query = SkipQuery(imdbId = loaded.imdbId, episode = ep, anime = anime, durationMs = dur)
+        val query = SkipQuery(
+            imdbId = loaded.imdbId,
+            episode = ep,
+            anime = anime,
+            durationMs = dur,
+            kitsu = kitsu,
+            chapters = chapters,
+        )
         skipLoadJob = scope.launch {
             val fetched = runCatching { data.skipSegments.load(query) }.getOrNull() ?: return@launch
             if (engine !== e) return@launch

@@ -36,3 +36,17 @@ val MIGRATION_3_4: Migration = object : Migration(3, 4) {
         db.execSQL("ALTER TABLE `title_track_memory` ADD COLUMN `subtitleExternalIdentity` TEXT")
     }
 }
+
+/**
+ * Adds [KitsuMalCacheEntity] (`kitsu_mal_cache`) so Kitsu-to-MyAnimeList id mappings are cached
+ * across playback sessions without touching viewer track memory or subtitle offsets.
+ */
+val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `kitsu_mal_cache` (" +
+                "`kitsuId` INTEGER NOT NULL, `malId` INTEGER, `updatedAtMs` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`kitsuId`))",
+        )
+    }
+}

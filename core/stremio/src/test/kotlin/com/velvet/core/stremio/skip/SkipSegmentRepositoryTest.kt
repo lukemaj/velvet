@@ -1,5 +1,6 @@
 package com.velvet.core.stremio.skip
 
+import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegment
@@ -8,6 +9,7 @@ import com.velvet.core.model.skip.SkipSegmentType.INTRO
 import com.velvet.core.model.skip.SkipSegments
 import com.velvet.core.model.skip.SkipSource
 import com.velvet.core.model.skip.SkipSource.ANI_SKIP
+import com.velvet.core.model.skip.SkipSource.CHAPTERS
 import com.velvet.core.model.skip.SkipSource.INTRO_DB
 import com.velvet.core.model.skip.SkipSource.THE_INTRO_DB
 import kotlinx.coroutines.CompletableDeferred
@@ -26,6 +28,7 @@ class SkipSegmentRepositoryTest {
     private val introDb = MockWebServer().apply { start() }
     private val theIntroDb = MockWebServer().apply { start() }
     private val aniSkip = MockWebServer().apply { start() }
+    private val kitsu = MockWebServer().apply { start() }
     private val http = OkHttpClient()
 
     @After
@@ -33,6 +36,7 @@ class SkipSegmentRepositoryTest {
         introDb.shutdown()
         theIntroDb.shutdown()
         aniSkip.shutdown()
+        kitsu.shutdown()
     }
 
     private fun MockWebServer.respond(code: Int, fixtureName: String? = null) {
@@ -40,11 +44,19 @@ class SkipSegmentRepositoryTest {
         enqueue(MockResponse().setResponseCode(code).setBody(body))
     }
 
-    private fun repository() = SkipSegmentRepository(
+    private fun repository(kitsuCache: InMemoryKitsuMalCache = InMemoryKitsuMalCache()) = SkipSegmentRepository(
         listOf(
             TheIntroDbSource(http, theIntroDb.url("v4").toString().trimEnd('/')),
             IntroDbSource(http, introDb.url("").toString().trimEnd('/')),
-            AniSkipSource(http, aniSkip.url("v2").toString().trimEnd('/')),
+            AniSkipSource(
+                http = http,
+                baseUrl = aniSkip.url("v2").toString().trimEnd('/'),
+                kitsuResolver = KitsuEdgeMalResolver(
+                    http = http,
+                    cache = kitsuCache,
+                    baseUrl = kitsu.url("api/edge").toString().trimEnd('/'),
+                ),
+            ),
         ),
     )
 
@@ -156,5 +168,161 @@ class SkipSegmentRepositoryTest {
             .load(SkipQuery("tt0000001", durationMs = 1_000_000))
         assertEquals(SkipSegments(listOf(SkipSegment(CREDITS, 900_000, 1_000_000, INTRO_DB)), setOf(THE_INTRO_DB)), result)
         assertEquals(4_000L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun containerChaptersMergeWithHighestPriorityAndWorkWithoutRemoteIds() = runBlocking {
+        val chapters = listOf(
+            ContainerChapter("Opening", 0, 90_000),
+            ContainerChapter("Episode", 90_000, 1_200_000),
+            ContainerChapter("End Credits", 1_200_000, 1_300_000),
+            ContainerChapter("Post-Credits Scene", 1_300_000, 1_340_000),
+        )
+        // Without any remote IDs, chapters alone still produce skip segments with zero HTTP requests.
+        val chaptersOnly = repository().load(
+            SkipQuery(imdbId = null, durationMs = 1_400_000, chapters = chapters),
+        )
+        assertEquals(
+            SkipSegments(
+                listOf(
+                    SkipSegment(INTRO, 0, 90_000, CHAPTERS),
+                    SkipSegment(CREDITS, 1_200_000, 1_300_000, CHAPTERS),
+                ),
+            ),
+            chaptersOnly,
+        )
+        assertEquals(0, theIntroDb.requestCount + introDb.requestCount + aniSkip.requestCount)
+
+        // When remote sources also answer, chapters win for types they define and their
+        // Post-Credits Scene protects remote credits too.
+        theIntroDb.respond(200, "theintrodb-episode.json")
+        introDb.respond(200, "introdb-untimed.json")
+        val merged = repository().load(
+            SkipQuery(
+                imdbId = "tt0000001",
+                episode = SkipQuery.Episode(1, 1),
+                durationMs = 1_400_000,
+                chapters = listOf(
+                    ContainerChapter("Opening", 5_000, 85_000),
+                    ContainerChapter("Episode", 85_000, 1_360_000),
+                    ContainerChapter("Post-Credits Scene", 1_360_000, 1_390_000),
+                ),
+            ),
+        )
+        assertEquals(
+            SkipSegments(
+                listOf(
+                    SkipSegment(INTRO, 5_000, 85_000, CHAPTERS),
+                    SkipSegment(CREDITS, 1_332_115, 1_360_000, THE_INTRO_DB),
+                ),
+            ),
+            merged,
+        )
+    }
+
+    @Test
+    fun kitsuEpisodeMapsToMalIdForAniSkipAndReusesCachedMappingAcrossEpisodes() = runBlocking {
+        val cache = InMemoryKitsuMalCache()
+        val repo = repository(cache)
+
+        kitsu.respond(200, "kitsu-mapping-found.json")
+        aniSkip.respond(200, "aniskip-found.json")
+        val ep1 = repo.load(
+            SkipQuery(
+                imdbId = null,
+                durationMs = 1_480_155,
+                kitsu = SkipQuery.KitsuEpisode(kitsuId = 12L, episode = 1),
+            ),
+        )
+        assertEquals(
+            SkipSegments(
+                listOf(
+                    SkipSegment(INTRO, 57_397, 145_737, ANI_SKIP),
+                    SkipSegment(CREDITS, 1_357_923, 1_480_000, ANI_SKIP),
+                ),
+            ),
+            ep1,
+        )
+        assertEquals("/v2/skip-times/21/1?types=op&types=ed&types=recap&episodeLength=1480", aniSkip.takeRequest().path)
+        assertEquals(1, kitsu.requestCount)
+
+        // Episode 2 of the same Kitsu series reuses the cached MAL id (zero extra Kitsu requests).
+        aniSkip.respond(200, "aniskip-found.json")
+        val ep2 = repo.load(
+            SkipQuery(
+                imdbId = null,
+                durationMs = 1_480_155,
+                kitsu = SkipQuery.KitsuEpisode(kitsuId = 12L, episode = 2),
+            ),
+        )
+        assertEquals(2, ep2.segments.size)
+        assertEquals("/v2/skip-times/21/2?types=op&types=ed&types=recap&episodeLength=1480", aniSkip.takeRequest().path)
+        assertEquals(1, kitsu.requestCount)
+    }
+
+    @Test
+    fun failedOrEmptyKitsuLookupLeavesOtherSourcesWorkingAndReportsAniSkipState() = runBlocking {
+        // Kitsu 500 -> AniSkip reported failed; TheIntroDB still answers.
+        theIntroDb.respond(200, "theintrodb-episode.json")
+        introDb.respond(200, "introdb-untimed.json")
+        kitsu.respond(500)
+        val failed = repository().load(
+            SkipQuery(
+                imdbId = "tt0000001",
+                episode = SkipQuery.Episode(1, 1),
+                durationMs = 1_400_000,
+                kitsu = SkipQuery.KitsuEpisode(kitsuId = 12L, episode = 1),
+            ),
+        )
+        assertEquals(
+            SkipSegments(
+                segments = listOf(
+                    SkipSegment(INTRO, 0, 23_346, THE_INTRO_DB),
+                    SkipSegment(CREDITS, 1_332_115, 1_400_000, THE_INTRO_DB),
+                ),
+                failedSources = setOf(ANI_SKIP),
+            ),
+            failed,
+        )
+        assertEquals(0, aniSkip.requestCount)
+
+        // Kitsu empty mapping -> AniSkip empty (not failed); TheIntroDB still answers.
+        theIntroDb.respond(200, "theintrodb-episode.json")
+        introDb.respond(200, "introdb-untimed.json")
+        kitsu.respond(200, "kitsu-mapping-empty.json")
+        val empty = repository().load(
+            SkipQuery(
+                imdbId = "tt0000001",
+                episode = SkipQuery.Episode(1, 1),
+                durationMs = 1_400_000,
+                kitsu = SkipQuery.KitsuEpisode(kitsuId = 99L, episode = 1),
+            ),
+        )
+        assertEquals(
+            SkipSegments(
+                segments = listOf(
+                    SkipSegment(INTRO, 0, 23_346, THE_INTRO_DB),
+                    SkipSegment(CREDITS, 1_332_115, 1_400_000, THE_INTRO_DB),
+                ),
+                failedSources = emptySet(),
+            ),
+            empty,
+        )
+        assertEquals(0, aniSkip.requestCount)
+    }
+
+    @Test
+    fun directMalIdSkipsKitsuLookup() = runBlocking {
+        aniSkip.respond(200, "aniskip-found.json")
+        val result = repository().load(
+            SkipQuery(
+                imdbId = null,
+                anime = SkipQuery.AnimeEpisode(malId = 1L, episode = 1),
+                durationMs = 1_480_155,
+                kitsu = SkipQuery.KitsuEpisode(kitsuId = 12L, episode = 1),
+            ),
+        )
+        assertEquals(2, result.segments.size)
+        assertEquals(0, kitsu.requestCount)
     }
 }

@@ -30,9 +30,11 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mkv.EbmlProcessor
 import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleExtractor
 import androidx.media3.extractor.text.SubtitleParser
+import com.velvet.core.model.skip.ContainerChapter
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -56,6 +58,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
     private val delegate: ExtractorsFactory = DefaultExtractorsFactory(),
+    private val onChapters: (List<ContainerChapter>) -> Unit = {},
 ) : ExtractorsFactory {
 
     override fun createExtractors(): Array<Extractor> =
@@ -69,18 +72,19 @@ internal class VelvetExtractorsFactory(
 
     private fun wrapExtractors(extractors: Array<Extractor>): Array<Extractor> =
         Array(extractors.size) { idx ->
-            val extractor = extractors[idx]
-            if (extractor is MatroskaExtractor) {
-                // Same configuration DefaultExtractorsFactory uses by default (this factory never
-                // forwards subtitle settings to it): parsed subtitles, no extra Matroska flags.
-                val withFlags = TrackFlagsMatroskaExtractor()
-                MatroskaJocAndFormatGuardExtractor(
-                    withFlags,
-                    roleFlagsFor = { trackNumber -> withFlags.roleFlags(trackNumber) },
-                    languageFor = { trackNumber -> withFlags.bcp47Language(trackNumber) },
-                )
-            } else {
-                extractor
+            when (val extractor = extractors[idx]) {
+                is MatroskaExtractor -> {
+                    // Same configuration DefaultExtractorsFactory uses by default (this factory never
+                    // forwards subtitle settings to it): parsed subtitles, no extra Matroska flags.
+                    val withFlags = TrackFlagsMatroskaExtractor(onChapters = onChapters)
+                    MatroskaJocAndFormatGuardExtractor(
+                        withFlags,
+                        roleFlagsFor = { trackNumber -> withFlags.roleFlags(trackNumber) },
+                        languageFor = { trackNumber -> withFlags.bcp47Language(trackNumber) },
+                    )
+                }
+                is Mp4Extractor -> Mp4ChaptersExtractor(extractor, onChapters = onChapters)
+                else -> extractor
             }
         }
 }
@@ -396,59 +400,247 @@ internal class Eac3JocAndFormatGuardTrackOutput(
 }
 
 /**
- * [MatroskaExtractor] that also reads `FlagHearingImpaired` (0x55AB), `FlagVisualImpaired` (0x55AC)
- * and `FlagCommentary` (0x55AF), which Media3 1.9.0 skips, as Media3 role flags per track number.
+ * [MatroskaExtractor] that also reads:
+ * - `FlagHearingImpaired` (0x55AB), `FlagVisualImpaired` (0x55AC), `FlagCommentary` (0x55AF) and
+ *   `LanguageBCP47` (0x22B59D), which Media3 1.9.0 skips.
+ * - `Chapters` (0x1043A770) -> `EditionEntry` (0x45B9) -> `ChapterAtom` (0xB6) -> `ChapterDisplay`
+ *   (0x80) in-band as the header is already being read, adding zero extra HTTP range requests.
  */
 @OptIn(UnstableApi::class)
-internal class TrackFlagsMatroskaExtractor : MatroskaExtractor(DefaultSubtitleParserFactory(), 0) {
+internal class TrackFlagsMatroskaExtractor(
+    private val onChapters: (List<ContainerChapter>) -> Unit = {},
+) : MatroskaExtractor(DefaultSubtitleParserFactory(), 0) {
     private val pending = java.util.IdentityHashMap<Any, Int>()
     private val byTrackNumber = HashMap<Int, Int>()
     private val pendingLanguage = java.util.IdentityHashMap<Any, String>()
     private val languageByTrackNumber = HashMap<Int, String>()
+
+    private data class ChapterDisplayDraft(
+        var text: String? = null,
+        var language: String? = null,
+        var languageBcp47: String? = null,
+    )
+
+    private data class ChapterDraft(
+        var startNs: Long? = null,
+        var endNs: Long? = null,
+        var hidden: Boolean = false,
+        var enabled: Boolean = true,
+        val displays: MutableList<ChapterDisplayDraft> = mutableListOf(),
+    )
+
+    private data class EditionDraft(
+        var isDefault: Boolean = false,
+        var hidden: Boolean = false,
+        val chapters: MutableList<ContainerChapter> = mutableListOf(),
+    )
+
+    private var inChapters = false
+    private val editions = mutableListOf<EditionDraft>()
+    private var currentEdition: EditionDraft? = null
+    private var chapterDepth = 0
+    private var currentChapter: ChapterDraft? = null
+    private var currentDisplay: ChapterDisplayDraft? = null
+
+    /** Chapters extracted from the chosen edition, if any. */
+    var extractedChapters: List<ContainerChapter> = emptyList()
+        private set
 
     fun roleFlags(trackNumber: Int): Int = byTrackNumber[trackNumber] ?: 0
 
     /** The track's `LanguageBCP47` (pt-BR, zh-Hant), which Matroska prefers over the legacy `Language`. */
     fun bcp47Language(trackNumber: Int): String? = languageByTrackNumber[trackNumber]
 
+    override fun seek(position: Long, timeUs: Long) {
+        resetChapterDrafts()
+        super.seek(position, timeUs)
+    }
+
+    override fun isLevel1Element(id: Int): Boolean =
+        id == ID_CHAPTERS || super.isLevel1Element(id)
+
     override fun getElementType(id: Int): Int = when (id) {
         in ROLE_BY_ELEMENT -> EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT
         ID_LANGUAGE_BCP47 -> EbmlProcessor.ELEMENT_TYPE_STRING
+        ID_CHAPTERS, ID_EDITION_ENTRY, ID_CHAPTER_ATOM, ID_CHAPTER_DISPLAY -> EbmlProcessor.ELEMENT_TYPE_MASTER
+        ID_EDITION_FLAG_HIDDEN, ID_EDITION_FLAG_DEFAULT,
+        ID_CHAPTER_TIME_START, ID_CHAPTER_TIME_END,
+        ID_CHAPTER_FLAG_HIDDEN, ID_CHAPTER_FLAG_ENABLED -> EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT
+        ID_CHAP_LANGUAGE, ID_CHAP_LANGUAGE_BCP47 -> EbmlProcessor.ELEMENT_TYPE_STRING
+        ID_CHAP_STRING -> EbmlProcessor.ELEMENT_TYPE_BINARY
         else -> super.getElementType(id)
     }
 
-    override fun stringElement(id: Int, value: String) {
-        if (id == ID_LANGUAGE_BCP47) {
-            if (value.isNotBlank()) pendingLanguage[getCurrentTrack(id)] = value.trim()
-        } else {
-            super.stringElement(id, value)
+    override fun startMasterElement(id: Int, contentPosition: Long, contentSize: Long) {
+        when (id) {
+            ID_CHAPTERS -> {
+                resetChapterDrafts()
+                inChapters = true
+            }
+            ID_EDITION_ENTRY -> if (inChapters) {
+                currentEdition = EditionDraft()
+                chapterDepth = 0
+                currentChapter = null
+                currentDisplay = null
+            }
+            ID_CHAPTER_ATOM -> if (currentEdition != null) {
+                chapterDepth++
+                if (chapterDepth == 1) {
+                    currentChapter = ChapterDraft()
+                    currentDisplay = null
+                }
+            }
+            ID_CHAPTER_DISPLAY -> if (chapterDepth == 1 && currentChapter != null) {
+                currentDisplay = ChapterDisplayDraft()
+            }
+            else -> super.startMasterElement(id, contentPosition, contentSize)
         }
     }
 
-    override fun integerElement(id: Int, value: Long) {
-        val role = ROLE_BY_ELEMENT[id]
-        if (role == null) {
-            super.integerElement(id, value)
+    override fun stringElement(id: Int, value: String) {
+        when (id) {
+            ID_LANGUAGE_BCP47 -> if (value.isNotBlank()) pendingLanguage[getCurrentTrack(id)] = value.trim()
+            ID_CHAP_LANGUAGE -> if (chapterDepth == 1) {
+                currentDisplay?.language = value.trim().takeIf { it.isNotEmpty() }
+            }
+            ID_CHAP_LANGUAGE_BCP47 -> if (chapterDepth == 1) {
+                currentDisplay?.languageBcp47 = value.trim().takeIf { it.isNotEmpty() }
+            }
+            else -> super.stringElement(id, value)
+        }
+    }
+
+    override fun binaryElement(id: Int, contentSize: Int, input: ExtractorInput) {
+        if (id != ID_CHAP_STRING) {
+            super.binaryElement(id, contentSize, input)
             return
         }
-        if (value == 1L) {
-            val track = getCurrentTrack(id)
-            pending[track] = (pending[track] ?: 0) or role
+        val display = if (chapterDepth == 1) currentDisplay else null
+        if (display == null || contentSize <= 0 || contentSize > MAX_CHAP_STRING_BYTES) {
+            if (contentSize > 0) input.skipFully(contentSize)
+            return
+        }
+        val bytes = ByteArray(contentSize)
+        input.readFully(bytes, 0, contentSize)
+        var end = contentSize
+        while (end > 0 && bytes[end - 1] == 0.toByte()) {
+            end--
+        }
+        display.text = String(bytes, 0, end, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+    }
+
+    override fun integerElement(id: Int, value: Long) {
+        when (id) {
+            ID_EDITION_FLAG_HIDDEN -> if (chapterDepth == 0) currentEdition?.hidden = (value == 1L)
+            ID_EDITION_FLAG_DEFAULT -> if (chapterDepth == 0) currentEdition?.isDefault = (value == 1L)
+            ID_CHAPTER_TIME_START -> if (chapterDepth == 1 && value >= 0L) currentChapter?.startNs = value
+            ID_CHAPTER_TIME_END -> if (chapterDepth == 1 && value >= 0L) currentChapter?.endNs = value
+            ID_CHAPTER_FLAG_HIDDEN -> if (chapterDepth == 1) currentChapter?.hidden = (value == 1L)
+            ID_CHAPTER_FLAG_ENABLED -> if (chapterDepth == 1) currentChapter?.enabled = (value != 0L)
+            else -> {
+                val role = ROLE_BY_ELEMENT[id]
+                if (role == null) {
+                    super.integerElement(id, value)
+                    return
+                }
+                if (value == 1L) {
+                    val track = getCurrentTrack(id)
+                    pending[track] = (pending[track] ?: 0) or role
+                }
+            }
         }
     }
 
     override fun endMasterElement(id: Int) {
-        if (id == ID_TRACK_ENTRY) {
-            val track = getCurrentTrack(id)
-            pending.remove(track)?.let { byTrackNumber[track.number] = it }
-            pendingLanguage.remove(track)?.let { languageByTrackNumber[track.number] = it }
+        when (id) {
+            ID_CHAPTER_DISPLAY -> {
+                if (chapterDepth == 1) {
+                    currentDisplay?.let { currentChapter?.displays?.add(it) }
+                    currentDisplay = null
+                }
+            }
+            ID_CHAPTER_ATOM -> {
+                if (chapterDepth == 1) {
+                    val draft = currentChapter
+                    if (draft != null && !draft.hidden && draft.enabled && draft.startNs != null) {
+                        val startMs = draft.startNs!! / 1_000_000L
+                        val endMs = draft.endNs?.let { it / 1_000_000L }?.takeIf { it > startMs }
+                        currentEdition?.chapters?.add(
+                            ContainerChapter(
+                                title = selectChapterTitle(draft.displays),
+                                startMs = startMs,
+                                endMs = endMs,
+                            ),
+                        )
+                    }
+                    currentChapter = null
+                    currentDisplay = null
+                }
+                if (chapterDepth > 0) chapterDepth--
+            }
+            ID_EDITION_ENTRY -> {
+                currentEdition?.let { editions.add(it) }
+                currentEdition = null
+                currentChapter = null
+                currentDisplay = null
+                chapterDepth = 0
+            }
+            ID_CHAPTERS -> {
+                val visible = editions.filter { !it.hidden && it.chapters.isNotEmpty() }
+                val chosen = visible.firstOrNull { it.isDefault } ?: visible.firstOrNull()
+                val result = chosen?.chapters?.toList().orEmpty()
+                resetChapterDrafts()
+                if (result.isNotEmpty()) {
+                    extractedChapters = result
+                    onChapters(result)
+                }
+            }
+            ID_TRACK_ENTRY -> {
+                val track = getCurrentTrack(id)
+                pending.remove(track)?.let { byTrackNumber[track.number] = it }
+                pendingLanguage.remove(track)?.let { languageByTrackNumber[track.number] = it }
+                super.endMasterElement(id)
+            }
+            else -> super.endMasterElement(id)
         }
-        super.endMasterElement(id)
+    }
+
+    private fun resetChapterDrafts() {
+        inChapters = false
+        editions.clear()
+        currentEdition = null
+        chapterDepth = 0
+        currentChapter = null
+        currentDisplay = null
+    }
+
+    private fun selectChapterTitle(displays: List<ChapterDisplayDraft>): String? {
+        val withText = displays.filter { it.text != null }
+        if (withText.isEmpty()) return null
+        val english = withText.firstOrNull { d ->
+            val lang = (d.languageBcp47 ?: d.language ?: "eng").lowercase()
+            lang == "eng" || lang == "en" || lang.startsWith("en-") || lang.startsWith("en_")
+        }
+        return (english ?: withText.first()).text
     }
 
     private companion object {
         const val ID_TRACK_ENTRY = 0xAE
         const val ID_LANGUAGE_BCP47 = 0x22B59D
+        const val ID_CHAPTERS = 0x1043A770
+        const val ID_EDITION_ENTRY = 0x45B9
+        const val ID_EDITION_FLAG_HIDDEN = 0x45BD
+        const val ID_EDITION_FLAG_DEFAULT = 0x45DB
+        const val ID_CHAPTER_ATOM = 0xB6
+        const val ID_CHAPTER_TIME_START = 0x91
+        const val ID_CHAPTER_TIME_END = 0x92
+        const val ID_CHAPTER_FLAG_HIDDEN = 0x98
+        const val ID_CHAPTER_FLAG_ENABLED = 0x4598
+        const val ID_CHAPTER_DISPLAY = 0x80
+        const val ID_CHAP_STRING = 0x85
+        const val ID_CHAP_LANGUAGE = 0x437C
+        const val ID_CHAP_LANGUAGE_BCP47 = 0x437D
+        const val MAX_CHAP_STRING_BYTES = 4096
         val ROLE_BY_ELEMENT = mapOf(
             0x55AB to C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND,
             0x55AC to C.ROLE_FLAG_DESCRIBES_VIDEO,

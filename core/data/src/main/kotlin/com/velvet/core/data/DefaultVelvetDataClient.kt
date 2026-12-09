@@ -47,6 +47,7 @@ import com.velvet.core.storage.data.CatalogCacheEntity
 import com.velvet.core.storage.data.CompletedScrobbleEntity
 import com.velvet.core.storage.data.ConsumedTraktHistoryEntity
 import com.velvet.core.storage.data.InstalledAddonEntity
+import com.velvet.core.storage.data.KitsuMalCacheStore
 import com.velvet.core.storage.data.LibraryItemEntity
 import com.velvet.core.storage.data.MetaCacheEntity
 import com.velvet.core.storage.data.OfflineMutationEntity
@@ -232,6 +233,11 @@ class DefaultVelvetDataClient private constructor(
     /** Per-stream, per-track subtitle timing offsets backed by the shared [VelvetDataDatabase]. */
     val subtitleOffsetStore: SubtitleOffsetStore by lazy {
         SubtitleOffsetStore(database.subtitleOffsetDao(), clockMs)
+    }
+
+    /** Cached Kitsu-to-MyAnimeList id mappings backed by the shared [VelvetDataDatabase]. */
+    val kitsuMalCacheStore: KitsuMalCacheStore by lazy {
+        KitsuMalCacheStore(database.kitsuMalCacheDao())
     }
 
     init {

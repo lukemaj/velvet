@@ -349,6 +349,37 @@ class MappingTest {
     }
 
     @Test
+    fun kitsuVideoAndContentIdsExtractKitsuIdAndEpisode() {
+        assertEquals(
+            com.velvet.core.model.skip.SkipQuery.KitsuEpisode(55L, 12),
+            kitsuEpisodeOf(videoId = "kitsu:55:12", contentId = "kitsu:55"),
+        )
+        // Video id wins over content id when a multi-season Kitsu addon uses a season-specific id.
+        assertEquals(
+            com.velvet.core.model.skip.SkipQuery.KitsuEpisode(200L, 3),
+            kitsuEpisodeOf(videoId = "kitsu:200:3", contentId = "kitsu:100"),
+        )
+        // Four-part synthesized fallback `kitsu:<id>:<season>:<episode>` picks the episode, not season.
+        assertEquals(
+            com.velvet.core.model.skip.SkipQuery.KitsuEpisode(55L, 12),
+            kitsuEpisodeOf(videoId = "kitsu:55:2:12", contentId = "kitsu:55"),
+        )
+        // Bare movie/OVA id defaults to fallbackEpisode or 1.
+        assertEquals(
+            com.velvet.core.model.skip.SkipQuery.KitsuEpisode(99L, 1),
+            kitsuEpisodeOf(videoId = "kitsu:99", contentId = "kitsu:99"),
+        )
+        assertEquals(
+            com.velvet.core.model.skip.SkipQuery.KitsuEpisode(99L, 4),
+            kitsuEpisodeOf(videoId = "kitsu:99", contentId = "kitsu:99", fallbackEpisode = 4),
+        )
+        // Invalid or non-Kitsu ids return null.
+        assertNull(kitsuEpisodeOf(videoId = "tt1234567:1:1", contentId = "tt1234567"))
+        assertNull(kitsuEpisodeOf(videoId = "kitsu:0:1"))
+        assertNull(kitsuEpisodeOf(videoId = "kitsu:abc:1"))
+    }
+
+    @Test
     fun streamSubtitlesAreCarriedOnSourceOptionAndMergedWithAddonSubtitles() {
         val streamSub = com.velvet.core.model.ExternalSubtitle(
             id = "s1",

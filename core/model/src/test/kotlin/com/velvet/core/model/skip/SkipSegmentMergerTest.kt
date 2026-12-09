@@ -245,4 +245,38 @@ class SkipSegmentMergerTest {
             SkipSegmentMerger.merge(evidence, 1_300_000),
         )
     }
+
+    @Test
+    fun chapterExplicitEndBoundsSparseAndOverlappingChaptersWithoutSkippingContent() {
+        // Sparse MKV chapter list: only Opening (0..90s) is marked, with explicit ChapterTimeEnd,
+        // and no following chapter for the rest of the 24-minute episode. It must stop at 90s,
+        // never jump to the end of the episode.
+        val sparse = listOf(ContainerChapter("Opening", startMs = 0, endMs = 90_000))
+        assertEquals(
+            listOf(out(INTRO, 0, 90_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(sparse, 1_440_000), 1_440_000),
+        )
+
+        // Malformed ChapterTimeEnd extending past the next chapter's start is clamped to nextStart
+        // so it never skips into the episode.
+        val overlapping = listOf(
+            ContainerChapter("Opening", startMs = 0, endMs = 300_000),
+            ContainerChapter("Episode", startMs = 90_000, endMs = 1_300_000),
+        )
+        assertEquals(
+            listOf(out(INTRO, 0, 90_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(overlapping, 1_440_000), 1_440_000),
+        )
+
+        // Negative start time is dropped and inverted explicit end never produces a backward jump.
+        val malformed = listOf(
+            ContainerChapter("Recap", startMs = -5_000, endMs = 10_000),
+            ContainerChapter("Opening", startMs = 30_000, endMs = 10_000),
+            ContainerChapter("Episode", startMs = 90_000),
+        )
+        assertEquals(
+            listOf(out(INTRO, 30_000, 90_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(malformed, 1_440_000), 1_440_000),
+        )
+    }
 }

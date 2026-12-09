@@ -105,7 +105,9 @@ class AppGraph(context: Context) {
             session = { real.sessionNumber },
         )
     }
-    private val skipSegmentRepository by lazy { SkipSegmentRepository.withPublicSources(OkHttpClient()) }
+    private val skipSegmentRepository by lazy {
+        SkipSegmentRepository.withPublicSources(OkHttpClient(), kitsuMalCache = client.kitsuMalCacheStore)
+    }
     private val skipSegments = SkipSegmentLoader { query ->
         withContext(Dispatchers.IO) {
             skipSegmentRepository.load(query).segments.mapNotNull { it.toUiSkipSegment(query.durationMs) }

@@ -478,4 +478,27 @@ class ControllerEngineTest {
         )
         created0.release()
     }
+
+    @Test
+    fun controllerEngineForwardsContainerChaptersFromControllerUiState() = runTest {
+        val stub = Stub()
+        val engine = engine(stub = stub)
+        runCurrent()
+        assertEquals(emptyList<com.velvet.core.model.skip.ContainerChapter>(), engine.chapters)
+
+        val expected = listOf(
+            com.velvet.core.model.skip.ContainerChapter("Opening", 0L, 4_000L),
+            com.velvet.core.model.skip.ContainerChapter("Episode", 4_000L, 20_000L),
+        )
+        stub.state.value = PlayerUiState(
+            status = "READY",
+            playbackState = Player.STATE_READY,
+            durationMs = 20_000L,
+            chapters = expected,
+        )
+        runCurrent()
+        assertEquals(expected, engine.chapters)
+        assertEquals(20_000L, engine.measuredDurationMs)
+        engine.release()
+    }
 }

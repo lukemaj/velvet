@@ -2,7 +2,10 @@ package com.velvet.feature.player
 
 import androidx.media3.common.MimeTypes
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.skip.SkipQuery
+import com.velvet.core.model.skip.SkipSegmentMerger
+import com.velvet.core.model.skip.SkipSegmentType
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.tracks.AudioOutput
 import com.velvet.core.model.tracks.AudioTrackCandidate
@@ -76,6 +79,7 @@ class PlayerM4WiringTest {
         override val error: String? = null
         override val video: VideoOutput? = null
         override var tracks: PlayerTracks = initialTracks
+        override var chapters: List<ContainerChapter> = emptyList()
 
         val selectedAudio = mutableListOf<TrackRef>()
         val selectedSubtitles = mutableListOf<TrackRef?>()
@@ -444,6 +448,142 @@ class PlayerM4WiringTest {
         advanceTimeBy(SKIP_HIDE_MS + 100L)
         runCurrent()
         assertFalse("unfocused Skip button auto-hides", state.skipPromptVisible)
+    }
+
+    @Test
+    fun kitsuPlaybackItemPassesKitsuEpisodeToSkipLoaderWithoutImdbOrMalId() = runTest {
+        val queries = mutableListOf<SkipQuery>()
+        val kitsuItem = sampleItem(imdbId = null).copy(
+            title = Title("series:kitsu:12", "Fixture Anime", TitleKind.Series),
+            episode = Episode(1, 5, "Episode 5"),
+            videoId = "kitsu:12:5",
+            imdbId = null,
+            malId = null,
+            kitsuId = 12L,
+            kitsuEpisode = 5,
+        )
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L, initialTracks = sampleTracks)
+        val state = makePlayer(
+            item = kitsuItem,
+            engineFactory = { _, _ -> engine },
+            skipLoader = { query ->
+                queries += query
+                listOf(SkipSegment(57_000L, 145_000L, "Skip intro"))
+            },
+        )
+        runCurrent()
+
+        assertEquals(1, queries.size)
+        assertNull(queries[0].imdbId)
+        assertNull(queries[0].anime)
+        assertEquals(SkipQuery.KitsuEpisode(kitsuId = 12L, episode = 5), queries[0].kitsu)
+        assertEquals(1_440_000L, queries[0].durationMs)
+        assertEquals(listOf(SkipSegment(57_000L, 145_000L, "Skip intro")), state.skipSegments)
+    }
+
+    @Test
+    fun containerChaptersLoadWithoutRemoteIdsStopBeforePostCreditsAndNeverSeekBackward() = runTest {
+        val chapters = listOf(
+            ContainerChapter("Opening", 0L, 4_000L),
+            ContainerChapter("Episode", 4_000L, 12_000L),
+            ContainerChapter("End Credits", 12_000L, 16_000L),
+            ContainerChapter("Post-Credits Scene", 16_000L, 18_000L),
+            ContainerChapter("Credits", 18_000L, 20_000L),
+        )
+        val localItem = sampleItem(imdbId = null).copy(imdbId = null, malId = null, kitsuId = null, kitsuEpisode = null)
+        val engine = FakeEngine(measuredDurationMs = 20_000L, initialTracks = sampleTracks, posMs = 1_000L).apply {
+            this.chapters = chapters
+        }
+        val state = makePlayer(
+            item = localItem,
+            engineFactory = { _, _ -> engine },
+            skipLoader = { query ->
+                SkipSegmentMerger.merge(
+                    SkipSegmentMerger.chapterEvidence(query.chapters, query.durationMs),
+                    query.durationMs,
+                ).mapNotNull { seg ->
+                    val end = seg.endMs ?: query.durationMs
+                    if (end <= seg.startMs) return@mapNotNull null
+                    val label = when (seg.type) {
+                        SkipSegmentType.INTRO -> "Skip intro"
+                        SkipSegmentType.RECAP -> "Skip recap"
+                        SkipSegmentType.CREDITS -> "Skip credits"
+                        SkipSegmentType.PREVIEW -> "Skip preview"
+                    }
+                    SkipSegment(seg.startMs, end, label)
+                }
+            },
+        )
+        runCurrent()
+
+        assertEquals(
+            listOf(
+                SkipSegment(0L, 4_000L, "Skip intro"),
+                SkipSegment(12_000L, 16_000L, "Skip credits"),
+                SkipSegment(18_000L, 20_000L, "Skip credits"),
+            ),
+            state.skipSegments,
+        )
+
+        // Hide HUD and verify Skip intro jumps to 4_000 (never into Episode content).
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        engine.posMs = 1_500L
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        assertEquals("Skip intro", state.segment?.label)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(4_000L, engine.seeks.last())
+
+        // Enter End Credits -> Skip credits stops at 16_000 (Post-Credits Scene start).
+        engine.posMs = 13_000L
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        assertEquals("Skip credits", state.segment?.label)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(16_000L, engine.seeks.last())
+
+        // Inside Post-Credits Scene -> no Skip button shown.
+        engine.posMs = 16_500L
+        state.hiddenPoll()
+        assertFalse(state.skipPromptVisible)
+        assertNull(state.segment)
+
+        // Focus Skip inside Credits, advance past end before pressing Enter -> never seeks backward.
+        engine.posMs = 18_500L
+        state.hiddenPoll()
+        state.onRemoteKey(RemoteKey.Up)
+        assertTrue(state.skipPromptFocused)
+        engine.posMs = 20_000L
+        val seeksBefore = engine.seeks.size
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("stale chapter Skip button must never seek backward", seeksBefore, engine.seeks.size)
+    }
+
+    @Test
+    fun lateArrivingChaptersTriggerSkipReload() = runTest {
+        val queries = mutableListOf<SkipQuery>()
+        val localItem = sampleItem(imdbId = null).copy(imdbId = null, malId = null, kitsuId = null, kitsuEpisode = null)
+        val engine = FakeEngine(measuredDurationMs = 20_000L, initialTracks = sampleTracks, posMs = 500L)
+        val state = makePlayer(
+            item = localItem,
+            engineFactory = { _, _ -> engine },
+            skipLoader = { query ->
+                queries += query
+                if (query.chapters.isEmpty()) emptyList() else listOf(SkipSegment(0L, 4_000L, "Skip intro"))
+            },
+        )
+        runCurrent()
+        assertTrue("no remote ids and no chapters yet -> skip loader not called", queries.isEmpty())
+
+        engine.chapters = listOf(ContainerChapter("Opening", 0L, 4_000L), ContainerChapter("Episode", 4_000L, 20_000L))
+        state.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(1, queries.size)
+        assertEquals(2, queries[0].chapters.size)
+        assertEquals(listOf(SkipSegment(0L, 4_000L, "Skip intro")), state.skipSegments)
     }
 
     @Test

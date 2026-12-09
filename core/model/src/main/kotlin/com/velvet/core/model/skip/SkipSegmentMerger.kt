@@ -46,9 +46,17 @@ object SkipSegmentMerger {
 
     /** Classifies container chapters by title; untitled or ordinary chapters say nothing. */
     fun chapterEvidence(chapters: List<ContainerChapter>, durationMs: Long?): List<SkipEvidence> {
-        val sorted = chapters.sortedBy { it.startMs }
+        val sorted = chapters.filter { it.startMs >= 0L }.sortedBy { it.startMs }
+        val knownDuration = durationMs?.takeIf { it > 0 }
         return sorted.mapIndexedNotNull { i, chapter ->
-            val endMs = sorted.getOrNull(i + 1)?.startMs ?: durationMs?.takeIf { it > 0 }
+            val nextStart = sorted.getOrNull(i + 1)?.startMs
+            val explicitEnd = chapter.endMs?.takeIf { it > chapter.startMs }
+            val endMs = when {
+                explicitEnd != null && nextStart != null -> minOf(explicitEnd, nextStart)
+                explicitEnd != null -> explicitEnd
+                nextStart != null -> nextStart
+                else -> knownDuration
+            }
             when (val kind = classify(chapter.title)) {
                 null -> null
                 ChapterKind.Scene -> SkipEvidence.ProtectedScene(SkipSource.CHAPTERS, chapter.startMs, endMs)

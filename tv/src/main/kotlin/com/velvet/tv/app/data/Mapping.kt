@@ -10,6 +10,7 @@ import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistKey
+import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegment as CoreSkipSegment
 import com.velvet.core.model.skip.SkipSegmentType
 import com.velvet.core.model.tracks.LanguageCodes
@@ -403,12 +404,49 @@ fun seedersIn(text: String): Int? = SEEDERS.find(text)?.groupValues?.get(1)?.toI
 
 private val IMDB_ID_PREFIX = Regex("^(tt[0-9]{7,})(?::|$)")
 private val MAL_ID_PREFIX = Regex("^mal:([0-9]+)(?::|$)", RegexOption.IGNORE_CASE)
+private val KITSU_EPISODE = Regex("^kitsu:([0-9]+):([0-9]+)$", RegexOption.IGNORE_CASE)
+private val KITSU_SEASON_EPISODE = Regex("^kitsu:([0-9]+):[0-9]+:([0-9]+)$", RegexOption.IGNORE_CASE)
+private val KITSU_SERIES = Regex("^kitsu:([0-9]+)$", RegexOption.IGNORE_CASE)
 
 /** Extracts an IMDb id (`tt...`) from a Stremio content or video id. Null when absent. */
 fun imdbIdOf(id: String?): String? = id?.trim()?.let { IMDB_ID_PREFIX.find(it)?.groupValues?.get(1) }
 
 /** Extracts a MyAnimeList numeric id (`mal:<id>`) from a Stremio content or video id. Null when absent. */
 fun malIdOf(id: String?): Long? = id?.trim()?.let { MAL_ID_PREFIX.find(it)?.groupValues?.get(1)?.toLongOrNull() }
+
+/**
+ * Extracts a Kitsu anime id and episode number from a Stremio video or content id.
+ *
+ * Checks [videoId] before [contentId] because multi-season Kitsu addons often assign a distinct
+ * Kitsu id per season on each video (`kitsu:<seasonKitsuId>:<episode>`). Also handles bare
+ * `kitsu:<id>` (movies/OVAs, defaulting to [fallbackEpisode] or 1) and the four-part fallback
+ * `kitsu:<id>:<season>:<episode>` when episode metadata was missing.
+ */
+fun kitsuEpisodeOf(
+    videoId: String?,
+    contentId: String? = null,
+    fallbackEpisode: Int? = null,
+): SkipQuery.KitsuEpisode? = parseKitsuId(videoId, fallbackEpisode) ?: parseKitsuId(contentId, fallbackEpisode)
+
+private fun parseKitsuId(raw: String?, fallbackEpisode: Int?): SkipQuery.KitsuEpisode? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    KITSU_EPISODE.matchEntire(trimmed)?.let { match ->
+        val id = match.groupValues[1].toLongOrNull()?.takeIf { it >= 1L } ?: return null
+        val ep = match.groupValues[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        return SkipQuery.KitsuEpisode(kitsuId = id, episode = ep)
+    }
+    KITSU_SEASON_EPISODE.matchEntire(trimmed)?.let { match ->
+        val id = match.groupValues[1].toLongOrNull()?.takeIf { it >= 1L } ?: return null
+        val ep = match.groupValues[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        return SkipQuery.KitsuEpisode(kitsuId = id, episode = ep)
+    }
+    KITSU_SERIES.matchEntire(trimmed)?.let { match ->
+        val id = match.groupValues[1].toLongOrNull()?.takeIf { it >= 1L } ?: return null
+        val ep = fallbackEpisode?.takeIf { it >= 0 } ?: 1
+        return SkipQuery.KitsuEpisode(kitsuId = id, episode = ep)
+    }
+    return null
+}
 
 /** Translates a merged core skip segment into what the player button and timeline draw. */
 fun CoreSkipSegment.toUiSkipSegment(durationMs: Long): UiSkipSegment? {

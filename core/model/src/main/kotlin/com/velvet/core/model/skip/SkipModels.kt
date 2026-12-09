@@ -52,26 +52,50 @@ data class SkipSegment(
     val source: SkipSource,
 )
 
-/** A chapter from the container: its title and where it starts. */
-data class ContainerChapter(val title: String?, val startMs: Long)
+/**
+ * A chapter from the container: its title, where it starts, and its explicit end when the
+ * container provides one (for example Matroska `ChapterTimeEnd`).
+ */
+data class ContainerChapter(
+    val title: String?,
+    val startMs: Long,
+    val endMs: Long? = null,
+)
+
+/** Cached Kitsu-to-MyAnimeList mapping; a null [malId] records a confirmed missing mapping. */
+data class KitsuMalCacheEntry(
+    val malId: Long?,
+    val updatedAtMs: Long,
+)
+
+/** Persistent cache for Kitsu anime id to MyAnimeList anime id lookups. */
+interface KitsuMalCache {
+    suspend fun get(kitsuId: Long): KitsuMalCacheEntry?
+    suspend fun put(kitsuId: Long, malId: Long?, updatedAtMs: Long)
+}
 
 /**
- * What to look up: a movie or series episode by IMDb id, an anime episode by MyAnimeList id, or
- * both. Skips need the length of this release: it picks the matching cut and resolves "to the end".
- * While the player does not know it ([durationMs] of zero or less, such as Media3's
- * `C.TIME_UNSET`), the skip repository returns no skips and asks no source.
+ * What to look up: a movie or series episode by IMDb id, an anime episode by MyAnimeList or Kitsu
+ * id, container chapters from the playing file, or any combination. Skips need the length of this
+ * release: it picks the matching cut and resolves "to the end". While the player does not know it
+ * ([durationMs] of zero or less, such as Media3's `C.TIME_UNSET`), the skip repository returns no
+ * skips and asks no source.
  */
 data class SkipQuery(
     val imdbId: String?,
     val episode: Episode? = null,
     val anime: AnimeEpisode? = null,
     val durationMs: Long,
+    val kitsu: KitsuEpisode? = null,
+    val chapters: List<ContainerChapter> = emptyList(),
 ) {
     val isDurationKnown: Boolean get() = durationMs > 0
 
     data class Episode(val season: Int, val episode: Int)
 
     data class AnimeEpisode(val malId: Long, val episode: Int)
+
+    data class KitsuEpisode(val kitsuId: Long, val episode: Int)
 }
 
 data class SkipSegments(

@@ -1,0 +1,443 @@
+package com.velvet.player
+
+import android.content.Context
+import android.net.Uri
+import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorInput
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSpec
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.ContainerChapter
+import com.velvet.core.model.skip.SkipSegment
+import com.velvet.core.model.skip.SkipSegmentMerger
+import com.velvet.core.model.skip.SkipSegmentType.CREDITS
+import com.velvet.core.model.skip.SkipSegmentType.INTRO
+import com.velvet.core.model.skip.SkipSource.CHAPTERS
+import com.velvet.core.storage.PlaybackResumeStore
+import com.velvet.core.storage.VelvetDatabase
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * Verifies MKV and MP4 container chapter extraction through the real [VelvetExtractorsFactory],
+ * [ExoPlayer], and [VelvetPlayerController] paths with zero extra HTTP range requests.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ContainerChaptersTest {
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val dir = File(context.cacheDir, "container-chapters-test").apply { mkdirs() }
+    private var player: ExoPlayer? = null
+    private var server: MockWebServer? = null
+    private var db: VelvetDatabase? = null
+    private var controller: VelvetPlayerController? = null
+
+    @After
+    fun tearDown() {
+        player?.release()
+        player = null
+        controller?.release()
+        controller = null
+        db?.close()
+        db = null
+        server?.shutdown()
+        server = null
+        dir.deleteRecursively()
+    }
+
+    private fun idle() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10))
+
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (!condition()) {
+            check(System.currentTimeMillis() < deadline) { "timed out waiting for $what" }
+            idle()
+            Thread.sleep(10)
+        }
+    }
+
+    private fun resourceBytes(name: String): ByteArray =
+        requireNotNull(javaClass.getResourceAsStream("/media/$name")) { "missing /media/$name" }.readBytes()
+
+    private fun extractChaptersViaExoPlayer(resourceName: String): List<ContainerChapter> {
+        val clip = File(dir, resourceName).apply { writeBytes(resourceBytes(resourceName)) }
+        val extracted = mutableListOf<List<ContainerChapter>>()
+        val exo = ExoPlayer.Builder(context, VelvetRenderersFactory(context, ObservingMediaCodecAdapterFactory(context, { _, _ -> })))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(
+                    context,
+                    VelvetExtractorsFactory(onChapters = { synchronized(extracted) { extracted += it } }),
+                ),
+            )
+            .build()
+        player = exo
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .build()
+        exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(clip)))
+        exo.prepare()
+        waitUntil("$resourceName ready") { exo.playbackState == Player.STATE_READY }
+        exo.release()
+        player = null
+        return synchronized(extracted) { extracted.lastOrNull().orEmpty() }
+    }
+
+    @Test
+    fun matroskaExtractorReadsChaptersFromRealMkvFixtureAndFeedsMerger() {
+        val chapters = extractChaptersViaExoPlayer("chapters-16x16-20s.mkv")
+        assertEquals(
+            listOf(
+                ContainerChapter("Opening", 0L, 4_000L),
+                ContainerChapter("Episode", 4_000L, 12_000L),
+                ContainerChapter("End Credits", 12_000L, 16_000L),
+                ContainerChapter("Post-Credits Scene", 16_000L, 18_000L),
+                ContainerChapter("Credits", 18_000L, 20_000L),
+            ),
+            chapters,
+        )
+
+        // Post-Credits Scene (16s..18s) is protected and never skipped over.
+        val merged = SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(chapters, 20_000L), 20_000L)
+        assertEquals(
+            listOf(
+                SkipSegment(INTRO, 0L, 4_000L, CHAPTERS),
+                SkipSegment(CREDITS, 12_000L, 16_000L, CHAPTERS),
+                SkipSegment(CREDITS, 18_000L, 20_000L, CHAPTERS),
+            ),
+            merged,
+        )
+    }
+
+    @Test
+    fun mp4ExtractorReadsNeroChplChaptersFromRealMp4Fixture() {
+        val chapters = extractChaptersViaExoPlayer("chapters-16x16-20s.mp4")
+        assertEquals(
+            listOf(
+                ContainerChapter("Opening", 0L),
+                ContainerChapter("Episode", 4_000L),
+                ContainerChapter("End Credits", 12_000L),
+                ContainerChapter("Post-Credits Scene", 16_000L),
+                ContainerChapter("Credits", 18_000L),
+            ),
+            chapters,
+        )
+
+        val merged = SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(chapters, 20_000L), 20_000L)
+        assertEquals(
+            listOf(
+                SkipSegment(INTRO, 0L, 4_000L, CHAPTERS),
+                SkipSegment(CREDITS, 12_000L, 16_000L, CHAPTERS),
+                SkipSegment(CREDITS, 18_000L, 20_000L, CHAPTERS),
+            ),
+            merged,
+        )
+    }
+
+    @Test
+    fun filesWithoutChaptersBehaveAsTodayWithEmptyChapters() {
+        assertEquals(emptyList<ContainerChapter>(), extractChaptersViaExoPlayer("black-16x16-120s.mkv"))
+        assertEquals(emptyList<ContainerChapter>(), extractChaptersViaExoPlayer("black-16x16-60s.mp4"))
+    }
+
+    @Test
+    fun controllerPublishesMkvAndMp4ChaptersWithZeroExtraHttpRangeRequests() {
+        val mkvWithChapters = resourceBytes("chapters-16x16-20s.mkv")
+        val mkvWithoutChapters = resourceBytes("black-16x16-120s.mkv")
+        val mp4WithChapters = resourceBytes("chapters-16x16-20s.mp4")
+        val hitsByPath = HashMap<String, AtomicInteger>()
+
+        val mockServer = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    hitsByPath.getOrPut(path) { AtomicInteger(0) }.incrementAndGet()
+                    val payload = when (path) {
+                        "/chapters.mkv" -> mkvWithChapters
+                        "/plain.mkv" -> mkvWithoutChapters
+                        "/chapters.mp4" -> mp4WithChapters
+                        else -> return MockResponse().setResponseCode(404)
+                    }
+                    val range = request.getHeader("Range")
+                    if (range != null && range.startsWith("bytes=")) {
+                        val parts = range.removePrefix("bytes=").split("-")
+                        val start = parts[0].toIntOrNull() ?: 0
+                        val end = parts.getOrNull(1)?.toIntOrNull()?.coerceAtMost(payload.lastIndex) ?: payload.lastIndex
+                        val slice = payload.copyOfRange(start, end + 1)
+                        return MockResponse()
+                            .setResponseCode(206)
+                            .setHeader("Accept-Ranges", "bytes")
+                            .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                            .setBody(Buffer().write(slice))
+                    }
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Accept-Ranges", "bytes")
+                        .setBody(Buffer().write(payload))
+                }
+            }
+            start()
+        }
+        server = mockServer
+
+        val database = Room.inMemoryDatabaseBuilder(context, VelvetDatabase::class.java).allowMainThreadQueries().build()
+        db = database
+        val ctrl = VelvetPlayerController(context, PlaybackResumeStore(database.playbackResumeDao()))
+        controller = ctrl
+
+        fun startAndWaitForDuration(path: String) {
+            ctrl.start(
+                PlaybackRequest(
+                    fixtureId = path,
+                    contentKey = path,
+                    source = StreamSource.DirectHttp(mockServer.url(path).toString()),
+                    resumeFromSaved = false,
+                    telemetryEnabled = false,
+                ),
+            )
+            // Robolectric has no H.264 decoder, so wait for durationMs > 0 (header + SeekMap + Tracks read).
+            waitUntil("$path duration known") {
+                ctrl.uiState.value.durationMs > 0L || ctrl.uiState.value.lastError != null
+            }
+            idle()
+        }
+
+        // 1. MKV with chapters: chapters published on uiState when duration is known, with zero extra HTTP opens.
+        startAndWaitForDuration("/chapters.mkv")
+        assertTrue("MKV duration parsed", ctrl.uiState.value.durationMs > 0L)
+        assertEquals(
+            listOf("Opening", "Episode", "End Credits", "Post-Credits Scene", "Credits"),
+            ctrl.uiState.value.chapters.map { it.title },
+        )
+        val mkvChapterOpens = hitsByPath["/chapters.mkv"]?.get() ?: 0
+
+        // 2. Plain MKV without chapters: chapters reset to empty; open count matches (no extra range GET for chapters).
+        startAndWaitForDuration("/plain.mkv")
+        assertEquals(emptyList<ContainerChapter>(), ctrl.uiState.value.chapters)
+        val mkvPlainOpens = hitsByPath["/plain.mkv"]?.get() ?: 0
+        assertEquals("MKV chapters must add zero extra HTTP range requests", mkvPlainOpens, mkvChapterOpens)
+
+        // 3. MP4 with Nero chpl chapters: chapters published on uiState with single HTTP open.
+        startAndWaitForDuration("/chapters.mp4")
+        assertTrue("MP4 duration parsed", ctrl.uiState.value.durationMs > 0L)
+        assertEquals(
+            listOf("Opening", "Episode", "End Credits", "Post-Credits Scene", "Credits"),
+            ctrl.uiState.value.chapters.map { it.title },
+        )
+        assertEquals("MP4 chapters must add zero extra HTTP range requests", 1, hitsByPath["/chapters.mp4"]?.get())
+    }
+
+    @Test
+    fun matroskaEditionsFilterHiddenPreferDefaultIgnoreNestedAndPreferEnglishDisplay() {
+        // Build a minimal valid EBML + Segment + Chapters stream containing:
+        // - Edition 1: hidden (EditionFlagHidden = 1) -> must be ignored
+        // - Edition 2: visible, non-default
+        // - Edition 3: visible, default (EditionFlagDefault = 1) -> must win, containing:
+        //   - ChapterAtom 1 (0..40s): jpn display first + eng display ("Opening") second + nested sub-chapter (ignored)
+        //   - ChapterAtom 2 (disabled, ChapterFlagEnabled = 0) -> must be skipped
+        //   - ChapterAtom 3 (hidden, ChapterFlagHidden = 1) -> must be skipped
+        //   - ChapterAtom 4 (40s..120s): untitled (keeps boundary so Opening stops at 40s!)
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        val editionHidden = ebmlElement(
+            0x45B9,
+            ebmlUint(0x45BD, 1) +
+                ebmlUint(0x45DB, 1) +
+                ebmlElement(0xB6, ebmlUint(0x91, 0L) + ebmlElement(0x80, ebmlString(0x85, "Hidden"))),
+        )
+        val editionFallback = ebmlElement(
+            0x45B9,
+            ebmlElement(0xB6, ebmlUint(0x91, 0L) + ebmlElement(0x80, ebmlString(0x85, "Fallback"))),
+        )
+        val nestedSubChapter = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 5_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Nested Sub")),
+        )
+        val ch1 = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 0L) +
+                ebmlUint(0x92, 40_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "オープニング") + ebmlString(0x437C, "jpn")) +
+                ebmlElement(0x80, ebmlString(0x85, "Opening") + ebmlString(0x437C, "eng")) +
+                nestedSubChapter,
+        )
+        val chDisabled = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 10_000_000_000L) +
+                ebmlUint(0x4598, 0L) +
+                ebmlElement(0x80, ebmlString(0x85, "Disabled")),
+        )
+        val chHidden = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 20_000_000_000L) +
+                ebmlUint(0x98, 1L) +
+                ebmlElement(0x80, ebmlString(0x85, "Hidden Chapter")),
+        )
+        val chUntitled = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 40_000_000_000L) + ebmlUint(0x92, 120_000_000_000L),
+        )
+        val editionDefault = ebmlElement(
+            0x45B9,
+            ebmlUint(0x45DB, 1) + ch1 + chDisabled + chHidden + chUntitled,
+        )
+        val chaptersElement = ebmlElement(0x1043A770, editionHidden + editionFallback + editionDefault)
+        val segment = ebmlElement(0x18538067, chaptersElement)
+        val stream = ebmlHeader + segment
+
+        var captured: List<ContainerChapter> = emptyList()
+        val extractor = TrackFlagsMatroskaExtractor(onChapters = { captured = it })
+        extractor.init(
+            object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = error("unused")
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) = Unit
+            },
+        )
+        val dataSource = ByteArrayDataSource(stream)
+        dataSource.open(DataSpec(Uri.parse("memory://chapters.mkv")))
+        val input = DefaultExtractorInput(dataSource, 0L, stream.size.toLong())
+        val pos = PositionHolder()
+        while (extractor.read(input, pos) != Extractor.RESULT_END_OF_INPUT) {
+            // drain header
+        }
+        assertEquals(
+            listOf(
+                ContainerChapter("Opening", 0L, 40_000L),
+                ContainerChapter(null, 40_000L, 120_000L),
+            ),
+            captured,
+        )
+    }
+
+    @Test
+    fun parseNeroChplHandlesVersion0AndMalformedBoxesSafely() {
+        // Version 0 chpl (no extra 4 reserved bytes between flags and count) inside udta.
+        val chplPayload = ByteArrayOutputStream().apply {
+            write(0) // version 0
+            write(byteArrayOf(0, 0, 0)) // flags
+            write(2) // count = 2
+            // Chapter 1: 0ms, "Intro"
+            write(longToBeBytes(0L))
+            write(5)
+            write("Intro".toByteArray(Charsets.UTF_8))
+            // Chapter 2: 30_000ms (300_000_000 * 100ns), "Story"
+            write(longToBeBytes(300_000_000L))
+            write(5)
+            write("Story".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        val chplBox = mp4Box("chpl", chplPayload)
+        val parsed = parseNeroChplFromUdta(chplBox, 0, chplBox.size)
+        assertEquals(
+            listOf(ContainerChapter("Intro", 0L), ContainerChapter("Story", 30_000L)),
+            parsed,
+        )
+
+        // Truncated/corrupted udta returns empty cleanly without throwing.
+        assertEquals(emptyList<ContainerChapter>(), parseNeroChplFromUdta(byteArrayOf(0, 0, 0, 4), 0, 4))
+    }
+
+    // ---- minimal EBML & MP4 box builders for unit fixtures ----
+
+    private fun ebmlElement(id: Int, payload: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeId(out, id)
+        writeVintSize(out, payload.size)
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    private fun ebmlUint(id: Int, value: Long): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        var v = value
+        val stack = ArrayDeque<Byte>()
+        do {
+            stack.addFirst((v and 0xFF).toByte())
+            v = v ushr 8
+        } while (v > 0L)
+        for (b in stack) bytes.write(b.toInt())
+        return ebmlElement(id, bytes.toByteArray())
+    }
+
+    private fun ebmlString(id: Int, value: String): ByteArray = ebmlElement(id, value.toByteArray(Charsets.UTF_8))
+
+    private fun writeId(out: ByteArrayOutputStream, id: Int) {
+        when {
+            id > 0xFFFFFF -> {
+                out.write((id ushr 24) and 0xFF)
+                out.write((id ushr 16) and 0xFF)
+                out.write((id ushr 8) and 0xFF)
+                out.write(id and 0xFF)
+            }
+            id > 0xFFFF -> {
+                out.write((id ushr 16) and 0xFF)
+                out.write((id ushr 8) and 0xFF)
+                out.write(id and 0xFF)
+            }
+            id > 0xFF -> {
+                out.write((id ushr 8) and 0xFF)
+                out.write(id and 0xFF)
+            }
+            else -> out.write(id and 0xFF)
+        }
+    }
+
+    private fun writeVintSize(out: ByteArrayOutputStream, size: Int) {
+        when {
+            size < 0x7F -> out.write(0x80 or size)
+            size < 0x3FFF -> {
+                out.write(0x40 or (size ushr 8))
+                out.write(size and 0xFF)
+            }
+            else -> {
+                out.write(0x20 or (size ushr 16))
+                out.write((size ushr 8) and 0xFF)
+                out.write(size and 0xFF)
+            }
+        }
+    }
+
+    private fun mp4Box(type: String, payload: ByteArray): ByteArray {
+        val size = 8 + payload.size
+        val out = ByteArrayOutputStream(size)
+        out.write((size ushr 24) and 0xFF)
+        out.write((size ushr 16) and 0xFF)
+        out.write((size ushr 8) and 0xFF)
+        out.write(size and 0xFF)
+        out.write(type.toByteArray(Charsets.US_ASCII))
+        out.write(payload)
+        return out.toByteArray()
+    }
+
+    private fun longToBeBytes(v: Long): ByteArray = ByteArray(8) { i -> ((v ushr ((7 - i) * 8)) and 0xFF).toByte() }
+}

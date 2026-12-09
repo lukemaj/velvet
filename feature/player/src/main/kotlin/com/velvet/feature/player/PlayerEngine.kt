@@ -15,6 +15,7 @@ import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.tracks.AudioChoice
 import com.velvet.core.model.tracks.PlayerTracks
 import com.velvet.core.model.tracks.SubtitleMemory
@@ -100,6 +101,10 @@ interface PlayerEngine {
 
     /** Live audio and subtitle tracks currently offered by the player. */
     val tracks: PlayerTracks get() = PlayerTracks()
+
+    /** Chapters read from the container itself, once extracted. Empty when absent or not yet read. */
+    val chapters: List<ContainerChapter> get() = emptyList()
+
     fun selectAudioTrack(ref: TrackRef) = Unit
     fun selectSubtitleTrack(ref: TrackRef?) = Unit
     fun setSubtitleOffsetMs(offsetMs: Long) = Unit
@@ -126,6 +131,7 @@ class PreviewEngine(
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     titleTrackMemory: TitleTrackMemory? = null,
     private val originalLanguage: String? = null,
+    override val chapters: List<ContainerChapter> = emptyList(),
     private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) : PlayerEngine {
     override val measuredDurationMs: Long get() = durationMs
@@ -404,6 +410,8 @@ class ControllerEngine(
         private set
     override var tracks by mutableStateOf(PlayerTracks())
         private set
+    override var chapters by mutableStateOf<List<ContainerChapter>>(emptyList())
+        private set
     private var reportedDurationMs by mutableLongStateOf(0L)
     override val durationMs: Long get() = reportedDurationMs.takeIf { it > 0L } ?: fallbackDurationMs
     override val measuredDurationMs: Long get() = reportedDurationMs
@@ -503,6 +511,7 @@ class ControllerEngine(
             controller.uiState.collect { ui ->
                 if (ui.durationMs > 0L) reportedDurationMs = ui.durationMs
                 if (ui.tracks != tracks) tracks = ui.tracks
+                if (ui.chapters != chapters) chapters = ui.chapters
                 val nowReady = ui.playbackState == Player.STATE_READY
                 val pending = pendingSeekMs
                 if (pending != null) {
