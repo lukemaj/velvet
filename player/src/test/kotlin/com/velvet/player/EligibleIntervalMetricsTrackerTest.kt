@@ -12,16 +12,24 @@ class EligibleIntervalMetricsTrackerTest {
     fun detectsInterFrameStartEdgeAndEndEdgeFreezesOverEligibleIntervals() {
         val tracker = EligibleIntervalMetricsTracker()
 
-        // First frame opens eligible interval at t=1000ms.
-        tracker.onFrameRendered(1_000 * ms, 1_000L, countersRendered = 1, countersDropped = 0)
-        // Normal 41.7ms frame step -> no freeze.
-        tracker.onFrameRendered(1_042 * ms, 1_042L, countersRendered = 2, countersDropped = 0)
+        // Pre-STATE_READY poster frame during startup buffering is excluded.
+        tracker.onFrameRendered(200 * ms, 200L, countersRendered = 1, countersDropped = 0)
+        tracker.onPlayerReady(980 * ms)
+
+        // First frame after STATE_READY starts 2s settle cooldown (1000ms -> 3000ms), recording startup Frame 0->1 gap.
+        tracker.onFrameRendered(1_000 * ms, 1_000L, countersRendered = 2, countersDropped = 0)
+        tracker.onFrameRendered(1_230 * ms, 1_230L, countersRendered = 3, countersDropped = 0)
+        tracker.onCooldownBoundaryReached(3_000 * ms, countersRendered = 50, countersDropped = 0)
+
+        // Normal 41.7ms frame step inside eligible interval -> no freeze.
+        tracker.onFrameRendered(3_042 * ms, 3_042L, countersRendered = 51, countersDropped = 0)
         // 200ms inter-frame stall -> INTER_FRAME freeze.
-        tracker.onFrameRendered(1_242 * ms, 1_242L, countersRendered = 3, countersDropped = 1)
+        tracker.onFrameRendered(3_242 * ms, 3_242L, countersRendered = 52, countersDropped = 1)
         // Close window 180ms after last frame -> INTERVAL_END_EDGE freeze.
-        tracker.onScoredWindowClosed(1_422 * ms, countersRendered = 3, countersDropped = 1)
+        tracker.onScoredWindowClosed(3_422 * ms, countersRendered = 52, countersDropped = 1)
 
         val snap = tracker.snapshot()
+        assertEquals(230.0, snap.startupTransitionGapMs, 0.1)
         assertEquals(2, snap.freezeCount)
         assertEquals(FreezeKind.INTER_FRAME, snap.freezes[0].kind)
         assertEquals(200.0, snap.freezes[0].durationMs, 0.1)
@@ -36,24 +44,26 @@ class EligibleIntervalMetricsTrackerTest {
     fun eventAnchoredSeekExclusionIgnoresDropsDuringSeekAndEnforces2sPostReadyCooldown() {
         val tracker = EligibleIntervalMetricsTracker()
 
-        // Steady eligible segment: 10 frames rendered over 40ms step, 0 dropped.
+        tracker.onPlayerReady(980 * ms)
         tracker.onFrameRendered(1_000 * ms, 1_000L, countersRendered = 1, countersDropped = 0)
-        tracker.onFrameRendered(1_040 * ms, 1_040L, countersRendered = 11, countersDropped = 0)
+        tracker.onCooldownBoundaryReached(3_000 * ms, countersRendered = 1, countersDropped = 0)
+        // Steady eligible segment: 10 frames rendered over 40ms step, 0 dropped.
+        tracker.onFrameRendered(3_040 * ms, 3_040L, countersRendered = 11, countersDropped = 0)
 
         // Seek starts right after last frame (no end-edge freeze).
         tracker.onSeekOrTrackSwitchStarted(
-            nowNs = 1_060 * ms,
-            nowMonoMs = 1_060L,
+            nowNs = 3_060 * ms,
+            nowMonoMs = 3_060L,
             countersRendered = 11,
             countersDropped = 0,
             recordSeekLatency = true,
         )
         assertTrue(tracker.isExcluded())
 
-        // Stale frame and drops during slow seek (5 seconds later) must NOT count.
-        tracker.onFrameRendered(4_000 * ms, 4_000L, countersRendered = 12, countersDropped = 25)
+        // Stale frame and drops during slow seek (3 seconds later) must NOT count.
+        tracker.onFrameRendered(5_000 * ms, 5_000L, countersRendered = 12, countersDropped = 25)
         tracker.onPlayerReady(6_000 * ms)
-        // First frame after STATE_READY at 6_100 ms -> records seek latency = 5040ms, starts 2s cooldown to 8_100ms.
+        // First frame after STATE_READY at 6_100 ms -> records seek latency = 3040ms, starts 2s cooldown to 8_100ms.
         tracker.onFrameRendered(6_100 * ms, 6_100L, countersRendered = 13, countersDropped = 25)
         assertTrue(tracker.isExcluded())
 
@@ -71,7 +81,7 @@ class EligibleIntervalMetricsTrackerTest {
         tracker.onScoredWindowClosed(8_370 * ms, countersRendered = 57, countersDropped = 30)
 
         val snap = tracker.snapshot()
-        assertEquals(listOf(5_040L), snap.seekLatenciesMs)
+        assertEquals(listOf(3_040L), snap.seekLatenciesMs)
         assertEquals(1, snap.freezeCount)
         assertEquals(FreezeKind.INTERVAL_START_EDGE, snap.freezes[0].kind)
         assertEquals(210.0, snap.freezes[0].durationMs, 0.1)
@@ -84,14 +94,55 @@ class EligibleIntervalMetricsTrackerTest {
     @Test
     fun postWindowClosureIgnoresLateFreezesAndDrops() {
         val tracker = EligibleIntervalMetricsTracker()
+        tracker.onPlayerReady(980 * ms)
         tracker.onFrameRendered(1_000 * ms, 1_000L, countersRendered = 1, countersDropped = 0)
-        tracker.onFrameRendered(1_040 * ms, 1_040L, countersRendered = 2, countersDropped = 0)
-        tracker.onScoredWindowClosed(1_060 * ms, countersRendered = 2, countersDropped = 0)
+        tracker.onCooldownBoundaryReached(3_000 * ms, countersRendered = 1, countersDropped = 0)
+        tracker.onFrameRendered(3_040 * ms, 3_040L, countersRendered = 2, countersDropped = 0)
+        tracker.onScoredWindowClosed(3_060 * ms, countersRendered = 2, countersDropped = 0)
 
         // Post-window screencap/meminfo stall 600ms later must not contaminate scored window.
-        tracker.onFrameRendered(1_660 * ms, 1_660L, countersRendered = 3, countersDropped = 10)
+        tracker.onFrameRendered(3_660 * ms, 3_660L, countersRendered = 3, countersDropped = 10)
         val snap = tracker.snapshot()
         assertEquals(0, snap.freezeCount)
         assertEquals(0L, snap.eligibleDroppedFrames)
+    }
+
+    @Test
+    fun callbackDeliveryLagCompensationPreventsFalseEndEdgeWhileCatchingRealStall() {
+        val tracker = EligibleIntervalMetricsTracker()
+        val lagNs = 120 * ms
+        tracker.onPlayerReady(980 * ms)
+        tracker.onFrameRenderedWithClock(1_000 * ms, 1_000 * ms + lagNs, 1_000L, 1, 0)
+        tracker.onCooldownBoundaryReached(3_000 * ms, 50, 0)
+
+        // Smooth 42ms cadence with 120ms async callback delivery lag.
+        var t = 3_042L
+        repeat(6) { i ->
+            tracker.onFrameRenderedWithClock(t * ms, t * ms + lagNs, t, 51L + i, 0)
+            t += 42L
+        }
+        val lastRenderMs = t - 42L
+        // Seek arrives 35ms after last render + 120ms callback lag = 155ms raw wall delta,
+        // but only 35ms in render-clock domain -> MUST NOT falsely trigger INTERVAL_END_EDGE.
+        tracker.onSeekOrTrackSwitchStarted(
+            nowNs = (lastRenderMs + 155L) * ms,
+            nowMonoMs = lastRenderMs + 155L,
+            countersRendered = 56,
+            countersDropped = 0,
+            recordSeekLatency = true,
+        )
+        assertEquals(0, tracker.snapshot().freezeCount)
+
+        // Resume and close after a REAL 180ms stall (180ms + 120ms lag = 300ms raw wall delta).
+        tracker.onPlayerReady(6_000 * ms)
+        tracker.onFrameRenderedWithClock(6_100 * ms, 6_100 * ms + lagNs, 6_100L, 57, 0)
+        tracker.onCooldownBoundaryReached(8_100 * ms, 100, 0)
+        tracker.onFrameRenderedWithClock(8_142 * ms, 8_142 * ms + lagNs, 8_142L, 101, 0)
+        tracker.onScoredWindowClosed((8_142L + 180L + 120L) * ms, 101, 0)
+
+        val snap = tracker.snapshot()
+        assertEquals(1, snap.freezeCount)
+        assertEquals(FreezeKind.INTERVAL_END_EDGE, snap.freezes[0].kind)
+        assertEquals(180.0, snap.freezes[0].durationMs, 0.5)
     }
 }

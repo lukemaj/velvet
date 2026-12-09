@@ -170,6 +170,7 @@ class VelvetPlayerController(
         val sanitizedRequest = request.copy(fixtureId = safeFixtureId)
         currentRequest = sanitizedRequest
         pendingSeekCountRemaining = sanitizedRequest.seekScheduleSec.size
+        metricsTracker.setScoringArmed(!sanitizedRequest.windowStartsAfterLastSeek || sanitizedRequest.seekScheduleSec.isEmpty())
 
         _uiState.value = PlayerUiState(
             fixtureId = safeFixtureId,
@@ -239,7 +240,7 @@ class VelvetPlayerController(
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
             .setDataSourceFactory(httpFactory)
             .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
 
@@ -429,10 +430,12 @@ class VelvetPlayerController(
     }
 
     private fun onHardwareFrameRendered(renderTimeNs: Long) {
+        val callbackNowNs = System.nanoTime()
         val counters = readCounters()
         val wasExcluded = metricsTracker.isExcluded()
-        metricsTracker.onFrameRendered(
+        metricsTracker.onFrameRenderedWithClock(
             renderTimeNs = renderTimeNs,
+            callbackNowNs = callbackNowNs,
             nowMonoMs = SystemClock.elapsedRealtime(),
             countersRendered = counters.first,
             countersDropped = counters.second,
@@ -475,6 +478,9 @@ class VelvetPlayerController(
                     if (dur > 0L) defaultJump.coerceAtMost((dur - 30_000L).coerceAtLeast(0L)) else defaultJump
                 }
                 pendingSeekCountRemaining = (pendingSeekCountRemaining - 1).coerceAtLeast(0)
+                if (request.windowStartsAfterLastSeek && pendingSeekCountRemaining == 0) {
+                    metricsTracker.setScoringArmed(true)
+                }
                 seekTo(targetMs)
             }
         }
@@ -483,6 +489,10 @@ class VelvetPlayerController(
     private fun startScoredWindowTimer(request: PlaybackRequest) {
         if (request.windowSec <= 0 || windowTimerJob != null) return
         windowTimerJob = scope.launch {
+            if (!request.windowStartsAfterLastSeek) {
+                // Allow initial 2 s post-STATE_READY hardware/audio settle cooldown so the full windowSec is eligible.
+                delay(2_000L)
+            }
             logRedacted("WINDOW_START fixture=${request.fixtureId} windowSec=${request.windowSec} tailSec=${request.tailSec}")
             delay(request.windowSec * 1_000L)
             closeScoredWindowNow()
@@ -564,12 +574,26 @@ class VelvetPlayerController(
                     ),
                 )
             }
-            buildAndStartExoPlayer(
-                request = req.copy(simulateExpiredUrl = null),
-                streamUrl = freshUrl,
-                startPositionMs = resumePos,
-                forcePcm = pcmFallbackActive,
-            )
+            val existingPlayer = player
+            if (existingPlayer != null) {
+                currentRequest = req.copy(simulateExpiredUrl = null)
+                prepareStartMonoMs = SystemClock.elapsedRealtime()
+                existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
+                existingPlayer.playWhenReady = true
+                existingPlayer.prepare()
+                logRedacted(
+                    "PREPARE fixture=${req.fixtureId} subs=${req.subtitlesEnabled} " +
+                        "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
+                )
+                updateUiSnapshot("PREPARING")
+            } else {
+                buildAndStartExoPlayer(
+                    request = req.copy(simulateExpiredUrl = null),
+                    streamUrl = freshUrl,
+                    startPositionMs = resumePos,
+                    forcePcm = pcmFallbackActive,
+                )
+            }
         }
         return true
     }
@@ -684,7 +708,9 @@ class VelvetPlayerController(
                         "callbacks=${report.onFrameRenderedCallbacks} countersRendered=${report.decoderCountersTotalRendered} " +
                         "eligRendered=${report.eligibleRenderedFrames} eligDropped=${report.eligibleDroppedFrames} " +
                         "dropPct=${"%.4f".format(report.eligibleDropRatePct)} freezes=${report.freezeCount} " +
-                        "maxFreezeMs=${"%.1f".format(report.maxFreezeMs)} httpSteady=${report.httpSummary.steadyStateOpens} " +
+                        "maxFreezeMs=${"%.1f".format(report.maxFreezeMs)} startupGapMs=${"%.1f".format(metricsTracker.snapshot().startupTransitionGapMs)} " +
+                        "cbLagMs=${"%.1f".format(metricsTracker.estimatedCallbackLagMs())} " +
+                        "httpSteady=${report.httpSummary.steadyStateOpens} " +
                         "httpBack=${report.httpSummary.backwardJumps} cues=${report.subtitleCuesObserved} " +
                         "ttffMs=${report.ttffMs} expiredRec=${report.expiredUrlRecoveries} pcmRetry=${report.pcmRetryCount} " +
                         "selfCheckDetected=${report.selfCheckDetected}",

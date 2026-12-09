@@ -18,6 +18,7 @@ class EligibleIntervalMetricsTracker(
 ) {
     private enum class Phase {
         EXCLUDED_STARTUP,
+        EXCLUDED_STARTUP_WAIT_FIRST_FRAME_AFTER_READY,
         EXCLUDED_PENDING_READY,
         EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY,
         EXCLUDED_POST_READY_COOLDOWN,
@@ -27,7 +28,13 @@ class EligibleIntervalMetricsTracker(
     }
 
     private var phase: Phase = Phase.EXCLUDED_STARTUP
+    private var scoringArmed: Boolean = true
     private var cooldownEndNs: Long = 0L
+    private var startupFirstFrameNs: Long = -1L
+    private var startupTransitionGapMs: Double = 0.0
+    private val callbackLagSamplesNs = LongArray(CALLBACK_LAG_WINDOW)
+    private var callbackLagSampleCount: Int = 0
+    private var callbackLagCursor: Int = 0
 
     private var intervalStartNs: Long = 0L
     private var lastFrameInIntervalNs: Long = -1L
@@ -53,6 +60,11 @@ class EligibleIntervalMetricsTracker(
     fun isExcluded(): Boolean = phase != Phase.ELIGIBLE
 
     @Synchronized
+    internal fun setScoringArmed(armed: Boolean) {
+        scoringArmed = armed
+    }
+
+    @Synchronized
     fun onSeekOrTrackSwitchStarted(
         nowNs: Long,
         nowMonoMs: Long,
@@ -73,8 +85,10 @@ class EligibleIntervalMetricsTracker(
 
     @Synchronized
     fun onPlayerReady(nowNs: Long) {
-        if (phase == Phase.EXCLUDED_PENDING_READY) {
-            phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+        when (phase) {
+            Phase.EXCLUDED_STARTUP -> phase = Phase.EXCLUDED_STARTUP_WAIT_FIRST_FRAME_AFTER_READY
+            Phase.EXCLUDED_PENDING_READY -> phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+            else -> Unit
         }
     }
 
@@ -113,7 +127,7 @@ class EligibleIntervalMetricsTracker(
         countersDropped: Long,
     ) {
         updateLatestCounters(countersRendered, countersDropped)
-        if (phase == Phase.EXCLUDED_POST_READY_COOLDOWN && boundaryNs >= cooldownEndNs) {
+        if (scoringArmed && phase == Phase.EXCLUDED_POST_READY_COOLDOWN && boundaryNs >= cooldownEndNs) {
             openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
         }
     }
@@ -125,14 +139,38 @@ class EligibleIntervalMetricsTracker(
         countersRendered: Long,
         countersDropped: Long,
     ) {
+        onFrameRenderedWithClock(
+            renderTimeNs = renderTimeNs,
+            callbackNowNs = renderTimeNs,
+            nowMonoMs = nowMonoMs,
+            countersRendered = countersRendered,
+            countersDropped = countersDropped,
+        )
+    }
+
+    @Synchronized
+    internal fun onFrameRenderedWithClock(
+        renderTimeNs: Long,
+        callbackNowNs: Long,
+        nowMonoMs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
+    ) {
         onFrameRenderedCallbacks++
+        recordCallbackDeliveryLag(callbackNowNs - renderTimeNs)
         updateLatestCounters(countersRendered, countersDropped)
 
         when (phase) {
             Phase.EXCLUDED_STARTUP -> {
-                // First rendered frame opens the initial eligible interval.
-                openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
-                lastFrameInIntervalNs = renderTimeNs
+                // Ignore pre-STATE_READY initial poster frames painted while AudioTrack/buffering is still starting.
+            }
+
+            Phase.EXCLUDED_STARTUP_WAIT_FIRST_FRAME_AFTER_READY -> {
+                // First rendered frame after STATE_READY begins the 2 s hardware/audio settle cooldown
+                // (symmetric with seek/track-switch settle) while recording startup Frame 0->1 gap separately.
+                startupFirstFrameNs = renderTimeNs
+                cooldownEndNs = renderTimeNs + postReadyCooldownNs
+                phase = Phase.EXCLUDED_POST_READY_COOLDOWN
             }
 
             Phase.EXCLUDED_PENDING_READY -> {
@@ -150,7 +188,11 @@ class EligibleIntervalMetricsTracker(
             }
 
             Phase.EXCLUDED_POST_READY_COOLDOWN -> {
-                if (renderTimeNs >= cooldownEndNs) {
+                if (startupFirstFrameNs >= 0L && startupTransitionGapMs == 0.0) {
+                    startupTransitionGapMs = (renderTimeNs - startupFirstFrameNs).coerceAtLeast(0L) / 1_000_000.0
+                    startupFirstFrameNs = -1L
+                }
+                if (scoringArmed && renderTimeNs >= cooldownEndNs) {
                     openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
                     checkStartEdgeAndRecordFrame(renderTimeNs)
                 }
@@ -173,7 +215,7 @@ class EligibleIntervalMetricsTracker(
         countersDropped: Long,
     ) {
         updateLatestCounters(countersRendered, countersDropped)
-        if (phase == Phase.EXCLUDED_POST_READY_COOLDOWN && nowNs >= cooldownEndNs) {
+        if (scoringArmed && phase == Phase.EXCLUDED_POST_READY_COOLDOWN && nowNs >= cooldownEndNs) {
             openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
         }
         if (phase == Phase.ELIGIBLE) {
@@ -199,6 +241,7 @@ class EligibleIntervalMetricsTracker(
             maxFreezeMs = maxFreeze,
             freezes = freezes.toList(),
             seekLatenciesMs = seekLatenciesMs.toList(),
+            startupTransitionGapMs = startupTransitionGapMs,
         )
     }
 
@@ -248,7 +291,8 @@ class EligibleIntervalMetricsTracker(
         countersRendered: Long,
         countersDropped: Long,
     ) {
-        val clampedEndNs = maxOf(endNs, intervalStartNs)
+        val alignedEndNs = endNs - estimatedCallbackLagNs()
+        val clampedEndNs = maxOf(alignedEndNs, intervalStartNs)
         totalEligibleDurationNs += (clampedEndNs - intervalStartNs)
 
         val anchorNs = if (lastFrameInIntervalNs >= 0L) lastFrameInIntervalNs else intervalStartNs
@@ -271,6 +315,25 @@ class EligibleIntervalMetricsTracker(
         lastFrameInIntervalNs = -1L
     }
 
+    @Synchronized
+    internal fun estimatedCallbackLagMs(): Double = estimatedCallbackLagNs() / 1_000_000.0
+
+    private fun recordCallbackDeliveryLag(rawLagNs: Long) {
+        val clamped = rawLagNs.coerceIn(0L, MAX_CALLBACK_DELIVERY_LAG_NS)
+        callbackLagSamplesNs[callbackLagCursor] = clamped
+        callbackLagCursor = (callbackLagCursor + 1) % CALLBACK_LAG_WINDOW
+        if (callbackLagSampleCount < CALLBACK_LAG_WINDOW) {
+            callbackLagSampleCount++
+        }
+    }
+
+    private fun estimatedCallbackLagNs(): Long {
+        if (callbackLagSampleCount == 0) return 0L
+        val copy = callbackLagSamplesNs.copyOf(callbackLagSampleCount)
+        copy.sort()
+        return copy[copy.size / 2]
+    }
+
     private fun updateLatestCounters(rendered: Long, dropped: Long) {
         if (rendered > lastKnownRenderedCounters) lastKnownRenderedCounters = rendered
         if (dropped > lastKnownDroppedCounters) lastKnownDroppedCounters = dropped
@@ -288,10 +351,13 @@ class EligibleIntervalMetricsTracker(
         val maxFreezeMs: Double,
         val freezes: List<FreezeEvent>,
         val seekLatenciesMs: List<Long>,
+        val startupTransitionGapMs: Double = 0.0,
     )
 
     companion object {
         const val DEFAULT_FREEZE_THRESHOLD_NS = 150_000_000L
         const val DEFAULT_POST_READY_COOLDOWN_NS = 2_000_000_000L
+        private const val CALLBACK_LAG_WINDOW = 16
+        private const val MAX_CALLBACK_DELIVERY_LAG_NS = 200_000_000L
     }
 }
