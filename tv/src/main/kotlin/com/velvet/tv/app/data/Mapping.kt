@@ -145,6 +145,8 @@ fun watchlistOutcome(result: WatchlistToggleResult): WriteOutcome = when (result
     WatchlistToggleResult.Offline -> WriteOutcome.NotSaved
     WatchlistToggleResult.SessionChanged, is WatchlistToggleResult.NotSaved -> WriteOutcome.Refused
     is WatchlistToggleResult.UnmappedForTrakt, is WatchlistToggleResult.UnmatchedOnTrakt -> WriteOutcome.NotOnTrakt
+    // Trakt said no for good, and the data layer took the change back off the list.
+    is WatchlistToggleResult.RejectedByTrakt -> WriteOutcome.RefusedByTrakt
 }
 
 /** Seasons in viewing order: 1, 2, 3 and then specials (season 0) last. */

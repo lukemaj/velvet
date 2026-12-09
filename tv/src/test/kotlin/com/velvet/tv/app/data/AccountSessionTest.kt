@@ -684,6 +684,23 @@ class AccountSessionTest {
         assertEquals(0L, play?.startPositionAtMs)
     }
 
+    @Test
+    fun aQueuedWatchlistChangeTraktRefusedLaterIsMentionedOnce() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        val said = mutableListOf<String>()
+        backgroundScope.launch(dispatcher) { f.real.messages.collect { said += it } }
+
+        // A sync that flushes the queue with nothing refused says nothing.
+        f.real.sync()
+        assertEquals(emptyList<String>(), said)
+
+        // The next one finds that Trakt turned a queued change down for good.
+        f.traktRejectedWhileFlushing = 1
+        f.real.sync()
+        assertEquals(listOf("Trakt refused a watchlist change made earlier"), said)
+    }
+
     // ---- sources ----
 
     @Test
@@ -834,6 +851,15 @@ class AccountSessionTest {
         assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(id, true))
         runCurrent()
         assertTrue(id in watch.watchlist.value)
+
+        // Trakt refuses for good, and the data layer takes the change back: the title is not
+        // shown on the list, and the viewer is told who said no.
+        f.watchlist.answer = WatchlistToggleResult.RejectedByTrakt("tt8888888", "account_limit")
+        val refused = watch.setOnWatchlist("movie:tt8888888", true)
+        runCurrent()
+        assertEquals(WriteOutcome.RefusedByTrakt, refused)
+        assertEquals("Trakt refused this", refused.notice)
+        assertFalse("movie:tt8888888" in watch.watchlist.value)
 
         // Queued for Trakt is its own message.
         f.watchlist.answer = WatchlistToggleResult.QueuedOffline

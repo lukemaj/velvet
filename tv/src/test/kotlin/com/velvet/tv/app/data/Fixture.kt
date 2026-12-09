@@ -7,6 +7,7 @@ import com.velvet.core.data.LibraryRepository
 import com.velvet.core.data.LibrarySyncOutcome
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.MetaRepository
+import com.velvet.core.data.OfflineQueueFlushResult
 import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.model.MetaItem
 import com.velvet.core.data.StreamRepository
@@ -130,6 +131,9 @@ internal class Fixture(
     /** The data layer cannot write the removal of credentials to disk, and says so. */
     var credentialsCannotBeWritten = false
 
+    /** How many queued watchlist changes Trakt refuses for good when the queue is next flushed. */
+    var traktRejectedWhileFlushing = 0
+
     /** Trakt does not answer: disconnecting it fails. */
     var traktCannotBeReached = false
 
@@ -156,6 +160,9 @@ internal class Fixture(
         override val watchlist: WatchlistRepository = this@Fixture.watchlist
         override val account: AccountRepository = object : AccountRepository by fake.account {
             override fun observeAccountState(): Flow<AccountState> = this@Fixture.account
+
+            override suspend fun flushOfflineQueue(): OfflineQueueFlushResult =
+                fake.account.flushOfflineQueue().copy(rejected = traktRejectedWhileFlushing)
 
             override suspend fun disconnectTrakt() {
                 signOutCalls += "disconnectTrakt with ${owner.scope} on record"

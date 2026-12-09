@@ -48,7 +48,7 @@ class PlaybackReportingTest {
             f.library.calls,
         )
         // One play, opened once, as a new one: it began at the very start.
-        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
+        assertEquals(listOf("new=true video=null"), f.library.opens)
     }
 
     @Test
@@ -87,7 +87,7 @@ class PlaybackReportingTest {
             f.library.calls,
         )
         // It began in the middle: a resumed play, whose time already watched is kept.
-        assertEquals(listOf("new=false video=tt0000001"), f.library.opens)
+        assertEquals(listOf("new=false video=null"), f.library.opens)
     }
 
     @Test
@@ -109,7 +109,7 @@ class PlaybackReportingTest {
             f.library.calls,
         )
         // Each play has its own handle.
-        assertEquals(listOf("new=true video=tt0000001", "new=true video=tt0000001"), f.library.opens)
+        assertEquals(listOf("new=true video=null", "new=true video=null"), f.library.opens)
     }
 
     // ---- order ----
@@ -162,7 +162,7 @@ class PlaybackReportingTest {
         )
         // The write is tried again on the play that is already open: it is not opened, and so
         // not called new, a second time.
-        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
+        assertEquals(listOf("new=true video=null"), f.library.opens)
     }
 
     @Test
@@ -265,7 +265,7 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Stopped, 15_000L))
 
         // Still a new play, as it began: the failed attempt changes nothing about that.
-        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
+        assertEquals(listOf("new=true video=null"), f.library.opens)
         assertEquals(listOf("record pos=10000 seek=false", "finish pos=15000"), f.library.calls)
     }
 

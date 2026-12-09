@@ -47,6 +47,9 @@ enum class WriteOutcome {
     /** Turned down for another reason, and nothing was kept. */
     Refused,
 
+    /** Trakt refused the change for good (its list is full, for one). It was taken back; the screen shows the state from before. */
+    RefusedByTrakt,
+
     /** Trakt has no such title, so its watchlist cannot hold it. */
     NotOnTrakt,
 }
@@ -58,6 +61,7 @@ val WriteOutcome.notice: String?
         WriteOutcome.WillSyncLater -> "Will sync to Trakt"
         WriteOutcome.NotSaved -> "Not saved, no connection"
         WriteOutcome.Refused -> "Not saved"
+        WriteOutcome.RefusedByTrakt -> "Trakt refused this"
         WriteOutcome.NotOnTrakt -> "Trakt does not list this title"
     }
 

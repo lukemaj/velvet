@@ -350,7 +350,10 @@ class RealData(
             runCatching { client.account.refreshAddons() }
             runCatching { client.library.syncWithRemote() }
             runCatching { client.watchlist.syncWatchlistAndLists() }
-            runCatching { client.account.flushOfflineQueue() }
+            val flushed = runCatching { client.account.flushOfflineQueue() }.getOrNull()
+            // A watchlist change made while offline that Trakt has now refused for good was
+            // taken back by the data layer. The viewer who made it is told.
+            if (flushed != null && flushed.rejected > 0 && startedIn == epoch) messages.tryEmit(TRAKT_REFUSED_EARLIER)
             watchNextDue.tryEmit(startedIn)
         }
     }
@@ -876,6 +879,7 @@ class RealData(
         const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
+        const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
 
         fun accountScopeOf(userId: String): String =
             MessageDigest.getInstance("SHA-256").digest(userId.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
