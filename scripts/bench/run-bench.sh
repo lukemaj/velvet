@@ -104,6 +104,7 @@ WINDOW_CLOSED_SEEN=0
 BENCH_DONE_SEEN=0
 SF_SUMMARY=""
 AUDIO_HAL_SUMMARY=""
+MEDIA_METRICS_SUMMARY=""
 INTERFERENCE_REPORT=""
 CONTAMINATED=0
 
@@ -127,6 +128,8 @@ while true; do
     INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
 
     SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk '/SurfaceView\[com\.velvet\.tv\.debug.*\(BLAST\)/{p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
+    # Secondary drop cross-check required by the spec; post-window only, never inside the scored window.
+    MEDIA_METRICS_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.metrics' 2>/dev/null | LC_ALL=C grep -E 'android.media.mediacodec\.(frames-rendered|frames-dropped|codec|mime)' | tail -n 8 || true)"
     AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | LC_ALL=C awk '/^Output thread/{p=25} p>0{print;p--}' | LC_ALL=C grep -iE 'Output thread|HAL format|Processing format|Standby:|underrun|xrun|Frames written' | head -n 25 || true)"
 
     if [[ -n "${OUT_DIR:-}" && "${CAPTURE_POST_WINDOW_PNG:-0}" == "1" ]]; then
@@ -153,7 +156,7 @@ TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/$
 TELEMETRY_SUMMARY_LINE="$(grep "SUMMARY fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
 
-echo "=== SANITIZED RESULT: ${FIXTURE_ID} ==="
+echo "=== LOCAL RESULT (not sanitized; aggregate before publishing): ${FIXTURE_ID} ==="
 echo "MEMINFO: ${MEMINFO_LINE}"
 echo "CPU_TAIL: ${CPU_LINE}"
 echo "${INTERFERENCE_REPORT}"
@@ -166,6 +169,8 @@ echo "AUDIO_HAL_TAIL:"
 echo "$AUDIO_HAL_SUMMARY"
 echo "SURFACEFLINGER_TAIL:"
 echo "$SF_SUMMARY"
+echo "MEDIA_METRICS_TAIL:"
+echo "${MEDIA_METRICS_SUMMARY:-}"
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"

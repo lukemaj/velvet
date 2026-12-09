@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.3] - 2026-12-09
+
+### Changed
+
+- Startup video gate: keep the first frame covered until passthrough audio playout starts so playback appears already moving; post-window media.metrics cross-check
+
 ## [0.1.2] - 2026-12-09
 
 ### Changed

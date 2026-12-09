@@ -1,6 +1,8 @@
 package com.velvet.player
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -139,6 +141,12 @@ class VelvetPlayerController(
     private var expiredUrlRecoveries: Int = 0
     private var selfCheckGapInjected: Boolean = false
     private var selfCheckInjectedAtNs: Long = -1L
+    private val startupGate = StartupVideoGate()
+    @Volatile private var firstRenderNs: Long = -1L
+    @Volatile private var secondRenderNs: Long = -1L
+    private var audioPlayoutStartNs: Long = -1L
+    private var revealTimeoutRunnable: Runnable? = null
+    private var startupTimelineLogged: Boolean = false
     private var windowClosed: Boolean = false
     private var tailCompleted: Boolean = false
     private var lastSubtitleTrackAutoSelected: Boolean = false
@@ -155,6 +163,27 @@ class VelvetPlayerController(
         this.surfaceView = surfaceView
         this.subtitleView = subtitleView
         player?.setVideoSurfaceView(surfaceView)
+        applyStartupCover()
+    }
+
+    /** Covers the video plane with black while the startup gate is closed. */
+    private fun applyStartupCover() {
+        surfaceView?.foreground = if (startupGate.revealed) null else ColorDrawable(Color.BLACK)
+    }
+
+    private fun revealVideo(reason: StartupVideoGate.Reason?) {
+        if (reason == null) return
+        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        revealTimeoutRunnable = null
+        applyStartupCover()
+        val revealNs = System.nanoTime()
+        val counters = readCounters()
+        metricsTracker.onVideoRevealed(revealNs, counters.first, counters.second)
+        val heldMs = if (firstRenderNs >= 0L) (revealNs - firstRenderNs) / 1_000_000.0 else -1.0
+        logRedacted(
+            "VIDEO_REVEALED fixture=${currentRequest?.fixtureId} reason=$reason " +
+                "coveredAfterFirstFrameMs=${"%.1f".format(heldMs)}",
+        )
     }
 
     fun detachViews() {
@@ -455,6 +484,13 @@ class VelvetPlayerController(
 
     private fun onHardwareFrameRendered(renderTimeNs: Long) {
         val callbackNowNs = System.nanoTime()
+        if (firstRenderNs < 0L) {
+            firstRenderNs = renderTimeNs
+            mainHandler.post { onStartupFrame(first = true) }
+        } else if (secondRenderNs < 0L) {
+            secondRenderNs = renderTimeNs
+            mainHandler.post { onStartupFrame(first = false) }
+        }
         val counters = readCounters()
         metricsTracker.onFrameRenderedWithClock(
             renderTimeNs = renderTimeNs,
@@ -481,6 +517,36 @@ class VelvetPlayerController(
         pendingCooldownRunnable = runnable
         val delayMs = ((cooldownEndNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
         mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun onStartupFrame(first: Boolean) {
+        if (startupGate.revealed) {
+            if (!first) logStartupTimeline()
+            return
+        }
+        if (first) {
+            val timeout = Runnable { revealVideo(startupGate.onTimeout()) }
+            revealTimeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, StartupVideoGate.REVEAL_TIMEOUT_MS)
+        }
+        revealVideo(startupGate.onFrameRendered())
+        if (!first) logStartupTimeline()
+    }
+
+    /** Diagnostic: first frame, audio playout start and second frame on one clock. */
+    private fun logStartupTimeline() {
+        val f1 = firstRenderNs
+        val f2 = secondRenderNs
+        if (f1 < 0L || f2 < 0L || startupTimelineLogged) return
+        if (audioPlayoutStartNs < 0L && !startupGate.revealed) return
+        startupTimelineLogged = true
+        val audio = audioPlayoutStartNs
+        val audioMs = if (audio >= 0L) "%.1f".format((audio - f1) / 1_000_000.0) else "none"
+        val f2AfterAudio = if (audio >= 0L) "%.1f".format((f2 - audio) / 1_000_000.0) else "none"
+        logRedacted(
+            "STARTUP_TIMELINE fixture=${currentRequest?.fixtureId} frame2AfterFrame1Ms=${"%.1f".format((f2 - f1) / 1_000_000.0)} " +
+                "audioPlayoutAfterFrame1Ms=$audioMs frame2AfterAudioPlayoutMs=$f2AfterAudio audio=${audioState.mimeType}",
+        )
     }
 
     private fun maybeStartPostSeekWindowIfReady() {
@@ -803,6 +869,15 @@ class VelvetPlayerController(
         lastAudioTrackAutoSelected = false
         playerErrors.clear()
         cancelPendingCooldown()
+        startupGate.reset()
+        metricsTracker.setAwaitingReveal(true)
+        firstRenderNs = -1L
+        secondRenderNs = -1L
+        audioPlayoutStartNs = -1L
+        startupTimelineLogged = false
+        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        revealTimeoutRunnable = null
+        applyStartupCover()
     }
 
     private fun cancelPendingCooldown() {
@@ -895,6 +970,9 @@ class VelvetPlayerController(
         override fun onTracksChanged(tracks: Tracks) {
             ensureSubtitleTrackSelectedIfEnabled(tracks)
             ensurePreferredAudioTrackSelected(tracks)
+            if (!tracks.isEmpty) {
+                revealVideo(startupGate.onAudioTrackSelected(tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)))
+            }
         }
 
         override fun onCues(cueGroup: CueGroup) {
@@ -920,6 +998,15 @@ class VelvetPlayerController(
     }
 
     private val analyticsListener = object : AnalyticsListener {
+        override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+            if (audioPlayoutStartNs < 0L) {
+                val nowNs = System.nanoTime()
+                audioPlayoutStartNs = nowNs - (System.currentTimeMillis() - playoutStartSystemTimeMs) * 1_000_000L
+                if (secondRenderNs >= 0L) logStartupTimeline()
+            }
+            revealVideo(startupGate.onAudioPositionAdvancing())
+        }
+
         override fun onVideoEnabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {
             videoDecoderCounters = decoderCounters
         }

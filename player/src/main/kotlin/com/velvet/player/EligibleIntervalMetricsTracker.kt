@@ -7,7 +7,8 @@ import com.velvet.core.model.FreezeKind
  * Pure state machine implementing Milestone 1 freeze and drop accounting:
  * - Freezes (>= 150 ms) measured on MediaCodec.OnFrameRenderedListener timestamps
  *   over eligible intervals only, including interval-start and interval-end edges.
- * - Event-anchored exclusions: startup before first rendered frame, post-window tail,
+ * - Event-anchored exclusions: startup before the first rendered frame the viewer can see
+ *   (frames kept covered by [StartupVideoGate] are not yet visible), post-window tail,
  *   and every seek or audio/subtitle track switch until first frame rendered after
  *   STATE_READY plus 2 s.
  * - Drop rate computed from DecoderCounters snapshots at eligible interval boundaries.
@@ -31,6 +32,8 @@ class EligibleIntervalMetricsTracker(
 
     private var phase: Phase = Phase.EXCLUDED_STARTUP
     private var scoringArmed: Boolean = true
+    private var awaitingReveal: Boolean = false
+    private var hiddenFrameRendered: Boolean = false
     private var cooldownEndNs: Long = 0L
     private var startupFirstFrameNs: Long = -1L
     private var startupTransitionGapMs: Double = -1.0
@@ -65,6 +68,25 @@ class EligibleIntervalMetricsTracker(
     @Synchronized
     internal fun setScoringArmed(armed: Boolean) {
         scoringArmed = armed
+    }
+
+    /** Startup video is covered until [onVideoRevealed]; covered frames are not yet visible. */
+    @Synchronized
+    internal fun setAwaitingReveal(awaiting: Boolean) {
+        awaitingReveal = awaiting
+    }
+
+    /**
+     * The startup cover was removed at [revealNs]. A frame already on the surface becomes visible
+     * now, so the first eligible interval starts here and the gap to the next frame is scored.
+     */
+    @Synchronized
+    internal fun onVideoRevealed(revealNs: Long, countersRendered: Long, countersDropped: Long) {
+        updateLatestCounters(countersRendered, countersDropped)
+        awaitingReveal = false
+        if (phase == Phase.EXCLUDED_STARTUP && scoringArmed && hiddenFrameRendered) {
+            openEligibleInterval(revealNs, countersRendered, countersDropped)
+        }
     }
 
     @Synchronized
@@ -175,8 +197,10 @@ class EligibleIntervalMetricsTracker(
 
         when (phase) {
             Phase.EXCLUDED_STARTUP -> {
-                // Spec: only startup before the first rendered frame is excluded.
-                if (scoringArmed) {
+                // Spec: only startup before the first rendered (visible) frame is excluded.
+                if (awaitingReveal) {
+                    hiddenFrameRendered = true
+                } else if (scoringArmed) {
                     openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
                     lastFrameInIntervalNs = renderTimeNs
                 }
@@ -263,6 +287,8 @@ class EligibleIntervalMetricsTracker(
     }
 
     private fun checkStartEdgeAndRecordFrame(renderTimeNs: Long) {
+        // A late callback for a frame rendered before this interval opened belongs to no interval.
+        if (renderTimeNs < intervalStartNs) return
         recordGap(lastFrameInIntervalNs, intervalStartNs, renderTimeNs)
         lastFrameInIntervalNs = renderTimeNs
     }
