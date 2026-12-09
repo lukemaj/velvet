@@ -80,3 +80,5 @@ Before every ADB install, update, launch, or benchmark run on the reference TV:
 ## Versioning and delivery
 
 Repository versions are managed by `versionctl` via `.version-policy.json`, `VERSION`, and `CHANGELOG.md`. Never edit `VERSION` manually. Releases, tags on `main`, and artifact publication require explicit human authorization.
+
+Merging a reviewed PR to `main` is pre-approved by the user (2026-12-09): an agent may merge without asking when every check on the exact PR head is green. Green means the newest `review/independent` status on that head is `success` and every CI check on it passes. This repository has no CI workflow yet, so until one exists the green check is `review/independent`, posted only after the full Gradle gate above passed and independent review found no blocking issue. Merge with a merge commit and `--match-head-commit` (or `expectedHeadSha`), then retarget the next stacked PR to `main`. This does not cover tags, GitHub Releases or publication.
