@@ -1986,7 +1986,7 @@ class PlayerStartReportTest {
         runCurrent()
         assertEquals(listOf("https://cdn.invalid/harbor.mp4?token=fresh", "https://cdn.invalid/best4k.mp4"), startedUrls)
 
-        // Unchanged list with two identical-metadata direct streams: picking the second starts its own URL.
+        // Unchanged list with two identical-metadata direct streams (distinct URLs): picking the second starts its own URL.
         val mirror1 = harborV1.copy(id = "s0", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"))
         val mirror2 = harborV1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"))
         offered = listOf(mirror1, mirror2)
@@ -1999,10 +1999,37 @@ class PlayerStartReportTest {
             serverMissing = { false },
             sourceChosenByViewer = true,
             initialSource = mirror2,
-            initialSourceOccurrence = 1,
         )
         runCurrent()
         assertEquals("https://cdn.invalid/mirror2.mp4?token=v1", startedUrls.last())
+    }
+
+    @Test
+    fun playerStateForwardsChosenSourceExternalSubtitlesToEngineFactory() = runTest {
+        val subEn = com.velvet.core.model.ExternalSubtitle("e1", "eng", "https://subs.invalid/en.srt", label = "English")
+        val subPl = com.velvet.core.model.ExternalSubtitle("p1", "pol", "https://subs.invalid/pl.vtt", label = "Polish")
+        val receivedSubs = mutableListOf<List<com.velvet.core.model.ExternalSubtitle>>()
+        offered = listOf(
+            SourceOption(
+                "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+                stream = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4"),
+                externalSubtitles = listOf(subEn, subPl),
+            ),
+        )
+        PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = object : EngineFactory {
+                override fun create(titleKey: String, stream: StreamSource?, item: PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: kotlinx.coroutines.CoroutineScope) =
+                    SlowToDecideEngine(from.positionMs)
+                override fun create(titleKey: String, source: SourceOption?, item: PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: kotlinx.coroutines.CoroutineScope): PlayerEngine {
+                    receivedSubs += source?.externalSubtitles.orEmpty()
+                    return SlowToDecideEngine(from.positionMs)
+                }
+            },
+            serverMissing = { false },
+        )
+        runCurrent()
+        assertEquals(listOf(listOf(subEn, subPl)), receivedSubs)
     }
 
     @Test

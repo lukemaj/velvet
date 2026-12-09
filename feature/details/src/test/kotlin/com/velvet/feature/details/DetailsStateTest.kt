@@ -96,7 +96,6 @@ class DetailsStateTest {
 
     private class Plays : DetailsNavigator {
         val startedWith = mutableListOf<SourceOption?>()
-        val occurrences = mutableListOf<Int>()
         val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
         override fun openDetails(titleId: String) = Unit
         val chosen = mutableListOf<Boolean>()
@@ -106,10 +105,8 @@ class DetailsStateTest {
             episode: Int?,
             selectedSource: SourceOption?,
             sourceChosen: Boolean,
-            sourceOccurrence: Int,
         ) {
             startedWith += selectedSource
-            occurrences += sourceOccurrence
             episodesStarted += season to episode
             chosen += sourceChosen
         }
@@ -349,28 +346,5 @@ class DetailsStateTest {
         runCurrent()
         assertEquals(listOf("Trakt 8.8", "IMDb 9.0"), state.details?.title?.ratings?.chips())
         assertEquals(0.6f, state.episodeProgress(2)?.fraction)
-    }
-
-    @Test
-    fun pickingSecondRowSharingExactStreamPreservesSelectionAndOccurrence() = runTest {
-        val shared = StreamSource.DirectHttp("https://cdn.invalid/shared.mp4")
-        val row0 = SourceOption("s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor", stream = shared, refreshKey = "same")
-        val row1 = row0.copy(id = "s1")
-        offered = listOf(row0, row1)
-        val nav = Plays()
-        val state = DetailsState(film.id, data, nav, backgroundScope)
-        runCurrent()
-
-        state.onRemoteKey(RemoteKey.Right) // Source button
-        state.onRemoteKey(RemoteKey.Enter) // open sheet
-        state.onRemoteKey(RemoteKey.Down)  // row 1
-        state.onRemoteKey(RemoteKey.Enter) // pick row 1
-        runCurrent()
-
-        assertEquals("sourceIndex stays on row 1 instead of snapping back to row 0", 1, state.sourceIndex)
-        state.onRemoteKey(RemoteKey.Left)  // Play
-        state.onRemoteKey(RemoteKey.Enter)
-        assertEquals(row1, nav.startedWith.last())
-        assertEquals(1, nav.occurrences.last())
     }
 }

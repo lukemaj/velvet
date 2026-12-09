@@ -117,7 +117,7 @@ class SubtitleLookupTest {
         val item = real.data.titles.playback("movie:tt9000001", season = null, episode = null)
         assertNotNull(item)
         val source = item!!.sources.single()
-        val merged = mergeExternalSubtitles(source.subtitles, item.externalSubtitles)
+        val merged = mergeExternalSubtitles(source.externalSubtitles, item.externalSubtitles)
         assertEquals(listOf("inline-en", "addon-pl"), merged.map { it.id })
         assertEquals("stream.addon", merged[0].addonId)
         assertEquals("opensubs", merged[1].addonId)

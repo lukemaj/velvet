@@ -182,7 +182,6 @@ fun stableStreamKey(
     sizeBytes: Long?,
     infoHash: String? = null,
     fileIdx: Int? = null,
-    subtitleSignature: String = "",
 ): String {
     val identity = listOf(
         addonId.trim(),
@@ -195,7 +194,6 @@ fun stableStreamKey(
         sizeBytes?.toString().orEmpty(),
         infoHash.orEmpty().lowercase(),
         fileIdx?.toString().orEmpty(),
-        subtitleSignature.trim(),
     ).joinToString("\u0000")
     return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
 }
@@ -221,38 +219,25 @@ fun SourceOption.sameStableIdentityAs(other: SourceOption): Boolean =
             decodesToPcm == other.decodesToPcm
     }
 
-/** 0-based position of [index] among entries in [sources] sharing its stable identity. */
-fun stableIdentityOccurrence(sources: List<SourceOption>, index: Int): Int {
-    val target = sources.getOrNull(index) ?: return 0
-    return (0 until index).count { sources[it].sameStableIdentityAs(target) }
-}
-
 /**
  * Finds the counterpart of [wanted] in [fresh]:
  * 1. Exact stream match (same URL/headers or torrent fingerprint) if still present.
- * 2. Stable non-URL identity match, preferring [preferredOccurrence] among equal keys.
+ * 2. Stable non-URL identity match (for rotated direct URLs).
  * 3. Normal source ranking when the original source is gone.
  */
 fun matchRefreshedSourceIndex(
     wanted: SourceOption,
     fresh: List<SourceOption>,
     runtimeMs: Long,
-    preferredOccurrence: Int = 0,
 ): Int {
     if (fresh.isEmpty()) return -1
     val exactStream = wanted.stream?.let(::sourceFingerprint)
     if (exactStream != null) {
-        val exactMatches = fresh.indices.filter { fresh[it].stream?.let(::sourceFingerprint) == exactStream }
-        if (exactMatches.isNotEmpty()) {
-            val sameIdentityExact = exactMatches.filter { fresh[it].sameStableIdentityAs(wanted) }
-            val pool = sameIdentityExact.ifEmpty { exactMatches }
-            return pool.getOrElse(preferredOccurrence) { pool.first() }
-        }
+        val byExact = fresh.indexOfFirst { it.stream?.let(::sourceFingerprint) == exactStream }
+        if (byExact >= 0) return byExact
     }
-    val stableMatches = fresh.indices.filter { fresh[it].sameStableIdentityAs(wanted) }
-    if (stableMatches.isNotEmpty()) {
-        return stableMatches.getOrElse(preferredOccurrence) { stableMatches.first() }
-    }
+    val byStable = fresh.indexOfFirst { it.sameStableIdentityAs(wanted) }
+    if (byStable >= 0) return byStable
     return defaultSourceIndex(fresh, runtimeMs)
 }
 

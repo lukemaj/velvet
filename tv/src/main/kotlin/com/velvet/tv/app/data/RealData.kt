@@ -754,7 +754,7 @@ class RealData(
                 inItsWord(key, startedIn, nothing = { it.isEmpty() }) { word -> runCatching { client.streams.getStreams(word, videoId).items }.getOrNull().orEmpty() }
             }
             // Reading a long source list is text work; it stays off the main thread.
-            val found = withContext(work) { streams.mapIndexed { i, stream -> stream.toSourceOption(i) } }
+            val found = withContext(work) { streams.toSourceOptions() }
             if (found.isNotEmpty()) commit(startedIn) { sourceCache[cacheKey] = found }
             return found
         }
