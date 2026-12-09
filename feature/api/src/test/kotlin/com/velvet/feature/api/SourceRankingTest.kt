@@ -556,5 +556,27 @@ class SourceRankingTest {
                 runtimeMs = 0L,
             ),
         )
+
+        // When the refreshed source disappears on a non-English original title, fallback ranking respects originalLanguage.
+        val rus4k = best4k.copy(languages = setOf("ru"))
+        val jpn1080 = SourceOption(
+            "s2", "1080p", "", "AAC 2.0", 1_400_000_000L, "SubAddon",
+            stream = StreamSource.DirectHttp("https://sub.invalid/1080"),
+            languages = setOf("ja"),
+            refreshKey = "jpn-key",
+        )
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(wanted, listOf(rus4k, jpn1080), runtimeMs = 0L, originalLanguage = "ja"),
+        )
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(
+                wanted.copy(refreshKey = null),
+                listOf(rus4k.copy(refreshKey = null), jpn1080.copy(refreshKey = null)),
+                runtimeMs = 0L,
+                originalLanguage = "ja",
+            ),
+        )
     }
 }
