@@ -444,4 +444,44 @@ class SkipSegmentMergerTest {
             ),
         )
     }
+
+    @Test
+    fun deduplicatesIdenticalAndContainedSameTypeSegments() {
+        // Parent End Credits and nested Ending with identical bounds collapse into one segment.
+        val identicalChapters = listOf(
+            ContainerChapter("End Credits", startMs = 1_200_000, endMs = 1_290_000),
+            ContainerChapter("Ending", startMs = 1_200_000, endMs = 1_290_000),
+        )
+        assertEquals(
+            listOf(out(CREDITS, 1_200_000, 1_290_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(identicalChapters, 1_440_000), 1_440_000),
+        )
+
+        // Contained same-type span collapses into the enclosing span (works for remote and chapters alike).
+        assertEquals(
+            listOf(out(CREDITS, 1_200_000, 1_290_000, THE_INTRO_DB)),
+            SkipSegmentMerger.merge(
+                listOf(
+                    seg(THE_INTRO_DB, CREDITS, 1_200_000, 1_290_000),
+                    seg(THE_INTRO_DB, CREDITS, 1_210_000, 1_260_000),
+                ),
+                1_440_000,
+            ),
+        )
+
+        // Adjacent non-contained spans stay distinct.
+        assertEquals(
+            listOf(
+                out(CREDITS, 1_200_000, 1_230_000, CHAPTERS),
+                out(CREDITS, 1_230_000, 1_290_000, CHAPTERS),
+            ),
+            SkipSegmentMerger.merge(
+                listOf(
+                    seg(CHAPTERS, CREDITS, 1_200_000, 1_230_000),
+                    seg(CHAPTERS, CREDITS, 1_230_000, 1_290_000),
+                ),
+                1_440_000,
+            ),
+        )
+    }
 }

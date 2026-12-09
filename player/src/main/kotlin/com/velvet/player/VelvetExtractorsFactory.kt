@@ -422,6 +422,7 @@ internal class TrackFlagsMatroskaExtractor(
         var currentDisplay: ChapterDisplayDraft? = null,
         val displays: MutableList<ChapterDisplayDraft> = mutableListOf(),
         val nestedChapters: MutableList<ContainerChapter> = mutableListOf(),
+        val parentEndBoundaries: MutableList<Long> = mutableListOf(),
     )
 
     private data class EditionDraft(
@@ -430,6 +431,7 @@ internal class TrackFlagsMatroskaExtractor(
         var ordered: Boolean = false,
         var referencesExternalSegment: Boolean = false,
         val chapters: MutableList<ContainerChapter> = mutableListOf(),
+        val parentEndBoundaries: MutableList<Long> = mutableListOf(),
     )
 
     private var inChapters = false
@@ -568,13 +570,32 @@ internal class TrackFlagsMatroskaExtractor(
                     startMs = startMs,
                     endMs = endMs,
                 )
-                val target = if (chapterStack.isEmpty()) {
-                    currentEdition?.chapters
-                } else {
-                    chapterStack.last().nestedChapters
+                // Nested atoms inherit their parent's bounds: clamp explicit ends and record the
+                // parent's end as a boundary so an open-ended nested atom never escapes its parent.
+                val boundedNested = draft.nestedChapters.mapNotNull { child ->
+                    val childStart = maxOf(child.startMs, startMs)
+                    if (endMs != null && childStart >= endMs) return@mapNotNull null
+                    val rawChildEnd = child.endMs
+                    val childEnd = if (endMs != null && rawChildEnd != null) minOf(rawChildEnd, endMs) else rawChildEnd
+                    if (childEnd != null && childEnd <= childStart) return@mapNotNull null
+                    child.copy(startMs = childStart, endMs = childEnd)
                 }
-                target?.add(chapter)
-                target?.addAll(draft.nestedChapters)
+                val boundedEndBoundaries = buildList {
+                    for (boundary in draft.parentEndBoundaries) {
+                        if (boundary > startMs && (endMs == null || boundary <= endMs)) add(boundary)
+                    }
+                    if (endMs != null && boundedNested.any { it.endMs == null }) add(endMs)
+                }
+                if (chapterStack.isEmpty()) {
+                    currentEdition?.chapters?.add(chapter)
+                    currentEdition?.chapters?.addAll(boundedNested)
+                    currentEdition?.parentEndBoundaries?.addAll(boundedEndBoundaries)
+                } else {
+                    val parent = chapterStack.last()
+                    parent.nestedChapters.add(chapter)
+                    parent.nestedChapters.addAll(boundedNested)
+                    parent.parentEndBoundaries.addAll(boundedEndBoundaries)
+                }
             }
             ID_EDITION_ENTRY -> {
                 currentEdition?.let { editions.add(it) }
@@ -586,7 +607,19 @@ internal class TrackFlagsMatroskaExtractor(
                     !it.hidden && !(it.ordered && it.referencesExternalSegment) && it.chapters.isNotEmpty()
                 }
                 val chosen = eligible.firstOrNull { it.isDefault } ?: eligible.firstOrNull()
-                val result = chosen?.chapters?.toList().orEmpty()
+                val result = if (chosen == null) {
+                    emptyList()
+                } else {
+                    val existingStarts = chosen.chapters.mapTo(HashSet()) { it.startMs }
+                    buildList(chosen.chapters.size + chosen.parentEndBoundaries.size) {
+                        addAll(chosen.chapters)
+                        for (boundaryMs in chosen.parentEndBoundaries) {
+                            if (existingStarts.add(boundaryMs)) {
+                                add(ContainerChapter(title = null, startMs = boundaryMs, endMs = null))
+                            }
+                        }
+                    }
+                }
                 resetChapterDrafts()
                 if (result.isNotEmpty()) {
                     extractedChapters = result

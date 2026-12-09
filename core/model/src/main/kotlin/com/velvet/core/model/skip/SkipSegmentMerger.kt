@@ -50,25 +50,46 @@ object SkipSegmentMerger {
             s != SkipSource.CHAPTERS && ofType.any { it.source == s }
         }
         val remotes = bestRemoteSource?.let { s -> ofType.filter { it.source == s } }.orEmpty()
-        if (chapters.isEmpty()) return remotes
-        if (remotes.isEmpty()) return chapters
-
-        return chapters.flatMap { ch ->
-            val overlapping = remotes.filter { rem -> overlaps(ch, rem) }
-            if (overlapping.isEmpty()) {
-                listOf(ch)
-            } else {
-                overlapping.mapNotNull { rem ->
-                    val start = maxOf(ch.startMs, rem.startMs)
-                    val end = earlierEnd(ch.endMs, rem.endMs)
-                    if (end != null && end - start < MIN_SEGMENT_MS) {
-                        null
-                    } else {
-                        ch.copy(startMs = start, endMs = end)
+        val raw = when {
+            chapters.isEmpty() -> remotes
+            remotes.isEmpty() -> chapters
+            else -> chapters.flatMap { ch ->
+                val overlapping = remotes.filter { rem -> overlaps(ch, rem) }
+                if (overlapping.isEmpty()) {
+                    listOf(ch)
+                } else {
+                    overlapping.mapNotNull { rem ->
+                        val start = maxOf(ch.startMs, rem.startMs)
+                        val end = earlierEnd(ch.endMs, rem.endMs)
+                        if (end != null && end - start < MIN_SEGMENT_MS) {
+                            null
+                        } else {
+                            ch.copy(startMs = start, endMs = end)
+                        }
                     }
                 }
             }
         }
+        return deduplicateContained(raw)
+    }
+
+    private fun deduplicateContained(segments: List<SkipSegment>): List<SkipSegment> {
+        if (segments.size <= 1) return segments
+        val ordered = segments.sortedWith(
+            compareBy<SkipSegment> { it.startMs }
+                .thenByDescending { it.endMs ?: Long.MAX_VALUE },
+        )
+        val kept = mutableListOf<SkipSegment>()
+        for (seg in ordered) {
+            val prev = kept.lastOrNull()
+            val prevEnd = prev?.endMs ?: Long.MAX_VALUE
+            val segEnd = seg.endMs ?: Long.MAX_VALUE
+            if (prev != null && seg.startMs >= prev.startMs && segEnd <= prevEnd) {
+                continue
+            }
+            kept += seg
+        }
+        return kept
     }
 
     private fun overlaps(a: SkipSegment, b: SkipSegment): Boolean {

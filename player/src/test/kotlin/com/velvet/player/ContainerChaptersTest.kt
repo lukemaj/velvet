@@ -633,6 +633,63 @@ class ContainerChaptersTest {
     }
 
     @Test
+    fun nestedEndingWithoutExplicitEndNeverExtendsPastParentEnd() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        // Parent End Credits 20:00..21:30 with final nested Ending starting at 20:30 and NO explicit end.
+        // Media duration is 24:00; Skip Credits must stop at 21:30 (parent end), never 24:00.
+        val nestedEnding = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_230_000_000_000L) + // 20:30, no ChapterTimeEnd
+                ebmlElement(0x80, ebmlString(0x85, "Ending")),
+        )
+        val parentCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_200_000_000_000L) + // 20:00
+                ebmlUint(0x92, 1_290_000_000_000L) + // 21:30
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")) +
+                nestedEnding,
+        )
+        val stream = ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, ebmlElement(0x45B9, parentCredits)))
+        val chapters = extractMkvChaptersFromBytes(stream)
+        val merged = SkipSegmentMerger.merge(
+            SkipSegmentMerger.chapterEvidence(chapters, durationMs = 1_440_000L),
+            durationMs = 1_440_000L,
+        )
+        assertEquals(
+            listOf(
+                SkipSegment(CREDITS, 1_200_000L, 1_230_000L, CHAPTERS),
+                SkipSegment(CREDITS, 1_230_000L, 1_290_000L, CHAPTERS),
+            ),
+            merged,
+        )
+
+        // Nested Opening without explicit end inside a 21-min Episode parent must NOT turn into a 21-min skip.
+        val nestedOpening = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 0L) + ebmlElement(0x80, ebmlString(0x85, "Opening")),
+        )
+        val parentEpisode = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 0L) +
+                ebmlUint(0x92, 1_260_000_000_000L) + // 21:00
+                ebmlElement(0x80, ebmlString(0x85, "Episode")) +
+                nestedOpening,
+        )
+        val epStream = ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, ebmlElement(0x45B9, parentEpisode)))
+        val epChapters = extractMkvChaptersFromBytes(epStream)
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(epChapters, durationMs = 1_440_000L),
+                durationMs = 1_440_000L,
+            ),
+        )
+    }
+
+    @Test
     fun mp4ChplTruncatedAndUnreadableTitlesStillActAsBoundaries() {
         // Case 1: Entry 2 has a valid timestamp at 20:50 (1_250_000ms), but its title bytes are truncated.
         // It must still emit an unclassified boundary at 20:50 so End Credits ends at 20:50, not 24:00.
