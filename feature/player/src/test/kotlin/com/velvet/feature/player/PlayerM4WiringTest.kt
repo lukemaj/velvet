@@ -1675,4 +1675,169 @@ class PlayerM4WiringTest {
         assertEquals(listOf<String?>("ja"), startedLanguages)
         assertEquals("ja", player.item?.title?.originalLanguage)
     }
+
+    @Test
+    fun deferredResumePreservesHandedInInitialSourceWhenSourceChosenByViewerIsFalse() = runTest {
+        val rusStream = StreamSource.DirectHttp("https://cdn.invalid/rus-4k-init.mkv")
+        val jpnStream = StreamSource.DirectHttp("https://cdn.invalid/jpn-1080-init.mkv")
+        val rus4k = SourceOption("rus-4k", "4K", "Dolby Vision", "E-AC-3 5.1", 12_000_000_000L, "AddonA", stream = rusStream, languages = setOf("ru"))
+        val jpn1080 = SourceOption("jpn-1080", "1080p", "", "AAC 2.0", 2_000_000_000L, "AddonB", stream = jpnStream, languages = setOf("ja"))
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999005", "Initial Source Resume Guard", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999005",
+            imdbId = "tt9999005",
+        )
+
+        var cachedLang: String? = null
+        val playbackGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem {
+                    playbackGate.await()
+                    return coldItem
+                }
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        val startedStreams = mutableListOf<StreamSource?>()
+        val player = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            sourceChosenByViewer = false,
+            initialSource = rus4k,
+            engines = { _, stream, _, _, _, _ ->
+                startedStreams += stream
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+        runCurrent()
+        player.onStop()
+        playbackGate.complete(Unit)
+        runCurrent()
+        assertTrue("no engine starts while stopped", startedStreams.isEmpty())
+
+        // Original language caches while away; onStart() must keep the handed-in initialSource
+        // (rus-4k) rather than re-ranking to jpn-1080.
+        cachedLang = "ja"
+        player.onStart()
+        runCurrent()
+
+        assertEquals("handed-in initialSource must not be overwritten on resume", "rus-4k", player.source?.id)
+        assertEquals(listOf<StreamSource?>(rusStream), startedStreams)
+        assertEquals("ja", player.item?.title?.originalLanguage)
+    }
+
+    @Test
+    fun releaseDuringTrackMemoryLoadNeverConstructsEngine() = runTest {
+        val trackMemoryGate = kotlinx.coroutines.CompletableDeferred<TitleTrackMemory?>()
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999006", "Release During Track Memory", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(SourceOption("s0", "1080p", "", "AAC 2.0", 2_000_000_000L, "AddonA", stream = streamA)),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999006",
+            imdbId = "tt9999006",
+        )
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = coldItem
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+            trackMemory = object : com.velvet.feature.api.TrackMemoryRepository {
+                override suspend fun get(titleId: String): TitleTrackMemory? = trackMemoryGate.await()
+                override suspend fun rememberAudio(titleId: String, audio: com.velvet.core.model.tracks.AudioMemory) = Unit
+                override suspend fun rememberSubtitle(titleId: String, subtitle: com.velvet.core.model.tracks.SubtitleMemory) = Unit
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        var enginesCreated = 0
+        val player = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ ->
+                enginesCreated++
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+        runCurrent()
+        assertEquals(0, enginesCreated)
+
+        player.release()
+        trackMemoryGate.complete(null)
+        runCurrent()
+
+        assertEquals("released PlayerState must never construct an engine after trackMemory.get()", 0, enginesCreated)
+        assertNull(player.engine)
+    }
 }
