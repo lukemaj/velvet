@@ -58,16 +58,22 @@ class AbortableCallFactory(
         }
     }
 
+    /**
+     * A call stays tracked until its response body is closed (the data source reads the body after
+     * execute() returns), so abortAll() also stops a transfer in progress. Clones are tracked too.
+     */
     private class TrackedCall(
         private val delegate: Call,
         private val activeCalls: MutableSet<Call>,
     ) : Call by delegate {
         override fun execute(): okhttp3.Response {
-            return try {
+            val response = try {
                 delegate.execute()
-            } finally {
+            } catch (t: Throwable) {
                 activeCalls.remove(delegate)
+                throw t
             }
+            return untrackOnClose(response)
         }
 
         override fun enqueue(responseCallback: okhttp3.Callback) {
@@ -79,11 +85,30 @@ class AbortableCallFactory(
                     }
 
                     override fun onResponse(call: Call, response: okhttp3.Response) {
-                        activeCalls.remove(delegate)
-                        responseCallback.onResponse(call, response)
+                        responseCallback.onResponse(call, untrackOnClose(response))
                     }
                 },
             )
+        }
+
+        private fun untrackOnClose(response: okhttp3.Response): okhttp3.Response {
+            val body = response.body ?: run {
+                activeCalls.remove(delegate)
+                return response
+            }
+            val tracked = object : okhttp3.ResponseBody() {
+                override fun contentType() = body.contentType()
+                override fun contentLength() = body.contentLength()
+                override fun source() = body.source()
+                override fun close() {
+                    try {
+                        body.close()
+                    } finally {
+                        activeCalls.remove(delegate)
+                    }
+                }
+            }
+            return response.newBuilder().body(tracked).build()
         }
 
         override fun cancel() {
@@ -91,7 +116,11 @@ class AbortableCallFactory(
             delegate.cancel()
         }
 
-        override fun clone(): Call = TrackedCall(delegate.clone(), activeCalls)
+        override fun clone(): Call {
+            val copy = delegate.clone()
+            activeCalls.add(copy)
+            return TrackedCall(copy, activeCalls)
+        }
     }
 
     companion object {

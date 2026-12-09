@@ -26,6 +26,11 @@ internal class StartupVideoGate {
         paused = false
     }
 
+    /** The viewer resumed: audio is expected again, so the paused-startup rule no longer applies. */
+    fun onResumed() {
+        paused = false
+    }
+
     /** Startup while paused: no audio will play, so the first rendered frame is what the viewer should see. */
     fun onPausedStartup(): Reason? {
         paused = true
