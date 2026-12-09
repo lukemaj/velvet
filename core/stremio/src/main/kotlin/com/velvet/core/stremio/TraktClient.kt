@@ -71,6 +71,8 @@ class TraktApiException(
     val errorCode: String,
     val httpStatus: Int? = null,
     cause: Throwable? = null,
+    /** Trakt server clock from the error response `Date` header, when a response arrived. */
+    val serverDateEpochMs: Long? = null,
 ) : IOException(errorCode, cause)
 
 /**
@@ -194,6 +196,7 @@ class TraktClient(
         try {
             httpClient.newCall(httpReq).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
+                val serverDate = response.headers.getDate("Date")?.time
                 if (response.code == 409) {
                     // HTTP 409 Conflict indicates Trakt already recorded a recent scrobble for this item.
                     // Parse `watched_at` and `expires_at` so callers can resolve the exact history ID and
@@ -209,12 +212,14 @@ class TraktClient(
                         historyId = null,
                         conflictWatchedAtEpochMs = conflictWatchedAt,
                         conflictExpiresAtEpochMs = conflictExpiresAt,
+                        serverDateEpochMs = serverDate,
                     )
                 }
                 if (!response.isSuccessful) {
                     throw TraktApiException(
                         errorCode = "http_${response.code}",
                         httpStatus = response.code,
+                        serverDateEpochMs = serverDate,
                     )
                 }
                 val obj = parseObject(raw)
@@ -226,6 +231,7 @@ class TraktClient(
                     historyEntryRecorded = actionStr.equals("scrobble", ignoreCase = true) || request.completesHistoryEntry,
                     alreadyRecorded = false,
                     historyId = obj.long("id"),
+                    serverDateEpochMs = serverDate,
                 )
             }
         } catch (e: TraktApiException) {
