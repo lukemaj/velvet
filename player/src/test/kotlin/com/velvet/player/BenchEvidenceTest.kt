@@ -12,7 +12,9 @@ class BenchEvidenceTest {
         assertFalse(ScoredWindowCoverage.isComplete(coveredMs = 41_000L, windowSec = 90))
         assertFalse(ScoredWindowCoverage.isComplete(coveredMs = -1L, windowSec = 90))
         assertTrue(ScoredWindowCoverage.isComplete(coveredMs = 90_002L, windowSec = 90))
-        assertTrue(ScoredWindowCoverage.isComplete(coveredMs = 89_900L, windowSec = 90))
+        // Any shortfall fails: 89.8 s of a 90 s window is not complete.
+        assertFalse(ScoredWindowCoverage.isComplete(coveredMs = 89_800L, windowSec = 90))
+        assertTrue(ScoredWindowCoverage.isComplete(coveredMs = 90_000L, windowSec = 90))
     }
 
     @Test

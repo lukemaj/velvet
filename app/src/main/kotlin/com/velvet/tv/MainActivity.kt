@@ -39,7 +39,8 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
     private lateinit var resumeStore: PlaybackResumeStore
     private lateinit var debugConfigStore: DebugConfigStore
-    private lateinit var controller: VelvetPlayerController
+    internal lateinit var controller: VelvetPlayerController
+    private val launchSequence = LaunchSequence()
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var subtitleView: SubtitleView
@@ -72,7 +73,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        handleLaunchIntent(intent)
+        // A recreated activity (configuration change, or restored after process death) still carries
+        // its original launch intent; replaying it would restart at 0 with the launch defaults.
+        // Treat it as a relaunch: resume from Room with the content's saved subtitle choice.
+        val recreated = savedInstanceState != null || intent?.getBooleanExtra(EXTRA_LAUNCH_HANDLED, false) == true
+        if (recreated) relaunchFromSaved(extras = null) else handleLaunchIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -113,7 +118,12 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                controller.setSubtitlesEnabled(!controller.uiState.value.subtitlesEnabled)
+                val enabled = !controller.uiState.value.subtitlesEnabled
+                controller.setSubtitlesEnabled(enabled)
+                debugConfigStore.getLastContentKey()?.let { key ->
+                    val language = debugConfigStore.getSubtitleChoice(key)?.language
+                    debugConfigStore.saveSubtitleChoice(key, enabled, language)
+                }
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
@@ -133,17 +143,24 @@ class MainActivity : AppCompatActivity() {
                 manualInputContainer.visibility = View.GONE
                 request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
                 debugConfigStore.saveLastContentKey(request.contentKey)
-                controller.start(request)
+                debugConfigStore.saveSubtitleChoice(request.contentKey, request.subtitlesEnabled, request.preferredSubtitleLanguage)
+                intent.putExtra(EXTRA_LAUNCH_HANDLED, true)
+                launchSequence.startNow { controller.start(request) }
                 return
             }
         }
+        relaunchFromSaved(extras)
+    }
 
-        // Process-death relaunch recovery: if no explicit stream extras were passed, check Room resume.
+    /** Process-death relaunch recovery: resume the last content from Room. [extras] may override bench settings. */
+    private fun relaunchFromSaved(extras: Bundle?) {
         val lastKey = debugConfigStore.getLastContentKey()
         if (lastKey != null) {
             lifecycleScope.launch {
-                val saved = resumeStore.get(lastKey)
-                if (saved != null) {
+                launchSequence.resumeThenStart(
+                    lookup = { resumeStore.get(lastKey) },
+                    none = { showManualInput() },
+                    start = { saved ->
                     val serverCfg = debugConfigStore.getServerConfig()
                     val simulateExpired = extras?.getString(EXTRA_SIMULATE_EXPIRED_URL)
                     val telemetryEnabled = extras?.getBoolean(
@@ -151,13 +168,19 @@ class MainActivity : AppCompatActivity() {
                         debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG),
                     ) ?: debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG)
                     manualInputContainer.visibility = View.GONE
+                    // An explicit extra wins; otherwise the relaunch restores the content's last subtitle choice.
+                    val savedSubtitles = debugConfigStore.getSubtitleChoice(lastKey)
                     controller.start(
                         PlaybackRequest(
                             fixtureId = TelemetryRedactor.sanitizeFixtureId(extras?.getString(EXTRA_FIXTURE_ID) ?: lastKey),
                             contentKey = lastKey,
                             source = saved.source,
                             serverConfig = serverCfg,
-                            subtitlesEnabled = extras?.getBoolean(EXTRA_SUBTITLES_ENABLED, false) ?: false,
+                            subtitlesEnabled = extras?.takeIf { it.containsKey(EXTRA_SUBTITLES_ENABLED) }
+                                ?.getBoolean(EXTRA_SUBTITLES_ENABLED)
+                                ?: savedSubtitles?.enabled
+                                ?: false,
+                            preferredSubtitleLanguage = extras?.getString(EXTRA_SUBTITLE_LANG) ?: savedSubtitles?.language,
                             windowSec = extras?.getInt(EXTRA_WINDOW_SEC, 0) ?: 0,
                             tailSec = extras?.getInt(EXTRA_TAIL_SEC, 10) ?: 10,
                             simulateExpiredUrl = simulateExpired,
@@ -165,9 +188,8 @@ class MainActivity : AppCompatActivity() {
                             telemetryEnabled = telemetryEnabled,
                         ),
                     )
-                } else {
-                    showManualInput()
-                }
+                    },
+                )
             }
         } else {
             showManualInput()
@@ -380,17 +402,19 @@ class MainActivity : AppCompatActivity() {
                 val src = runCatching { StreamSource.DirectHttp(url = rawUrl) }.getOrNull() ?: return@setOnClickListener
                 manualInputContainer.visibility = View.GONE
                 debugConfigStore.saveLastContentKey("manual_debug")
-                controller.start(
-                    PlaybackRequest(
-                        fixtureId = "manual_debug",
-                        contentKey = "manual_debug",
-                        source = src,
-                        serverConfig = cfg,
-                        subtitlesEnabled = false,
-                        resumeFromSaved = false,
-                        telemetryEnabled = true,
-                    ),
-                )
+                launchSequence.startNow {
+                    controller.start(
+                        PlaybackRequest(
+                            fixtureId = "manual_debug",
+                            contentKey = "manual_debug",
+                            source = src,
+                            serverConfig = cfg,
+                            subtitlesEnabled = false,
+                            resumeFromSaved = false,
+                            telemetryEnabled = true,
+                        ),
+                    )
+                }
             }
         }
         manualInputContainer.addView(heading)
@@ -425,6 +449,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SOURCE_TYPE = "source_type"
         const val EXTRA_STREAM_URL = "stream_url"
+        /** Set in-process on a launch intent once it started playback, so a recreate does not replay it. */
+        const val EXTRA_LAUNCH_HANDLED = "velvet_launch_handled"
         const val EXTRA_INFO_HASH = "info_hash"
         const val EXTRA_FILE_IDX = "file_idx"
         const val EXTRA_SOURCES = "sources"

@@ -11,6 +11,7 @@ Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 3
 ```
 
 - Run unit and contract tests (`:core:model`, `:core:stremio`, `:core:storage`, `:player`) via `./gradlew testDebugUnitTest`.
+- Test a change to controller wiring through the real `VelvetPlayerController` with Robolectric (`player/src/test/kotlin/com/velvet/player/ControllerWiringTest.kt`), not only the extracted state classes.
 - Use the Google TV emulator (`velvet_googletv_34`) for build, install, and UI-flow checks only.
 - Set `ANDROID_SERIAL` to the emulator's serial before any Gradle task that touches a device (`generateBaselineProfile`, `connected*`). Without it Gradle also installs on the reference TV when that TV is connected over ADB.
 - After changing a screen's composables or navigation, regenerate the profile with `ANDROID_SERIAL=<emulator serial> ./gradlew :tv:generateBaselineProfile` and commit `tv/src/release/generated/baselineProfiles/`.

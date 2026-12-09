@@ -12,6 +12,48 @@
 
 - Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
 
+## [0.1.12] - 2026-12-09
+
+### Changed
+
+- Resume saves start at the current source's first visible frame, so a start position is never saved over the real record
+
+## [0.1.11] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 6: cue gate needs cues before and after the first seek with exact fixture ids, activity recreate resumes from Room with the saved subtitle choice, subtitle toggle while resolving is kept, PCM retry retires the old player first
+
+## [0.1.10] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 5: cue gate after seek, drop baseline at the visible frame, player-generation frame callbacks, play/pause by playWhenReady, PID gate, PCM retry re-awaits reveal, subtitle choice restored on relaunch, controller wiring tests
+
+## [0.1.9] - 2026-12-09
+
+### Changed
+
+- Review round 4: remove MP4 track pruning (A1 GET gate is report-only); subtitles-on selects a text track immediately; scored window starts at the first visible frame; Locale.ROOT telemetry numbers and strict resume-proof parsing; startup coordinator
+
+## [0.1.8] - 2026-12-09
+
+### Changed
+
+- Review round 3: MP4 pruning follows Media3's actual selection; launch generation for relaunch lookups; full-window completion from reveal; reveal-time drop counters; resume clock at first visible frame; PCM retry re-cover; recovery apply result
+
+## [0.1.7] - 2026-12-09
+
+### Changed
+
+- Startup phase telemetry (process start, resume lookup, URL resolution, prepare, expired-URL 404, READY, first frame, audio playout, reveal) to split the am-kill resume time
+
+## [0.1.6] - 2026-12-09
+
+### Changed
+
+- MP4 track pruning: hide unselected subtitle, secondary audio, cover and data tracks from Mp4Extractor so steady playback and seeks need no extra HTTP opens (Pass A1 GET gate)
+
 ## [0.1.5] - 2026-12-09
 
 ### Changed

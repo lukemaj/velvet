@@ -29,6 +29,8 @@ set -euo pipefail
 #   CAPTURE_POST_WINDOW_PNG=0|1    (optional post-window screencap into OUT_DIR)
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Log lines match this fixture id exactly (pass_a2_r1 must not match pass_a2_r10).
+END='([^A-Za-z0-9_]|$)'
 PKG="com.velvet.tv.debug"
 ACTIVITY="com.velvet.tv.debug/com.velvet.tv.MainActivity"
 
@@ -116,7 +118,7 @@ while true; do
     break
   fi
 
-  if [[ "$WINDOW_CLOSED_SEEN" -eq 0 ]] && grep -q "WINDOW_CLOSED fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
+  if [[ "$WINDOW_CLOSED_SEEN" -eq 0 ]] && grep -qE "WINDOW_CLOSED fixture=${FIXTURE_ID}${END}" "$TMP_LOG" 2>/dev/null; then
     WINDOW_CLOSED_SEEN=1
     echo "WINDOW_CLOSED observed at +${ELAPSED}s; checking interference and running post-window tail checks."
 
@@ -138,15 +140,15 @@ while true; do
     fi
   fi
 
-  if grep -q "BENCH_COMPLETE fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
+  if grep -qE "BENCH_COMPLETE fixture=${FIXTURE_ID}${END}" "$TMP_LOG" 2>/dev/null; then
     BENCH_DONE_SEEN=1
     break
   fi
-  if grep -q "BENCH_INCOMPLETE fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
+  if grep -qE "BENCH_INCOMPLETE fixture=${FIXTURE_ID}${END}" "$TMP_LOG" 2>/dev/null; then
     echo "BENCH_INCOMPLETE: scored window ended before its configured duration (fixture=${FIXTURE_ID})." >&2
     break
   fi
-  if grep -q "PLAYER_ERROR fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
+  if grep -qE "PLAYER_ERROR fixture=${FIXTURE_ID}${END}" "$TMP_LOG" 2>/dev/null; then
     echo "PLAYER_ERROR observed for fixture=${FIXTURE_ID}" >&2
     break
   fi
@@ -157,7 +159,7 @@ done
 MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo ${PKG}" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
 CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b | grep ${PKG}" 2>/dev/null | head -n 1 || true)"
 TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
-TELEMETRY_SUMMARY_LINE="$(grep "SUMMARY fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null | tail -n 1 || true)"
+TELEMETRY_SUMMARY_LINE="$(grep -E "SUMMARY fixture=${FIXTURE_ID}${END}" "$TMP_LOG" 2>/dev/null | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
 
 echo "=== LOCAL RESULT (not sanitized; aggregate before publishing): ${FIXTURE_ID} ==="
@@ -165,6 +167,8 @@ echo "MEMINFO: ${MEMINFO_LINE}"
 echo "CPU_TAIL: ${CPU_LINE}"
 echo "${INTERFERENCE_REPORT}"
 echo "SUMMARY_LINE: ${TELEMETRY_SUMMARY_LINE}"
+CUE_OK=1
+"$SCRIPT_DIR/cue-gate.sh" "$TMP_LOG" "$FIXTURE_ID" "$SUBTITLES_ENABLED" "${SEEK_SCHEDULE_SEC:-}" "$WINDOW_AFTER_LAST_SEEK" || CUE_OK=0
 echo "TELEMETRY_JSON:"
 echo "$TELEMETRY_JSON"
 echo "HDR_SYSTEMUI_SUMMARY:"
@@ -188,4 +192,4 @@ if [[ "$CONTAMINATED" -eq 1 ]]; then
   echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
   exit 3
 fi
-[[ "$BENCH_DONE_SEEN" -eq 1 ]]
+[[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 ]]
