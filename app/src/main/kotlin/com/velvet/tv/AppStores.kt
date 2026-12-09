@@ -11,11 +11,30 @@ internal object AppStores {
     private var owner: Context? = null
     private var store: PlaybackResumeStore? = null
 
-    /** Tests supply the process store. */
+    private var savedOwner: Context? = null
+    private var savedStore: PlaybackResumeStore? = null
+    private var testStore: PlaybackResumeStore? = null
+
+    /** Tests supply the process store; [restoreAfterTest] closes it and puts the previous one back. */
     @Synchronized
     internal fun useForTest(context: Context, resumeStore: PlaybackResumeStore) {
+        if (testStore == null) {
+            savedOwner = owner
+            savedStore = store
+        }
+        testStore = resumeStore
         owner = context.applicationContext
         store = resumeStore
+    }
+
+    @Synchronized
+    internal fun restoreAfterTest() {
+        testStore?.close()
+        testStore = null
+        owner = savedOwner
+        store = savedStore
+        savedOwner = null
+        savedStore = null
     }
 
     @Synchronized

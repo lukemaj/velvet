@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -315,7 +316,7 @@ class VelvetPlayerController(
             lookupResume = {
                 val record = if (sanitizedRequest.resumeFromSaved) {
                     // Reads through the save queue: a save queued just before (leave, reopen) is seen.
-                    runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(sanitizedRequest.contentKey) } }.getOrNull()
+                    readResumeRecord(sanitizedRequest.contentKey)
                 } else {
                     null
                 }
@@ -566,6 +567,16 @@ class VelvetPlayerController(
         }
         releasePlayerInternal(saveResume = false)
     }
+
+    /**
+     * The content's resume record as of every save queued before this call (reopening right after
+     * leaving or switching source sees the last save). Bounded: after [RESUME_LOOKUP_DEADLINE_MS]
+     * it takes what Room returns now (bounded too), else null, which starts at the requested start.
+     */
+    suspend fun readResumeRecord(contentKey: String): PlaybackResumeRecord? =
+        withTimeoutOrNull(RESUME_LOOKUP_DEADLINE_MS) {
+            runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(contentKey) } }.getOrNull()
+        } ?: withTimeoutOrNull(RESUME_LOOKUP_FALLBACK_MS) { runCatching { resumeStore.get(contentKey) }.getOrNull() }
 
     fun release() {
         sessionGuard.end()
@@ -828,7 +839,7 @@ class VelvetPlayerController(
         val flow = ExpiredUrlRecoveryFlow(
             guard = sessionGuard,
             savedPosition = {
-                savedPos ?: runCatching { ResumeSaveQueue.afterPendingWrites { resumeStore.get(req.contentKey)?.positionMs } }.getOrNull() ?: 0L
+                savedPos ?: readResumeRecord(req.contentKey)?.positionMs ?: 0L
             },
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
@@ -1133,12 +1144,16 @@ class VelvetPlayerController(
     internal val startupRevealedForTest: Boolean get() = startup.revealed
     internal val scoredWindowStartNsForTest: Long get() = windowStartNs
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
+    internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 
     private fun subtitleViewAspect(): Float {
         val view = subtitleView ?: return 0f
         return if (view.width > 0 && view.height > 0) view.width.toFloat() / view.height else 0f
     }
+
+    /** Last known storage aspect (coded width / height, before the pixel aspect ratio; 0 = unknown). */
+    private var videoStorageAspect: Float = 0f
 
     /** Last known display aspect ratio of the playing stream (0 = unknown). */
     private var videoAspectRatio: Float = 0f
@@ -1157,6 +1172,7 @@ class VelvetPlayerController(
             val ratio = VideoPresentation.displayAspectRatio(videoSize)
             if (ratio > 0f) {
                 videoAspectRatio = ratio
+                videoStorageAspect = videoSize.width.toFloat() / videoSize.height
                 applyVideoAspect()
             }
         }
@@ -1207,8 +1223,10 @@ class VelvetPlayerController(
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            cueDisplay(TvCues.forDisplay(cueGroup.cues, videoAspectRatio, subtitleViewAspect()))
-            val hasVisibleCue = cueGroup.cues.any { !it.text.isNullOrBlank() || it.bitmap != null }
+            val shown = TvCues.forDisplay(cueGroup.cues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect)
+            cueDisplay(shown)
+            // Counted from what is drawn (after cleaning), so an invisible cue cannot pass the gate.
+            val hasVisibleCue = shown.any { TvCues.isVisible(it) }
             if (hasVisibleCue) {
                 subtitleCuesObserved++
             }
@@ -1317,6 +1335,8 @@ class VelvetPlayerController(
 
     companion object {
         const val TELEMETRY_TAG = "VelvetTelemetry"
+        internal const val RESUME_LOOKUP_DEADLINE_MS = 2_000L
+        private const val RESUME_LOOKUP_FALLBACK_MS = 500L
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
 
         init {

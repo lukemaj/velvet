@@ -170,13 +170,60 @@ class VideoPresentationTest {
         text.setSpan(android.text.style.AbsoluteSizeSpan(40), 0, 17, 0)
         text.setSpan(android.text.style.RelativeSizeSpan(2f), 0, 4, 0)
         text.setSpan(android.text.style.TypefaceSpan("serif"), 0, 17, 0)
+        text.setSpan(android.text.style.UnderlineSpan(), 12, 17, 0)
+        text.setSpan(android.text.style.ScaleXSpan(1.5f), 0, 17, 0)
         val cue = androidx.media3.common.text.Cue.Builder().setText(text).setWindowColor(Color.BLACK)
             .setTextSize(0.1f, androidx.media3.common.text.Cue.TEXT_SIZE_TYPE_FRACTIONAL).build()
 
         val cleaned = TvCues.clean(cue)
         val spans = (cleaned.text as android.text.Spanned).getSpans(0, 17, Any::class.java).map { it::class.java.simpleName }
-        assertEquals(listOf("StyleSpan", "StyleSpan"), spans)
+        assertEquals(listOf("StyleSpan", "StyleSpan", "UnderlineSpan"), spans)
         assertFalse(cleaned.windowColorSet)
         assertEquals(androidx.media3.common.text.Cue.TYPE_UNSET, cleaned.textSizeType)
+    }
+
+    @Test
+    fun aStreamTextColorIsKeptOnlyWhenOpaqueAndLight() {
+        val table = mapOf(
+            Color.BLACK to false,
+            Color.rgb(0x1A, 0x23, 0x7E) to false, // dark navy
+            Color.argb(0x80, 0xFF, 0xFF, 0xFF) to false, // translucent white
+            Color.YELLOW to true,
+            Color.rgb(0xD3, 0xD3, 0xD3) to true, // light gray
+        )
+        for ((color, kept) in table) {
+            val text = android.text.SpannableString("Line")
+            text.setSpan(android.text.style.ForegroundColorSpan(color), 0, 4, 0)
+            val cleaned = TvCues.clean(androidx.media3.common.text.Cue.Builder().setText(text).build())
+            val colors = (cleaned.text as android.text.Spanned).getSpans(0, 4, android.text.style.ForegroundColorSpan::class.java)
+            assertEquals("color %08x".format(color), kept, colors.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun theCueCountUsesWhatIsDrawnAfterCleaning() {
+        val subtitles = SubtitleView(context)
+        controller.attachViews(SurfaceView(context), subtitles)
+        controller.cueDisplay = {}
+        // Fully transparent text: invisible as authored, drawn white after cleaning.
+        val text = android.text.SpannableString("Hidden in the stream")
+        text.setSpan(android.text.style.ForegroundColorSpan(Color.TRANSPARENT), 0, text.length, 0)
+        assertFalse(TvCues.isVisible(androidx.media3.common.text.Cue.Builder().setText(text).build()))
+        controller.playerListenerForTest.onCues(androidx.media3.common.text.CueGroup(listOf(androidx.media3.common.text.Cue.Builder().setText(text).build()), 0L))
+        assertEquals(1, controller.subtitleCuesObservedForTest)
+        // A bitmap cue with no area draws nothing and is not counted.
+        val bitmap = android.graphics.Bitmap.createBitmap(10, 10, android.graphics.Bitmap.Config.ARGB_8888)
+        controller.playerListenerForTest.onCues(androidx.media3.common.text.CueGroup(listOf(androidx.media3.common.text.Cue.Builder().setBitmap(bitmap).setSize(0f).setBitmapHeight(0f).build()), 0L))
+        assertEquals(1, controller.subtitleCuesObservedForTest)
+    }
+
+    @Test
+    fun aDvbCanvasOnAnamorphicPalVideoLandsInsideThePicture() {
+        // 720x576 storage with 16:15 pixels is 4:3 on screen; DVB authors against the 720x576 canvas.
+        val cue = bitmapCue(720, 576)
+        val placed = TvCues.placeBitmap(cue, videoAspect = 720f * 16f / 15f / 576f, viewAspect = 16f / 9f, storageAspect = 720f / 576f)
+        assertEquals(cue.size * 0.75f, placed.size, 0.0001f)
+        // The same canvas against the display shape alone is 6% off and would stay full screen.
+        assertEquals(cue.size, TvCues.placeBitmap(cue, videoAspect = 720f * 16f / 15f / 576f, viewAspect = 16f / 9f).size, 0f)
     }
 }

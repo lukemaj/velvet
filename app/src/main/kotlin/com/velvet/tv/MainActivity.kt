@@ -197,7 +197,8 @@ class MainActivity : AppCompatActivity() {
         if (lastKey != null) {
             lifecycleScope.launch {
                 launchSequence.resumeThenStart(
-                    lookup = { resumeStore.get(lastKey) },
+                    // Through the save queue: an immediate reopen after a source switch sees that switch.
+                    lookup = { controller.readResumeRecord(lastKey) },
                     none = none,
                     start = { saved ->
                     val serverCfg = debugConfigStore.getServerConfig()

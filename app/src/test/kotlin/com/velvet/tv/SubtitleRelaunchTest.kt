@@ -31,6 +31,9 @@ import org.robolectric.shadows.ShadowLog
 class SubtitleRelaunchTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
+    @org.junit.After
+    fun restoreStores() = AppStores.restoreAfterTest()
+
     private fun waitFor(condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 10_000L
         while (!condition() && System.currentTimeMillis() < deadline) {
@@ -204,5 +207,51 @@ class SubtitleRelaunchTest {
 
         // Queued saves outlive the activity, so onDestroy must not close the per-process store.
         org.junit.Assert.assertTrue("shared store still open after onDestroy", db.isOpen)
+    }
+
+    @Test
+    fun aRelaunchRightAfterASourceSwitchPlaysTheNewSource() {
+        // The process store is slow to write, so the switch's save is still queued at relaunch.
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.velvet.core.storage.VelvetDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val dao = db.playbackResumeDao()
+        val slow = object : com.velvet.core.storage.PlaybackResumeDao by dao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) {
+                kotlinx.coroutines.delay(600)
+                dao.upsert(entity)
+            }
+        }
+        AppStores.useForTest(context, PlaybackResumeStore(slow, ownedDatabase = db))
+        runBlocking { // the content's row is on source A
+            PlaybackResumeStore(dao).save(PlaybackResumeRecord("fx", StreamSource.DirectHttp("http://127.0.0.1:9/a.mp4"), 40_000L, 60_000L, 1L))
+        }
+
+        // The viewer switches to source B, seeks (a viewer position) and leaves.
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/b.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx")
+        val first = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        first.get().onKeyDown(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT))
+        first.pause().stop()
+        ShadowLog.clear()
+
+        // The app is relaunched at once with no stream extras: it resumes the content from Room.
+        Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        waitFor { prepareLine() != null }
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/b.mp4")))
+    }
+
+    @Test
+    fun aTestStoreIsClosedAndThePreviousStoreRestored() {
+        val before = AppStores.resumeStore(context)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.velvet.core.storage.VelvetDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val testStore = PlaybackResumeStore(db.playbackResumeDao(), ownedDatabase = db)
+        AppStores.useForTest(context, testStore)
+        runBlocking { AppStores.resumeStore(context).get("warm-up") }
+        AppStores.restoreAfterTest()
+        org.junit.Assert.assertFalse("test store closed", db.isOpen)
+        org.junit.Assert.assertSame("previous store back", before, AppStores.resumeStore(context))
     }
 }

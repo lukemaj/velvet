@@ -18,8 +18,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal object ResumeSaveQueue {
     private val writes = Channel<suspend () -> Unit>(Channel.UNLIMITED)
 
-    /** Upper bound for one write (tests shorten it). */
-    @Volatile internal var writeTimeoutMs: Long = 5_000L
+    /** Production upper bound for one write. */
+    internal const val DEFAULT_WRITE_TIMEOUT_MS = 5_000L
+
+    /** Upper bound for one write (tests shorten it, then restore [DEFAULT_WRITE_TIMEOUT_MS]). */
+    @Volatile internal var writeTimeoutMs: Long = DEFAULT_WRITE_TIMEOUT_MS
 
     init {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.22] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 12: subtitle colors kept only when opaque and light, cue count from drawn cues, relaunch read through the save queue, 2 s resume lookup deadline, bitmap placement against display and storage shape
+
 ## [0.1.21] - 2026-12-09
 
 ### Changed

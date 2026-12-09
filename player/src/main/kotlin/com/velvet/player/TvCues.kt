@@ -2,7 +2,9 @@ package com.velvet.player
 
 import android.text.SpannableString
 import android.text.Spanned
+import android.graphics.Color
 import android.text.style.AbsoluteSizeSpan
+import android.text.style.ForegroundColorSpan
 import android.text.style.BackgroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.ScaleXSpan
@@ -18,12 +20,42 @@ internal object TvCues {
     /** Canvas and video aspects within this fraction are treated as the same frame. */
     private const val SAME_ASPECT_TOLERANCE = 0.02f
 
-    fun forDisplay(cues: List<Cue>, videoAspect: Float, viewAspect: Float): List<Cue> =
-        cues.map { cue -> if (cue.bitmap != null) placeBitmap(cue, videoAspect, viewAspect) else clean(cue) }
+    fun forDisplay(cues: List<Cue>, videoAspect: Float, viewAspect: Float, storageAspect: Float = 0f): List<Cue> =
+        cues.map { cue -> if (cue.bitmap != null) placeBitmap(cue, videoAspect, viewAspect, storageAspect) else clean(cue) }
+
+    /** Relative luminance (sRGB, 0..1) at or above which a stream text color is kept. */
+    private const val MIN_KEPT_LUMINANCE = 0.5
+
+    /** A stream text color is kept only when opaque and light; dark or translucent text becomes white. */
+    fun keepsTextColor(color: Int): Boolean = Color.alpha(color) == 255 && relativeLuminance(color) >= MIN_KEPT_LUMINANCE
+
+    private fun relativeLuminance(color: Int): Double {
+        fun channel(c: Int): Double {
+            val s = c / 255.0
+            return if (s <= 0.03928) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(Color.red(color)) + 0.7152 * channel(Color.green(color)) + 0.0722 * channel(Color.blue(color))
+    }
+
+    /** Whether the cue will draw something the viewer can see (used for the bench's cue count). */
+    fun isVisible(cue: Cue): Boolean {
+        val bitmap = cue.bitmap
+        if (bitmap != null) {
+            return bitmap.width > 0 && bitmap.height > 0 &&
+                (cue.size == Cue.DIMEN_UNSET || cue.size > 0f) && (cue.bitmapHeight == Cue.DIMEN_UNSET || cue.bitmapHeight > 0f)
+        }
+        val text = cue.text ?: return false
+        if (text.isBlank()) return false
+        if (text !is Spanned) return true
+        // Visible unless every non-blank character is covered by a fully transparent text color.
+        val hidden = text.getSpans(0, text.length, ForegroundColorSpan::class.java).filter { Color.alpha(it.foregroundColor) == 0 }
+        return text.indices.any { i -> !text[i].isWhitespace() && hidden.none { text.getSpanStart(it) <= i && i < text.getSpanEnd(it) } }
+    }
 
     /**
-     * Keeps bold, italics, underline and colors; strips what fights the TV style: background spans,
-     * the window color, typefaces and sizes (span and cue level).
+     * Keeps bold, italics, underline and light opaque text colors; strips what fights the TV style:
+     * background spans, the window color, typefaces, sizes (span and cue level) and dark or
+     * translucent text colors (those fall back to the style's white).
      */
     fun clean(cue: Cue): Cue {
         val builder = cue.buildUpon().clearWindowColor().setTextSize(Cue.DIMEN_UNSET, Cue.TYPE_UNSET)
@@ -31,7 +63,10 @@ internal object TvCues {
         if (text is Spanned) {
             val kept = SpannableString(text)
             kept.getSpans(0, kept.length, Any::class.java)
-                .filter { it is BackgroundColorSpan || it is AbsoluteSizeSpan || it is RelativeSizeSpan || it is TypefaceSpan || it is ScaleXSpan }
+                .filter {
+                    it is BackgroundColorSpan || it is AbsoluteSizeSpan || it is RelativeSizeSpan || it is TypefaceSpan ||
+                        it is ScaleXSpan || (it is ForegroundColorSpan && !keepsTextColor(it.foregroundColor))
+                }
                 .forEach { kept.removeSpan(it) }
             builder.setText(kept)
         }
@@ -49,14 +84,16 @@ internal object TvCues {
     }
 
     /**
-     * A bitmap cue whose canvas has the video's display aspect is placed inside the letterboxed or
-     * pillarboxed video frame; any other canvas (the usual full-frame 16:9 canvas over cropped scope
-     * video) keeps its full-screen placement.
+     * A bitmap cue whose canvas has the video's display aspect, or its storage aspect (720x576 or
+     * 720x480 with non-square pixels, as DVB and VobSub author against), is placed inside the
+     * letterboxed or pillarboxed video frame; any other canvas (the usual full-frame 16:9 canvas
+     * over cropped scope video) keeps its full-screen placement.
      */
-    fun placeBitmap(cue: Cue, videoAspect: Float, viewAspect: Float): Cue {
+    fun placeBitmap(cue: Cue, videoAspect: Float, viewAspect: Float, storageAspect: Float = 0f): Cue {
         val canvas = canvasAspect(cue)
         if (canvas <= 0f || videoAspect <= 0f || viewAspect <= 0f) return cue
-        if (abs(canvas - videoAspect) / videoAspect > SAME_ASPECT_TOLERANCE) return cue
+        fun same(a: Float) = a > 0f && abs(canvas - a) / a <= SAME_ASPECT_TOLERANCE
+        if (!same(videoAspect) && !same(storageAspect)) return cue
         val wide = videoAspect >= viewAspect
         val frameW = if (wide) 1f else videoAspect / viewAspect
         val frameH = if (wide) viewAspect / videoAspect else 1f

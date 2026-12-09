@@ -87,8 +87,11 @@ class ResumeAndRecoveryTest {
     @After
     fun tearDown() {
         heldGate.countDown()
-        ResumeSaveQueue.writeTimeoutMs = 5_000L
+        ResumeSaveQueue.writeTimeoutMs = ResumeSaveQueue.DEFAULT_WRITE_TIMEOUT_MS
         controller.release()
+        // A test must not leave a stuck write behind (cleanup belongs in finally).
+        val drained = runBlocking { kotlinx.coroutines.withTimeoutOrNull(3_000L) { ResumeSaveQueue.afterPendingWrites { true } } }
+        assertEquals("save queue drained after the test", true, drained)
         db.close()
         server.shutdown()
     }
@@ -435,5 +438,45 @@ class ResumeAndRecoveryTest {
         } finally {
             stuck.complete(Unit)
         }
+    }
+
+    @Test
+    fun theProductionWriteTimeoutIsFiveSeconds() {
+        assertEquals(5_000L, ResumeSaveQueue.DEFAULT_WRITE_TIMEOUT_MS)
+    }
+
+    @Test
+    fun aResumeLookupGivesUpOnAStuckQueueAfterTwoSeconds() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        ResumeSaveQueue.writeTimeoutMs = 20_000L
+        val stuck = kotlinx.coroutines.CompletableDeferred<Unit>()
+        ResumeSaveQueue.enqueue { stuck.await() } // a write that does not finish
+        try {
+            controller.start(direct("b").copy(resumeFromSaved = true))
+            // The deadline runs on the main looper's clock: advance it in 100 ms steps.
+            var advancedMs = 0L
+            val realDeadline = System.currentTimeMillis() + 10_000L
+            while (controller.playerForTest?.currentMediaItem == null && System.currentTimeMillis() < realDeadline) {
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+                advancedMs += 100
+                Thread.sleep(10)
+            }
+            assertTrue("player built", controller.playerForTest?.currentMediaItem != null)
+            assertTrue("lookup bounded (${advancedMs} ms of looper time)", advancedMs <= VelvetPlayerController.RESUME_LOOKUP_DEADLINE_MS + 600L)
+            assertEquals("starts from what Room returns", 30_000L, controller.playerForTest!!.currentPosition)
+        } finally {
+            stuck.complete(Unit)
+        }
+    }
+
+    @Test
+    fun theExpiredUrlLookupWaitsForQueuedSaves() {
+        runBlocking { store.save(seeded.copy(positionMs = 40_000L)) }
+        useStore(slowDao(400L))
+        startAndLoad(gatedTorrent()) // nothing shown: the 404 falls back to Room for the position
+        // A save for this content is still queued when the 404 arrives (written by another player).
+        ResumeSaveQueue.enqueue { kotlinx.coroutines.delay(300); store.save(seeded.copy(positionMs = 15_000L)) }
+        pendingRecovery()()
+        assertEquals(15_000L, controller.playerForTest!!.currentPosition)
     }
 }
