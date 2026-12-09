@@ -20,32 +20,36 @@ import java.security.MessageDigest
  *    that has to be fetched;
  * 5. seeders: of torrents equal in picture and sound, the one more peers
  *    hold; one whose addon does not say counts as having [MIN_SEEDERS];
- * 6. size: among files of a sane size the larger one, which has the higher
- *    bitrate; then files of unstated size; last, files over [OVERSIZE_GB],
- *    so a full-disc remux does not beat an equal web release;
+ * 6. size: the larger file, which has the higher bitrate; then files of
+ *    unstated size;
  * 7. the addon's own order.
  *
- * Before all of that comes whether the source can be expected to start: a
+ * Before all of that comes whether the source can be expected to play. A
+ * torrent whose average bitrate (its size over the runtime) is above
+ * [MAX_AVERAGE_MBIT] ranks below every source within that cap, whatever its
+ * picture: the streaming server does not deliver it fast enough. Then a
  * torrent the addon gives fewer than [MIN_SEEDERS] seeders ranks below every
- * other source, whatever its picture, because the best picture nobody is
- * sharing does not play.
+ * other source, because the best picture nobody is sharing does not play.
+ *
+ * [runtimeMs] is the video's length, zero when unknown. Without it no bitrate
+ * can be worked out, and files over [OVERSIZE_GB] rank last by size instead.
  *
  * Sources keep their list order on screen; only the default changes.
  */
-fun defaultSourceIndex(sources: List<SourceOption>): Int = rankedSourceIndices(sources).firstOrNull() ?: 0
+fun defaultSourceIndex(sources: List<SourceOption>, runtimeMs: Long): Int = rankedSourceIndices(sources, runtimeMs).firstOrNull() ?: 0
 
 /** Below this many seeders a torrent is not expected to start in reasonable time. */
 const val MIN_SEEDERS = 5
 
 /** Every source's place in the list, best first, by the order [defaultSourceIndex] describes. */
-fun rankedSourceIndices(sources: List<SourceOption>): List<Int> =
+fun rankedSourceIndices(sources: List<SourceOption>, runtimeMs: Long): List<Int> =
     sources.indices.sortedWith(
-        compareBy<Int>({ if (sources[it].poorlySeeded) 0 else 1 }, { resolutionRank(sources[it].quality) }, { dynamicRangeRank(sources[it].dynamicRange) }, { audioRank(sources[it].audio) })
+        compareBy<Int>({ if (sources[it].overBitrateCap(runtimeMs)) 0 else 1 }, { if (sources[it].poorlySeeded) 0 else 1 }, { resolutionRank(sources[it].quality) }, { dynamicRangeRank(sources[it].dynamicRange) }, { audioRank(sources[it].audio) })
             .thenBy { if (sources[it].stream is StreamSource.DirectHttp) 1 else 0 }
             // A count the addon does not state is taken as just enough: it neither loses to every
             // stated count nor beats one that is known to be good.
             .thenBy { sources[it].seeders ?: MIN_SEEDERS }
-            .thenBy { sizeRank(sizeGb(sources[it].sizeLabel)) }
+            .thenBy { sizeRank(sizeGb(sources[it].sizeLabel), runtimeKnown = runtimeMs > 0L) }
             .thenBy { -it }
             .reversed(),
     )
@@ -92,13 +96,26 @@ internal fun audioRank(audio: String): Int {
     }
 }
 
-/** Above this a file is a disc remux: far more data than a TV on a home network needs. */
+/** The most a torrent may average, in Mbit/s, to play by default: the streaming server sustains about 80 through the VPN. */
+const val MAX_AVERAGE_MBIT = 60.0
+
+/** Size over runtime, in Mbit/s, with the gigabyte the size labels use (a thousand megabytes). Null when either is unknown. */
+internal fun averageMbit(gb: Double?, runtimeMs: Long): Double? = if (gb == null || runtimeMs <= 0L) null else gb * 8_000.0 / (runtimeMs / 1000.0)
+
+/** A torrent the streaming server cannot deliver as fast as it plays. A direct source does not come through that server. */
+fun SourceOption.overBitrateCap(runtimeMs: Long): Boolean =
+    stream is StreamSource.RemoteTorrent && (averageMbit(sizeGb(sizeLabel), runtimeMs) ?: 0.0) > MAX_AVERAGE_MBIT
+
+/** Without a runtime, above this a file is taken for a disc remux. */
 const val OVERSIZE_GB = 45.0
 
-/** Higher is better. Sane sizes score 1000 and up, growing with size; unknown 500; oversize below, shrinking with size. */
-internal fun sizeRank(gb: Double?): Double = when {
+/**
+ * Higher is better. Known sizes score 1000 and up, growing with size; unknown 500. Only when
+ * the runtime is unknown, so that no bitrate tells, oversize files score below, shrinking with size.
+ */
+internal fun sizeRank(gb: Double?, runtimeKnown: Boolean): Double = when {
     gb == null -> 500.0
-    gb <= OVERSIZE_GB -> 1000.0 + gb
+    runtimeKnown || gb <= OVERSIZE_GB -> 1000.0 + gb
     else -> 400.0 - gb
 }
 
@@ -137,16 +154,17 @@ val SourceOption.pick: SourcePick get() = SourcePick(stream?.let(::sourceFingerp
 
 /**
  * The source to start with: the very stream the viewer chose when it is still
- * offered, else one of the same group (the next episode's), else the default.
+ * offered, else one of the same group (the next episode's), else the default
+ * for a video [runtimeMs] long (zero when unknown).
  */
-fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?): Int {
+fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?, runtimeMs: Long): Int {
     if (remembered != null) {
         val same = if (remembered.exact == null) -1 else sources.indexOfFirst { it.stream?.let(::sourceFingerprint) == remembered.exact }
         if (same >= 0) return same
         val alike = sources.indexOfFirst { it.pickKey == remembered.group }
         if (alike >= 0) return alike
     }
-    return defaultSourceIndex(sources)
+    return defaultSourceIndex(sources, runtimeMs)
 }
 
 /** Remembers which source the viewer picked by hand, per title. The app's stored one keeps them per account. */

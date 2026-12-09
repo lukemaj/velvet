@@ -10,6 +10,11 @@ class SourceRankingTest {
         stream = StreamSource.RemoteTorrent(infoHash = "0000000000000000000000000000000000000000", fileIdx = 0), bingeGroup = group,
     )
 
+    // The older tests here say nothing of the runtime: for them it is unknown.
+    private fun defaultSourceIndex(sources: List<SourceOption>) = defaultSourceIndex(sources, runtimeMs = 0L)
+    private fun rankedSourceIndices(sources: List<SourceOption>) = rankedSourceIndices(sources, runtimeMs = 0L)
+    private fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?) = chooseSource(sources, remembered, runtimeMs = 0L)
+
     private fun local(quality: String, range: String, audio: String, size: String) = SourceOption(
         id = "local$quality", quality = quality, dynamicRange = range, audio = audio, sizeLabel = size, addonName = "Harbor",
         stream = StreamSource.DirectHttp(url = "https://example.invalid/file"),
@@ -189,5 +194,41 @@ class SourceRankingTest {
         assertEquals(1, defaultSourceIndex(listOf(torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB").copy(seeders = 500), home)))
         // When nobody shares any of them, the best picture is still the one to try first.
         assertEquals(0, defaultSourceIndex(listOf(bestPictureNobodyShares, plain.copy(seeders = 1))))
+    }
+
+    @Test
+    fun aTorrentAveragingOverTheBitrateCapComesAfterEverySourceWithinIt() {
+        val twoHours = 2 * 60 * 60_000L
+        // 54 GB over two hours is exactly 60 Mbit/s: within the cap, and the larger file wins.
+        val within = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "54 GB")
+        val smaller = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "40 GB")
+        assertEquals(60.0, averageMbit(54.0, twoHours)!!, 0.0)
+        assertEquals(0, defaultSourceIndex(listOf(within, smaller), twoHours))
+        // 70 GB over two hours is about 78 Mbit/s: last, below a worse picture and below a
+        // torrent almost nobody holds.
+        val over = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "70 GB").copy(seeders = 900)
+        val plain = torrent("720p", "", "", "1 GB")
+        val unshared = torrent("1080p", "", "", "2 GB").copy(seeders = 1)
+        assertEquals(listOf(1, 2, 3, 4, 0), rankedSourceIndices(listOf(over, within, smaller, plain, unshared), twoHours))
+        // The cap is on the bitrate, not the size: the same 30 GB is fine for a film and too much for a 50 minute episode.
+        val thirty = torrent("4K", "Dolby Vision", "", "30 GB")
+        val ten = torrent("4K", "Dolby Vision", "", "10 GB")
+        assertEquals(0, defaultSourceIndex(listOf(thirty, ten), twoHours))
+        assertEquals(1, defaultSourceIndex(listOf(thirty, ten), 50 * 60_000L))
+        // A size the addon does not state gives no bitrate and is not held against the source.
+        assertEquals(listOf(1, 0), rankedSourceIndices(listOf(torrent("4K", "", "", ""), torrent("4K", "", "", "20 GB")), twoHours))
+        // A directly served source does not come through the streaming server and keeps its place.
+        assertEquals(1, defaultSourceIndex(listOf(smaller, local("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "70 GB")), twoHours))
+    }
+
+    @Test
+    fun withoutARuntimeTheOrderIsWhatItWasBeforeTheBitrateCap() {
+        val within = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "54 GB")
+        val smaller = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "40 GB")
+        val over = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "70 GB")
+        val plain = torrent("720p", "", "", "1 GB")
+        // No bitrate can be worked out: the 70 GB file is not set below a worse picture, and
+        // among equals the files over 45 GB still come after the others, smallest first.
+        assertEquals(listOf(1, 0, 2, 3), rankedSourceIndices(listOf(within, smaller, over, plain), runtimeMs = 0L))
     }
 }

@@ -1638,4 +1638,21 @@ class PlayerStartReportTest {
         assertEquals("one look-up, one next episode", listOf("next s1 e2"), asked)
         assertEquals(1, engines.size)
     }
+
+    @Test
+    fun theSourceThePlayerPicksAndTheOnesItTriesNextAreRankedForTheRuntime() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        // One hour. 40 GB is about 89 Mbit/s, over the cap, so that source is tried last although
+        // its picture is the best and its size alone would pass; the two within the cap go by picture.
+        catalogRuntimeMs = 60 * minute
+        fun sized(id: String, quality: String, size: String) = torrent(id, 90).copy(quality = quality, sizeLabel = size)
+        offered = listOf(sized("a", "4K", "40 GB"), sized("b", "1080p", "8 GB"), sized("c", "4K", "20 GB"))
+        player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        assertEquals(listOf("c@0"), started)
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(listOf("c@0", "b@0", "a@0"), started)
+    }
 }

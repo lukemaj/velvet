@@ -156,12 +156,14 @@ class DetailsState(
         sourcesJob = scope.launch {
             val found = data.titles.sources(titleId, cur?.first, cur?.second)
             // The viewer's own earlier choice for this title, else the best picture and sound.
-            sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId))
+            // The length of what Play starts: the episode's when it states one, else the title's.
+            val runtimeMs = ((cur?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second }?.runtimeMinutes } ?: details?.title?.runtimeMinutes) ?: 0) * 60_000L
+            sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId), runtimeMs)
             sources = found
             sourcesLoaded = true
             // This screen stays open under the player. A source chosen there is the viewer's
             // latest choice: the label names it and Play starts with it, from the moment it is made.
-            data.sourcePicks.changes.collect { sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId)) }
+            data.sourcePicks.changes.collect { sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), runtimeMs) }
         }
     }
 

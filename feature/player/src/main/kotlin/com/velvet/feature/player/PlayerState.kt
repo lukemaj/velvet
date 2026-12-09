@@ -325,7 +325,7 @@ class PlayerState(
             }
             item = loaded
             // No source handed in: the viewer's remembered choice for this title, else the best one.
-            sourceIndex = (initialSourceIndex ?: chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId)))
+            sourceIndex = (initialSourceIndex ?: chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), loaded.durationMs))
                 .coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
             if (problem != null) return@launch
@@ -420,7 +420,7 @@ class PlayerState(
 
     // The sources the player may still try by itself, best first.
     private fun untried(loaded: PlaybackItem, withinGroup: Boolean): List<Int> =
-        rankedSourceIndices(loaded.sources).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
+        rankedSourceIndices(loaded.sources, loaded.durationMs).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
 
     // [mayTryAnother] is false for a source the viewer picked: when that one fails nothing is
     // tried in its place, and the list is shown.

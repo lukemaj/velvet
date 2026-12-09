@@ -41,7 +41,7 @@ class DetailsStateTest {
         SourceOption(id, quality, "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = hash.toString().repeat(40), fileIdx = 0))
 
     // The first is the better picture and so the default; the second is what the viewer ends up choosing.
-    private val offered = listOf(source("s0", "4K", 'a'), source("s1", "1080p", 'b'))
+    private var offered = listOf(source("s0", "4K", 'a'), source("s1", "1080p", 'b'))
 
     /** What the account holds about the title; a test changes it as a play elsewhere would. */
     private val held = MutableStateFlow(TitleWatch())
@@ -51,6 +51,10 @@ class DetailsStateTest {
 
     /** The seasons the series' addon lists. Some list none. */
     private var seasonsListed = listOf(1)
+
+    /** The runtimes the catalog states, in minutes. None unless a test sets them. */
+    private var filmMinutes: Int? = null
+    private var episodeMinutes: Int? = null
 
     private val data = VelvetData(
         home = object : HomeRepository {
@@ -69,9 +73,9 @@ class DetailsStateTest {
         },
         titles = object : TitleRepository {
             override suspend fun details(titleId: String) =
-                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList()) else TitleDetails(film, emptyList(), null, emptyList())
+                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList()) else TitleDetails(film.copy(runtimeMinutes = filmMinutes), emptyList(), null, emptyList())
             override suspend fun episodes(titleId: String, season: Int): List<Episode> =
-                if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it") } else emptyList()
+                if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it", runtimeMinutes = episodeMinutes) } else emptyList()
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
                 sourcesAskedFor += season to episode
                 return offered
@@ -228,5 +232,27 @@ class DetailsStateTest {
         // Focus is on Play: OK starts playback.
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(1, nav.startedWith.size)
+    }
+
+    @Test
+    fun theDefaultSourceIsRankedForTheRuntimeOfWhatPlayStarts() = runTest {
+        fun sized(id: String, quality: String, size: String, hash: Char) = source(id, quality, hash).copy(sizeLabel = size)
+        // 30 GB is the better picture and, by its size alone, fine. Over 50 minutes it is 80 Mbit/s.
+        offered = listOf(sized("s0", "4K", "30 GB", 'a'), sized("s1", "1080p", "4 GB", 'b'))
+
+        val unknownLength = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("no runtime, no bitrate: the better picture", 0, unknownLength.sourceIndex)
+
+        filmMinutes = 50
+        val aShortFilm = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("too much for the film's length", 1, aShortFilm.sourceIndex)
+
+        // The series states no runtime of its own; its episodes do.
+        episodeMinutes = 50
+        val anEpisode = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("too much for the episode's length", 1, anEpisode.sourceIndex)
     }
 }
