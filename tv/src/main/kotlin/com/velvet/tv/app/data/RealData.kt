@@ -164,11 +164,23 @@ class RealData(
         val keepsEveryoneOut: Boolean get() = this != Wipe
     }
 
+    private fun startupPending(): Pending? {
+        val onRecord = Pending.entries.firstOrNull { it.marker == owner.scope }
+        // A legacy WIPE_DUE written by a build without wipe-viewer tracking may have admitted a
+        // viewer who connected Trakt; disconnect Trakt first before wiping or admitting anyone.
+        return if (onRecord == Pending.Wipe && owner.wipeViewer == AccountOwner.WipeViewer.Unknown) {
+            Pending.Trakt
+        } else {
+            onRecord
+        }
+    }
+
     @Volatile
-    private var pending: Pending? = null
+    private var pending: Pending? = startupPending()
 
     // Who is put on record as holding the TV once the pending wipe is done.
-    private var ownerAfterWipe: String? = null
+    private var ownerAfterWipe: String? =
+        if (pending == Pending.Wipe) (owner.wipeViewer as? AccountOwner.WipeViewer.Known)?.scope else null
 
     // Who the data layer last said is signed in. Acted on once nothing keeps everyone out.
     private var reported = NO_ACCOUNT
@@ -186,7 +198,11 @@ class RealData(
         SignedIn,
     }
 
-    private val _gate = MutableStateFlow(Gate.Starting)
+    // Surface a persisted blocking boundary synchronously on construction so the very first frame
+    // shows FinishingSignOut instead of Starting before the background io coroutine runs.
+    private val initialGate = if (pending?.keepsEveryoneOut == true) Gate.FinishingSignOut else Gate.Starting
+
+    private val _gate = MutableStateFlow(initialGate)
     val gate: StateFlow<Gate> = _gate
 
     /**
@@ -197,7 +213,7 @@ class RealData(
      */
     data class Root(val gate: Gate, val session: Int)
 
-    private val _root = MutableStateFlow(Root(Gate.Starting, 0))
+    private val _root = MutableStateFlow(Root(initialGate, 0))
     val root: StateFlow<Root> = _root
 
     private fun publishGate() {
@@ -351,7 +367,9 @@ class RealData(
     // Once nothing keeps everyone out, whoever the data layer last reported is let in, and
     // the gate says where the app stands now.
     private suspend fun admitIfNothingIsInTheWay() {
-        if (pending?.keepsEveryoneOut != true) accountIs(reported, atStart = false)
+        if (pending?.keepsEveryoneOut != true && (session.value != null || reported != NO_ACCOUNT)) {
+            accountIs(reported, atStart = false)
+        }
         publishGate()
     }
 
@@ -1058,32 +1076,10 @@ class RealData(
         skipSegments = skipSegments,
     )
 
-    private fun startupPending(): Pending? {
-        val onRecord = Pending.entries.firstOrNull { it.marker == owner.scope }
-        // A legacy WIPE_DUE written by a build without wipe-viewer tracking may have admitted a
-        // viewer who connected Trakt; disconnect Trakt first before wiping or admitting anyone.
-        return if (onRecord == Pending.Wipe && owner.wipeViewer == AccountOwner.WipeViewer.Unknown) {
-            Pending.Trakt
-        } else {
-            onRecord
-        }
-    }
-
     // Last in the class on purpose: these start work that touches the caches and sessions
     // declared above, and must not run before every one of them exists.
     init {
         scope.launch(io) {
-            // Surface a persisted blocking boundary right away so cold start shows the finishing
-            // screen instead of staying on Starting while the first settle runs or waits.
-            val onRecord = startupPending()
-            if (onRecord?.keepsEveryoneOut == true) {
-                boundary.withLock {
-                    if (pending == null) {
-                        pending = onRecord
-                        publishGate()
-                    }
-                }
-            }
             var first = true
             // Only who is signed in matters here: every report is reduced to that. The same user
             // reported again, with a newer sync time or anything else changed, changes nothing below.

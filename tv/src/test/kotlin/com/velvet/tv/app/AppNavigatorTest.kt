@@ -502,4 +502,60 @@ class AppNavigatorTest {
             (player.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
         )
     }
+
+    @Test
+    fun coldStartWithPersistedBlockingMarkerShowsFinishingSignOutOnFirstFrameBeforeBackgroundRuns() = runTest(main) {
+        val deferredIo = StandardTestDispatcher(scheduler)
+
+        // 1. SIGN_OUT_DUE: before any scheduler advance, root and navigator already show FinishingSignOut.
+        val signOutOwner = com.velvet.tv.app.data.InMemoryAccountOwner().apply {
+            scope = com.velvet.tv.app.data.AccountOwner.SIGN_OUT_DUE
+        }
+        val signOutFixture = Fixture(backgroundScope, deferredIo, owner = signOutOwner, startAs = signedInAs("user-a"))
+        val signOutNav = navigatorOver(signOutFixture)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), signOutFixture.real.root.value)
+        assertEquals(1, signOutNav.stack.size)
+        assertTrue(signOutNav.root is FinishingSignOutState)
+        assertTrue("deep link blocked before settle", signOutNav.let { it.openPlayback(PlayLink("movie:tt0000001", null, null)); it.stack.size == 1 && it.root is FinishingSignOutState })
+        assertTrue(!signOutFixture.real.accountKnown && !signOutFixture.real.localStoresOpen)
+
+        // 2. TRAKT_DUE: before any scheduler advance, root and navigator already show FinishingSignOut.
+        val traktOwner = com.velvet.tv.app.data.InMemoryAccountOwner().apply {
+            scope = com.velvet.tv.app.data.AccountOwner.TRAKT_DUE
+        }
+        val traktFixture = Fixture(backgroundScope, deferredIo, owner = traktOwner, startAs = signedInAs("user-a"))
+        val traktNav = navigatorOver(traktFixture)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), traktFixture.real.root.value)
+        assertEquals(1, traktNav.stack.size)
+        assertTrue(traktNav.root is FinishingSignOutState)
+
+        // 3. Legacy WIPE_DUE without wipe_viewer tracking escalates immediately on first frame.
+        val legacyWipeOwner = com.velvet.tv.app.data.InMemoryAccountOwner().apply {
+            scope = com.velvet.tv.app.data.AccountOwner.WIPE_DUE
+            wipeViewer = com.velvet.tv.app.data.AccountOwner.WipeViewer.Unknown
+        }
+        val legacyFixture = Fixture(backgroundScope, deferredIo, owner = legacyWipeOwner, startAs = signedInAs("user-a"))
+        val legacyNav = navigatorOver(legacyFixture)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), legacyFixture.real.root.value)
+        assertEquals(1, legacyNav.stack.size)
+        assertTrue(legacyNav.root is FinishingSignOutState)
+
+        // 4. Clean startup and non-legacy WIPE_DUE stay empty (Starting) before background runs, preserving privacy.
+        val nonLegacyWipeOwner = com.velvet.tv.app.data.InMemoryAccountOwner().apply {
+            scope = com.velvet.tv.app.data.AccountOwner.WIPE_DUE
+            wipeViewer = com.velvet.tv.app.data.AccountOwner.WipeViewer.None
+        }
+        val nonLegacyFixture = Fixture(backgroundScope, deferredIo, owner = nonLegacyWipeOwner, startAs = signedInAs("user-a"))
+        val nonLegacyNav = navigatorOver(nonLegacyFixture)
+        assertEquals(RealData.Root(RealData.Gate.Starting, 0), nonLegacyFixture.real.root.value)
+        assertEquals(0, nonLegacyNav.stack.size)
+
+        // Once the background scheduler runs, each fixture settles to its expected root.
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertTrue(signOutNav.root is SignInState)
+        assertTrue(traktNav.root is HomeState)
+        assertTrue(legacyNav.root is HomeState)
+        assertTrue(nonLegacyNav.root is HomeState)
+    }
 }

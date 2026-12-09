@@ -1196,33 +1196,65 @@ class AccountSessionTest {
 
     @Test
     fun coldStartWithPendingBoundaryShowsFinishingSignOutBeforeFirstSettleCompletes() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        val owner = InMemoryAccountOwner().apply { scope = AccountOwner.TRAKT_DUE }
-        val traktGate = CompletableDeferred<Unit>()
-        // Create the fixture with Trakt disconnect held open so the first settle attempt stays in flight.
-        val stored = Stored()
-        val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = signedInAs("user-a"))
-        // Even better: test with a fresh RealData whose Trakt disconnect is suspended from the start.
-        val heldOwner = InMemoryAccountOwner().apply { scope = AccountOwner.TRAKT_DUE }
-        val heldFixture = object {
-            val real: RealData
-            init {
-                val base = Fixture(backgroundScope, dispatcher, local = Stored(), owner = InMemoryAccountOwner(), startAs = signedInAs("user-a"))
-                base.traktGate = traktGate
-                real = RealData(base.client, backgroundScope, io = dispatcher, work = dispatcher, local = Stored(), owner = heldOwner)
-            }
+        // 1. Before ANY scheduler advance (first frame), persisted blocking markers must already
+        //    expose FinishingSignOut on both gate and root, while clean startup stays Starting.
+        val deferredIo = StandardTestDispatcher(testScheduler)
+        val signOutOwner = InMemoryAccountOwner().apply { scope = AccountOwner.SIGN_OUT_DUE }
+        val signOutFixture = Fixture(backgroundScope, deferredIo, local = Stored(), owner = signOutOwner, startAs = signedInAs("user-a"))
+        assertEquals(RealData.Gate.FinishingSignOut, signOutFixture.real.gate.value)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), signOutFixture.real.root.value)
+        assertFalse(signOutFixture.real.accountKnown)
+        assertFalse(signOutFixture.real.localStoresOpen)
+
+        val traktOwner = InMemoryAccountOwner().apply { scope = AccountOwner.TRAKT_DUE }
+        val traktFixture = Fixture(backgroundScope, deferredIo, local = Stored(), owner = traktOwner, startAs = signedInAs("user-a"))
+        assertEquals(RealData.Gate.FinishingSignOut, traktFixture.real.gate.value)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), traktFixture.real.root.value)
+        assertFalse(traktFixture.real.accountKnown)
+        assertFalse(traktFixture.real.localStoresOpen)
+
+        val legacyWipeOwner = InMemoryAccountOwner().apply {
+            scope = AccountOwner.WIPE_DUE
+            wipeViewer = AccountOwner.WipeViewer.Unknown
         }
+        val legacyWipeFixture = Fixture(backgroundScope, deferredIo, local = Stored(), owner = legacyWipeOwner, startAs = signedInAs("user-a"))
+        assertEquals(RealData.Gate.FinishingSignOut, legacyWipeFixture.real.gate.value)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), legacyWipeFixture.real.root.value)
+        assertFalse(legacyWipeFixture.real.accountKnown)
+        assertFalse(legacyWipeFixture.real.localStoresOpen)
+
+        // Clean startup and non-legacy WIPE_DUE stay Starting until account state is observed.
+        val cleanFixture = Fixture(backgroundScope, deferredIo, local = Stored(), owner = InMemoryAccountOwner(), startAs = signedInAs("user-a"))
+        assertEquals(RealData.Gate.Starting, cleanFixture.real.gate.value)
+        assertEquals(RealData.Root(RealData.Gate.Starting, 0), cleanFixture.real.root.value)
+        assertFalse(cleanFixture.real.accountKnown)
+        assertFalse(cleanFixture.real.localStoresOpen)
+
+        val knownWipeOwner = InMemoryAccountOwner().apply {
+            scope = AccountOwner.WIPE_DUE
+            wipeViewer = AccountOwner.WipeViewer.None
+        }
+        val knownWipeFixture = Fixture(backgroundScope, deferredIo, local = Stored(), owner = knownWipeOwner, startAs = signedInAs("user-a"))
+        assertEquals(RealData.Gate.Starting, knownWipeFixture.real.gate.value)
+        assertEquals(RealData.Root(RealData.Gate.Starting, 0), knownWipeFixture.real.root.value)
+
+        // 2. While the first settle attempt stays suspended in Trakt disconnect, gate & root stay FinishingSignOut.
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val traktGate = CompletableDeferred<Unit>()
+        val heldOwner = InMemoryAccountOwner().apply { scope = AccountOwner.TRAKT_DUE }
+        val base = Fixture(backgroundScope, dispatcher, local = Stored(), owner = InMemoryAccountOwner(), startAs = signedInAs("user-a"))
+        base.traktGate = traktGate
+        val heldReal = RealData(base.client, backgroundScope, io = deferredIo, work = deferredIo, local = Stored(), owner = heldOwner)
+        assertEquals(RealData.Root(RealData.Gate.FinishingSignOut, 0), heldReal.root.value)
         runCurrent()
         assertEquals(
-            "cold start with TRAKT_DUE must show FinishingSignOut immediately while first settle runs",
-            RealData.Gate.FinishingSignOut,
-            heldFixture.real.gate.value,
+            "cold start with TRAKT_DUE must keep FinishingSignOut while first settle runs",
+            RealData.Root(RealData.Gate.FinishingSignOut, 0),
+            heldReal.root.value,
         )
         traktGate.complete(Unit)
         runCurrent()
-        assertEquals(RealData.Gate.SignedIn, heldFixture.real.gate.value)
-        // Silence unused local warning on f.
-        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
+        assertEquals(RealData.Gate.SignedIn, heldReal.gate.value)
     }
 
     @Test
