@@ -166,9 +166,16 @@ class PlayerState(
     // whenever a report goes out and before an engine is let go, so a picture shown just
     // before a source switch still counts for the play.
     private fun notePicture() {
-        if (sessionOpen && engine?.hasPlayed == true) shownInThisPlay = true
+        if (engine?.hasPlayed == true) {
+            everShown = true
+            if (sessionOpen) shownInThisPlay = true
+        }
         noteLength()
     }
+
+    // A picture has been shown on this screen, by any engine, in any of its plays. From then
+    // on the play is under way and every engine carries it on; until then an engine opens it.
+    private var everShown = false
 
     // The length measured by the last source that showed a picture.
     private var measuredMs = 0L
@@ -203,7 +210,10 @@ class PlayerState(
             PlaybackMoment.Stopped, PlaybackMoment.Finished -> sessionOpen = false
             else -> Unit
         }
-        if (e.hasPlayed) shownInThisPlay = true
+        if (e.hasPlayed) {
+            shownInThisPlay = true
+            everShown = true
+        }
         noteLength()
         lastProgressReportMs = positionMs
         data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, durationMs, seeked, played = shownInThisPlay))
@@ -326,7 +336,7 @@ class PlayerState(
     }
 
     private fun begin(loaded: PlaybackItem, from: SavedPosition) {
-        startEngine(loaded, from, opening = true)
+        startEngine(loaded, from)
         if (problem != null) return
         engine?.let(::announce)
         watchForPicture()
@@ -405,12 +415,17 @@ class PlayerState(
     private fun untried(loaded: PlaybackItem, withinGroup: Boolean): List<Int> =
         rankedSourceIndices(loaded.sources).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
 
-    private fun tryNextSource() {
+    // [mayTryAnother] is false for a source the viewer picked: when that one fails nothing is
+    // tried in its place, and the list is shown.
+    private fun tryNextSource(mayTryAnother: Boolean = true) {
         val loaded = item ?: return
         if (sourceIndex !in triedByItself) triedByItself += sourceIndex
         val next = untried(loaded, withinGroup = true).firstOrNull()
-        if (next == null || triedByItself.size >= SOURCE_TRIES) {
+        if (!mayTryAnother || next == null || triedByItself.size >= SOURCE_TRIES) {
             // The play that was open ends here, as it does for any source that cannot start.
+            // Where it stands is kept for the source the viewer picks next.
+            handedIn = carried()
+            notePicture()
             if (sessionOpen) report(PlaybackMoment.Stopped)
             announceJob?.cancel()
             engine?.release()
@@ -441,10 +456,15 @@ class PlayerState(
         refresh()
     }
 
-    // [opening] is true for the engine that opens the play, which may find a newer place on
-    // this TV and starts a title that was at its end over. Every other engine carries the
-    // play on from exactly where it is.
-    private fun startEngine(loaded: PlaybackItem, from: SavedPosition, opening: Boolean = false) {
+    // An engine opens the play for as long as no picture has been shown: it may find a newer
+    // place on this TV, and starts a title that was at its end over. Once a picture has been
+    // shown the play is under way, and every engine after that carries it on from exactly
+    // where it is, whichever screen the viewer picked its source on.
+    private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
+        notePicture()
+        // Where the play stands is kept here whatever comes of this start: a source that
+        // cannot even be tried leaves the failure screen, and the play is still where it was.
+        handedIn = from
         val stream = loaded.sources.getOrNull(sourceIndex)?.stream
         if (stream is StreamSource.RemoteTorrent && serverMissing()) {
             // This source plays through the streaming server, and none is set. Nothing will
@@ -456,14 +476,12 @@ class PlayerState(
             problem = "This source needs your streaming server. Set its address in Settings, then play again."
             return
         }
-        notePicture()
         engine?.release()
         problem = null
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
-        handedIn = from
         jumpedWhileLoading = false
-        opensPlay = opening
-        val start = if (opening) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
+        opensPlay = !everShown
+        val start = if (opensPlay) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
         engine = engines.create(key, stream, loaded, start, subtitleIndex > 0, scope)
     }
 
@@ -504,6 +522,13 @@ class PlayerState(
 
     private fun onEnded() {
         if (advancing) return
+        // A stream that ends without ever having shown a picture did not play: the title is
+        // not finished and the next episode is not due. It is a source that failed.
+        if (engine?.hasPlayed != true && !shownInThisPlay) {
+            pictureJob?.cancel()
+            tryNextSource(mayTryAnother = !viewerChose)
+            return
+        }
         advancing = true
         report(PlaybackMoment.Finished)
         val loaded = item

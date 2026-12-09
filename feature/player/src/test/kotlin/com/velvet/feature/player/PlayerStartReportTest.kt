@@ -1106,20 +1106,25 @@ class PlayerStartReportTest {
     }
 
     @Test
-    fun aRetryCarriesThePlayOnToo() = runTest {
+    fun aRetryBeforeAnyPictureStillOpensThePlayAtThePlaceTheFirstEngineChose() = runTest {
         val engines = mutableListOf<SlowToDecideEngine>()
         val starts = mutableListOf<EngineStart>()
         offered = listOf(torrent("a", 90), torrent("b", 40))
         PlayerState(
-            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 54 * minute), nav, backgroundScope, deps = null,
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 10 * minute), nav, backgroundScope, deps = null,
             engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
             serverMissing = { false },
         )
         runCurrent()
+        // This TV holds a newer place than the account's, and the first engine finds it.
         engines.single().decided.complete(54 * minute)
         runCurrent()
         advanceTimeBy(NO_PICTURE_MS + 1)
-        assertEquals(EngineStart.Continuing(54 * minute), starts.last())
+        // Nothing has been shown, so the play is still being opened: by the next source, from
+        // the place that was chosen, not from the account's older one.
+        val retry = starts.last()
+        assertTrue(retry is EngineStart.Opening)
+        assertEquals(54 * minute, retry.positionMs)
     }
 
     @Test
@@ -1227,5 +1232,136 @@ class PlayerStartReportTest {
         runCurrent()
         assertEquals(10 * minute + 10_000L, state.positionMs)
         assertEquals("the play is reported as starting where the viewer jumped to", 10 * minute + 10_000L, reports.single().positionMs)
+    }
+
+    private val home = SourceOption("h", "1080p", "", "", "", "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file"))
+
+    @Test
+    fun aSourceThatCannotBeTriedLeavesThePlayWhereItWasForTheSourcePickedNext() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        // A directly served source and a torrent; no streaming server is set.
+        offered = listOf(home, torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { true },
+        )
+        runCurrent()
+        watchedTo(state, engines.single(), 44 * minute)
+
+        // The torrent is chosen and cannot play: the failure screen.
+        chooseSecondSource(state)
+        runCurrent()
+        assertNull(state.engine)
+        assertTrue(state.failure?.contains("streaming server") == true)
+
+        // From its list the viewer goes back to the source that was playing.
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("it carries the play on, from where the viewer was", EngineStart.Continuing(44 * minute), starts.last())
+        engines.last().decided.complete(44 * minute)
+        runCurrent()
+        assertEquals(PlaybackMoment.Started to 44 * minute, reports.last().let { it.moment to it.positionMs })
+    }
+
+    @Test
+    fun aPlayThatHasShownNothingIsStillBeingOpenedByTheSourcePickedOnTheFailureScreen() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        accountMeasuredMs = 65 * minute
+        offered = listOf(torrent("a", 90), home)
+        val state = PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 58 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { true },
+        )
+        runCurrent()
+        assertEquals("the torrent could not even be tried", emptyList<EngineStart>(), starts)
+        assertTrue(state.failure != null)
+
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        // Nothing of this play has been seen: the engine opens it, with this TV's record and
+        // the check for a title that was at its end, and the length the account measured.
+        assertEquals(EngineStart.Opening(SavedPosition(58 * minute, 1_000L, measuredMs = 65 * minute)), starts.single())
+    }
+
+    @Test
+    fun aStreamThatEndsBeforeAnyPictureIsAFailedTryNotAFinishedTitle() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(reports, engines, started, backgroundScope)
+        runCurrent()
+        engines.single().decided.complete(0L)
+        runCurrent()
+        // The stream ends at once, having shown nothing: an empty or broken file.
+        engines.single().ended = true
+        state.refresh()
+        runCurrent()
+
+        assertEquals("the next source is tried", listOf("a@0", "b@0"), started)
+        assertTrue("nothing is reported finished", reports.none { it.moment == PlaybackMoment.Finished })
+        assertEquals("and no next episode is asked for, nor the player closed", emptyList<String>(), asked)
+    }
+
+    @Test
+    fun aViewersOwnSourceThatEndsBeforeAnyPictureIsShownAsFailed() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(reports, engines, started, backgroundScope, sourceIndex = 0, chosen = true)
+        runCurrent()
+        engines.single().ended = true
+        state.hiddenPoll()
+        runCurrent()
+        assertEquals("nothing is tried in its place", listOf("a@0"), started)
+        assertNull(state.engine)
+        assertEquals("This source would not start.", state.failure)
+        assertTrue(reports.none { it.moment == PlaybackMoment.Finished })
+        assertEquals(emptyList<String>(), asked)
+    }
+
+    @Test
+    fun aJumpIsCountedFromWhereThePlayIsNotFromWhereTheLoadingEngineStands() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = episode(reports, engines, mutableListOf(), backgroundScope)
+        runCurrent()
+        watchedTo(state, engines.single(), 44 * minute)
+
+        chooseSecondSource(state)
+        runCurrent()
+        // The replacement stands somewhere else entirely while it loads.
+        engines.last().nowMs = 5 * minute
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertEquals("ten seconds on from 44:00", listOf(44 * minute + 10_000L), engines.last().seeks)
+        assertEquals(44 * minute + 10_000L, state.positionMs)
+    }
+
+    @Test
+    fun aPictureShownJustBeforeASwitchMakesTheReplacementCarryThePlayOn() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = episode(mutableListOf(), engines, starts, backgroundScope)
+        runCurrent()
+        engines.single().decided.complete(0L)
+        runCurrent()
+        // The first frame comes up, the viewer is at once three minutes in by a jump, and
+        // before anything is reported the source is switched.
+        engines.single().pictureShown = true
+        engines.single().nowMs = 3 * minute
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals(EngineStart.Continuing(3 * minute), starts.last())
     }
 }

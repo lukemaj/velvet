@@ -168,6 +168,13 @@ class PlaybackDeps(
  */
 interface StreamController {
     val uiState: kotlinx.coroutines.flow.StateFlow<com.velvet.player.PlayerUiState>
+
+    /**
+     * True once a player has been built for the stream. Before that, while the
+     * stream's address is still being resolved, there is nothing to seek: a
+     * seek is dropped.
+     */
+    val hasPlayer: Boolean
     fun start(request: PlaybackRequest)
     fun togglePlayPause()
     fun seekTo(positionMs: Long)
@@ -177,17 +184,34 @@ interface StreamController {
     fun release()
 }
 
+/**
+ * Whether a state of Milestone 1's controller says it has a player. It says
+ * "PREPARING" the moment it has built one, and a player that has been prepared
+ * is in a state other than idle. While it resolves the stream's address it
+ * says "RESOLVING" and has none.
+ */
+fun reportsPlayer(state: com.velvet.player.PlayerUiState): Boolean = state.status == "PREPARING" || state.playbackState != Player.STATE_IDLE
+
 private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): StreamController {
     val controller = VelvetPlayerController(context = deps.context, resumeStore = store, supportedDisplayModesCount = displayModeCount(deps.context))
+    // The controller builds its player and at once says it is preparing it. That status,
+    // or a player state other than idle, is its only word that a player exists; neither is
+    // given while it is still resolving the stream's address. Kept from the moment it is
+    // said, as the first frame is: the status does not last.
+    val built = StatusLatch(controller.uiState, ::reportsPlayer)
     return object : StreamController {
         override val uiState = controller.uiState
+        override val hasPlayer: Boolean get() = built.seen
         override fun start(request: PlaybackRequest) = controller.start(request)
         override fun togglePlayPause() = controller.togglePlayPause()
         override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
         override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
         override fun attachViews(surface: SurfaceView, subtitles: SubtitleView) = controller.attachViews(surface, subtitles)
         override fun detachViews() = controller.detachViews()
-        override fun release() = controller.release()
+        override fun release() {
+            built.close()
+            controller.release()
+        }
     }
 }
 
@@ -202,11 +226,23 @@ private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): St
  * is never cleared; a new stream gets a new player and a new latch.
  */
 class FirstFrameLatch(states: kotlinx.coroutines.flow.StateFlow<com.velvet.player.PlayerUiState>) {
+    private val latch = StatusLatch(states) { it.status == FIRST_FRAME_STATUS }
+    val shown: Boolean get() = latch.seen
+
+    fun close() = latch.close()
+}
+
+/**
+ * Whether a player's state has ever been as [wanted], kept from the moment it
+ * is. Read without being dispatched, inside the assignment that sets the
+ * state, so a state that lasts only an instant is not missed.
+ */
+class StatusLatch(states: kotlinx.coroutines.flow.StateFlow<com.velvet.player.PlayerUiState>, wanted: (com.velvet.player.PlayerUiState) -> Boolean) {
     @Volatile
-    var shown: Boolean = false
+    var seen: Boolean = false
         private set
     private val job = CoroutineScope(Dispatchers.Unconfined).launch {
-        states.collect { if (it.status == FIRST_FRAME_STATUS) shown = true }
+        states.collect { if (wanted(it)) seen = true }
     }
 
     fun close() = job.cancel()
@@ -261,9 +297,6 @@ class ControllerEngine(
     // The controller reports position every few seconds; between reports the
     // engine advances it by the clock.
     private var anchorPositionMs = start.positionMs
-
-    // The player has been built. From then on it takes seeks itself, ready or not.
-    private var playerBuilt = false
     private var anchorClockMs = SystemClock.elapsedRealtime()
     private var ready = false
     private var actuallyPlaying = true
@@ -330,13 +363,12 @@ class ControllerEngine(
             controller.uiState.collect { ui ->
                 if (ui.durationMs > 0L) reportedDurationMs = ui.durationMs
                 val nowReady = ui.playbackState == Player.STATE_READY
-                if (ui.status != "IDLE" || ui.playbackState != Player.STATE_IDLE) playerBuilt = true
                 val pending = pendingSeekMs
                 if (pending != null) {
                     // A jump asked for before there was a player. The player's own position is
-                    // where it started, not where the viewer asked to be; once it is ready, and
-                    // the stream's length is known to hold the jump within, it is sent there.
-                    if (nowReady) {
+                    // where it started, not where the viewer asked to be. As soon as there is
+                    // a player it is sent there, held within the stream's length if that is known.
+                    if (controller.hasPlayer) {
                         val target = if (reportedDurationMs > 0L) pending.coerceAtMost(reportedDurationMs) else pending
                         pendingSeekMs = null
                         anchorPositionMs = target
@@ -401,8 +433,9 @@ class ControllerEngine(
         anchorClockMs = SystemClock.elapsedRealtime()
         ended = false
         // A player that exists takes the seek itself, while it buffers too. Before there is
-        // one the seek would be dropped, so it waits for the player.
-        if (playerBuilt) {
+        // one, while the stream's address is still being resolved, the seek would be dropped,
+        // so it waits for the player.
+        if (controller.hasPlayer) {
             pendingSeekMs = null
             controller.seekTo(anchorPositionMs)
         } else {
