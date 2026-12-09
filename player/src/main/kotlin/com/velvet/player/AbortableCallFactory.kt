@@ -43,12 +43,19 @@ class AbortableCallFactory(
         return TrackedCall(delegate, activeCalls)
     }
 
+    /**
+     * Cancels every tracked call. Loader threads remove finished calls concurrently, so this walks
+     * the concurrent set with its own iterator (weakly consistent, never throws) and removes each
+     * call it cancels. A size-then-read copy such as `toList()` can see one element by size and
+     * none by iteration, and throw NoSuchElementException.
+     */
     fun abortAll() {
-        val snapshot = activeCalls.toList()
-        for (call in snapshot) {
+        val calls = activeCalls.iterator()
+        while (calls.hasNext()) {
+            val call = calls.next()
+            calls.remove()
             runCatching { call.cancel() }
         }
-        activeCalls.clear()
     }
 
     private class TrackedCall(

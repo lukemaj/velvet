@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.14] - 2026-12-09
+
+### Changed
+
+- Fix a race in AbortableCallFactory.abortAll that threw NoSuchElementException when a call finished during abort (release/source switch); make the resolving-subtitle wiring test deterministic
+
 ## [0.1.13] - 2026-12-09
 
 ### Changed

@@ -200,19 +200,32 @@ class ControllerWiringTest {
 
     @Test
     fun aSubtitleToggleWhileResolvingIsAppliedWhenThePlayerIsBuilt() {
-        // Resuming from Room suspends on Room's executor, so the controller is still RESOLVING here.
-        controller.start(request(subtitles = false).copy(resumeFromSaved = true))
-        assertEquals("still resolving", null, controller.playerForTest)
-        controller.setSubtitlesEnabled(true)
-        assertTrue(controller.uiState.value.subtitlesEnabled)
-
-        val deadline = System.currentTimeMillis() + 10_000L
-        while (controller.trackSelectorForTest == null && System.currentTimeMillis() < deadline) {
-            idle()
-            Thread.sleep(10)
+        // The resume lookup is held open, so the controller is deterministically still RESOLVING.
+        val lookupDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val heldDao = object : com.velvet.core.storage.PlaybackResumeDao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) = Unit
+            override suspend fun getByContentKey(contentKey: String): com.velvet.core.storage.PlaybackResumeEntity? {
+                lookupDone.await()
+                return null
+            }
+            override suspend fun getMostRecent(): com.velvet.core.storage.PlaybackResumeEntity? = null
+            override suspend fun deleteByContentKey(contentKey: String) = Unit
         }
-        val params = controller.trackSelectorForTest!!.parameters
-        assertFalse("text enabled in the built player", params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+        val resolving = VelvetPlayerController(ApplicationProvider.getApplicationContext(), PlaybackResumeStore(heldDao))
+        try {
+            resolving.start(request(subtitles = false).copy(resumeFromSaved = true))
+            idle()
+            assertEquals("still resolving", null, resolving.playerForTest)
+            resolving.setSubtitlesEnabled(true)
+            assertTrue(resolving.uiState.value.subtitlesEnabled)
+
+            lookupDone.complete(Unit)
+            idle()
+            val params = resolving.trackSelectorForTest!!.parameters
+            assertFalse("text enabled in the built player", params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+        } finally {
+            resolving.release()
+        }
     }
 
     @Test
