@@ -17,7 +17,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaExtractor
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.exoplayer.source.createLazyExternalSubtitleMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.Ac3Util
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -31,7 +31,6 @@ import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mkv.EbmlProcessor
 import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
-import androidx.media3.extractor.text.SubtitleExtractor
 import androidx.media3.extractor.text.SubtitleParser
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -122,8 +121,14 @@ internal fun createVelvetMediaSourceFactory(
 
 /**
  * Composes [createVelvetMediaSourceFactory] (ReadAheadDataSource + OpenGuardedProgressiveMediaExtractor
- * + VelvetExtractorsFactory) for the video stream with header-isolated external addon subtitle
- * sources parsed by [subtitleParserFactory] and merged via [MergingMediaSource].
+ * + VelvetExtractorsFactory + video-only fail-fast expired-URL policy) for the video stream with
+ * lazy, header-isolated external addon subtitle sources parsed by [subtitleParserFactory] and
+ * merged via [MergingMediaSource].
+ *
+ * By default, the video stream keeps [FailFastExpiredUrlLoadErrorHandlingPolicy] while external
+ * subtitle sources use Media3's default load error policy (and prepare lazily with zero HTTP opens
+ * until selected). Calling [MediaSource.Factory.setLoadErrorHandlingPolicy] on the returned factory
+ * applies that explicit policy to both the video and subtitle sources.
  */
 @OptIn(UnstableApi::class)
 internal fun createVelvetMediaSourceFactoryWithSubtitles(
@@ -133,7 +138,7 @@ internal fun createVelvetMediaSourceFactoryWithSubtitles(
     extractorsFactory: ExtractorsFactory = VelvetExtractorsFactory(),
 ): MediaSource.Factory {
     val videoFactory = createVelvetMediaSourceFactory(videoDataSourceFactory, extractorsFactory)
-    val errorPolicy = FailFastExpiredUrlLoadErrorHandlingPolicy()
+    var subtitleErrorPolicy: LoadErrorHandlingPolicy? = null
     return object : MediaSource.Factory {
         override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
             videoFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
@@ -142,6 +147,7 @@ internal fun createVelvetMediaSourceFactoryWithSubtitles(
 
         override fun setLoadErrorHandlingPolicy(loadErrorHandlingPolicy: LoadErrorHandlingPolicy): MediaSource.Factory {
             videoFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+            subtitleErrorPolicy = loadErrorHandlingPolicy
             return this
         }
 
@@ -153,28 +159,14 @@ internal fun createVelvetMediaSourceFactoryWithSubtitles(
             val sources = ArrayList<MediaSource>(1 + subs.size)
             sources.add(videoFactory.createMediaSource(mediaItem))
             for (subConfig in subs) {
-                val format = Format.Builder()
-                    .setSampleMimeType(subConfig.mimeType)
-                    .setLanguage(subConfig.language)
-                    .setSelectionFlags(subConfig.selectionFlags)
-                    .setRoleFlags(subConfig.roleFlags)
-                    .setLabel(subConfig.label)
-                    .setId(subConfig.id)
-                    .build()
-                val subSource = if (subtitleParserFactory.supportsFormat(format)) {
-                    val extractorFactory = ExtractorsFactory {
-                        arrayOf(SubtitleExtractor(subtitleParserFactory.create(format), format))
-                    }
-                    ProgressiveMediaSource.Factory(subtitleDataSourceFactory, extractorFactory)
-                        .setLoadOnlySelectedTracks(true)
-                        .setLoadErrorHandlingPolicy(errorPolicy)
-                        .createMediaSource(MediaItem.fromUri(subConfig.uri))
-                } else {
-                    SingleSampleMediaSource.Factory(subtitleDataSourceFactory)
-                        .setLoadErrorHandlingPolicy(errorPolicy)
-                        .createMediaSource(subConfig, C.TIME_UNSET)
-                }
-                sources.add(subSource)
+                sources.add(
+                    createLazyExternalSubtitleMediaSource(
+                        subtitleConfig = subConfig,
+                        subtitleDataSourceFactory = subtitleDataSourceFactory,
+                        subtitleParserFactory = subtitleParserFactory,
+                        loadErrorHandlingPolicy = subtitleErrorPolicy,
+                    ),
+                )
             }
             return MergingMediaSource(*sources.toTypedArray())
         }
