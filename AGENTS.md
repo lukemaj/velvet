@@ -15,6 +15,7 @@ Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 3
 - Set `ANDROID_SERIAL` to the emulator's serial before any Gradle task that touches a device (`generateBaselineProfile`, `connected*`). Without it Gradle also installs on the reference TV when that TV is connected over ADB.
 - After changing a screen's composables or navigation, regenerate the profile with `ANDROID_SERIAL=<emulator serial> ./gradlew :tv:generateBaselineProfile` and commit `tv/src/release/generated/baselineProfiles/`.
 - Launch with `--ez velvet.demo true` for demo mode: the synthetic catalog, no account, nothing sent anywhere. The Baseline Profile run uses it, and so must every screenshot that goes into Git, an Issue or a PR; a signed-in app shows the user's library.
+- Playback and bookmark smoke on the real account uses a title that is not in progress or in the library, or demo mode; any change to the account is reverted to its exact prior row before the report.
 - Score scrolling with `TV_ADB=<serial> scripts/bench/dpad-scroll.sh` (18 D-pad keys, `dumpsys gfxinfo`). Its gate applies on the reference TV only.
 - Run all 4K Dolby Vision, HDR10+, Dolby Atmos, memory (PSS), and smoothness proofs on the physical reference Google TV.
 
