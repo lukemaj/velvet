@@ -57,4 +57,18 @@ class CueGateScriptTest {
     fun subtitlesOffIsNotJudged() {
         assertEquals(0, run("", subs = "false").first)
     }
+
+    @Test
+    fun theLastSummaryForTheIdDecides() {
+        val bad = summary("pass_a2_r1", window = 25, afterSeek = 0)
+        val good = summary("pass_a2_r1", window = 25, afterSeek = 12)
+        assertEquals(0, run(bad + "\n" + good).first)
+        assertEquals(1, run(good + "\n" + bad).first)
+    }
+
+    @Test
+    fun aRetryOrDottedIdIsNotThisRow() {
+        assertEquals(1, run(summary("pass_a2_r1-retry", window = 25, afterSeek = 12)).first)
+        assertEquals(1, run(summary("pass_a2_r1", window = 25, afterSeek = 12), fixture = "pass.a2_r1").first)
+    }
 }

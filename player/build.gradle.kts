@@ -49,3 +49,11 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
 }
+
+// Script tests (CueGateScriptTest, ResumeProofEvalScriptTest, FixtureLinesScriptTest) run the
+// bench scripts, so a script-only change must rerun the unit tests.
+tasks.withType<Test>().configureEach {
+    inputs.dir(rootProject.file("scripts/bench"))
+        .withPropertyName("benchScripts")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}
