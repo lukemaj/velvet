@@ -13,6 +13,8 @@ import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.TrackOption
 import com.velvet.feature.api.WatchProgress
+import com.velvet.feature.api.catalogRuntimeMs
+import com.velvet.feature.api.parseSizeBytes
 
 /**
  * The synthetic catalog from the Direction B prototype
@@ -168,7 +170,7 @@ object FakeCatalog {
     fun sources(demoStreamUrl: String? = null): List<SourceOption> = sourceSeeds.mapIndexed { i, s ->
         val group = "${s.addon}-${s.q}-${s.hdr}".lowercase().replace(' ', '-')
         SourceOption(
-            id = "src$i", quality = s.q, dynamicRange = s.hdr, audio = s.audio, sizeLabel = s.size, addonName = s.addon,
+            id = "src$i", quality = s.q, dynamicRange = s.hdr, audio = s.audio, sizeBytes = parseSizeBytes(s.size), addonName = s.addon,
             decodesToPcm = "TrueHD" in s.audio,
             stream = demoStreamUrl?.let { StreamSource.DirectHttp(url = it, bingeGroup = group) },
             bingeGroup = group,
@@ -200,7 +202,7 @@ object FakeCatalog {
     fun playback(titleId: String, season: Int?, episode: Int?, demoStreamUrl: String? = null): PlaybackItem? {
         val t = byId[titleId] ?: return null
         val ep = if (season != null && episode != null) episodes(titleId, season).getOrNull(episode - 1) ?: return null else null
-        val durationMs = (ep?.runtimeMinutes ?: t.runtimeMinutes ?: 0) * 60_000L
+        val durationMs = catalogRuntimeMs(t, ep)
         val p = progress[titleId]?.takeIf { it.season == season && it.episode == episode }
         val all = sources(demoStreamUrl)
         return PlaybackItem(

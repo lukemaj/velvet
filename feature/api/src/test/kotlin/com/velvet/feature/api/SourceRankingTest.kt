@@ -2,11 +2,12 @@ package com.velvet.feature.api
 
 import com.velvet.core.model.StreamSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SourceRankingTest {
     private fun torrent(quality: String, range: String, audio: String, size: String, group: String? = null) = SourceOption(
-        id = "$quality$range$audio$size", quality = quality, dynamicRange = range, audio = audio, sizeLabel = size, addonName = "Relay",
+        id = "$quality$range$audio$size", quality = quality, dynamicRange = range, audio = audio, sizeBytes = parseSizeBytes(size), addonName = "Relay",
         stream = StreamSource.RemoteTorrent(infoHash = "0000000000000000000000000000000000000000", fileIdx = 0), bingeGroup = group,
     )
 
@@ -16,7 +17,7 @@ class SourceRankingTest {
     private fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?) = chooseSource(sources, remembered, runtimeMs = 0L)
 
     private fun local(quality: String, range: String, audio: String, size: String) = SourceOption(
-        id = "local$quality", quality = quality, dynamicRange = range, audio = audio, sizeLabel = size, addonName = "Harbor",
+        id = "local$quality", quality = quality, dynamicRange = range, audio = audio, sizeBytes = parseSizeBytes(size), addonName = "Harbor",
         stream = StreamSource.DirectHttp(url = "https://example.invalid/file"),
     )
 
@@ -87,7 +88,7 @@ class SourceRankingTest {
     @Test
     fun aChoiceWithoutABingeGroupIsFoundByTheFactsShownNotBySize() {
         val picked = torrent("4K", "HDR10", "DTS-HD MA 5.1", "38.4 GB")
-        val nextEpisode = picked.copy(id = "other", sizeLabel = "41.0 GB")
+        val nextEpisode = picked.copy(id = "other", sizeBytes = parseSizeBytes("41.0 GB"))
         assertEquals(picked.pickKey, nextEpisode.pickKey)
     }
 
@@ -135,8 +136,8 @@ class SourceRankingTest {
         assertEquals(false, sourceFingerprint(asOne).contains("SECRET"))
 
         // Two options that differ in nothing but a header: the one chosen comes back.
-        val first = SourceOption("a", "1080p", "", "", "", "Harbor", stream = asOne)
-        val second = SourceOption("b", "1080p", "", "", "", "Harbor", stream = asOther)
+        val first = SourceOption("a", "1080p", "", "", null, "Harbor", stream = asOne)
+        val second = SourceOption("b", "1080p", "", "", null, "Harbor", stream = asOther)
         assertEquals(1, chooseSource(listOf(first, second), second.pick))
         assertEquals(0, chooseSource(listOf(first, second), first.pick))
         assertEquals(false, sourceFingerprint(asOne) == sourceFingerprint(StreamSource.DirectHttp(url = "https://media.invalid/other.mkv")))
@@ -159,7 +160,7 @@ class SourceRankingTest {
         assertEquals(0, defaultSourceIndex(listOf(trueHd, dtsHd)))
         assertEquals(1, defaultSourceIndex(listOf(dtsHd, trueHd)))
         val dtsX = torrent("4K", "HDR10", "DTS:X 7.1", "20 GB")
-        assertEquals(0, defaultSourceIndex(listOf(dtsX, trueHd.copy(sizeLabel = "30 GB"))))
+        assertEquals(0, defaultSourceIndex(listOf(dtsX, trueHd.copy(sizeBytes = parseSizeBytes("30 GB")))))
     }
 
 
@@ -175,7 +176,7 @@ class SourceRankingTest {
         val five = few.copy(seeders = 5)
         assertEquals(0, defaultSourceIndex(listOf(few, unsaid)))
         assertEquals("unsaid, 30 GB, over five seeders, 20 GB", 0, defaultSourceIndex(listOf(unsaid, five)))
-        assertEquals("five seeders, 40 GB, over unsaid, 30 GB", 1, defaultSourceIndex(listOf(unsaid, five.copy(sizeLabel = "40 GB"))))
+        assertEquals("five seeders, 40 GB, over unsaid, 30 GB", 1, defaultSourceIndex(listOf(unsaid, five.copy(sizeBytes = parseSizeBytes("40 GB")))))
         assertEquals(listOf(1, 0, 2), rankedSourceIndices(listOf(few, many, unsaid)))
         // Seeders decide among equals only: the better picture with enough of them still wins.
         val lesser = torrent("1080p", "", "E-AC-3 5.1", "4 GB").copy(seeders = 900)
@@ -202,7 +203,7 @@ class SourceRankingTest {
         // 54 GB over two hours is exactly 60 Mbit/s: within the cap, and the larger file wins.
         val within = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "54 GB")
         val smaller = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "40 GB")
-        assertEquals(60.0, averageMbit(54.0, twoHours)!!, 0.0)
+        assertEquals(60.0, averageMbit(54_000_000_000L, twoHours)!!, 0.0)
         assertEquals(0, defaultSourceIndex(listOf(within, smaller), twoHours))
         // 70 GB over two hours is about 78 Mbit/s: last, below a worse picture and below a
         // torrent almost nobody holds.
@@ -230,5 +231,60 @@ class SourceRankingTest {
         // No bitrate can be worked out: the 70 GB file is not set below a worse picture, and
         // among equals the files over 45 GB still come after the others, smallest first.
         assertEquals(listOf(1, 0, 2, 3), rankedSourceIndices(listOf(within, smaller, over, plain), runtimeMs = 0L))
+    }
+
+    @Test
+    fun aSizeIsReadIntoBytesWithTheUnitAsItIsWritten() {
+        // Thousands for KB, MB, GB and TB; 1024s for KiB, MiB, GiB and TiB.
+        assertEquals(1_500L, parseSizeBytes("1.5 KB"))
+        assertEquals(56_250_000_000L, parseSizeBytes("56250 MB"))
+        assertEquals(56_250_000_000L, parseSizeBytes("56.25 GB"))
+        assertEquals(2_000_000_000_000L, parseSizeBytes("2 TB"))
+        assertEquals(1_536L, parseSizeBytes("1.5 KiB"))
+        assertEquals(862L * 1024 * 1024, parseSizeBytes("862 MiB"))
+        assertEquals(56_264_071_578L, parseSizeBytes("52.4 GiB"))
+        assertEquals(2L * 1024 * 1024 * 1024 * 1024, parseSizeBytes("2 TiB"))
+        // However it is spaced or cased, with a decimal comma, and in the middle of other text.
+        assertEquals(24_900_000_000L, parseSizeBytes("Fixture 2160p DV 5.1 \n 24,9gb | Relay"))
+        assertEquals(1_073_741_824L, parseSizeBytes("1GIB"))
+        // A plain count of bytes, unless a larger unit is written anywhere in the text.
+        assertEquals(123_456L, parseSizeBytes("123456 B"))
+        assertEquals(4_000_000_000L, parseSizeBytes("part 2 B, 4 GB"))
+        assertNull(parseSizeBytes("Fixture 2024 1080p 10bit"))
+        assertNull(parseSizeBytes(""))
+        // What the list shows is those same bytes, a thousand megabytes to the gigabyte.
+        assertEquals("56.3 GB", formatBytes(56_250_000_000L))
+        assertEquals("862 MB", formatBytes(862_740_000L))
+        assertEquals("56.3 GB", torrent("4K", "", "", "52.4 GiB").sizeLabel)
+        assertEquals("", torrent("4K", "", "", "").sizeLabel)
+    }
+
+    @Test
+    fun theSameBytesAreOverTheCapHoweverTheirSizeIsWritten() {
+        val twoHours = 2 * 60 * 60_000L
+        // 56,250,000,000 bytes over two hours is 62.5 Mbit/s.
+        assertEquals(62.5, averageMbit(56_250_000_000L, twoHours)!!, 0.0)
+        val within = torrent("1080p", "", "", "8 GB")
+        for (label in listOf("56.25 GB", "52.4 GiB", "56250 MB")) {
+            val over = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", label)
+            assertEquals("labelled $label", listOf(1, 0), rankedSourceIndices(listOf(over, within), twoHours))
+        }
+        // 52.4 of the decimal kind is 58.2 Mbit/s and within: the unit decides, not the number.
+        assertEquals(listOf(0, 1), rankedSourceIndices(listOf(torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "52.4 GB"), within), twoHours))
+        // The addon's exact count is what counts, whatever the label shows.
+        // To the byte: one more than 54 GB over two hours is over, however the label rounds it.
+        val justOver = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "").copy(sizeBytes = 54_000_000_001L)
+        assertEquals("54.0 GB", justOver.sizeLabel)
+        assertEquals(listOf(1, 0), rankedSourceIndices(listOf(justOver, within), twoHours))
+    }
+
+    @Test
+    fun theRuntimeIsTheEpisodesWhenItStatesOneElseTheTitles() {
+        val series = Title("series:fixture", "Fixture", TitleKind.Series, runtimeMinutes = 45)
+        assertEquals(50 * 60_000L, catalogRuntimeMs(series, Episode(1, 1, "One", runtimeMinutes = 50)))
+        assertEquals(45 * 60_000L, catalogRuntimeMs(series, Episode(1, 1, "One")))
+        assertEquals(45 * 60_000L, catalogRuntimeMs(series, null))
+        assertEquals(0L, catalogRuntimeMs(series.copy(runtimeMinutes = null), null))
+        assertEquals(0L, catalogRuntimeMs(null, null))
     }
 }

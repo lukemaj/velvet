@@ -103,7 +103,8 @@ data class SourceOption(
     val quality: String,
     val dynamicRange: String,
     val audio: String,
-    val sizeLabel: String,
+    /** The file's size in bytes: the one fact the list shows and the ranking counts with. Null when nothing states it. */
+    val sizeBytes: Long?,
     val addonName: String,
     /** The TV cannot pass this audio through and decodes it to PCM. */
     val decodesToPcm: Boolean = false,
@@ -113,7 +114,10 @@ data class SourceOption(
     val bingeGroup: String? = stream?.bingeGroup,
     /** How many peers the addon says hold this torrent in full. Null when it does not say, and for a direct source. */
     val seeders: Int? = null,
-)
+) {
+    /** The size as the source list shows it. Empty when unknown. */
+    val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()
+}
 
 data class TitleDetails(
     val title: Title,

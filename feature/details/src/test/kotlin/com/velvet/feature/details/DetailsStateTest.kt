@@ -9,6 +9,7 @@ import com.velvet.feature.api.SearchRepository
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.parseSizeBytes
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
@@ -38,7 +39,7 @@ class DetailsStateTest {
     private val film = Title("movie:fixture", "Fixture", TitleKind.Movie)
 
     private fun source(id: String, quality: String, hash: Char) =
-        SourceOption(id, quality, "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = hash.toString().repeat(40), fileIdx = 0))
+        SourceOption(id, quality, "", "", null, "Relay", stream = StreamSource.RemoteTorrent(infoHash = hash.toString().repeat(40), fileIdx = 0))
 
     // The first is the better picture and so the default; the second is what the viewer ends up choosing.
     private var offered = listOf(source("s0", "4K", 'a'), source("s1", "1080p", 'b'))
@@ -236,7 +237,7 @@ class DetailsStateTest {
 
     @Test
     fun theDefaultSourceIsRankedForTheRuntimeOfWhatPlayStarts() = runTest {
-        fun sized(id: String, quality: String, size: String, hash: Char) = source(id, quality, hash).copy(sizeLabel = size)
+        fun sized(id: String, quality: String, size: String, hash: Char) = source(id, quality, hash).copy(sizeBytes = parseSizeBytes(size))
         // 30 GB is the better picture and, by its size alone, fine. Over 50 minutes it is 80 Mbit/s.
         offered = listOf(sized("s0", "4K", "30 GB", 'a'), sized("s1", "1080p", "4 GB", 'b'))
 

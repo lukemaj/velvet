@@ -7,7 +7,7 @@ import org.junit.Test
 
 class NextEpisodeTest {
     private fun source(id: String, group: String?) = SourceOption(
-        id = id, quality = "4K", dynamicRange = "HDR10", audio = "E-AC-3 5.1", sizeLabel = "1 GB", addonName = "Relay",
+        id = id, quality = "4K", dynamicRange = "HDR10", audio = "E-AC-3 5.1", sizeBytes = parseSizeBytes("1 GB"), addonName = "Relay",
         stream = StreamSource.DirectHttp(url = "https://example.invalid/$id", bingeGroup = group),
     )
 

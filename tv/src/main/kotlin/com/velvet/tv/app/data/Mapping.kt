@@ -21,6 +21,8 @@ import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.WatchProgress
+import com.velvet.feature.api.formatBytes
+import com.velvet.feature.api.parseSizeBytes
 
 /**
  * Pure translations from the Stremio-shaped data layer (`:core:data`) to what
@@ -243,7 +245,10 @@ internal fun videoIdOf(meta: MetaItem?, key: ContentKey, season: Int?, episode: 
 }
 
 /** What a stream's free-text name and description say about it. */
-data class StreamLabels(val quality: String, val dynamicRange: String, val audio: String, val size: String, val decodesToPcm: Boolean)
+data class StreamLabels(val quality: String, val dynamicRange: String, val audio: String, val sizeBytes: Long?, val decodesToPcm: Boolean) {
+    /** The size as the source list shows it. Empty when unknown. */
+    val size: String get() = sizeBytes?.let(::formatBytes).orEmpty()
+}
 
 private val I = RegexOption.IGNORE_CASE
 private fun Regex.inText(text: String) = containsMatchIn(text)
@@ -266,7 +271,6 @@ private val AC3 = Regex("\\b(ac-?3|dd|dolby digital)(?![a-z+])", I)
 private val DTS = Regex("\\bdts\\b", I)
 private val AAC = Regex("\\baac\\b", I)
 private val CHANNELS = Regex("(?<!\\d)([257])[ .]([01])(?!\\d)")
-private val SIZE = Regex("(\\d+(?:[.,]\\d+)?)\\s?(GB|GiB|MB|MiB)", I)
 
 /**
  * Addons describe a stream in free text ("4K DV | TrueHD 7.1 Atmos | 61.2 GB").
@@ -300,18 +304,12 @@ fun streamLabels(text: String, sizeBytes: Long? = null): StreamLabels {
     }
     val channels = CHANNELS.find(text)?.let { "${it.groupValues[1]}.${it.groupValues[2]}" }.orEmpty()
     val audio = listOf(codec, channels.takeIf { codec.isNotEmpty() }.orEmpty(), if (atmos) "Atmos" else "").filter { it.isNotEmpty() }.joinToString(" ")
-    val size = when {
-        sizeBytes != null && sizeBytes > 0 -> formatBytes(sizeBytes)
-        else -> SIZE.find(text)?.let { "${it.groupValues[1].replace(',', '.')} ${it.groupValues[2].uppercase().replace("IB", "B")}" }.orEmpty()
-    }
+    // One size, in bytes: the addon's exact count, else what the text states with its unit as
+    // written. The list shows that same count, so it and the ranking never disagree.
+    val bytes = sizeBytes?.takeIf { it > 0 } ?: parseSizeBytes(text)
     // The reference TV passes Dolby Digital Plus through and decodes these itself.
     val pcm = codec == "TrueHD" || codec == "DTS-HD MA" || codec == "DTS:X"
-    return StreamLabels(quality, range, audio, size, pcm)
-}
-
-fun formatBytes(bytes: Long): String {
-    val gb = bytes / 1_073_741_824.0
-    return if (gb >= 1.0) "%.1f GB".format(java.util.Locale.US, gb) else "%d MB".format(java.util.Locale.US, bytes / 1_048_576)
+    return StreamLabels(quality, range, audio, bytes, pcm)
 }
 
 internal fun AddonStream.toSourceOption(index: Int): SourceOption {
@@ -324,7 +322,7 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
         quality = labels.quality.ifEmpty { if (labels.dynamicRange.isEmpty()) fallback.ifEmpty { "Source ${index + 1}" } else "" },
         dynamicRange = labels.dynamicRange,
         audio = labels.audio,
-        sizeLabel = labels.size,
+        sizeBytes = labels.sizeBytes,
         addonName = addonName,
         decodesToPcm = labels.decodesToPcm,
         stream = source,

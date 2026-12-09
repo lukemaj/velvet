@@ -13,6 +13,7 @@ import com.velvet.feature.api.SearchRepository
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.parseSizeBytes
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
@@ -112,6 +113,10 @@ class PlayerStartReportTest {
     /** The runtime the catalog gives the title. Zero when it gives none. */
     private var catalogRuntimeMs = 7_200_000L
 
+    /** The runtimes the catalog states for the title and for the episode, in minutes. None unless a test sets them. */
+    private var catalogMinutes: Int? = null
+    private var episodeMinutes: Int? = null
+
     /** When set, the title's sources are these instead of the usual two. */
     private var offered: List<SourceOption>? = null
 
@@ -134,14 +139,14 @@ class PlayerStartReportTest {
             }
             // The next episode has a source of the same release as the one that played.
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
-                listOf(SourceOption("n0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"))
+                listOf(SourceOption("n0", "4K", "", "", null, "Relay", bingeGroup = "relay-4k"))
             override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
-                title = film, episode = null, durationMs = catalogRuntimeMs, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L, startMeasuredMs = accountMeasuredMs,
+                title = film.copy(runtimeMinutes = catalogMinutes), episode = episodeMinutes?.let { Episode(1, 1, "One", runtimeMinutes = it) }, durationMs = catalogRuntimeMs, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L, startMeasuredMs = accountMeasuredMs,
                 sources = offered ?: listOf(
-                    SourceOption("s0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"),
+                    SourceOption("s0", "4K", "", "", null, "Relay", bingeGroup = "relay-4k"),
                     // Plays through the streaming server.
-                    SourceOption("s1", "1080p", "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0)),
+                    SourceOption("s1", "1080p", "", "", null, "Relay", stream = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0)),
                 ), audioTracks = emptyList(), subtitleTracks = emptyList(), skipSegments = emptyList(),
             )
         },
@@ -377,7 +382,7 @@ class PlayerStartReportTest {
     }
 
     private fun torrent(id: String, seeders: Int) = SourceOption(
-        id, "1080p", "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = id.first().toString().repeat(40), fileIdx = 0), seeders = seeders,
+        id, "1080p", "", "", null, "Relay", stream = StreamSource.RemoteTorrent(infoHash = id.first().toString().repeat(40), fileIdx = 0), seeders = seeders,
     )
 
     @Test
@@ -476,7 +481,7 @@ class PlayerStartReportTest {
         val reports = mutableListOf<PlaybackReport>()
         val engines = mutableListOf<SlowToDecideEngine>()
         offered = listOf(
-            SourceOption("h", "1080p", "", "", "", "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file")),
+            SourceOption("h", "1080p", "", "", null, "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file")),
             torrent("a", 40),
         )
         PlayerState(
@@ -797,7 +802,7 @@ class PlayerStartReportTest {
     fun aDirectSourceThatFailsOutrightIsFollowedByTheNextOne() = runTest {
         val engines = mutableListOf<SlowToDecideEngine>()
         offered = listOf(
-            SourceOption("h", "4K", "", "", "", "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file")),
+            SourceOption("h", "4K", "", "", null, "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file")),
             torrent("a", 40),
         )
         val state = PlayerState(
@@ -1240,7 +1245,7 @@ class PlayerStartReportTest {
         assertEquals("the play is reported as starting where the viewer jumped to", 10 * minute + 10_000L, reports.single().positionMs)
     }
 
-    private val home = SourceOption("h", "1080p", "", "", "", "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file"))
+    private val home = SourceOption("h", "1080p", "", "", null, "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file"))
 
     @Test
     fun aSourceThatCannotBeTriedLeavesThePlayWhereItWasForTheSourcePickedNext() = runTest {
@@ -1645,8 +1650,28 @@ class PlayerStartReportTest {
         val started = mutableListOf<String>()
         // One hour. 40 GB is about 89 Mbit/s, over the cap, so that source is tried last although
         // its picture is the best and its size alone would pass; the two within the cap go by picture.
-        catalogRuntimeMs = 60 * minute
-        fun sized(id: String, quality: String, size: String) = torrent(id, 90).copy(quality = quality, sizeLabel = size)
+        // The play's own length, two hours here as an earlier source measured it, is not what counts:
+        // the title page has no such length, and the two must choose alike.
+        catalogMinutes = 60
+        catalogRuntimeMs = 120 * minute
+        fun sized(id: String, quality: String, size: String) = torrent(id, 90).copy(quality = quality, sizeBytes = parseSizeBytes(size))
+        offered = listOf(sized("a", "4K", "40 GB"), sized("b", "1080p", "8 GB"), sized("c", "4K", "20 GB"))
+        player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        assertEquals(listOf("c@0"), started)
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(listOf("c@0", "b@0", "a@0"), started)
+    }
+
+    @Test
+    fun anEpisodeIsRankedByItsOwnRuntimeNotTheSeries() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        // The series says two hours, which would let the 40 GB source pass; this episode says one.
+        catalogMinutes = 120
+        episodeMinutes = 60
+        fun sized(id: String, quality: String, size: String) = torrent(id, 90).copy(quality = quality, sizeBytes = parseSizeBytes(size))
         offered = listOf(sized("a", "4K", "40 GB"), sized("b", "1080p", "8 GB"), sized("c", "4K", "20 GB"))
         player(mutableListOf(), engines, started, backgroundScope)
         runCurrent()

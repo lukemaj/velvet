@@ -32,7 +32,7 @@ import java.security.MessageDigest
  * other source, because the best picture nobody is sharing does not play.
  *
  * [runtimeMs] is the video's length, zero when unknown. Without it no bitrate
- * can be worked out, and files over [OVERSIZE_GB] rank last by size instead.
+ * can be worked out, and files over [OVERSIZE_BYTES] rank last by size instead.
  *
  * Sources keep their list order on screen; only the default changes.
  */
@@ -49,7 +49,7 @@ fun rankedSourceIndices(sources: List<SourceOption>, runtimeMs: Long): List<Int>
             // A count the addon does not state is taken as just enough: it neither loses to every
             // stated count nor beats one that is known to be good.
             .thenBy { sources[it].seeders ?: MIN_SEEDERS }
-            .thenBy { sizeRank(sizeGb(sources[it].sizeLabel), runtimeKnown = runtimeMs > 0L) }
+            .thenBy { sizeRank(sources[it].sizeBytes, runtimeKnown = runtimeMs > 0L) }
             .thenBy { -it }
             .reversed(),
     )
@@ -75,7 +75,6 @@ internal fun dynamicRangeRank(range: String): Int = when {
 private val MULTICHANNEL = Regex("[57]\\.1")
 private val STEREO = Regex("2\\.0")
 private val JOC = Regex("\\bJOC\\b", RegexOption.IGNORE_CASE)
-private val SIZE_LABEL = Regex("(\\d+(?:\\.\\d+)?)\\s*(GB|MB)", RegexOption.IGNORE_CASE)
 
 internal fun audioRank(audio: String): Int {
     // "JOC" is how a release names Atmos carried in Dolby Digital Plus.
@@ -99,31 +98,52 @@ internal fun audioRank(audio: String): Int {
 /** The most a torrent may average, in Mbit/s, to play by default: the streaming server sustains about 80 through the VPN. */
 const val MAX_AVERAGE_MBIT = 60.0
 
-/** Size over runtime, in Mbit/s, with the gigabyte the size labels use (a thousand megabytes). Null when either is unknown. */
-internal fun averageMbit(gb: Double?, runtimeMs: Long): Double? = if (gb == null || runtimeMs <= 0L) null else gb * 8_000.0 / (runtimeMs / 1000.0)
+/** Size over runtime in Mbit/s (a million bits a second), from bytes and milliseconds. Null when either is unknown. */
+internal fun averageMbit(bytes: Long?, runtimeMs: Long): Double? = if (bytes == null || runtimeMs <= 0L) null else bytes * 8.0 / 1_000_000.0 / (runtimeMs / 1000.0)
 
 /** A torrent the streaming server cannot deliver as fast as it plays. A direct source does not come through that server. */
 fun SourceOption.overBitrateCap(runtimeMs: Long): Boolean =
-    stream is StreamSource.RemoteTorrent && (averageMbit(sizeGb(sizeLabel), runtimeMs) ?: 0.0) > MAX_AVERAGE_MBIT
+    stream is StreamSource.RemoteTorrent && (averageMbit(sizeBytes, runtimeMs) ?: 0.0) > MAX_AVERAGE_MBIT
 
-/** Without a runtime, above this a file is taken for a disc remux. */
-const val OVERSIZE_GB = 45.0
+/** Without a runtime, above this many bytes (45 GB) a file is taken for a disc remux. */
+const val OVERSIZE_BYTES = 45_000_000_000L
 
 /**
  * Higher is better. Known sizes score 1000 and up, growing with size; unknown 500. Only when
  * the runtime is unknown, so that no bitrate tells, oversize files score below, shrinking with size.
  */
-internal fun sizeRank(gb: Double?, runtimeKnown: Boolean): Double = when {
-    gb == null -> 500.0
-    runtimeKnown || gb <= OVERSIZE_GB -> 1000.0 + gb
-    else -> 400.0 - gb
+internal fun sizeRank(bytes: Long?, runtimeKnown: Boolean): Double = when {
+    bytes == null -> 500.0
+    runtimeKnown || bytes <= OVERSIZE_BYTES -> 1000.0 + bytes / 1e9
+    else -> 400.0 - bytes / 1e9
 }
 
-internal fun sizeGb(label: String): Double? {
-    val match = SIZE_LABEL.find(label) ?: return null
-    val value = match.groupValues[1].toDoubleOrNull() ?: return null
-    return if (match.groupValues[2].equals("MB", ignoreCase = true)) value / 1024.0 else value
+private val SIZE_WITH_PREFIX = Regex("(\\d+(?:[.,]\\d+)?)\\s*([KMGT])(i?)B\\b", RegexOption.IGNORE_CASE)
+private val SIZE_IN_BYTES = Regex("(\\d+)\\s*B\\b", RegexOption.IGNORE_CASE)
+
+/**
+ * The size a text states, in bytes, with the unit as it is written: KB, MB, GB
+ * and TB count in thousands, KiB, MiB, GiB and TiB in 1024s. A plain count of
+ * bytes ("123456 B") is taken only when no larger unit is written anywhere in
+ * the text. Null when the text states no size.
+ */
+fun parseSizeBytes(text: String): Long? {
+    val match = SIZE_WITH_PREFIX.find(text)
+    if (match == null) return SIZE_IN_BYTES.find(text)?.groupValues?.get(1)?.toLongOrNull()
+    val value = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
+    val step = if (match.groupValues[3].isEmpty()) 1000.0 else 1024.0
+    val power = "KMGT".indexOf(match.groupValues[2].uppercase()) + 1
+    return Math.round(value * Math.pow(step, power.toDouble()))
 }
+
+/** A size as the source list shows it. A gigabyte is a thousand megabytes here, as on the sources' own pages. */
+fun formatBytes(bytes: Long): String {
+    val gb = bytes / 1_000_000_000.0
+    return if (gb >= 1.0) "%.1f GB".format(java.util.Locale.US, gb) else "%d MB".format(java.util.Locale.US, bytes / 1_000_000)
+}
+
+/** The length the catalog gives what Play starts, in milliseconds: the episode's when it states one, else the title's. Zero when neither does. */
+fun catalogRuntimeMs(title: Title?, episode: Episode?): Long = (episode?.runtimeMinutes ?: title?.runtimeMinutes ?: 0) * 60_000L
 
 /**
  * What identifies a viewer's manual choice well enough to find it again: the

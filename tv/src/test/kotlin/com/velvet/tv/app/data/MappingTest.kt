@@ -103,7 +103,17 @@ class MappingTest {
         assertEquals("1080p", b.quality)
         assertEquals("", b.dynamicRange)
         assertEquals("E-AC-3 5.1", b.audio)
-        assertEquals("6.1 GB", b.size)
+        // A gigabyte is a thousand megabytes, in the label as in the count the ranking uses.
+        assertEquals("6.5 GB", b.size)
+        assertEquals(6_549_825_946L, b.sizeBytes)
+        assertEquals(61_200_000_000L, a.sizeBytes)
+        // A size written in the 1024 kind is counted as such, and shown like every other.
+        val c = streamLabels("Fixture 2160p \n 52.4 GiB")
+        assertEquals(56_264_071_578L, c.sizeBytes)
+        assertEquals("56.3 GB", c.size)
+        assertEquals("862 MB", streamLabels("1080p 862.74 MB").size)
+        assertEquals("", streamLabels("1080p").size)
+        assertNull(streamLabels("1080p").sizeBytes)
         assertFalse(b.decodesToPcm)
 
         assertEquals("HDR10+", streamLabels("4K HDR10+ DTS-HD MA 5.1").dynamicRange)
@@ -295,6 +305,7 @@ class MappingTest {
         val text = "Fixture.S01E01.1080p.WEB\n\uD83D\uDC64 55 \uD83D\uDCBE 862.74 MB"
         val torrent = AddonStream("relay", "Relay", name = "Relay 1080p", description = text, source = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0))
         assertEquals(55, torrent.toSourceOption(0).seeders)
+        assertEquals("the size the ranking counts with is the one read here", 862_740_000L, torrent.toSourceOption(0).sizeBytes)
         val direct = torrent.copy(source = StreamSource.DirectHttp(url = "https://example.invalid/file"))
         assertNull("the same words on a directly served file count for nothing", direct.toSourceOption(0).seeders)
     }

@@ -39,6 +39,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -53,8 +58,9 @@ import java.time.Duration
 /**
  * One video left at different places on two sources, replayed through the real
  * stack: the player screen's state, the real engine, and Milestone 1's real
- * controller with a real player under it. The streams point at a closed local
- * port, so nothing is fetched and no picture is ever shown.
+ * controller with a real player under it. A local server serves Milestone 1's
+ * synthetic 60 s clip, so the player learns the stream's real length; nothing
+ * here decodes video, so no picture is ever shown.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -62,10 +68,27 @@ class ResumeAcrossSourcesTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val rows = TemporaryResumeRows()
-    private val minute = 60_000L
+    private val second = 1_000L
 
-    private val a = StreamSource.DirectHttp("http://127.0.0.1:9/a.mp4")
-    private val b = StreamSource.DirectHttp("http://127.0.0.1:9/b.mp4")
+    // Milestone 1's own test clip, read where it lives.
+    private val clip = java.io.File("../player/src/test/resources/media/black-16x16-60s.mp4").readBytes()
+    private val server = MockWebServer().apply {
+        dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
+                val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
+                val to = range?.getOrNull(1)?.toLongOrNull() ?: (clip.size - 1L)
+                return MockResponse().setResponseCode(if (range != null) 206 else 200)
+                    .setHeader("Content-Type", "video/mp4")
+                    .apply { if (range != null) setHeader("Content-Range", "bytes $from-$to/${clip.size}") }
+                    .setBody(Buffer().write(clip, from.toInt(), (to - from + 1).toInt()))
+            }
+        }
+        start()
+    }
+
+    private val a = StreamSource.DirectHttp(server.url("/a.mp4").toString())
+    private val b = StreamSource.DirectHttp(server.url("/b.mp4").toString())
     private val episode = Title("series:fixture", "Fixture", TitleKind.Series)
     private val titleKey = "series:fixture:1:1"
 
@@ -88,11 +111,11 @@ class ResumeAcrossSourcesTest {
 
             // The account has moved on to another episode: it holds no place for this one.
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
-                title = this@ResumeAcrossSourcesTest.episode, episode = Episode(1, 1, "One"), durationMs = 52 * minute,
+                title = this@ResumeAcrossSourcesTest.episode, episode = Episode(1, 1, "One"), durationMs = 60 * second,
                 startPositionMs = 0L, startPositionAtMs = 0L,
                 sources = listOf(
-                    SourceOption("a", "1080p", "", "", "", "Harbor", stream = a),
-                    SourceOption("b", "1080p", "", "", "", "Harbor", stream = b),
+                    SourceOption("a", "1080p", "", "", null, "Harbor", stream = a),
+                    SourceOption("b", "1080p", "", "", null, "Harbor", stream = b),
                 ),
                 audioTracks = emptyList(), subtitleTracks = emptyList(), skipSegments = emptyList(),
             )
@@ -118,6 +141,7 @@ class ResumeAcrossSourcesTest {
         state?.release()
         scope.cancel()
         shadowOf(Looper.getMainLooper()).idle()
+        server.shutdown()
     }
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
@@ -135,12 +159,12 @@ class ResumeAcrossSourcesTest {
 
     @Test
     fun aSourceTriedWithoutAPictureLeavesTheOtherSourcesLaterPlaceToWin() {
-        // Episode 1 was left at 10:00 on source B, and later at 44:00 on source A.
+        // Episode 1 was left at 0:10 on source B, and later at 0:44 on source A.
         val now = System.currentTimeMillis()
         runBlocking {
             val store = PlaybackResumeStore(rows)
-            store.save(PlaybackResumeRecord(resumeKey(titleKey, b, null), b, positionMs = 10 * minute, durationMs = 65 * minute, updatedAtMs = now - 2 * 3_600_000L, lastResolvedUrl = null))
-            store.save(PlaybackResumeRecord(resumeKey(titleKey, a, null), a, positionMs = 44 * minute, durationMs = 65 * minute, updatedAtMs = now - 3_600_000L, lastResolvedUrl = null))
+            store.save(PlaybackResumeRecord(resumeKey(titleKey, b, null), b, positionMs = 10 * second, durationMs = 60 * second, updatedAtMs = now - 2 * 3_600_000L, lastResolvedUrl = null))
+            store.save(PlaybackResumeRecord(resumeKey(titleKey, a, null), a, positionMs = 44 * second, durationMs = 60 * second, updatedAtMs = now - 3_600_000L, lastResolvedUrl = null))
         }
         val deps = PlaybackDeps(context, resumeRows = { rows }, serverConfig = { null }, background = scope)
 
@@ -148,7 +172,10 @@ class ResumeAcrossSourcesTest {
         val player = PlayerState(episode.id, 1, 1, 1, data, nav, scope, deps, sourceChosenByViewer = true)
         state = player
         until("B's engine is up") { player.engine != null }
-        until("B starts from its own record") { player.positionMs == 10 * minute }
+        until("B starts from its own record") { player.positionMs == 10 * second }
+        // The stream is read and its length known, which is all the player underneath needs to
+        // write a record down. Only the first visible frame is missing.
+        until("B's length is known") { (player.engine?.measuredDurationMs ?: 0L) > 0L }
 
         // Three seconds and more go by without a picture, which is when the player underneath
         // used to write B's record down afresh.
@@ -157,7 +184,7 @@ class ResumeAcrossSourcesTest {
         player.onStop()
         idle()
         player.onStart()
-        until("B's engine is up again") { player.engine != null && player.positionMs == 10 * minute }
+        until("B's engine is up again") { player.engine != null && player.positionMs == 10 * second && (player.engine?.measuredDurationMs ?: 0L) > 0L }
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(4))
 
         // B never starts: the engine's own limit fails it. From the failure screen the viewer picks A.
@@ -168,9 +195,9 @@ class ResumeAcrossSourcesTest {
         player.onRemoteKey(RemoteKey.Enter)
         assertEquals("A is the source now", a, player.source?.stream)
 
-        // A's own record is the later one, so A starts at 44:00, and its record still says so.
-        until("A starts where A was left") { player.positionMs == 44 * minute }
-        assertEquals(44 * minute, record(a)!!.positionMs)
+        // A's own record is the later one, so A starts at 0:44, and its record still says so.
+        until("A starts where A was left") { player.positionMs == 44 * second }
+        assertEquals(44 * second, record(a)!!.positionMs)
         assertNotNull(record(b))
         assertEquals("B's record is as old as it was: nothing was written for a source that showed nothing", now - 2 * 3_600_000L, record(b)!!.updatedAtMs)
     }

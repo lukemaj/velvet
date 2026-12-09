@@ -123,7 +123,7 @@ class PlayerLogicTest {
 
     @Test
     fun pcmBadgeNamesTheLayoutAndTheCodec() {
-        val trueHd = SourceOption("s", "4K", "Dolby Vision", "TrueHD 7.1 Atmos", "61.2 GB", "Relay", decodesToPcm = true)
+        val trueHd = SourceOption("s", "4K", "Dolby Vision", "TrueHD 7.1 Atmos", 61_200_000_000L, "Relay", decodesToPcm = true)
         assertEquals("PCM 7.1" to "TrueHD decoded on TV", pcmBadge(trueHd))
     }
 

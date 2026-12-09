@@ -16,6 +16,7 @@ import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.pick
 import com.velvet.feature.api.notice
+import com.velvet.feature.api.catalogRuntimeMs
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
 import com.velvet.ui.MenuItem
@@ -156,14 +157,15 @@ class DetailsState(
         sourcesJob = scope.launch {
             val found = data.titles.sources(titleId, cur?.first, cur?.second)
             // The viewer's own earlier choice for this title, else the best picture and sound.
-            // The length of what Play starts: the episode's when it states one, else the title's.
-            val runtimeMs = ((cur?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second }?.runtimeMinutes } ?: details?.title?.runtimeMinutes) ?: 0) * 60_000L
-            sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId), runtimeMs)
+            val runtimeMs = catalogRuntimeMs(details?.title, cur?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second } })
             sources = found
-            sourcesLoaded = true
-            // This screen stays open under the player. A source chosen there is the viewer's
-            // latest choice: the label names it and Play starts with it, from the moment it is made.
-            data.sourcePicks.changes.collect { sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), runtimeMs) }
+            // The viewer's own choice for this title, else the best picture and sound. It is read
+            // now and again whenever it changes: this screen stays open under the player, and a
+            // source chosen there is the one the label names and Play starts with.
+            data.sourcePicks.changes.collect {
+                sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), runtimeMs)
+                sourcesLoaded = true
+            }
         }
     }
 
