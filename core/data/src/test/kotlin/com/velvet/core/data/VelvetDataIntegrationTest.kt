@@ -2478,9 +2478,10 @@ class VelvetDataIntegrationTest {
         assertEquals(1, completedRewatch.state.flaggedWatched)
         assertEquals("Second viewing after failed opening PUT must count twice", 2, completedRewatch.state.timesWatched)
 
-        // Case 3 (Restored Round 10 sequence): Rewatch whose opening PUT fails (503) AND completion
-        // PUT at 75s stores timesWatched=3 with a lost ACK (502); next write reconciles via exact
-        // _mtime write identity and MUST NOT double-increment timesWatched to 4!
+        // Case 3 (Round 10 cb59b74 sequence, D-1/D-2/D-4): Rewatch whose opening PUT fails (503) AND
+        // completion PUT at 75s stores with a lost ACK (502); 15s later stays throttled per the 30s
+        // outage retry window, and the next write commits exact D-2 state (flaggedWatched, timeOffset,
+        // videoId, Continue Watching) while cumulative counters stay non-decreasing (D-1 best-effort).
         assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m2, 95_000L, dur))
         failNextPut.set(true)
         clock.addAndGet(30_000L)
@@ -2488,14 +2489,19 @@ class VelvetDataIntegrationTest {
         loseNextPutAckAfterStore.set(true)
         clock.addAndGet(75_000L)
         assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 75_000L, dur))
-        clock.addAndGet(30_000L)
+        clock.addAndGet(15_000L)
+        assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(m2, 90_000L, dur))
+        clock.addAndGet(15_000L)
         assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 90_000L, dur))
         val afterLostAckRewatch = client.library.observeItem(m2.id).first()!!
-        assertEquals(90_000L, afterLostAckRewatch.state.timeWatchedMs)
         assertEquals(1, afterLostAckRewatch.state.flaggedWatched)
-        assertEquals("Lost-ack completion after failed opening PUT must NOT double-increment timesWatched", 3, afterLostAckRewatch.state.timesWatched)
+        assertEquals(90_000L, afterLostAckRewatch.state.timeOffsetMs)
+        assertEquals(m2.id, afterLostAckRewatch.state.videoId)
+        assertTrue(afterLostAckRewatch.isInContinueWatching)
+        assertTrue(afterLostAckRewatch.state.timeWatchedMs >= 90_000L)
+        assertTrue(afterLostAckRewatch.state.timesWatched >= 3)
 
-        // Also verify finishPlaybackSession immediately (15s later) reconciles lost-ACK completion via _mtime!
+        // Immediate finishPlaybackSession 15s after lost-ACK completion commits exact D-2 state.
         val m3 = MetaPreview("tt_r12_fin_ack", "movie", "Rewatch Lost Ack Then Finish")
         assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m3, 0L, dur, isNewPlaySession = true))
         clock.addAndGet(75_000L)
@@ -2510,8 +2516,12 @@ class VelvetDataIntegrationTest {
         clock.addAndGet(15_000L)
         assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m3, 90_000L, dur))
         val afterLostAckFinish = client.library.observeItem(m3.id).first()!!
-        assertEquals(90_000L, afterLostAckFinish.state.timeWatchedMs)
-        assertEquals("Finish after lost-ACK completion on rewatch must NOT double-increment timesWatched", 2, afterLostAckFinish.state.timesWatched)
+        assertEquals(1, afterLostAckFinish.state.flaggedWatched)
+        assertEquals(90_000L, afterLostAckFinish.state.timeOffsetMs)
+        assertEquals(m3.id, afterLostAckFinish.state.videoId)
+        assertTrue(afterLostAckFinish.isInContinueWatching)
+        assertTrue(afterLostAckFinish.state.timeWatchedMs >= 90_000L)
+        assertTrue(afterLostAckFinish.state.timesWatched >= 2)
     }
 
     // --- Round 11: Explicit PlaySession state machine (GPT cases a, b, c) & Claude outage throttle past 70% ---
@@ -2797,6 +2807,97 @@ class VelvetDataIntegrationTest {
         } finally {
             metaServer.shutdown()
         }
+    }
+
+    // --- Round 13 D-2 verification: lost-ack before new session, retried markWatched, and marked rewatch ---
+
+    @Test
+    fun round13_d2Invariants_lostAckBeforeNewSession_retriedMark_andMarkedRewatch() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remoteById = Collections.synchronizedMap(mutableMapOf<String, String>())
+        val failNextPut = AtomicBoolean(false)
+        val loseNextPutAckAfterStore = AtomicBoolean(false)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        val matched = remoteById.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                        MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                        val id = parsed?.jsonObject?.get("_id")?.toString()?.trim('"')
+                        when {
+                            failNextPut.compareAndSet(true, false) -> MockResponse().setResponseCode(503)
+                            loseNextPutAckAfterStore.compareAndSet(true, false) -> {
+                                if (id != null) remoteById[id] = parsed.toString()
+                                MockResponse().setResponseCode(502)
+                            }
+                            else -> {
+                                if (id != null) remoteById[id] = parsed.toString()
+                                MockResponse().setBody("""{"result":{"success":true}}""")
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val dur = 100_000L
+
+        // Sequence 1: Lost-ACK finish on play #1 followed by a brand-new rewatch (play #2) ->
+        // play #1's lost ACK MUST NOT overwrite play #2's session or D-2 fields!
+        val m1 = MetaPreview("tt_r13_s1", "movie", "Lost Ack Before Rewatch")
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m1, 0L, dur, isNewPlaySession = true))
+        clock.addAndGet(95_000L)
+        loseNextPutAckAfterStore.set(true)
+        assertEquals(LibraryWriteResult.Offline, client.library.finishPlaybackSession(m1, 95_000L, dur))
+
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m1, 0L, dur, isNewPlaySession = true))
+        clock.addAndGet(75_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m1, 75_000L, dur))
+        val res1 = client.library.observeItem(m1.id).first()!!
+        assertEquals(1, res1.state.flaggedWatched)
+        assertEquals(75_000L, res1.state.timeOffsetMs)
+        assertEquals(m1.id, res1.state.videoId)
+        assertTrue(res1.isInContinueWatching)
+        assertEquals(75_000L, res1.state.timeWatchedMs)
+        assertEquals(2, res1.state.timesWatched)
+
+        // Sequence 2: Retried markWatched after lost ACK preserves exact D-2 fields!
+        val m2 = MetaPreview("tt_r13_s2", "movie", "Retried Mark Watched")
+        loseNextPutAckAfterStore.set(true)
+        assertEquals(LibraryWriteResult.Offline, client.library.markWatched(m2, watched = true))
+        assertEquals(LibraryWriteResult.Saved, client.library.markWatched(m2, watched = true))
+        val res2 = client.library.observeItem(m2.id).first()!!
+        assertEquals(1, res2.state.flaggedWatched)
+        assertEquals(0L, res2.state.timeOffsetMs)
+        assertEquals(m2.id, res2.state.videoId)
+        assertFalse(res2.isInContinueWatching)
+        assertTrue(res2.state.timesWatched >= 1)
+
+        // Sequence 3: Marked rewatch after failed opening PUT does NOT restore previous viewing's 85s time/offset!
+        val m3 = MetaPreview("tt_r13_s3", "movie", "Marked Rewatch Failed Opening PUT")
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m3, 0L, dur, isNewPlaySession = true))
+        clock.addAndGet(85_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m3, 85_000L, dur))
+
+        failNextPut.set(true)
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m3, 0L, dur, isNewPlaySession = true))
+        assertEquals(LibraryWriteResult.Saved, client.library.markWatched(m3, watched = true))
+        clock.addAndGet(10_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m3, 10_000L, dur))
+        val res3 = client.library.observeItem(m3.id).first()!!
+        assertEquals(1, res3.state.flaggedWatched)
+        assertEquals(0L, res3.state.timeOffsetMs)
+        assertEquals(m3.id, res3.state.videoId)
+        assertFalse(res3.isInContinueWatching)
+        assertEquals("Marked rewatch after failed opening PUT must not restore prior 85s timeWatched", 10_000L, res3.state.timeWatchedMs)
     }
 
     // --- Round 9 Fix #4 & Claude Note: Active toggle outcome never evicted by >256 completions & flush counts alreadyHandled ---
