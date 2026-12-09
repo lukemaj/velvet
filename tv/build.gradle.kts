@@ -1,0 +1,102 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.androidx.baselineprofile)
+}
+
+val repoVersion: String = rootProject.file("VERSION").readText().trim()
+
+android {
+    // The code lives in com.velvet.tv.app so it cannot be mistaken for the
+    // Milestone 1 debug harness in :app, which owns the com.velvet.tv package.
+    namespace = "com.velvet.tv.app"
+    compileSdk = 35
+    buildToolsVersion = "35.0.0"
+
+    defaultConfig {
+        applicationId = "com.velvet.tv"
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 1
+        versionName = repoVersion
+
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+    }
+
+    buildTypes {
+        debug {
+            // Debug builds install beside a release build instead of replacing it.
+            applicationIdSuffix = ".dev"
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    testOptions {
+        // Storage and launcher tests run against Android's own classes under Robolectric.
+        unitTests.isIncludeAndroidResources = true
+    }
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+baselineProfile {
+    // The profile is generated on request and committed, not on every build.
+    automaticGenerationDuringBuild = false
+    saveInSrc = true
+}
+
+dependencies {
+    implementation(project(":feature:api"))
+    implementation(project(":fake"))
+    implementation(project(":ui"))
+    implementation(project(":feature:home"))
+    implementation(project(":feature:details"))
+    implementation(project(":feature:search"))
+    implementation(project(":feature:player"))
+    implementation(project(":feature:account"))
+    implementation(project(":player"))
+    implementation(project(":core:data"))
+    implementation(libs.room.runtime)
+    implementation(libs.kotlinx.serialization.json)
+
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.coil.compose)
+    implementation(libs.coil.network.okhttp)
+    implementation(libs.androidx.tvprovider)
+    implementation(libs.androidx.profileinstaller)
+    implementation(libs.kotlinx.coroutines.android)
+
+    baselineProfile(project(":baselineprofile"))
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.okhttp.mockwebserver)
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.ui.test.junit4)
+}

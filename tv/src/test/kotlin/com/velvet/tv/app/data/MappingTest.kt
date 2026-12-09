@@ -1,0 +1,433 @@
+package com.velvet.tv.app.data
+
+import com.velvet.core.model.StreamBehaviorHints
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.AddonStream
+import com.velvet.core.model.LibraryItemState
+import com.velvet.core.model.MetaItem
+import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.StremioWatchedBitfield
+import com.velvet.core.model.VideoEpisode
+import com.velvet.feature.api.TitleKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.feature.api.notice
+
+class MappingTest {
+    @Test
+    fun aTitleIdSplitsAtTheFirstColonOnly() {
+        assertEquals(ContentKey("series", "kitsu:55"), ContentKey.parse("series:kitsu:55"))
+        assertEquals("movie:tt0000001", ContentKey("movie", "tt0000001").titleId)
+        assertNull(ContentKey.parse("tt0000001"))
+        assertNull(ContentKey.parse("movie:"))
+    }
+
+    @Test
+    fun aBareCatalogItemStillBecomesATitleWithArtwork() {
+        val t = MetaPreview(id = "tt0000001", type = "series", name = "Fixture").toTitle()
+        assertEquals("series:tt0000001", t.id)
+        assertEquals(TitleKind.Series, t.kind)
+        assertEquals("https://images.metahub.space/background/medium/tt0000001/img", t.backdrop)
+        assertEquals("https://images.metahub.space/logo/medium/tt0000001/img", t.logoUrl)
+        assertNull(t.year)
+    }
+
+    @Test
+    fun anAddonsOwnArtworkWinsAndUnknownIdsGetNoGuessedArtwork() {
+        val t = MetaPreview(id = "custom:9", type = "movie", name = "Fixture", poster = "https://example.invalid/p.jpg").toTitle()
+        assertEquals("https://example.invalid/p.jpg", t.poster)
+        assertNull(t.backdrop)
+        assertNull(t.logoUrl)
+    }
+
+    @Test
+    fun runtimeTextBecomesMinutes() {
+        assertEquals(52, parseRuntimeMinutes("52 min"))
+        assertEquals(124, parseRuntimeMinutes("2h 4min"))
+        assertEquals(118, parseRuntimeMinutes("1 h 58 min"))
+        assertEquals(95, parseRuntimeMinutes("95"))
+        assertNull(parseRuntimeMinutes("N/A"))
+        assertNull(parseRuntimeMinutes(null))
+    }
+
+    @Test
+    fun seasonAndEpisodeComeFromTheEndOfAVideoId() {
+        assertEquals(2 to 4, seasonEpisodeOf("tt0000001:2:4"))
+        // Other id schemes are not season and episode: kitsu:55:12 is title 55, episode 12.
+        assertNull(seasonEpisodeOf("kitsu:55:12"))
+        assertNull(seasonEpisodeOf("tt0000001"))
+        assertNull(seasonEpisodeOf(null))
+    }
+
+    @Test
+    fun continueWatchingShowsWhatIsLeftOfTheEpisodeInProgress() {
+        val item = StremioLibraryItem(
+            id = "tt0000001", name = "Fixture", type = "series", mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 30 * 60_000L, durationMs = 50 * 60_000L, videoId = "tt0000001:3:2"),
+        )
+        val p = item.toProgress()
+        assertEquals(3, p.season)
+        assertEquals(2, p.episode)
+        assertEquals(20, p.remainingMinutes)
+        assertEquals(0.6f, p.fraction, 0.001f)
+        // No play time recorded: the item's last change stands in for it.
+        assertEquals(1L, p.lastWatchedEpochMs)
+        val played = item.copy(state = item.state.copy(lastWatchedEpochMs = 1_700_000_000_000L)).toProgress()
+        assertEquals(1_700_000_000_000L, played.lastWatchedEpochMs)
+    }
+
+    @Test
+    fun specialsComeAfterTheNumberedSeasons() {
+        val videos = listOf(0, 2, 1, 2).mapIndexed { i, s -> VideoEpisode(id = "v$i", season = s, episode = i + 1) }
+        assertEquals(listOf(1, 2, 0), seasonsOf(videos))
+        assertEquals(listOf(2, 4), episodesOf(videos, 2).map { it.number })
+    }
+
+    @Test
+    fun streamTextIsReadIntoTheFactsTheSourceListShows() {
+        val a = streamLabels("Fixture.2160p.UHD.BluRay.DV.HDR.TrueHD.7.1.Atmos.x265 \n 61.2 GB")
+        assertEquals("4K", a.quality)
+        assertEquals("Dolby Vision", a.dynamicRange)
+        assertEquals("TrueHD 7.1 Atmos", a.audio)
+        assertEquals("61.2 GB", a.size)
+        assertTrue(a.decodesToPcm)
+
+        val b = streamLabels("1080p WEB-DL DDP5.1 H.264", sizeBytes = 6_549_825_946L)
+        assertEquals("1080p", b.quality)
+        assertEquals("", b.dynamicRange)
+        assertEquals("E-AC-3 5.1", b.audio)
+        // A gigabyte is a thousand megabytes, in the label as in the count the ranking uses.
+        assertEquals("6.5 GB", b.size)
+        assertEquals(6_549_825_946L, b.sizeBytes)
+        assertEquals(61_200_000_000L, a.sizeBytes)
+        // A size written in the 1024 kind is counted as such, and shown like every other.
+        val c = streamLabels("Fixture 2160p \n 52.4 GiB")
+        assertEquals(56_264_071_578L, c.sizeBytes)
+        assertEquals("56.3 GB", c.size)
+        assertEquals("862 MB", streamLabels("1080p 862.74 MB").size)
+        assertEquals("", streamLabels("1080p").size)
+        assertNull(streamLabels("1080p").sizeBytes)
+        assertFalse(b.decodesToPcm)
+
+        assertEquals("HDR10+", streamLabels("4K HDR10+ DTS-HD MA 5.1").dynamicRange)
+        assertTrue(streamLabels("4K HDR10+ DTS-HD MA 5.1").decodesToPcm)
+    }
+
+    @Test
+    fun unstatedStreamFactsStayBlank() {
+        val none = streamLabels("Some Release Name")
+        assertEquals("", none.quality)
+        assertEquals("", none.dynamicRange)
+        assertEquals("", none.audio)
+        assertEquals("", none.size)
+    }
+
+    @Test
+    fun aRowKeepsTheFirstOfARepeatedTitle() {
+        val a = MetaPreview(id = "tt0000001", type = "movie", name = "First").toTitle()
+        val again = MetaPreview(id = "tt0000001", type = "movie", name = "Repeat").toTitle()
+        val b = MetaPreview(id = "tt0000002", type = "movie", name = "Second").toTitle()
+        assertEquals(listOf("First", "Second"), listOf(a, again, b).uniqueTitles().map { it.name })
+        // The same id under another type is a different title.
+        val series = MetaPreview(id = "tt0000001", type = "series", name = "Series").toTitle()
+        assertEquals(2, listOf(a, series).uniqueTitles().size)
+    }
+
+    @Test
+    fun anEpisodeInProgressIsNamedByTheTitlesOwnEpisodeList() {
+        val item = StremioLibraryItem(
+            id = "kitsu:55", name = "Fixture", type = "series", mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 1_440_000L, videoId = "kitsu:55:12"),
+        )
+        // Without the list nothing is guessed.
+        assertNull(item.toProgress().season)
+        val videos = listOf(VideoEpisode(id = "kitsu:55:11", season = 1, episode = 11), VideoEpisode(id = "kitsu:55:12", season = 1, episode = 12))
+        val p = item.toProgress(videos)
+        assertEquals(1, p.season)
+        assertEquals(12, p.episode)
+    }
+
+    @Test
+    fun jocIsAtmosInDolbyDigitalPlus() {
+        assertEquals("E-AC-3 5.1 Atmos", streamLabels("2160p DV DDP 5.1 JOC").audio)
+        // Part of another word is not the marker.
+        assertEquals("E-AC-3 5.1", streamLabels("2160p DDP 5.1 Jocelyn").audio)
+    }
+
+    @Test
+    fun aVideoIdIsLookedUpInTheEpisodeListNotReadAsNumbers() {
+        val videos = listOf(
+            VideoEpisode(id = "kitsu:55:11", season = 1, episode = 11),
+            VideoEpisode(id = "kitsu:55:12", season = 1, episode = 12),
+        )
+        assertEquals(EpisodeRef(1, 12), episodeOfVideo(videos, "kitsu:55:12"))
+        assertNull(episodeOfVideo(videos, "kitsu:55:99"))
+    }
+
+    @Test
+    fun aPlaysVideoIsTheMovieItselfOrTheEpisodeNeverTheSeries() {
+        val movie = ContentKey("movie", "tt1")
+        assertEquals("tt1", playVideoId(null, movie, null, null))
+        // The data layer takes only the movie's own id for a movie, whatever else is said.
+        assertEquals("tt1", playVideoId(null, movie, 1, 2))
+
+        val series = ContentKey("series", "tt2")
+        assertEquals("tt2:1:2", playVideoId(null, series, 1, 2))
+        assertNull(playVideoId(null, series, null, null))
+        // Addons also type a series "show"; the data layer holds it to the same rule.
+        assertNull(playVideoId(null, ContentKey("show", "tt2"), null, null))
+        assertEquals("tt2:1:2", playVideoId(null, ContentKey("Show", "tt2"), 1, 2))
+
+        // An addon that lists an episode under the series' own id names no episode.
+        val listed = MetaItem(id = "tt2", type = "series", name = "S", videos = listOf(VideoEpisode(id = "tt2", season = 1, episode = 1)))
+        assertNull(playVideoId(listed, series, 1, 1))
+
+        // A kind the data layer has no rule for keeps its own id.
+        assertEquals("ch1", playVideoId(null, ContentKey("channel", "ch1"), null, null))
+    }
+
+    @Test
+    fun libraryAnswersBecomeWhatTheScreenSays() {
+        assertEquals(WriteOutcome.Saved, libraryOutcome(LibraryWriteResult.Saved))
+        // Kept without the per-episode marks is kept: nothing to tell the viewer.
+        assertNull(libraryOutcome(LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable")).notice)
+        // Turned down for a reason that is not the network: no claim about the connection.
+        assertEquals("Not saved", libraryOutcome(LibraryWriteResult.NotSaved("credentials")).notice)
+        assertEquals(WriteOutcome.NotSaved, libraryOutcome(LibraryWriteResult.Offline))
+        assertEquals("Not saved, no connection", libraryOutcome(LibraryWriteResult.Offline).notice)
+        assertNull(libraryOutcome(LibraryWriteResult.Saved).notice)
+    }
+
+    @Test
+    fun aQueuedTraktChangeIsToldApartFromOneThatWasLost() {
+        assertEquals(WriteOutcome.Saved, watchlistOutcome(WatchlistToggleResult.Synced))
+        assertEquals("Will sync to Trakt", watchlistOutcome(WatchlistToggleResult.QueuedOffline).notice)
+        assertEquals(WriteOutcome.NotOnTrakt, watchlistOutcome(WatchlistToggleResult.UnmappedForTrakt("x")))
+        assertEquals("Not saved, no connection", watchlistOutcome(WatchlistToggleResult.Offline).notice)
+        assertEquals("Not saved", watchlistOutcome(WatchlistToggleResult.NotSaved("credentials")).notice)
+    }
+
+    private val threeEpisodes = listOf(
+        VideoEpisode(id = "tt1:1:2", season = 1, episode = 2),
+        VideoEpisode(id = "tt1:1:1", season = 1, episode = 1),
+        VideoEpisode(id = "tt1:1:3", season = 1, episode = 3),
+    )
+
+    private fun seriesRow(videoId: String, marks: String?) = StremioLibraryItem(
+        id = "tt1", name = "Fixture", type = "series", mtimeEpochMs = 1L,
+        state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 1_440_000L, videoId = videoId, watchedBitfield = marks),
+    )
+
+    @Test
+    fun anEpisodeIsWatchedOnlyWhenItsOwnMarkIsSet() {
+        // Episode 2 is in progress and nothing is marked: episode 1 was skipped, not watched.
+        val skipped = titleWatch(seriesRow("tt1:1:2", marks = null), threeEpisodes)
+        assertEquals(EpisodeRef(1, 2), skipped.progress?.let { EpisodeRef(it.season!!, it.episode!!) })
+        assertEquals(emptySet<EpisodeRef>(), skipped.watchedEpisodes)
+
+        // With the mark of episode 1 set, in the order the marks are kept in, it is watched; no other is.
+        val order = watchedOrder(threeEpisodes)
+        assertEquals(listOf("tt1:1:1", "tt1:1:2", "tt1:1:3"), order)
+        val marks = StremioWatchedBitfield.constructEmpty(order).apply { setVideo("tt1:1:1", true) }.serialize()
+        assertEquals(setOf(EpisodeRef(1, 1)), titleWatch(seriesRow("tt1:1:2", marks), threeEpisodes).watchedEpisodes)
+    }
+
+    @Test
+    fun theWatchedFlagIsReadFromTheRowWhetherOrNotItIsInTheLibrary() {
+        val outside = StremioLibraryItem(
+            id = "tt2", name = "Fixture", type = "movie", removed = true, temp = true, mtimeEpochMs = 1L,
+            state = LibraryItemState(timesWatched = 1),
+        )
+        assertFalse(outside.isInLibrary)
+        assertTrue(titleWatch(outside, null).watched)
+        assertFalse(titleWatch(outside.copy(state = LibraryItemState()), null).watched)
+        assertFalse("no row, nothing saved", titleWatch(null, null).watched)
+    }
+
+
+    @Test
+    fun anAddonsShowIsASeriesOnEveryScreen() {
+        assertEquals(TitleKind.Series, kindOf("show"))
+        assertEquals(TitleKind.Series, kindOf("series"))
+        assertEquals(TitleKind.Movie, kindOf("movie"))
+        assertEquals(TitleKind.Series, MetaPreview(id = "tt2", type = "show", name = "S").toTitle().kind)
+        // Its row in the library names the episode in progress, as a series' row does.
+        val row = StremioLibraryItem(
+            id = "tt2", name = "S", type = "show", mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 600_000L, videoId = "tt2:1:2"),
+        )
+        val progress = row.toProgress()
+        assertEquals(1 to 2, progress.season to progress.episode)
+        assertEquals("tt2:1:2", progress.videoId)
+    }
+
+    @Test
+    fun aRowOfAnotherKindUnderTheSameIdIsNotThisTitles() {
+        val seriesRow = StremioLibraryItem(id = "tt5", name = "S", type = "series", mtimeEpochMs = 1L)
+        assertFalse(seriesRow.isRowOf(ContentKey("movie", "tt5")))
+        assertTrue(seriesRow.isRowOf(ContentKey("series", "tt5")))
+        assertTrue("a show is a series", seriesRow.isRowOf(ContentKey("show", "tt5")))
+        assertFalse((null as StremioLibraryItem?).isRowOf(ContentKey("movie", "tt5")))
+    }
+
+    @Test
+    fun aResumePointWithNoLengthIsProgressWithNothingToMeasure() {
+        val row = StremioLibraryItem(
+            id = "tt6", name = "F", type = "movie", removed = true, temp = true, mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 90_000L, durationMs = 0L),
+        )
+        assertTrue("the data layer has it in Continue Watching", row.isInContinueWatching)
+        val progress = row.toProgress()
+        assertNull(progress.remainingMinutes)
+        assertEquals(90_000L, progress.positionMs)
+        // And the title screen offers Resume for it.
+        assertEquals(progress, titleWatch(row, null).progress)
+    }
+
+
+    @Test
+    fun theSeederCountIsReadFromWhatTheAddonWrites() {
+        assertEquals(55, seedersIn("Fixture.S01E01.1080p.WEB\n\uD83D\uDC64 55 \uD83D\uDCBE 862.74 MB \u2699\uFE0F Relay"))
+        assertEquals(12, seedersIn("1080p WEB | Seeders: 12 | 2.1 GB"))
+        assertEquals(0, seedersIn("\uD83D\uDC64 0"))
+        assertNull("a size or a year is not a seeder count", seedersIn("Fixture 2024 1080p 2.1 GB"))
+    }
+
+    @Test
+    fun aTorrentSourceCarriesItsSeederCountAndADirectOneHasNone() {
+        val text = "Fixture.S01E01.1080p.WEB\n\uD83D\uDC64 55 \uD83D\uDCBE 862.74 MB"
+        val torrent = AddonStream("relay", "Relay", name = "Relay 1080p", description = text, source = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0))
+        assertEquals(55, torrent.toSourceOption(0).seeders)
+        assertEquals("the size the ranking counts with is the one read here", 862_740_000L, torrent.toSourceOption(0).sizeBytes)
+        val direct = torrent.copy(source = StreamSource.DirectHttp(url = "https://example.invalid/file"))
+        assertNull("the same words on a directly served file count for nothing", direct.toSourceOption(0).seeders)
+    }
+
+
+    @Test
+    fun aSeriesHasOneKeyWhateverItsAddonCallsIt() {
+        assertEquals("series:tt2", ContentKey.of("show", "tt2").titleId)
+        assertEquals(ContentKey.of("series", "tt2"), ContentKey.parse("show:tt2"))
+        assertEquals("the title a screen shows and the bookmark the account holds are the same title",
+            MetaPreview(id = "tt2", type = "show", name = "S").toTitle().id, ContentKey.of("series", "tt2").titleId)
+        assertEquals("movie:tt1", ContentKey.of("movie", "tt1").titleId)
+    }
+
+    @Test
+    fun duplicateSeasonEpisodeVideosAreDeduplicatedConsistentlyWithVideoIdOf() {
+        val videos = listOf(
+            VideoEpisode(id = "tt9:0:0:a", title = "Special A", season = 0, episode = 0),
+            VideoEpisode(id = "tt9:0:0:b", title = "Special B", season = 0, episode = 0),
+            VideoEpisode(id = "tt9:0:0:c", title = "Special C", season = 0, episode = 0),
+            VideoEpisode(id = "tt9:1:2:first", title = "Episode 2 Cut 1", season = 1, episode = 2),
+            VideoEpisode(id = "tt9:1:2:second", title = "Episode 2 Cut 2", season = 1, episode = 2),
+            VideoEpisode(id = "tt9:1:1", title = "Pilot", season = 1, episode = 1),
+        )
+        val meta = MetaItem(id = "tt9", type = "series", name = "Show", videos = videos)
+        val key = ContentKey("series", "tt9")
+
+        val specials = episodesOf(videos, 0)
+        assertEquals(1, specials.size)
+        assertEquals(0, specials.single().number)
+        assertEquals("Special A", specials.single().name)
+        assertEquals("tt9:0:0:a", videoIdOf(meta, key, 0, 0))
+
+        val season1 = episodesOf(videos, 1)
+        assertEquals(listOf(1, 2), season1.map { it.number })
+        assertEquals(listOf("Pilot", "Episode 2 Cut 1"), season1.map { it.name })
+        assertEquals("tt9:1:2:first", videoIdOf(meta, key, 1, 2))
+    }
+
+    @Test
+    fun addonStreamRefreshKeySurvivesDirectUrlRotationAndDistinguishesOtherStreams() {
+        val v1 = AddonStream(
+            addonId = "harbor",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release A",
+            source = StreamSource.DirectHttp("https://cdn.invalid/file.mp4?token=expired"),
+            behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
+        ).toSourceOption(0)
+        val v2Reordered = AddonStream(
+            addonId = "harbor",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release A",
+            source = StreamSource.DirectHttp("https://cdn.invalid/file.mp4?token=fresh"),
+            behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
+        ).toSourceOption(3)
+        val differentRelease = AddonStream(
+            addonId = "harbor",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release B",
+            source = StreamSource.DirectHttp("https://cdn.invalid/other.mp4?token=fresh"),
+            behaviorHints = StreamBehaviorHints(filename = "movie.other.mkv", videoSize = 4_000_000_000L),
+        ).toSourceOption(0)
+
+        assertEquals(v1.refreshKey, v2Reordered.refreshKey)
+        assertEquals(false, v1.refreshKey == differentRelease.refreshKey)
+    }
+
+    @Test
+    fun duplicateStreamRowsMergeIntoOneOptionWithDeduplicatedSubtitleUnion() {
+        val sharedSource = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v1")
+        val subEn = com.velvet.core.model.ExternalSubtitle("sub-en", "eng", "https://subs.invalid/en.srt", label = "English", addonId = "a1")
+        val subEnDup = com.velvet.core.model.ExternalSubtitle("sub-en-2", "eng", "https://subs.invalid/en.srt", label = "English Copy", addonId = "a2")
+        val subPl = com.velvet.core.model.ExternalSubtitle("sub-pl", "pol", "https://subs.invalid/pl.vtt", label = "Polish", addonId = "a2")
+        val row0 = AddonStream(
+            addonId = "harbor",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release A",
+            source = sharedSource,
+            subtitles = listOf(subEn),
+            behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
+        )
+        val row1 = AddonStream(
+            addonId = "harbor-subs",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release A",
+            source = sharedSource,
+            subtitles = listOf(subEnDup, subPl),
+            behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
+        )
+        val other = AddonStream(
+            addonId = "other",
+            addonName = "Other",
+            name = "720p",
+            source = StreamSource.DirectHttp("https://cdn.invalid/other.mp4"),
+        )
+
+        val options = listOf(row0, row1, other).toSourceOptions()
+        assertEquals("two rows sharing one stream merge into one option", 2, options.size)
+        assertEquals(listOf("s0", "s1"), options.map { it.id })
+        assertEquals(
+            "union of subtitles deduplicated by URL keeping order",
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            options[0].externalSubtitles.map { it.url },
+        )
+
+        // Rotated URL of the merged row still carries the same refreshKey.
+        val rotated = listOf(
+            other,
+            row0.copy(source = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v2")),
+            row1.copy(source = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v2")),
+        ).toSourceOptions()
+        assertEquals(2, rotated.size)
+        assertEquals(1, com.velvet.feature.api.matchRefreshedSourceIndex(options[0], rotated, runtimeMs = 0L))
+        assertEquals(
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            rotated[1].externalSubtitles.map { it.url },
+        )
+    }
+}

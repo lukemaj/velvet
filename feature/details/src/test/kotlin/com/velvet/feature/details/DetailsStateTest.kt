@@ -1,0 +1,290 @@
+package com.velvet.feature.details
+
+import com.velvet.core.model.StreamSource
+import com.velvet.feature.api.Episode
+import com.velvet.feature.api.HomeRepository
+import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.SearchRepository
+import com.velvet.feature.api.SearchResults
+import com.velvet.feature.api.Section
+import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.parseSizeBytes
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleDetails
+import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
+import com.velvet.feature.api.WatchProgress
+import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.feature.api.pick
+import com.velvet.ui.KeyTarget
+import com.velvet.ui.RemoteKey
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** The title screen's state, over stand-in data. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class DetailsStateTest {
+    private val film = Title("movie:fixture", "Fixture", TitleKind.Movie)
+
+    private fun source(id: String, quality: String, hash: Char) =
+        SourceOption(id, quality, "", "", null, "Relay", stream = StreamSource.RemoteTorrent(infoHash = hash.toString().repeat(40), fileIdx = 0))
+
+    // The first is the better picture and so the default; the second is what the viewer ends up choosing.
+    private var offered = listOf(source("s0", "4K", 'a'), source("s1", "1080p", 'b'))
+
+    /** What the account holds about the title; a test changes it as a play elsewhere would. */
+    private val held = MutableStateFlow(TitleWatch())
+    private val watchedCalls = mutableListOf<Boolean>()
+    private val series = Title("series:fixture", "Fixture", TitleKind.Series)
+    private val sourcesAskedFor = mutableListOf<Pair<Int?, Int?>>()
+
+    /** The seasons the series' addon lists. Some list none. */
+    private var seasonsListed = listOf(1)
+
+    /** The runtimes the catalog states, in minutes. None unless a test sets them. */
+    private var filmMinutes: Int? = null
+    private var episodeMinutes: Int? = null
+
+    private val data = VelvetData(
+        home = object : HomeRepository {
+            override val featured: Flow<List<Title>> = flowOf(emptyList())
+            override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+        },
+        watchState = object : WatchStateRepository {
+            override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+            override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {
+                watchedCalls += watched
+                held.value = held.value.copy(watched = watched)
+                return WriteOutcome.Saved
+            }
+        },
+        titles = object : TitleRepository {
+            override suspend fun details(titleId: String) =
+                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList()) else TitleDetails(film.copy(runtimeMinutes = filmMinutes), emptyList(), null, emptyList())
+            override suspend fun episodes(titleId: String, season: Int): List<Episode> =
+                if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it", runtimeMinutes = episodeMinutes) } else emptyList()
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+                sourcesAskedFor += season to episode
+                return offered
+            }
+            override fun watch(titleId: String): Flow<TitleWatch> = held
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
+        },
+        search = object : SearchRepository {
+            override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+            override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+        },
+    )
+
+    private class Plays : DetailsNavigator {
+        val startedWith = mutableListOf<SourceOption?>()
+        val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
+        override fun openDetails(titleId: String) = Unit
+        val chosen = mutableListOf<Boolean>()
+        override fun play(
+            titleId: String,
+            season: Int?,
+            episode: Int?,
+            selectedSource: SourceOption?,
+            sourceChosen: Boolean,
+            previousSources: List<SourceOption>,
+        ) {
+            startedWith += selectedSource
+            episodesStarted += season to episode
+            chosen += sourceChosen
+        }
+        override fun close(screen: KeyTarget) = Unit
+        override fun message(text: String) = Unit
+    }
+
+    @Test
+    fun afterASourceSwitchInThePlayerTheLabelNamesTheSourcePlayWillUse() = runTest {
+        val nav = Plays()
+        val state = DetailsState(film.id, data, nav, backgroundScope)
+        runCurrent()
+        assertEquals("the default is the better picture", 0, state.sourceIndex)
+
+        // Play starts the default, which does not work. In the player the viewer switches to
+        // the other source; the player remembers that, and the viewer comes back to this screen.
+        state.onRemoteKey(RemoteKey.Enter)
+        data.sourcePicks.remember(film.id, offered[1].pick)
+        runCurrent()
+
+        // Before anything is pressed, the screen already names the source just chosen.
+        assertEquals("the Source label", offered[1], state.sources[state.sourceIndex])
+
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("and Play starts that same source", listOf<SourceOption?>(offered[0], offered[1]), nav.startedWith)
+    }
+
+    @Test
+    fun aChoiceMadeForAnotherTitleChangesNothingHere() = runTest {
+        val state = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        data.sourcePicks.remember("movie:other", offered[1].pick)
+        runCurrent()
+        assertEquals(0, state.sourceIndex)
+    }
+
+    @Test
+    fun playFollowsTheEpisodeTheAccountWouldResume() = runTest {
+        val nav = Plays()
+        val state = DetailsState(series.id, data, nav, backgroundScope)
+        runCurrent()
+        assertEquals("an unstarted series starts at its first episode", 1 to 1, state.current)
+
+        // The viewer starts episode 2 from the row below and comes back. The account now resumes episode 2.
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.1f, remainingMinutes = 40))
+        runCurrent()
+
+        assertEquals(1 to 2, state.current)
+        assertEquals("Episode 2", state.currentEpisodeName)
+        assertEquals("the sources shown are that episode's", 1 to 2, sourcesAskedFor.last())
+        // The Play button is where focus rests.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf<Pair<Int?, Int?>>(1 to 2), nav.episodesStarted)
+    }
+
+    @Test
+    fun anEpisodeBeforeTheOneInProgressIsNotShownAsWatchedUnlessItIsMarked() = runTest {
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        // Episode 2 was started without episode 1 ever being watched: no episode is marked.
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.1f, remainingMinutes = 40))
+        runCurrent()
+        assertEquals(false, state.isWatchedEpisode(1))
+
+        // When the account does hold a mark for episode 1, it shows.
+        held.value = held.value.copy(watchedEpisodes = setOf(EpisodeRef(1, 1)))
+        runCurrent()
+        assertEquals(true, state.isWatchedEpisode(1))
+        assertEquals(false, state.isWatchedEpisode(3))
+    }
+
+    @Test
+    fun theWatchedButtonSendsTheOppositeOfTheSavedFlagItShows() = runTest {
+        val state = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(false, state.watch.watched)
+        // Play, Source, Watchlist, Watched: three to the right.
+        fun pressWatched() {
+            state.onRemoteKey(RemoteKey.Enter)
+            runCurrent()
+        }
+        repeat(3) { state.onRemoteKey(RemoteKey.Right) }
+
+        // The title is in no library; the flag is saved all the same and the button shows it.
+        pressWatched()
+        assertEquals(true, state.watch.watched)
+        // Pressed again it takes the mark back, rather than setting it a second time.
+        pressWatched()
+        assertEquals(listOf(true, false), watchedCalls)
+        assertEquals(false, state.watch.watched)
+    }
+
+
+    @Test
+    fun onlyASourcePickedOnThisScreenIsHandedOverAsTheViewersChoice() = runTest {
+        val nav = Plays()
+        val state = DetailsState(film.id, data, nav, backgroundScope)
+        runCurrent()
+        // Play with the source the ranking chose: the player may try another if it will not start.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false), nav.chosen)
+
+        // A source remembered from another day is not a choice made now either.
+        data.sourcePicks.remember(film.id, offered[1].pick)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false, false), nav.chosen)
+
+        // The viewer opens the Source sheet and picks one: that source is theirs.
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.Left)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false, false, true), nav.chosen)
+    }
+
+
+    @Test
+    fun aSeriesWithNoSeasonsListedDoesNotTrapFocusInAnEmptyMenu() = runTest {
+        seasonsListed = emptyList()
+        val nav = Plays()
+        val state = DetailsState(series.id, data, nav, backgroundScope)
+        runCurrent()
+
+        // Down to the season button, OK, OK again, Back, and Up.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Back)
+        state.onRemoteKey(RemoteKey.Up)
+        assertEquals("no menu with nothing in it was opened", false, state.menu.isOpen)
+
+        // Focus is on Play: OK starts playback.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1, nav.startedWith.size)
+    }
+
+    @Test
+    fun theDefaultSourceIsRankedForTheRuntimeOfWhatPlayStarts() = runTest {
+        fun sized(id: String, quality: String, size: String, hash: Char) = source(id, quality, hash).copy(sizeBytes = parseSizeBytes(size))
+        // 30 GB is the better picture and, by its size alone, fine. Over 50 minutes it is 80 Mbit/s.
+        offered = listOf(sized("s0", "4K", "30 GB", 'a'), sized("s1", "1080p", "4 GB", 'b'))
+
+        val unknownLength = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("no runtime, no bitrate: the better picture", 0, unknownLength.sourceIndex)
+
+        filmMinutes = 50
+        val aShortFilm = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("too much for the film's length", 1, aShortFilm.sourceIndex)
+
+        // The series states no runtime of its own; its episodes do.
+        episodeMinutes = 50
+        val anEpisode = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("too much for the episode's length", 1, anEpisode.sourceIndex)
+    }
+
+    @Test
+    fun episodeProgressBarReadsLiveWatchStateNotOpeningSnapshot() = runTest {
+        // Series opens with episode 1 at 80% (10 min left).
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 1, fraction = 0.8f, remainingMinutes = 10))
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(0.8f, state.episodeProgress(1)?.fraction)
+        assertEquals(null, state.episodeProgress(2))
+
+        // Viewer plays episode 2 to 25% (35 min left) and returns to Details.
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.25f, remainingMinutes = 35))
+        runCurrent()
+        assertEquals(null, state.episodeProgress(1))
+        assertEquals(0.25f, state.episodeProgress(2)?.fraction)
+        assertEquals(35, state.episodeProgress(2)?.remainingMinutes)
+    }
+
+    @Test
+    fun seasonZeroIsLabelledSpecials() {
+        assertEquals("Specials", seasonLabel(0))
+        assertEquals("Season 1", seasonLabel(1))
+        assertEquals("Season 2", seasonLabel(2))
+    }
+}

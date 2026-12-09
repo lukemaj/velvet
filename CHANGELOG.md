@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.3.9] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 8: remove unused MediaItem.SubtitleConfiguration plumbing (M4 owns external subtitles) and exclude unchanged siblings when matching rotated mirrors
+
+## [0.3.8] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 7: merge duplicate-stream addon rows with deduplicated subtitle union, remove occurrence plumbing, and wire external subtitles into PlaybackRequest and MediaItem
+
+## [0.3.7] - 2026-12-09
+
+### Changed
+
+- Milestone 3 pre-merge fixes: resume pending Watch Next episode on onStart, supersede pending lookups on Back/navigation, preserve chosen row for shared-stream options, and guard PlayerState start against post-release engine creation
+
+## [0.3.6] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 5: match refreshed source by exact stream first, then stable identity occurrence, then ranking
+
+## [0.3.5] - 2026-12-09
+
+### Changed
+
+- Milestone 3 pre-merge fixes: carry stopped state and cancel Watch Next episode lookup in AppNavigator.onStop, and pass selected SourceOption by stable identity from Details to PlayerState
+
+## [0.3.4] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 3: keep matchRefreshedSourceIndex to exact identity or ranking without binge-group gate, and assert full unclipped row 8 bounds inside 1080p in SettingsScreen test
+
+## [0.3.3] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 2: cancel/guard direct-URL refresh on stop, keep failed direct URLs uncached for manual retry, match refreshed direct sources by stable non-URL identity with ranking fallback, remove unused FIRST_FRAME_STATUS, and add composable screen regression tests
+
+## [0.3.2] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 1: wire PlayerViews AspectRatioFrameLayout, gate played report on startup cover lift, deduplicate episodes, re-resolve expired direct URLs, scroll Settings, preserve Search focus, read live episode progress, raise CardRow zIndex, label Specials, preserve durationMs on failed reopen, and use exact Watch Next position
+
+## [0.3.1] - 2026-12-09
+
+### Changed
+
+- Milestone 3: forward-merge feat/m2-stremio-trakt-core (c78d1ca, v0.2.1; includes M1 8264cfd v0.1.32) into M3
+
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- Milestone 3: the Cinema TV app on the account's own data: sign-in, Home, Movies, Series, Library, Details, Search, Settings, Addons, Watch Next, and playback through the streaming server with source ranking by picture, sound and seeders and automatic retries
+
 ## [0.2.1] - 2026-12-09
 
 ### Changed

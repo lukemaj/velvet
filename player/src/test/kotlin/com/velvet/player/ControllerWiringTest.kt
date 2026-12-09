@@ -559,4 +559,26 @@ class ControllerWiringTest {
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2_100L))
         assertTrue("eligible interval opens at the fresh post-resume cooldown boundary", controller.scoringEligibleForTest)
     }
+
+    @Test
+    fun videoVisibleStaysFalseAfterFirstFrameUntilStartupCoverLifts() {
+        started(request())
+        val gen = controller.playerGenerationForTest
+
+        // Media3 renders the first frame while the black startup cover is still waiting on audio playout.
+        controller.playerListenerForTest.onRenderedFirstFrame()
+        controller.onHardwareFrameRendered(gen, System.nanoTime())
+        idle()
+
+        assertEquals("PLAYING", controller.uiState.value.status)
+        assertFalse("startup cover is still up", controller.startupRevealedForTest)
+        assertFalse("viewer has not seen a picture while covered", controller.uiState.value.videoVisible)
+
+        // Audio playout starts and lifts the startup cover: now videoVisible becomes true.
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        idle()
+
+        assertTrue(controller.startupRevealedForTest)
+        assertTrue("viewer sees the picture once the cover lifts", controller.uiState.value.videoVisible)
+    }
 }

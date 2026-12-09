@@ -1,0 +1,191 @@
+package com.velvet.tv.app
+
+import android.app.ActivityManager
+import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.memory.MemoryCache
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.allowHardware
+import com.velvet.core.data.DefaultVelvetDataClient
+import com.velvet.core.storage.PlaybackResumeDao
+import com.velvet.fake.GeneratedArtFetcher
+import com.velvet.feature.api.SourcePicks
+import com.velvet.feature.api.SourcePick
+import com.velvet.tv.app.data.ResumeStorage
+import com.velvet.tv.app.data.ResumeTables
+import com.velvet.tv.app.data.TemporaryResumeRows
+import com.velvet.tv.app.data.AccountOwner
+import com.velvet.tv.app.data.RealData
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * What lives as long as the process: one data client, one adapter over it and
+ * one resume store. An activity that is recreated gets the same instances, so
+ * there is never a second database connection or a second sync running.
+ */
+class AppGraph(context: Context) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** For short clean-up work that must finish after a screen has gone. */
+    val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val resume: ResumeStorage by lazy {
+        ResumeStorage(context).also { storage -> background.launch { runCatching { storage.cleanAll() } } }
+    }
+
+    /**
+     * The resume table for a player engine about to start. It keeps positions only
+     * (no source address, header or resolved URL), and only for the account
+     * session it is handed out in.
+     */
+    fun resumeRowsForEngine(): PlaybackResumeDao = resumeTables.forEngine()
+
+    /** In demo mode there is no account: positions are kept for as long as the app runs, and never stored. */
+    val demoResumeRows: PlaybackResumeDao = TemporaryResumeRows()
+    private val resumeTables: ResumeTables by lazy { ResumeTables(resume.rows, open = { real.localStoresOpen }, session = { real.sessionNumber }) }
+    val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
+    private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
+    private val watchNext = WatchNextPublisher(context)
+    val real: RealData by lazy {
+        RealData(
+            client, scope, sourcePicks,
+            local = { wipeLocalData(sourcePicks, resumeTables, resume, watchNext) },
+            owner = StoredAccountOwner(context),
+        ).also { real ->
+            // The launcher's Watch Next row follows the account: emptied while none is known,
+            // and brought up to date when it has synced and whenever playback pauses or ends.
+            // The latest list always wins; an older one still being written is abandoned.
+            scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } }
+        }
+    }
+}
+
+/**
+ * The wipe at an account boundary: every resume position, every remembered
+ * source choice and every Watch Next card of this app, whoever they belonged
+ * to. True only when all three are gone; then, and only then, the TV may be
+ * recorded as holding the next owner's data.
+ */
+suspend fun wipeLocalData(picks: StoredSourcePicks, tables: ResumeTables, resume: ResumeStorage, watchNext: WatchNextPublisher): Boolean {
+    val picksGone = picks.clear()
+    val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
+    val cardsGone = watchNext.clear()
+    return picksGone && positionsGone && cardsGone
+}
+
+/**
+ * Whose stored data this TV holds, kept across restarts. See [AccountOwner].
+ * Read and written off the main thread.
+ *
+ * What it reports is what is known to be on disk. Android puts an edit into
+ * memory before it tries the disk, so after a write that failed the
+ * preferences themselves would still read back the new value, and a retry
+ * would take a step for done that a restart knows nothing of. So the value is
+ * kept here and changed only when the write was confirmed; the preferences
+ * are read once, at start, when they hold what the disk holds.
+ */
+class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
+    constructor(context: Context) : this(context.getSharedPreferences("account_owner", Context.MODE_PRIVATE))
+
+    private var onDisk: String? = prefs.getString(KEY, null)
+
+    override val scope: String? get() = onDisk
+
+    override fun record(holder: String?): Boolean {
+        val written = prefs.edit().putString(KEY, holder).commit()
+        if (written) onDisk = holder
+        return written
+    }
+
+    private companion object {
+        const val KEY = "scope"
+    }
+}
+
+/**
+ * The viewer's manual source choices, kept in app-private storage so they
+ * survive a restart: one short entry per title. They belong to the account
+ * signed in and go at every account boundary. An entry holds two short hashes
+ * and labels, never an address.
+ *
+ * While the stored ones may not be used ([open] is false: nobody is known to
+ * be signed in, or a wipe is outstanding) choices are kept in memory only,
+ * apart from the stored ones, for the length of one account session.
+ */
+class StoredSourcePicks(context: Context, private val open: () -> Boolean, private val session: () -> Int) : SourcePicks {
+    private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
+    private val temporary = HashMap<String, SourcePick>()
+    private var temporaryIsOf = Int.MIN_VALUE
+    private val remembered = MutableStateFlow(0)
+    override val changes: StateFlow<Int> = remembered
+
+    // The in-memory choices of the session now running; an earlier session's are dropped on the way.
+    private fun unsaved(): HashMap<String, SourcePick> {
+        val now = session()
+        if (now != temporaryIsOf) {
+            temporary.clear()
+            temporaryIsOf = now
+        }
+        return temporary
+    }
+
+    @Synchronized
+    override fun pickFor(titleId: String): SourcePick? = if (open()) decodePick(prefs.getString(titleId, null)) else unsaved()[titleId]
+
+    @Synchronized
+    override fun remember(titleId: String, pick: SourcePick) {
+        if (open()) prefs.edit().putString(titleId, encodePick(pick)).apply() else unsaved()[titleId] = pick
+        remembered.update { it + 1 }
+    }
+
+    /** Forgets every stored choice. True once that is on disk. */
+    fun clear(): Boolean = prefs.edit().clear().commit()
+}
+
+/** A pick as one stored line: the exact stream's fingerprint, a tab, the group. */
+fun encodePick(pick: SourcePick): String = "${pick.exact.orEmpty()}\t${pick.group}"
+
+/** Null for nothing stored and for an entry from before picks named the exact stream. */
+fun decodePick(stored: String?): SourcePick? {
+    val cut = stored?.indexOf('\t') ?: return null
+    if (cut < 0) return null
+    return SourcePick(stored.substring(0, cut).takeIf { it.isNotEmpty() }, stored.substring(cut + 1))
+}
+
+class VelvetApp : Application(), SingletonImageLoader.Factory {
+    val graph: AppGraph by lazy { AppGraph(applicationContext) }
+
+    /**
+     * One image loader for the app. Its memory cache is capped at 32 MB, or
+     * 24 MB on a low-RAM TV: a Home screen holds about 12 MB of artwork, so the
+     * cap leaves room for the next screen without letting artwork grow with use.
+     * Bitmaps are hardware bitmaps, decoded at the size they are drawn.
+     */
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        val lowRam = (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isLowRamDevice
+        val capBytes = (if (lowRam) IMAGE_CACHE_LOW_RAM_MB else IMAGE_CACHE_MB) * 1024L * 1024L
+        return ImageLoader.Builder(context)
+            .memoryCache { MemoryCache.Builder().maxSizeBytes(capBytes).build() }
+            .allowHardware(true)
+            .components {
+                add(GeneratedArtFetcher.Factory())
+                add(OkHttpNetworkFetcherFactory())
+            }
+            .build()
+    }
+
+    companion object {
+        const val IMAGE_CACHE_MB = 32
+        const val IMAGE_CACHE_LOW_RAM_MB = 24
+    }
+}
