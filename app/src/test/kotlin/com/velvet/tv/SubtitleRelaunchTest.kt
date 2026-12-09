@@ -277,7 +277,7 @@ class SubtitleRelaunchTest {
     @Test
     fun aRelaunchUsesOneRecordForSourceAndPosition() {
         // The first read sees source A at 10 s; any later read would see source B at 40 s.
-        val dao = useStore { d, n -> d.getByContentKey(if (n == 0) "rowA" else "rowB") }
+        val dao = useStore { d, n -> d.getByContentKey(if (n == 0) "rowA" else "rowB")?.copy(contentKey = "fx") }
         runBlocking {
             PlaybackResumeStore(dao).save(record("rowA", "http://127.0.0.1:9/a.mp4", 10_000L))
             PlaybackResumeStore(dao).save(record("rowB", "http://127.0.0.1:9/b.mp4", 40_000L))

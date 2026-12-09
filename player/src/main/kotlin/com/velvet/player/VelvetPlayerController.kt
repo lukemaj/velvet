@@ -292,16 +292,21 @@ class VelvetPlayerController(
         this.subtitleView = null
     }
 
-    fun start(request: PlaybackRequest) = startWith(request, providedResume = null)
+    fun start(request: PlaybackRequest) = startWith(request, offered = null)
 
     /**
      * Starts [request] at [resumeRecord]'s position. The caller already read the record (for its
      * source); Room is not read again, so a relaunch never pairs one row's source with another's
      * position.
      */
-    fun start(request: PlaybackRequest, resumeRecord: PlaybackResumeRecord) = startWith(request, providedResume = resumeRecord)
+    fun start(request: PlaybackRequest, resumeRecord: PlaybackResumeRecord) = startWith(request, offered = resumeRecord)
 
-    private fun startWith(request: PlaybackRequest, providedResume: PlaybackResumeRecord?) {
+    private fun startWith(original: PlaybackRequest, offered: PlaybackResumeRecord?) {
+        // A record for another content or another source is rejected: it would pair this source
+        // with someone else's position. The start then uses the requested start, not Room.
+        val providedResume = offered?.takeIf { it.contentKey == original.contentKey && it.source == original.source }
+        val recordRejected = offered != null && providedResume == null
+        val request = if (recordRejected) original.copy(resumeFromSaved = false) else original
         releasePlayerInternal(saveResume = false)
         resetSessionMetrics(request)
 
@@ -317,6 +322,7 @@ class VelvetPlayerController(
             subtitlesEnabled = sanitizedRequest.subtitlesEnabled,
         )
 
+        if (recordRejected) logRedacted("RESUME_RECORD_REJECTED fixture=${request.fixtureId} reason=content_or_source_mismatch")
         val sessionToken = sessionGuard.begin()
         startupMarks.clear()
         markStartup("start")
@@ -349,7 +355,7 @@ class VelvetPlayerController(
                     // currentRequest carries choices made while resolving (subtitle toggle).
                     request = currentRequest ?: sanitizedRequest,
                     streamUrl = url,
-                    startPositionMs = savedRecord?.positionMs ?: 0L,
+                    startPositionMs = (savedRecord?.positionMs ?: 0L).also { sessionStartPositionMs = it },
                     forcePcm = false,
                 )
             },
@@ -849,9 +855,9 @@ class VelvetPlayerController(
         val sessionToken = sessionGuard.current()
         val flow = ExpiredUrlRecoveryFlow(
             guard = sessionGuard,
-            savedPosition = {
-                savedPos ?: readResumeRecord(req.contentKey)?.positionMs ?: 0L
-            },
+            // The session's own position: the latest viewer position, else where this session
+            // started (0 with resume off). Room is not read: it may hold another source's row.
+            savedPosition = { savedPos ?: sessionStartPositionMs },
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
                 currentResolvedUrl = freshUrl
@@ -1163,6 +1169,9 @@ class VelvetPlayerController(
         return if (view.width > 0 && view.height > 0) view.width.toFloat() / view.height else 0f
     }
 
+    /** Where the current session started playing (the resume position, or 0). */
+    private var sessionStartPositionMs: Long = 0L
+
     /** Last known storage aspect (coded width / height, before the pixel aspect ratio; 0 = unknown). */
     private var videoStorageAspect: Float = 0f
 
@@ -1237,7 +1246,9 @@ class VelvetPlayerController(
             val shown = TvCues.forDisplay(cueGroup.cues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect)
             cueDisplay(shown)
             // Counted from what is drawn (after cleaning), so an invisible cue cannot pass the gate.
-            val hasVisibleCue = shown.any { TvCues.isVisible(it) }
+            // Bitmap pixels are scanned only while a scored window is open (the gate counts only there).
+            val inWindow = cueCounter.isWindowOpen
+            val hasVisibleCue = shown.any { TvCues.isVisible(it, scanPixels = inWindow) }
             if (hasVisibleCue) {
                 subtitleCuesObserved++
             }

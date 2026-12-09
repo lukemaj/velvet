@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.24] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 14: expired-URL recovery resumes at the session's own position without reading Room, visible text needs an L/N/P/S code point, mismatched resume records rejected, bitmap pixel scans only in the scored window
+
 ## [0.1.23] - 2026-12-09
 
 ### Changed

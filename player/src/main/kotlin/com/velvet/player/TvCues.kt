@@ -37,14 +37,9 @@ internal object TvCues {
         return 0.2126 * channel(Color.red(color)) + 0.7152 * channel(Color.green(color)) + 0.0722 * channel(Color.blue(color))
     }
 
-    private fun drawsGlyph(c: Char): Boolean {
-        if (c.isWhitespace() || Character.isISOControl(c)) return false
-        // Zero-width and format characters (ZWSP, ZWNJ, ZWJ, word joiner, BOM, ...) draw nothing.
-        return Character.getType(c) != Character.FORMAT.toInt()
-    }
-
     /** At least one pixel that is not fully transparent (an empty DVB region has none). */
     private fun hasOpaquePixel(bitmap: android.graphics.Bitmap): Boolean {
+        pixelScans.incrementAndGet()
         val row = IntArray(bitmap.width)
         for (y in 0 until bitmap.height) {
             bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
@@ -54,22 +49,40 @@ internal object TvCues {
     }
 
     /** Whether the cue will draw something the viewer can see (used for the bench's cue count). */
-    fun isVisible(cue: Cue): Boolean {
+    fun isVisible(cue: Cue, scanPixels: Boolean = true): Boolean {
         val bitmap = cue.bitmap
         if (bitmap != null) {
             return bitmap.width > 0 && bitmap.height > 0 &&
                 (cue.size == Cue.DIMEN_UNSET || cue.size > 0f) && (cue.bitmapHeight == Cue.DIMEN_UNSET || cue.bitmapHeight > 0f) &&
-                hasOpaquePixel(bitmap)
+                (!scanPixels || hasOpaquePixel(bitmap))
         }
         val text = cue.text ?: return false
         val hidden = (text as? Spanned)?.getSpans(0, text.length, ForegroundColorSpan::class.java)
             ?.filter { Color.alpha(it.foregroundColor) == 0 }.orEmpty()
-        // Visible when at least one glyph draws: not whitespace, not zero-width/format, not covered by
-        // a fully transparent text color.
-        return text.indices.any { i ->
-            drawsGlyph(text[i]) && hidden.none { (text as Spanned).getSpanStart(it) <= i && i < text.getSpanEnd(it) }
+        // Visible when at least one code point is a letter, number, punctuation or symbol (L/N/P/S)
+        // not covered by a fully transparent text color. Spaces (incl. U+00A0), zero-width and
+        // format characters, variation selectors and lone combining marks draw nothing on their own.
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            if (isVisibleCategory(cp) && hidden.none { (text as Spanned).getSpanStart(it) <= i && i < text.getSpanEnd(it) }) return true
+            i += Character.charCount(cp)
         }
+        return false
     }
+
+    private fun isVisibleCategory(codePoint: Int): Boolean = when (Character.getType(codePoint).toByte()) {
+        Character.UPPERCASE_LETTER, Character.LOWERCASE_LETTER, Character.TITLECASE_LETTER, Character.MODIFIER_LETTER, Character.OTHER_LETTER,
+        Character.DECIMAL_DIGIT_NUMBER, Character.LETTER_NUMBER, Character.OTHER_NUMBER,
+        Character.CONNECTOR_PUNCTUATION, Character.DASH_PUNCTUATION, Character.START_PUNCTUATION, Character.END_PUNCTUATION,
+        Character.INITIAL_QUOTE_PUNCTUATION, Character.FINAL_QUOTE_PUNCTUATION, Character.OTHER_PUNCTUATION,
+        Character.MATH_SYMBOL, Character.CURRENCY_SYMBOL, Character.MODIFIER_SYMBOL, Character.OTHER_SYMBOL,
+        -> true
+        else -> false
+    }
+
+    /** Pixel scans performed (tests check that none happen outside a scored window). */
+    internal val pixelScans = java.util.concurrent.atomic.AtomicInteger()
 
     /**
      * Keeps bold, italics, underline and light opaque text colors; strips what fights the TV style:

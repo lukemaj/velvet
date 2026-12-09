@@ -470,17 +470,6 @@ class ResumeAndRecoveryTest {
     }
 
     @Test
-    fun theExpiredUrlLookupWaitsForQueuedSaves() {
-        runBlocking { store.save(seeded.copy(positionMs = 40_000L)) }
-        useStore(slowDao(400L))
-        startAndLoad(gatedTorrent()) // nothing shown: the 404 falls back to Room for the position
-        // A save for this content is still queued when the 404 arrives (written by another player).
-        ResumeSaveQueue.enqueue { kotlinx.coroutines.delay(300); store.save(seeded.copy(positionMs = 15_000L)) }
-        pendingRecovery()()
-        assertEquals(15_000L, controller.playerForTest!!.currentPosition)
-    }
-
-    @Test
     fun aStartWithTheCallersRecordUsesItsPositionWithoutReadingRoomAgain() {
         // Room now holds another source's row at 40 s; the caller already read A's row at 10 s.
         runBlocking { store.save(seeded.copy(source = StreamSource.DirectHttp(server.url("/b.mp4").toString()), positionMs = 40_000L)) }
@@ -494,5 +483,39 @@ class ResumeAndRecoveryTest {
     @Test
     fun theResumeLookupDeadlineIsTwoSeconds() {
         assertEquals(2_000L, VelvetPlayerController.RESUME_LOOKUP_DEADLINE_MS)
+    }
+
+    @Test
+    fun aRecoveryWithResumeOffRestartsAtTheSessionStartNotRoom() {
+        runBlocking { store.save(seeded.copy(positionMs = 40_000L)) } // a row for this content exists
+        startAndLoad(gatedTorrent()) // resume off: this session starts at 0; nothing shown yet
+        pendingRecovery()()
+        assertEquals(0L, controller.playerForTest!!.currentPosition)
+    }
+
+    @Test
+    fun aRecoveryWithResumeOnUsesTheSessionStartNotALaterRow() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        startAndLoad(gatedTorrent().copy(resumeFromSaved = true)) // starts at 30 s
+        // Another player saves a different position for the content meanwhile.
+        runBlocking { store.save(seeded.copy(positionMs = 50_000L, durationMs = 60_000L)) }
+        pendingRecovery()() // 404 before the first frame
+        assertEquals(30_000L, controller.playerForTest!!.currentPosition)
+    }
+
+    @Test
+    fun aResumeRecordForAnotherContentOrSourceIsRejected() {
+        runBlocking { store.save(seeded.copy(positionMs = 40_000L)) }
+        val request = direct("a").copy(resumeFromSaved = true)
+        val otherContent = seeded.copy(contentKey = "someone-else", source = request.source, positionMs = 10_000L)
+        controller.start(request, otherContent)
+        waitUntil("player built") { controller.playerForTest?.currentMediaItem != null }
+        assertEquals("not the foreign record, and not Room", 0L, controller.playerForTest!!.currentPosition)
+
+        val otherSource = seeded.copy(contentKey = request.contentKey, source = StreamSource.DirectHttp(server.url("/b.mp4").toString()), positionMs = 10_000L)
+        controller.start(request, otherSource)
+        waitUntil("player rebuilt") { controller.playerForTest?.currentMediaItem != null }
+        assertEquals(0L, controller.playerForTest!!.currentPosition)
+        assertEquals("/a.mp4", controller.playerForTest!!.currentMediaItem!!.localConfiguration!!.uri.path)
     }
 }

@@ -251,4 +251,16 @@ class VideoPresentationTest {
         controller.playerListenerForTest.onCues(androidx.media3.common.text.CueGroup(listOf(cue), 0L))
         assertEquals(cue.size * 0.75f, shown.last().single().size, 0.0001f)
     }
+
+    @Test
+    fun textIsVisibleOnlyWithALetterNumberPunctuationOrSymbol() {
+        fun visible(s: String) = TvCues.isVisible(androidx.media3.common.text.Cue.Builder().setText(s).build())
+        assertFalse("variation selector", visible("\uFE0F"))
+        assertFalse("zero-width space", visible("\u200B"))
+        assertFalse("no-break space", visible("\u00A0\u00A0"))
+        assertFalse("lone combining mark", visible("\u0301"))
+        org.junit.Assert.assertTrue("letter + combining mark", visible("e\u0301"))
+        org.junit.Assert.assertTrue("punctuation", visible("\u00A0..."))
+        org.junit.Assert.assertTrue("emoji (symbol)", visible("\uD83D\uDE00"))
+    }
 }

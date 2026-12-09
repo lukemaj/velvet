@@ -283,4 +283,20 @@ class ControllerWiringTest {
         idle()
         assertFalse("playing again: the cover waits for audio, not the paused rule", controller.startupRevealedForTest)
     }
+
+    @Test
+    fun bitmapPixelsAreScannedOnlyWhileAScoredWindowIsOpen() {
+        started(request(subtitles = true, windowSec = 60))
+        controller.cueDisplay = {}
+        val bitmap = android.graphics.Bitmap.createBitmap(10, 10, android.graphics.Bitmap.Config.ARGB_8888).apply { setPixel(1, 1, android.graphics.Color.WHITE) }
+        fun cues() = CueGroup(listOf(Cue.Builder().setBitmap(bitmap).setSize(0.1f).setBitmapHeight(0.1f).build()), 0L)
+        val before = TvCues.pixelScans.get()
+        controller.playerListenerForTest.onCues(cues()) // no window yet
+        assertEquals("no scan outside the window", before, TvCues.pixelScans.get())
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle() // the scored window opens at the first visible frame
+        controller.playerListenerForTest.onCues(cues())
+        assertEquals("scanned inside the window", before + 1, TvCues.pixelScans.get())
+    }
 }
