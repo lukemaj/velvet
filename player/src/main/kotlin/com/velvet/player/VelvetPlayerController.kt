@@ -31,12 +31,10 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.SubtitleView
 import com.velvet.core.model.AudioPlaybackMode
 import com.velvet.core.model.AudioPlaybackState
-import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.PlaybackTelemetryReport
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
-import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.TelemetryRedactor
 import com.velvet.core.stremio.RemoteStreamingServerClient
 import com.velvet.core.storage.PlaybackResumeStore
@@ -62,7 +60,6 @@ data class PlaybackRequest(
     val source: StreamSource,
     val serverConfig: RemoteServerConfig? = null,
     val subtitlesEnabled: Boolean = false,
-    val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     val preferredSubtitleLanguage: String? = null,
     val preferredAudioMime: String? = null,
     val windowSec: Int = 0,
@@ -497,7 +494,7 @@ class VelvetPlayerController(
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
 
-        val mediaItem = buildMediaItem(streamUrl, request.externalSubtitles)
+        val mediaItem = MediaItem.fromUri(streamUrl)
         exo.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
         exo.playWhenReady = viewer.playWhenReady
         exo.prepare()
@@ -927,7 +924,7 @@ class VelvetPlayerController(
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
                     // A seek made while the fresh URL was resolving wins over the position at the 404/410.
                     val startPos = viewerPosition(existingPlayer) ?: resumePos.coerceAtLeast(0L)
-                    existingPlayer.setMediaItem(buildMediaItem(freshUrl, now.externalSubtitles), startPos)
+                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
                     logRedacted(
@@ -1235,28 +1232,6 @@ class VelvetPlayerController(
     internal val callFactoryForTest: AbortableCallFactory? get() = callFactory
     internal val transferListenerForTest: RedactedTransferListener? get() = transferListener
     internal val hasPendingCooldownForTest: Boolean get() = pendingCooldownRunnable != null
-
-    private fun buildMediaItem(streamUrl: String, externalSubtitles: List<ExternalSubtitle>): MediaItem {
-        val builder = MediaItem.Builder().setUri(streamUrl)
-        if (externalSubtitles.isNotEmpty()) {
-            builder.setSubtitleConfigurations(
-                externalSubtitles.map { sub ->
-                    val mime = if (sub.format == SubtitleFormat.UNSUPPORTED) {
-                        SubtitleFormat.SRT.mimeType
-                    } else {
-                        sub.format.mimeType
-                    }
-                    MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(sub.url))
-                        .setId(sub.id)
-                        .setMimeType(mime)
-                        .setLanguage(sub.lang.takeIf { it.isNotBlank() })
-                        .setLabel(sub.label?.takeIf { it.isNotBlank() })
-                        .build()
-                },
-            )
-        }
-        return builder.build()
-    }
 
     private fun subtitleViewAspect(): Float {
         val view = subtitleView ?: return 0f

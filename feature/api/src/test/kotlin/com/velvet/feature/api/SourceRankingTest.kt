@@ -348,5 +348,40 @@ class SourceRankingTest {
         val inserted = SourceOption("s0", "720p", "", "AAC", 800_000_000L, "Other", stream = StreamSource.DirectHttp("https://other.invalid/720"), refreshKey = "other-key")
         val rotated = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v2"))
         assertEquals(1, matchRefreshedSourceIndex(mirror1, listOf(inserted, rotated), runtimeMs = 0L))
+
+        // Rotated mirror: two different streams share metadata; select the second; only its URL rotates
+        // while the first stays unchanged. Unchanged sibling is excluded so index 1 matches, not index 0.
+        val previous = listOf(mirror1, mirror2)
+        val mirror2Rotated = mirror2.copy(stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(
+                wanted = mirror2,
+                fresh = listOf(mirror1, mirror2Rotated),
+                runtimeMs = 0L,
+                previous = previous,
+            ),
+        )
+        // Reordered too: still resolves the rotated second mirror.
+        assertEquals(
+            0,
+            matchRefreshedSourceIndex(
+                wanted = mirror2,
+                fresh = listOf(mirror2Rotated, mirror1),
+                runtimeMs = 0L,
+                previous = previous,
+            ),
+        )
+        // If mirror2 disappears completely while mirror1 stays unchanged, fallback ranking still considers all fresh rows.
+        val best4k = SourceOption("s2", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Best", stream = StreamSource.DirectHttp("https://best.invalid/4k"), refreshKey = "best-key")
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(
+                wanted = mirror2,
+                fresh = listOf(mirror1, best4k),
+                runtimeMs = 0L,
+                previous = listOf(mirror1, mirror2, best4k),
+            ),
+        )
     }
 }
