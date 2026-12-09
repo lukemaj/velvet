@@ -197,7 +197,14 @@ class DetailsScreenRenderTest {
         val nav = object : DetailsNavigator {
             override fun openDetails(titleId: String) = Unit
             override fun close(screen: KeyTarget) = Unit
-            override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) = Unit
+            override fun play(
+                titleId: String,
+                season: Int?,
+                episode: Int?,
+                selectedSource: com.velvet.feature.api.SourceOption?,
+                sourceChosen: Boolean,
+                sourceOccurrence: Int,
+            ) = Unit
             override fun message(text: String) = Unit
         }
         val state = DetailsState(title.id, data, nav, scope)

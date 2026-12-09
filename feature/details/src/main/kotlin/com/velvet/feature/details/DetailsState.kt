@@ -18,6 +18,7 @@ import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.pick
 import com.velvet.feature.api.notice
 import com.velvet.feature.api.catalogRuntimeMs
+import com.velvet.feature.api.stableIdentityOccurrence
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
 import com.velvet.ui.MenuItem
@@ -33,11 +34,20 @@ interface DetailsNavigator {
     fun openDetails(titleId: String)
 
     /**
-     * [season] and [episode] are null for a movie. A null [sourceIndex] lets the
-     * player choose. [sourceChosen] says the viewer picked that source on this
-     * screen just now; the player then keeps to it.
+     * [season] and [episode] are null for a movie. A null [selectedSource] lets the
+     * player choose; otherwise the player matches [selectedSource] by stable
+     * identity against the freshly loaded source list, falling back to ranking.
+     * [sourceChosen] says the viewer picked that source on this screen just now;
+     * the player then keeps to it.
      */
-    fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean = false)
+    fun play(
+        titleId: String,
+        season: Int?,
+        episode: Int?,
+        selectedSource: SourceOption?,
+        sourceChosen: Boolean = false,
+        sourceOccurrence: Int = 0,
+    )
 
     /** Removes that screen from the stack, wherever it sits by now. */
     fun close(screen: KeyTarget)
@@ -106,7 +116,14 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded }, sourceChosen = sourcesLoaded && pickedHere)
+                        0 -> nav.play(
+                            titleId,
+                            current?.first,
+                            current?.second,
+                            sources.getOrNull(sourceIndex).takeIf { sourcesLoaded },
+                            sourceChosen = sourcesLoaded && pickedHere,
+                            sourceOccurrence = if (sourcesLoaded) stableIdentityOccurrence(sources, sourceIndex) else 0,
+                        )
                         1 -> openSheet()
                         // The buttons show what the data layer holds, so a change that was not
                         // kept leaves them as they were; the viewer is told why.

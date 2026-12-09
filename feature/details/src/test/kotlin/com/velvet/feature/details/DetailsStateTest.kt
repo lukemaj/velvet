@@ -95,12 +95,19 @@ class DetailsStateTest {
     )
 
     private class Plays : DetailsNavigator {
-        val startedWith = mutableListOf<Int?>()
+        val startedWith = mutableListOf<SourceOption?>()
         val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
         override fun openDetails(titleId: String) = Unit
         val chosen = mutableListOf<Boolean>()
-        override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) {
-            startedWith += sourceIndex
+        override fun play(
+            titleId: String,
+            season: Int?,
+            episode: Int?,
+            selectedSource: SourceOption?,
+            sourceChosen: Boolean,
+            sourceOccurrence: Int,
+        ) {
+            startedWith += selectedSource
             episodesStarted += season to episode
             chosen += sourceChosen
         }
@@ -125,7 +132,7 @@ class DetailsStateTest {
         assertEquals("the Source label", offered[1], state.sources[state.sourceIndex])
 
         state.onRemoteKey(RemoteKey.Enter)
-        assertEquals("and Play starts that same source", listOf<Int?>(0, 1), nav.startedWith)
+        assertEquals("and Play starts that same source", listOf<SourceOption?>(offered[0], offered[1]), nav.startedWith)
     }
 
     @Test
