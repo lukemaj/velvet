@@ -101,6 +101,12 @@ interface TitleRepository {
      * Returns null when no additional ratings are available.
      */
     suspend fun ratings(titleId: String): TitleRatings? = null
+
+    /**
+     * Returns the title's normalized original language if already cached in memory; never performs
+     * network I/O or blocks playback.
+     */
+    fun cachedOriginalLanguage(titleId: String): String? = null
 }
 
 interface SearchRepository {

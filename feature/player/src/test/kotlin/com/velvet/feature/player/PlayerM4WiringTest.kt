@@ -902,4 +902,142 @@ class PlayerM4WiringTest {
 
         assertNull("manual picks after account switch must not persist to the new account", persisted.get("series:tt0000001"))
     }
+
+    @Test
+    fun playerUsesLatestCachedOriginalLanguageForInitialPickAndNextEpisodeAutoplay() = runTest {
+        val rus4k = SourceOption(
+            id = "rus-4k",
+            quality = "4K",
+            dynamicRange = "Dolby Vision",
+            audio = "E-AC-3 5.1 Atmos",
+            sizeBytes = 12_000_000_000L,
+            addonName = "AddonA",
+            stream = streamA,
+            bingeGroup = "anime-pack",
+            languages = setOf("ru"),
+        )
+        val jpn1080 = SourceOption(
+            id = "jpn-1080",
+            quality = "1080p",
+            dynamicRange = "",
+            audio = "AAC 2.0",
+            sizeBytes = 1_400_000_000L,
+            addonName = "AddonB",
+            stream = streamB,
+            bingeGroup = "anime-pack",
+            languages = setOf("ja"),
+        )
+        val ep1Item = PlaybackItem(
+            title = Title("series:tt9999001", "Anime Fixture", TitleKind.Series, originalLanguage = null),
+            episode = Episode(1, 1, "Episode 1"),
+            durationMs = 1_440_000L,
+            startPositionMs = 0L,
+            sources = listOf(rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999001:1:1",
+            imdbId = "tt9999001",
+        )
+        val ep2Sources = listOf(
+            rus4k.copy(id = "ep2-rus"),
+            jpn1080.copy(id = "ep2-jpn"),
+        )
+
+        var cachedLang: String? = null
+        val playbackGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val playNextCalls = mutableListOf<List<Any>>()
+
+        fun buildData(waitForGate: Boolean) = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> =
+                    listOf(Episode(1, 1, "Episode 1"), Episode(1, 2, "Episode 2"))
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
+                    if (episode == 2) ep2Sources else ep1Item.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem {
+                    if (waitForGate) playbackGate.await()
+                    return ep1Item
+                }
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
+                playNextCalls += listOf(titleId, season, episode, sourceIndex)
+            }
+            override fun notAvailable(what: String) = Unit
+        }
+
+        // Part 1: Playback starts before Details finishes language lookup. Language caches while
+        // playback() is in flight, and playback() still returns originalLanguage == null.
+        val initialPlayer = PlayerState(
+            titleId = ep1Item.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = null,
+            data = buildData(waitForGate = true),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ -> FakeEngine(measuredDurationMs = 1_440_000L) },
+        )
+        runCurrent()
+        cachedLang = "ja"
+        playbackGate.complete(Unit)
+        runCurrent()
+
+        assertEquals("ja", initialPlayer.item?.title?.originalLanguage)
+        assertEquals(
+            "initial automatic pick uses latest cached original language (1080p Japanese over 4K Russian)",
+            "jpn-1080",
+            initialPlayer.source?.id,
+        )
+
+        // Part 2: Episode 1 started cold (originalLanguage == null), and language caches before
+        // episode 1 ends. Next-episode autoplay must read the latest cached language.
+        cachedLang = null
+        val coldEngine = FakeEngine(measuredDurationMs = 1_440_000L)
+        val coldPlayer = PlayerState(
+            titleId = ep1Item.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = buildData(waitForGate = false),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ -> coldEngine },
+        )
+        runCurrent()
+        assertNull(coldPlayer.item?.title?.originalLanguage)
+
+        cachedLang = "ja"
+        coldEngine.ended = true
+        coldPlayer.refresh()
+        runCurrent()
+
+        assertEquals(
+            "next-episode autoplay uses latest cached original language (index 1 = ep2-jpn)",
+            listOf(listOf(ep1Item.title.id, 1, 2, 1)),
+            playNextCalls,
+        )
+    }
 }

@@ -45,28 +45,40 @@ private val FLAG_TO_LANGUAGE: Map<String, String> = mapOf(
     "\uD83C\uDDF7\uD83C\uDDF8" to "sr", // 🇷🇸
 )
 
-// Explicit subtitle sections (e.g. `Subtitles: JPN`, `Subs: EN, RU`, `Subtitles: 🇯🇵`) are
-// stripped before scanning flags or tokens so subtitle languages are never counted as audio.
+// Regional-indicator flag emoji (two supplementary code points U+1F1E6..U+1F1FF).
+private const val FLAG_EMOJI = """[\x{1F1E6}-\x{1F1FF}]{2}"""
+
+// 1. Explicit subtitle sections (`Subtitles: JPN`, `Subs: EN, RU`, `Subtitles: 🇯🇵 🇬🇧`,
+// `Subs 🇯🇵`) are stripped first so neither tokens nor flags in subtitle sections count as audio.
 private val SUBTITLE_SECTION = Regex(
-    """(?i)(?<![\p{L}\d])sub(?:title)?s?\s*[:=]\s*[^|\n\r•·\uD83D\uDCBE\uD83D\uDC64\u2699]+""",
+    """(?i)(?<![\p{L}\d])sub(?:title)?s?(?:\s*[:=]\s*|\s+(?=$FLAG_EMOJI))[^|\n\r•·\x{1F4BE}\x{1F464}\u2699]+""",
 )
 
-private val LANG_SUB_TOKEN =
-    """(?:multi|dual|eng(?:lish)?|en|rus(?:sian)?|ru|fre(?:nch)?|fra|fr|ger(?:man)?|deu|de|spa(?:nish)?|esp|es|ita(?:lian)?|it|pol(?:ish)?|pl|por(?:tuguese)?|pt|jpn|jap|ja|jp|japanese|kor(?:ean)?|ko|kr|chi(?:nese)?|zho|zh|ukr(?:ainian)?|ua|tur(?:kish)?|tr|dut(?:ch)?|nld|nl|swe(?:dish)?|sv|nor(?:wegian)?|nob|nno|no|nb|nn|dan(?:ish)?|da|fin(?:nish)?|fi|cze(?:ch)?|ces|cs|hun(?:garian)?|hu|gre(?:ek)?|ell|el|ara(?:bic)?|ar|heb(?:rew)?|he|hin(?:di)?|hi|tha(?:i)?|th|vie(?:tnamese)?|vi|ind(?:onesian)?|id|ron|rum|ro|soft|hard)"""
+private const val LANG_ONLY_SUB_TOKEN =
+    """(?:eng(?:lish)?|en|rus(?:sian)?|ru|fre(?:nch)?|fra|fr|ger(?:man)?|deu|de|spa(?:nish)?|esp|es|ita(?:lian)?|it|pol(?:ish)?|pl|por(?:tuguese)?|pt|jpn|jap|ja|jp|japanese|kor(?:ean)?|ko|kr|chi(?:nese)?|zho|zh|ukr(?:ainian)?|ua|tur(?:kish)?|tr|dut(?:ch)?|nld|nl|swe(?:dish)?|sv|nor(?:wegian)?|nob|nno|no|nb|nn|dan(?:ish)?|da|fin(?:nish)?|fi|cze(?:ch)?|ces|cs|hun(?:garian)?|hu|gre(?:ek)?|ell|el|ara(?:bic)?|ar|heb(?:rew)?|he|hin(?:di)?|hi|tha(?:i)?|th|vie(?:tnamese)?|vi|ind(?:onesian)?|id|ron|rum|ro)"""
 
-// Forward inline subtitle qualifiers (`EngSub`, `Multi-Subs`, `VOSTFR`).
-private val SUBTITLE_QUALIFIER_FORWARD = Regex(
-    """(?i)(?<![\p{L}\d])(?:$LANG_SUB_TOKEN[\s._-]*subs?(?:bed|titles?)?|vostfr)(?![\p{L}\d])""",
+// 2. Non-language subtitle modifiers (`Multi-Subs`, `HardSub`, `SoftSub`, `VOSTFR`) stripped before
+// reversed qualifiers so `Multi-Subs.JPN` cannot steal a following audio language.
+private val NON_LANG_SUBTITLE_MODIFIER = Regex(
+    """(?i)(?<![\p{L}\d])(?:(?:multi|dual|soft|hard)[\s._-]*subs?(?:bed|titles?)?|vostfr)(?![\p{L}\d])""",
 )
 
-// Reversed inline subtitle qualifiers (`SUB.ENG`, `Sub-JPN`, `Subs_RU`).
+// 3. Reversed subtitle qualifiers (`SUB.ENG`, `SUB.JPN`, `SUB.ENG.ITA`, `Sub.English`, `Subs 🇯🇵`)
+// MUST run before forward qualifiers so `<audioLang>.SUB.<subLang>` strips `SUB.<subLang>` and
+// keeps `<audioLang>` intact, stripping every consecutive subtitle language/flag after `SUB`/`Subs`.
 private val SUBTITLE_QUALIFIER_REVERSED = Regex(
-    """(?i)(?<![\p{L}\d])subs?(?:bed|titles?)?[\s._-]+$LANG_SUB_TOKEN(?![\p{L}\d])""",
+    """(?i)(?<![\p{L}\d])subs?(?:bed|titles?)?(?:[\s._/+,-]+(?:$LANG_ONLY_SUB_TOKEN|$FLAG_EMOJI))+(?![\p{L}\d])""",
+)
+
+// 4. Forward inline subtitle qualifiers (`EngSub`, `Eng-Subs`, `English.Subs`) after reversed
+// qualifiers have already consumed any `SUB.<lang>` suffix.
+private val SUBTITLE_QUALIFIER_FORWARD = Regex(
+    """(?i)(?<![\p{L}\d])$LANG_ONLY_SUB_TOKEN[\s._-]*subs?(?:bed|titles?)?(?![\p{L}\d])""",
 )
 
 // Explicit `Audio: ...` sections where 2-letter codes (`EN`, `JA`, `RU`, `NO`) are unambiguously audio.
 private val AUDIO_SECTION = Regex(
-    """(?i)(?<![\p{L}\d])audio\s*[:=]\s*([^|\n\r•·\uD83D\uDCBE\uD83D\uDC64\u2699]+)""",
+    """(?i)(?<![\p{L}\d])audio\s*[:=]\s*([^|\n\r•·\x{1F4BE}\x{1F464}\u2699]+)""",
 )
 
 // Full language names (case-insensitive, separator-bounded).
@@ -169,13 +181,10 @@ private val BOUNDED_WORD = Regex("""(?<![\p{L}\d])([\p{L}]+)(?![\p{L}\d])""")
  */
 fun parseSourceLanguages(text: String): Set<String> {
     if (text.isBlank()) return emptySet()
-    val audioOnly = SUBTITLE_QUALIFIER_REVERSED.replace(
-        SUBTITLE_QUALIFIER_FORWARD.replace(
-            SUBTITLE_SECTION.replace(text, " "),
-            " ",
-        ),
-        " ",
-    )
+    val noSections = SUBTITLE_SECTION.replace(text, " ")
+    val noModifiers = NON_LANG_SUBTITLE_MODIFIER.replace(noSections, " ")
+    val noReversed = SUBTITLE_QUALIFIER_REVERSED.replace(noModifiers, " ")
+    val audioOnly = SUBTITLE_QUALIFIER_FORWARD.replace(noReversed, " ")
     val found = LinkedHashSet<String>()
     for ((flag, lang) in FLAG_TO_LANGUAGE) {
         if (flag in audioOnly) found += lang

@@ -741,6 +741,16 @@ class RealData(
             return result.takeIf { it.chips().isNotEmpty() || it.originalLanguage != null }
         }
 
+        override fun cachedOriginalLanguage(titleId: String): String? {
+            val key = ContentKey.parse(titleId) ?: return null
+            val latestMeta = metas[key.titleId]
+            val latestPreview = previews[key.titleId]
+            return resolveOriginalLanguage(
+                mdbListLanguage = latestMeta?.mdbListRatings?.originalLanguage ?: latestPreview?.mdbListRatings?.originalLanguage,
+                metaLanguage = latestMeta?.originalLanguage ?: latestPreview?.originalLanguage,
+            )
+        }
+
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {
             val key = ContentKey.parse(titleId) ?: return emptyList()
             return episodesOf(meta(key)?.videos.orEmpty(), season)
@@ -768,17 +778,6 @@ class RealData(
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
             val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
-            // Never wait on MDBList to start playback: use original language only if already cached
-            // on the meta item or preview (for example from Details or Home ratings enrichment).
-            val cachedLang = resolveOriginalLanguage(
-                mdbListLanguage = meta?.mdbListRatings?.originalLanguage ?: previews[key.titleId]?.mdbListRatings?.originalLanguage,
-                metaLanguage = meta?.originalLanguage ?: previews[key.titleId]?.originalLanguage,
-            )
-            val title = if (cachedLang != null && cachedLang != baseTitle.originalLanguage) {
-                baseTitle.copy(originalLanguage = cachedLang)
-            } else {
-                baseTitle
-            }
             val videoId = videoIdOf(meta, key, season, episode)
             val startedIn = epoch
             // Fetch streams and addon subtitles in parallel; each addon's subtitles are collected as
@@ -807,6 +806,14 @@ class RealData(
                     collected.toList()
                 }
                 streamsJob.await() to subsJob.await()
+            }
+            // Read the latest cached original language AFTER streams resolve (still never waiting
+            // on MDBList), so a Details/Home lookup that completed while streams loaded is picked up.
+            val latestLang = cachedOriginalLanguage(titleId) ?: baseTitle.originalLanguage
+            val title = if (latestLang != baseTitle.originalLanguage) {
+                baseTitle.copy(originalLanguage = latestLang)
+            } else {
+                baseTitle
             }
             val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }

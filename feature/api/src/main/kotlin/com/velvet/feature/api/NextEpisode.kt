@@ -18,21 +18,25 @@ fun firstEpisodeOf(season: Int, episodeNumbers: List<Int>): EpisodeRef? = episod
 /**
  * Picks the source for the next episode during autoplay: the one in the same
  * binge group as the source just played, so quality and release stay the same.
- * When [originalLanguage] is known, candidates within that binge group are
- * ranked by original-language match before taking the first.
+ * Candidates within that binge group pass the same playability gates (bitrate
+ * cap, min seeders) first, then original-language match, then existing order.
  * Null when the previous source had no group or nothing matches; the caller
  * then lets the viewer choose.
  */
 fun autoplaySource(
     previous: SourceOption,
     candidates: List<SourceOption>,
+    runtimeMs: Long = 0L,
     originalLanguage: String? = null,
 ): SourceOption? {
     val group = previous.bingeGroup ?: return null
     val matching = candidates.filter { it.bingeGroup == group }
     if (matching.isEmpty()) return null
-    if (com.velvet.core.model.tracks.LanguageCodes.normalize(originalLanguage) == null) {
-        return matching.first()
-    }
-    return matching.maxByOrNull { sourceLanguageRank(it, originalLanguage) }
+    return matching.minWith(
+        compareBy<SourceOption>(
+            { it.overBitrateCap(runtimeMs) },
+            { it.poorlySeeded },
+            { -sourceLanguageRank(it, originalLanguage) },
+        ),
+    )
 }

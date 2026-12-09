@@ -370,22 +370,28 @@ class PlayerState(
                 nav.message("This title is no longer available")
                 return@launch nav.close(this@PlayerState)
             }
-            item = loaded
-            skipSegments = loaded.skipSegments
+            val latestOriginalLanguage = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
+            val resolvedLoaded = if (latestOriginalLanguage != loaded.title.originalLanguage) {
+                loaded.copy(title = loaded.title.copy(originalLanguage = latestOriginalLanguage))
+            } else {
+                loaded
+            }
+            item = resolvedLoaded
+            skipSegments = resolvedLoaded.skipSegments
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             // No source handed in: the viewer's remembered choice for this title, else the best one.
             sourceIndex = (
                 initialSourceIndex ?: chooseSource(
-                    loaded.sources,
+                    resolvedLoaded.sources,
                     data.sourcePicks.pickFor(titleId),
-                    catalogRuntimeMs(loaded.title, loaded.episode),
-                    originalLanguage = loaded.title.originalLanguage,
+                    catalogRuntimeMs(resolvedLoaded.title, resolvedLoaded.episode),
+                    originalLanguage = resolvedLoaded.title.originalLanguage,
                 )
-            ).coerceIn(0, maxOf(0, loaded.sources.size - 1))
-            problem = loaded.problem
+            ).coerceIn(0, maxOf(0, resolvedLoaded.sources.size - 1))
+            problem = resolvedLoaded.problem
             if (problem != null) return@launch
-            if (continuesBinge) bingeGroup = loaded.sources.getOrNull(sourceIndex)?.bingeGroup
-            val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs, measuredMs = loaded.startMeasuredMs)
+            if (continuesBinge) bingeGroup = resolvedLoaded.sources.getOrNull(sourceIndex)?.bingeGroup
+            val from = SavedPosition(resolvedLoaded.startPositionMs, resolvedLoaded.startPositionAtMs, measuredMs = resolvedLoaded.startMeasuredMs)
             handedIn = from
             if (!started) {
                 // The lookup finished after the viewer left for the launcher. Playing now
@@ -393,7 +399,7 @@ class PlayerState(
                 startWhenVisible = from
                 return@launch
             }
-            begin(loaded, from)
+            begin(resolvedLoaded, from)
         }
     }
 
@@ -478,7 +484,7 @@ class PlayerState(
         rankedSourceIndices(
             loaded.sources,
             catalogRuntimeMs(loaded.title, loaded.episode),
-            originalLanguage = loaded.title.originalLanguage,
+            originalLanguage = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage,
         ).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
 
     // [mayTryAnother] is false for a source the viewer picked: when that one fails nothing is
@@ -760,11 +766,28 @@ class PlayerState(
         scope.launch {
             val current = EpisodeRef(s, ep)
             // The real successor: the next number this season has, else the next season's first.
-            val next = nextInSeason(current, data.titles.episodes(titleId, s).map { it.number })
-                ?: seasonAfter(current, data.titles.details(titleId)?.seasons.orEmpty())
-                    ?.let { following -> firstEpisodeOf(following, data.titles.episodes(titleId, following).map { it.number }) }
+            val currentSeasonEpisodes = data.titles.episodes(titleId, s)
+            val nextInCurrent = nextInSeason(current, currentSeasonEpisodes.map { it.number })
+            val (next, nextEpisode) = if (nextInCurrent != null) {
+                nextInCurrent to currentSeasonEpisodes.firstOrNull { it.number == nextInCurrent.episode }
+            } else {
+                val followingSeason = seasonAfter(current, data.titles.details(titleId)?.seasons.orEmpty())
+                val followingEpisodes = if (followingSeason != null) data.titles.episodes(titleId, followingSeason) else emptyList()
+                val firstFollowing = if (followingSeason != null) firstEpisodeOf(followingSeason, followingEpisodes.map { it.number }) else null
+                firstFollowing to followingEpisodes.firstOrNull { it.number == firstFollowing?.episode }
+            }
             val candidates = if (next != null) data.titles.sources(titleId, next.season, next.episode) else emptyList()
-            val pick = if (next != null) autoplaySource(played, candidates, loaded.title.originalLanguage) else null
+            val latestOriginalLanguage = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
+            val pick = if (next != null) {
+                autoplaySource(
+                    previous = played,
+                    candidates = candidates,
+                    runtimeMs = catalogRuntimeMs(loaded.title, nextEpisode),
+                    originalLanguage = latestOriginalLanguage,
+                )
+            } else {
+                null
+            }
             // Autoplay only continues the same binge group; otherwise the viewer chooses.
             // And only in front of a viewer: if the app left the screen while the next episode
             // was looked up, nothing starts playing behind the launcher.

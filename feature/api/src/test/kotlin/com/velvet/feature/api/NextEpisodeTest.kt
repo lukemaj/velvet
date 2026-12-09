@@ -68,6 +68,68 @@ class NextEpisodeTest {
     }
 
     @Test
+    fun autoplayAppliesPlayabilityGatesBeforeOriginalLanguage() {
+        fun torrent(
+            id: String,
+            group: String?,
+            size: String = "4 GB",
+            seeders: Int? = null,
+            languages: Set<String> = emptySet(),
+        ) = SourceOption(
+            id = id,
+            quality = "1080p",
+            dynamicRange = "",
+            audio = "E-AC-3 5.1",
+            sizeBytes = parseSizeBytes(size),
+            addonName = "Relay",
+            stream = StreamSource.RemoteTorrent(
+                infoHash = "0000000000000000000000000000000000000000",
+                fileIdx = 0,
+                bingeGroup = group,
+            ),
+            bingeGroup = group,
+            seeders = seeders,
+            languages = languages,
+        )
+
+        val previous = torrent("ep1", "anime-pack", seeders = 50, languages = setOf("ja"))
+
+        // A 1-seeder Japanese torrent must NOT beat a 50-seeder torrent in the same binge group.
+        val jpnDead = torrent("ep2-jpn-dead", "anime-pack", seeders = 1, languages = setOf("ja"))
+        val unmarkedHealthy = torrent("ep2-unmarked", "anime-pack", seeders = 50)
+        val rusHealthy = torrent("ep2-rus", "anime-pack", seeders = 50, languages = setOf("ru"))
+        assertEquals(
+            "healthy unmarked torrent beats 1-seeder Japanese torrent",
+            "ep2-unmarked",
+            autoplaySource(previous, listOf(jpnDead, unmarkedHealthy), originalLanguage = "ja")?.id,
+        )
+        assertEquals(
+            "healthy Russian torrent beats 1-seeder Japanese torrent",
+            "ep2-rus",
+            autoplaySource(previous, listOf(jpnDead, rusHealthy), originalLanguage = "ja")?.id,
+        )
+
+        // An over-bitrate-cap Japanese torrent (30 GB over 50 min = 80 Mbit/s > 60 Mbit/s) must NOT
+        // beat a within-cap candidate in the same binge group.
+        val episodeRuntimeMs = 50 * 60_000L
+        val jpnOverCap = torrent("ep2-jpn-overcap", "anime-pack", size = "30 GB", seeders = 50, languages = setOf("ja"))
+        val withinCap = torrent("ep2-within-cap", "anime-pack", size = "4 GB", seeders = 50)
+        assertEquals(
+            "within-cap torrent beats over-bitrate-cap Japanese torrent",
+            "ep2-within-cap",
+            autoplaySource(previous, listOf(jpnOverCap, withinCap), runtimeMs = episodeRuntimeMs, originalLanguage = "ja")?.id,
+        )
+
+        // When both pass playability gates, original language still wins.
+        val jpnHealthy = torrent("ep2-jpn-healthy", "anime-pack", size = "4 GB", seeders = 10, languages = setOf("ja"))
+        assertEquals(
+            "healthy within-cap Japanese torrent beats healthy unmarked torrent",
+            "ep2-jpn-healthy",
+            autoplaySource(previous, listOf(withinCap, jpnHealthy), runtimeMs = episodeRuntimeMs, originalLanguage = "ja")?.id,
+        )
+    }
+
+    @Test
     fun runtimeAndRemainingLabels() {
         assertEquals("52 min", formatRuntime(52))
         assertEquals("2 h 02 min", formatRuntime(122))

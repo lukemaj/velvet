@@ -402,4 +402,46 @@ class SourceRankingTest {
         assertEquals(emptySet<String>(), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [EngSub] [Multi-Subs]"))
         assertEquals(emptySet<String>(), parseSourceLanguages("Anime.S01E01.1080p.VOSTFR.mkv"))
     }
+
+    @Test
+    fun subtitleQualifiersAndFlagsNeverCountAsAudio() {
+        // Reversed audio.SUB.subLang forms keep the audio language and strip the subtitle language(s).
+        assertEquals(setOf("ru"), parseSourceLanguages("Film.2160p.RUS.SUB.JPN.mkv"))
+        assertEquals(setOf("ja"), parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"))
+        assertEquals(setOf("de"), parseSourceLanguages("GER.SUB.ENG"))
+        assertEquals(setOf("de"), parseSourceLanguages("German.Sub.English"))
+        assertEquals(setOf("ru"), parseSourceLanguages("RUS.SUB.ENG"))
+        assertEquals(setOf("ja"), parseSourceLanguages("JPN.Sub.EN"))
+        // Consecutive subtitle languages after SUB/Subs are all stripped.
+        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.SUB.ENG.ITA.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.Subs.EN.FR.DE.mkv"))
+        // Non-language subtitle modifiers before an audio language stay inert.
+        assertEquals(setOf("ja"), parseSourceLanguages("Anime.1080p.Multi-Subs.JPN.mkv"))
+        // Flags in a subtitle section are ignored even without a colon after Subs.
+        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subs 🇯🇵"))
+        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subtitles 🇯🇵 🇬🇧"))
+        // Forward qualifier still strips a lone subtitle language before SUB.
+        assertEquals(emptySet<String>(), parseSourceLanguages("Show.S01E01.1080p.ENG.SUB.mkv"))
+        assertEquals(setOf("ja"), parseSourceLanguages("Show.S01E01.1080p.JPN.ENGSUB.mkv"))
+
+        // End-to-end ranking: a Russian dub with Japanese subtitles must NOT rank as Japanese audio.
+        val rusWithJpnSubs = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(
+            languages = parseSourceLanguages("Film.2160p.RUS.SUB.JPN.mkv"),
+        )
+        val rusWithJpnFlagSubs = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "11 GB").copy(
+            languages = parseSourceLanguages("Audio: RUS | Subs 🇯🇵"),
+        )
+        val unmarked1080 = torrent("1080p", "", "AC-3 5.1", "4 GB")
+        val jpnAudio1080 = torrent("1080p", "", "AAC 2.0", "2 GB").copy(
+            languages = parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"),
+        )
+        assertEquals(
+            listOf(3, 2, 0, 1),
+            rankedSourceIndices(
+                listOf(rusWithJpnSubs, rusWithJpnFlagSubs, unmarked1080, jpnAudio1080),
+                runtimeMs = 0L,
+                originalLanguage = "ja",
+            ),
+        )
+    }
 }
