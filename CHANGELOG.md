@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.4] - 2026-12-09
+
+### Changed
+
+- Review round 2 fixes: session token for start and expired-URL recovery, boundary-accurate cold-seek scoring, failed runs on early end of stream, per-seek GET counts, non-finalizing snapshots, reveal-time startup scoring, paused reveal, PCM retry re-cover, resume proof on reveal
+
 ## [0.1.3] - 2026-12-09
 
 ### Changed

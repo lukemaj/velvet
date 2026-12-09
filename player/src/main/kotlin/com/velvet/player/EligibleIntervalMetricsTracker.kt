@@ -34,6 +34,13 @@ class EligibleIntervalMetricsTracker(
     private var scoringArmed: Boolean = true
     private var awaitingReveal: Boolean = false
     private var hiddenFrameRendered: Boolean = false
+    private var revealNs: Long = -1L
+    private var paused: Boolean = false
+    private var readyNs: Long = -1L
+    // Latest DecoderCounters sample taken at or before the cooldown boundary; an interval
+    // opened at the boundary starts from it so drops after the boundary are never skipped.
+    private var boundarySampleRendered: Long = -1L
+    private var boundarySampleDropped: Long = -1L
     private var cooldownEndNs: Long = 0L
     private var startupFirstFrameNs: Long = -1L
     private var startupTransitionGapMs: Double = -1.0
@@ -84,7 +91,9 @@ class EligibleIntervalMetricsTracker(
     internal fun onVideoRevealed(revealNs: Long, countersRendered: Long, countersDropped: Long) {
         updateLatestCounters(countersRendered, countersDropped)
         awaitingReveal = false
-        if (phase == Phase.EXCLUDED_STARTUP && scoringArmed && hiddenFrameRendered) {
+        this.revealNs = revealNs
+        // A paused player is not scored; startup scoring then resumes like any pause.
+        if (phase == Phase.EXCLUDED_STARTUP && scoringArmed && hiddenFrameRendered && !paused) {
             openEligibleInterval(revealNs, countersRendered, countersDropped)
         }
     }
@@ -111,7 +120,10 @@ class EligibleIntervalMetricsTracker(
     @Synchronized
     fun onPlayerReady(nowNs: Long) {
         when (phase) {
-            Phase.EXCLUDED_PENDING_READY -> phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+            Phase.EXCLUDED_PENDING_READY -> {
+                phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+                readyNs = nowNs
+            }
             else -> Unit
         }
     }
@@ -127,15 +139,16 @@ class EligibleIntervalMetricsTracker(
         if (phase == Phase.ELIGIBLE) {
             closeEligibleInterval(nowNs, countersRendered, countersDropped)
         }
-        if (phase != Phase.EXCLUDED_STARTUP) {
-            phase = Phase.EXCLUDED_PAUSED
-        }
+        paused = true
+        phase = Phase.EXCLUDED_PAUSED
     }
 
     @Synchronized
     fun onResumed(nowNs: Long) {
+        paused = false
         if (phase == Phase.EXCLUDED_PAUSED) {
             phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
+            readyNs = nowNs
         }
     }
 
@@ -151,8 +164,10 @@ class EligibleIntervalMetricsTracker(
         countersDropped: Long,
     ) {
         updateLatestCounters(countersRendered, countersDropped)
-        if (scoringArmed && phase == Phase.EXCLUDED_POST_READY_COOLDOWN && boundaryNs >= cooldownEndNs) {
-            openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
+        if (phase != Phase.EXCLUDED_POST_READY_COOLDOWN) return
+        sampleBeforeBoundary(boundaryNs, countersRendered, countersDropped)
+        if (scoringArmed && boundaryNs >= cooldownEndNs) {
+            openAtCooldownBoundary(countersRendered, countersDropped)
         }
     }
 
@@ -201,8 +216,14 @@ class EligibleIntervalMetricsTracker(
                 if (awaitingReveal) {
                     hiddenFrameRendered = true
                 } else if (scoringArmed) {
-                    openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
-                    lastFrameInIntervalNs = renderTimeNs
+                    if (revealNs >= 0L && renderTimeNs < revealNs) {
+                        // Rendered while covered, delivered after the reveal: it became visible
+                        // at the reveal, so scoring starts there, not at its render time.
+                        openEligibleInterval(revealNs, countersRendered, countersDropped)
+                    } else {
+                        openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
+                        lastFrameInIntervalNs = renderTimeNs
+                    }
                 }
             }
 
@@ -211,6 +232,8 @@ class EligibleIntervalMetricsTracker(
             }
 
             Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY -> {
+                // A late callback for a frame rendered before STATE_READY does not start the cooldown.
+                if (renderTimeNs < readyNs) return
                 // First frame rendered after STATE_READY: record seek latency and start 2 s cooldown.
                 seekPendingStartMonoMs?.let { startMs ->
                     seekLatenciesMs.add((nowMonoMs - startMs).coerceAtLeast(0L))
@@ -218,11 +241,14 @@ class EligibleIntervalMetricsTracker(
                 }
                 cooldownEndNs = renderTimeNs + postReadyCooldownNs
                 phase = Phase.EXCLUDED_POST_READY_COOLDOWN
+                boundarySampleRendered = countersRendered
+                boundarySampleDropped = countersDropped
             }
 
             Phase.EXCLUDED_POST_READY_COOLDOWN -> {
+                sampleBeforeBoundary(callbackNowNs, countersRendered, countersDropped)
                 if (scoringArmed && renderTimeNs >= cooldownEndNs) {
-                    openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
+                    openAtCooldownBoundary(countersRendered, countersDropped)
                     checkStartEdgeAndRecordFrame(renderTimeNs)
                 }
             }
@@ -244,8 +270,9 @@ class EligibleIntervalMetricsTracker(
         countersDropped: Long,
     ) {
         updateLatestCounters(countersRendered, countersDropped)
-        if (scoringArmed && phase == Phase.EXCLUDED_POST_READY_COOLDOWN && nowNs >= cooldownEndNs) {
-            openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
+        if (phase == Phase.EXCLUDED_POST_READY_COOLDOWN) {
+            sampleBeforeBoundary(nowNs, countersRendered, countersDropped)
+            if (scoringArmed && nowNs >= cooldownEndNs) openAtCooldownBoundary(countersRendered, countersDropped)
         }
         if (phase == Phase.ELIGIBLE) {
             closeEligibleInterval(nowNs, countersRendered, countersDropped)
@@ -255,10 +282,12 @@ class EligibleIntervalMetricsTracker(
 
     @Synchronized
     fun snapshot(): Snapshot {
-        finalizePendingClose()
+        // Report a still-pending end edge as it stands now without finalizing it, so callbacks
+        // that arrive later for frames rendered before the boundary can still correct it.
+        val reported = freezes + listOfNotNull(pendingClose?.provisionalEndEdge())
         val total = eligibleRenderedFrames + eligibleDroppedFrames
         val dropRatePct = if (total <= 0L) 0.0 else (eligibleDroppedFrames.toDouble() / total.toDouble()) * 100.0
-        val maxFreeze = freezes.maxOfOrNull { it.durationMs } ?: 0.0
+        val maxFreeze = reported.maxOfOrNull { it.durationMs } ?: 0.0
         return Snapshot(
             eligibleDurationMs = totalEligibleDurationNs / 1_000_000L,
             onFrameRenderedCallbacks = onFrameRenderedCallbacks,
@@ -267,9 +296,9 @@ class EligibleIntervalMetricsTracker(
             eligibleRenderedFrames = eligibleRenderedFrames,
             eligibleDroppedFrames = eligibleDroppedFrames,
             eligibleDropRatePct = dropRatePct,
-            freezeCount = freezes.size,
+            freezeCount = reported.size,
             maxFreezeMs = maxFreeze,
-            freezes = freezes.toList(),
+            freezes = reported,
             seekLatenciesMs = seekLatenciesMs.toList(),
         )
     }
@@ -333,18 +362,22 @@ class EligibleIntervalMetricsTracker(
     private fun finalizePendingClose() {
         val pending = pendingClose ?: return
         pendingClose = null
-        val anchorNs = if (pending.lastFrameNs >= 0L) pending.lastFrameNs else pending.startNs
-        val endGapNs = pending.endNs - anchorNs
-        if (endGapNs >= freezeThresholdNs) {
-            freezes.add(
-                FreezeEvent(
-                    startNs = anchorNs,
-                    endNs = pending.endNs,
-                    durationMs = endGapNs / 1_000_000.0,
-                    kind = FreezeKind.INTERVAL_END_EDGE,
-                ),
-            )
+        pending.provisionalEndEdge()?.let { freezes.add(it) }
+    }
+
+    private fun sampleBeforeBoundary(eventNs: Long, countersRendered: Long, countersDropped: Long) {
+        if (eventNs <= cooldownEndNs) {
+            boundarySampleRendered = countersRendered
+            boundarySampleDropped = countersDropped
         }
+    }
+
+    private fun openAtCooldownBoundary(countersRendered: Long, countersDropped: Long) {
+        val rendered = if (boundarySampleRendered >= 0L) boundarySampleRendered else countersRendered
+        val dropped = if (boundarySampleDropped >= 0L) boundarySampleDropped else countersDropped
+        openEligibleInterval(cooldownEndNs, rendered, dropped)
+        boundarySampleRendered = -1L
+        boundarySampleDropped = -1L
     }
 
     private fun recordStartupTransition(renderTimeNs: Long) {
@@ -374,8 +407,19 @@ class EligibleIntervalMetricsTracker(
         var lastFrameNs: Long,
     ) {
         fun recordFrame(renderTimeNs: Long) {
+            if (renderTimeNs < startNs) return
             recordGap(lastFrameNs, startNs, renderTimeNs)
             lastFrameNs = renderTimeNs
+        }
+
+        fun provisionalEndEdge(): FreezeEvent? {
+            val anchorNs = if (lastFrameNs >= 0L) lastFrameNs else startNs
+            val endGapNs = endNs - anchorNs
+            return if (endGapNs >= freezeThresholdNs) {
+                FreezeEvent(anchorNs, endNs, endGapNs / 1_000_000.0, FreezeKind.INTERVAL_END_EDGE)
+            } else {
+                null
+            }
         }
     }
 

@@ -142,6 +142,10 @@ while true; do
     BENCH_DONE_SEEN=1
     break
   fi
+  if grep -q "BENCH_INCOMPLETE fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
+    echo "BENCH_INCOMPLETE: scored window ended before its configured duration (fixture=${FIXTURE_ID})." >&2
+    break
+  fi
   if grep -q "PLAYER_ERROR fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
     echo "PLAYER_ERROR observed for fixture=${FIXTURE_ID}" >&2
     break
@@ -175,6 +179,8 @@ echo "${MEDIA_METRICS_SUMMARY:-}"
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
   printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
+  # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
+  grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
 fi
 
 adb -s "$TV_ADB" shell am force-stop "$PKG" || true
