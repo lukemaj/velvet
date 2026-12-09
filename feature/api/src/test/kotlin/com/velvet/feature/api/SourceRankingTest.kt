@@ -360,5 +360,31 @@ class SourceRankingTest {
                 preferredOccurrence = stableIdentityOccurrence(list, 1),
             ),
         )
+
+        // Two rows sharing the EXACT same stream (e.g. different subtitles): choosing the second resolves to index 1.
+        val shared = StreamSource.DirectHttp("https://cdn.invalid/same.mp4")
+        val row0NoSubs = SourceOption("s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor", stream = shared, refreshKey = "key-no-subs")
+        val row1WithSubs = SourceOption("s1", "1080p", "", "AAC", 2_000_000_000L, "Harbor", stream = shared, refreshKey = "key-with-subs")
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(
+                row1WithSubs,
+                listOf(row0NoSubs, row1WithSubs),
+                runtimeMs = 0L,
+                preferredOccurrence = stableIdentityOccurrence(listOf(row0NoSubs, row1WithSubs), 1),
+            ),
+        )
+        // Even with equal refreshKey and exact same stream, occurrence 1 resolves to index 1.
+        val sameKeyRow1 = row0NoSubs.copy(id = "s1")
+        val sameKeyList = listOf(row0NoSubs, sameKeyRow1)
+        assertEquals(
+            1,
+            matchRefreshedSourceIndex(
+                sameKeyRow1,
+                sameKeyList,
+                runtimeMs = 0L,
+                preferredOccurrence = stableIdentityOccurrence(sameKeyList, 1),
+            ),
+        )
     }
 }

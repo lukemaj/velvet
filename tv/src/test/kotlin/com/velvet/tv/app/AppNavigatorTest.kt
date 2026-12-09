@@ -226,19 +226,58 @@ class AppNavigatorTest {
 
 
     @Test
-    fun aLauncherCardLookedUpWhileStoppedDoesNotOpenAPlayerBehindTheLauncher() = runTest(main) {
+    fun aLauncherCardLookedUpWhileStoppedWaitsForOnStartAndNeverStartsBehindLauncher() = runTest(main) {
         val f = Fixture(backgroundScope, main)
         val nav = navigatorOver(f)
         f.metaGate = CompletableDeferred()
         nav.openPlayback(PlayLink("series:tt9000101", null, null, videoId = "tt9000101:1:2"))
         assertEquals(1, nav.stack.size)
 
-        // Viewer presses Home before the episode lookup finishes.
+        // Viewer presses Home before the episode lookup finishes: nothing opens while stopped.
         nav.onStop()
         f.metaGate!!.complete(Unit)
         runCurrent()
-
         assertEquals("stopped app must not push a player behind the launcher", 1, nav.stack.size)
+        assertTrue(nav.top!!.state is HomeState)
+
+        // Returning to the app resolves the pending Watch Next episode and opens the player.
+        nav.onStart()
+        runCurrent()
+        assertEquals("pending Watch Next episode opens once the app returns to foreground", 2, nav.stack.size)
+        assertTrue(nav.top!!.state is PlayerState)
+    }
+
+    @Test
+    fun aNewerLinkOrBackCancelsAnOlderPendingEpisodeLookup() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        f.metaGate = CompletableDeferred()
+        nav.openPlayback(PlayLink("series:tt9000101", null, null, videoId = "tt9000101:1:2"))
+        assertEquals(1, nav.stack.size)
+
+        // A newer movie link arrives before the old episode lookup finishes, then the viewer backs out.
+        nav.openPlayback(PlayLink("movie:tt9000001", null, null))
+        runCurrent()
+        assertEquals(2, nav.stack.size)
+        assertTrue(nav.top!!.state is PlayerState)
+        nav.onKey(RemoteKey.Back)
+        assertEquals(1, nav.stack.size)
+
+        // The stale episode lookup completes: it was superseded and must not open.
+        f.metaGate!!.complete(Unit)
+        runCurrent()
+        assertEquals("stale episode lookup must not open after a newer link and Back", 1, nav.stack.size)
+        assertTrue(nav.top!!.state is HomeState)
+
+        // Also when pressing Back directly on Home during an in-flight episode lookup (even across stop/start).
+        f.metaGate = CompletableDeferred()
+        nav.openPlayback(PlayLink("series:tt9000101", null, null, videoId = "tt9000101:1:2"))
+        nav.onKey(RemoteKey.Back)
+        f.metaGate!!.complete(Unit)
+        nav.onStop()
+        nav.onStart()
+        runCurrent()
+        assertEquals("Back cancels the pending lookup permanently", 1, nav.stack.size)
         assertTrue(nav.top!!.state is HomeState)
     }
 
@@ -396,5 +435,39 @@ class AppNavigatorTest {
             "https://cdn.invalid/mirror2.mp4?token=v2",
             (rotatedPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
         )
+    }
+
+    @Test
+    fun pickingSecondRowWithSharedStreamKeepsSecondRowInsteadOfFirst() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val sharedStream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/shared.mp4")
+        val row0NoSubs = com.velvet.feature.api.SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = sharedStream,
+            refreshKey = "shared-same-key",
+        )
+        val row1WithSubs = row0NoSubs.copy(id = "s1")
+        val base = f.real.data
+        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(row0NoSubs, row1WithSubs)
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
+                base.titles.playback(titleId, season, episode)?.copy(sources = listOf(row0NoSubs, row1WithSubs))
+        }
+        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
+
+        // Open Details -> Source sheet -> pick second row sharing the exact same stream -> Play.
+        nav.openDetails("movie:tt9000001")
+        runCurrent()
+        nav.onKey(RemoteKey.Right) // Source button
+        nav.onKey(RemoteKey.Enter) // open sheet
+        nav.onKey(RemoteKey.Down)  // row 1 (with subtitles)
+        nav.onKey(RemoteKey.Enter) // pick row 1
+        nav.onKey(RemoteKey.Left)  // Play button
+        nav.onKey(RemoteKey.Enter) // Play
+        runCurrent()
+
+        val player = nav.top!!.state as PlayerState
+        assertEquals("must start row 1 (index 1), not clobber back to row 0", "s1", player.source?.id)
     }
 }

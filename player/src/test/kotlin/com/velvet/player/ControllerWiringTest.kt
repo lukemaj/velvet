@@ -937,4 +937,74 @@ class ControllerWiringTest {
         assertTrue(controller.startupRevealedForTest)
         assertTrue("viewer sees the picture once the cover lifts", controller.uiState.value.videoVisible)
     }
+
+    @Test
+    fun selectSubtitleOffAndAudioSwitchToOffClearCachedRawBitmapCues() {
+        started(
+            request(subtitles = true).copy(
+                trackPreferences = TrackPreferences(
+                    audioLanguages = listOf("ja", "en"),
+                    spokenLanguages = listOf("en"),
+                ),
+            ),
+        )
+        val shown = mutableListOf<List<Cue>>()
+        controller.cueDisplay = { shown += it }
+
+        val jaAudio = Format.Builder().setId("a0").setSampleMimeType(MimeTypes.AUDIO_AAC).setLanguage("ja").build()
+        val enAudio = Format.Builder().setId("a1").setSampleMimeType(MimeTypes.AUDIO_AAC).setLanguage("en").build()
+        val enSub = Format.Builder().setId("t0").setSampleMimeType(MimeTypes.APPLICATION_PGS).setLanguage("en").build()
+        val tracks = Tracks(
+            listOf(
+                Tracks.Group(TrackGroup("audio", jaAudio, enAudio), false, intArrayOf(C.FORMAT_HANDLED, C.FORMAT_HANDLED), booleanArrayOf(true, false)),
+                Tracks.Group(TrackGroup("text", enSub), false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(true)),
+            ),
+        )
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        val enAudioRef = controller.uiState.value.tracks.audio.single { it.candidate.language == "en" }.ref
+        val enSubRef = controller.uiState.value.tracks.text.single { it.candidate.language == "en" }.ref
+
+        val bitmap = android.graphics.Bitmap.createBitmap(10, 10, android.graphics.Bitmap.Config.ARGB_8888).apply {
+            setPixel(1, 1, android.graphics.Color.WHITE)
+        }
+        val rawCue = Cue.Builder()
+            .setBitmap(bitmap)
+            .setPosition(0.1f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setSize(240f / 1920f)
+            .setLine(0.85f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .setBitmapHeight(80f / 800f)
+            .build()
+
+        // Path 1: manual selectSubtitleTrack(null) must clear currentRawCues so re-enabling + resize never resurrects it.
+        controller.playerListenerForTest.onCues(CueGroup(listOf(rawCue), 0L))
+        assertEquals(1, shown.last().size)
+        controller.selectSubtitleTrack(null)
+        assertTrue("cleared on selectSubtitleTrack(null)", shown.last().isEmpty())
+        controller.selectSubtitleTrack(enSubRef)
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        assertTrue("re-enabling after selectSubtitleTrack(null) must not resurrect stale bitmap cue", shown.last().isEmpty())
+
+        // Path 2: fresh session (no remembered manual subtitle pick) where selectAudioTrack
+        // switches to a spoken language (TextChoice.Off) must also clear currentRawCues.
+        started(
+            request(subtitles = true).copy(
+                trackPreferences = TrackPreferences(
+                    audioLanguages = listOf("ja", "en"),
+                    spokenLanguages = listOf("en"),
+                ),
+            ),
+        )
+        shown.clear()
+        controller.cueDisplay = { shown += it }
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        controller.playerListenerForTest.onCues(CueGroup(listOf(rawCue), 0L))
+        assertEquals(1, shown.last().size)
+        controller.selectAudioTrack(enAudioRef)
+        assertTrue("cleared when selectAudioTrack picks TextChoice.Off", shown.last().isEmpty())
+        controller.selectSubtitleTrack(enSubRef)
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        assertTrue("re-enabling after selectAudioTrack TextChoice.Off must not resurrect stale bitmap cue", shown.last().isEmpty())
+    }
 }
