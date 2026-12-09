@@ -33,6 +33,10 @@ import com.velvet.core.model.subtitles.ShiftedCueTimeline
  * when a negative offset needs them. A new offset ([setSubtitleOffsetMs]) re-renders at once,
  * paused or playing, and applies to the cue on screen and every later one, also after seeks.
  *
+ * Stremio's web player shifts only addon subtitles (its delay control is disabled for embedded
+ * tracks); Velvet shifts embedded tracks too, since remuxed releases are often mistimed as well and
+ * one control for every track is simpler on a remote.
+ *
  * Limits: formats Media3 still decodes in the renderer (CEA-608/708 captions) stay with the stock
  * `TextRenderer` without an offset. After a seek to a part never buffered and more than
  * [RETAIN_PAST_US] from anything read, a positive offset cannot bring back a cue that ended before

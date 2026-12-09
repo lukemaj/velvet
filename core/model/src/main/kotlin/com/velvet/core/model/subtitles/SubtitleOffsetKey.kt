@@ -6,8 +6,11 @@ import java.security.MessageDigest
 /**
  * What a subtitle timing adjustment belongs to: one title, one of its videos (the episode id for a
  * series, the title id again for a movie) and one stream source, because another release of the
- * same episode has other timing. [sourceKey] is a hash, so neither a stream URL nor an infoHash is
- * stored in clear.
+ * same episode has other timing. This is Stremio's scope: stremio-core keeps `subtitle_delay` in the
+ * stream state of (meta id, video id) and restores it only for the same stream source, not for the
+ * next episode or another stream (`StreamsItem::adjusted_state`, `types/streams/streams_item.rs`
+ * @feff147). It holds across subtitle track changes. [sourceKey] is a hash, so neither a stream URL
+ * nor an infoHash is stored in clear.
  */
 data class SubtitleOffsetKey(val titleId: String, val videoId: String, val sourceKey: String) {
     companion object {

@@ -134,4 +134,24 @@ class ShiftedCueTimelineTest {
         assertTrue(http.sourceKey.matches(Regex("http:[0-9a-f]{64}")))
         assertFalse(a.sourceKey.contains("abcdef"))
     }
+
+    @Test
+    fun remoteStepsMatchStremio() {
+        data class Step(val name: String, val actual: Long, val expected: Long)
+        val steps = listOf(
+            Step("press later", SubtitleOffsetSteps.press(0, +1), 100),
+            Step("press earlier", SubtitleOffsetSteps.press(0, -1), -100),
+            Step("press earlier past zero", SubtitleOffsetSteps.press(-1_900, -1), -2_000),
+            Step("off-grid value snaps down when going later", SubtitleOffsetSteps.press(250, +1), 300),
+            Step("off-grid value snaps up when going earlier", SubtitleOffsetSteps.press(250, -1), 200),
+            Step("negative off-grid going later", SubtitleOffsetSteps.press(-250, +1), -200),
+            Step("held under a second: 3 steps", SubtitleOffsetSteps.repeat(0, +1, 400), 300),
+            Step("held 1.5 s: 4 steps", SubtitleOffsetSteps.repeat(1_000, -1, 1_500), 600),
+            Step("held 3 s: 6 steps", SubtitleOffsetSteps.repeat(0, +1, 3_000), 600),
+            Step("held 10 s: still 6 steps", SubtitleOffsetSteps.repeat(0, -1, 10_000), -600),
+            Step("no limit", SubtitleOffsetSteps.press(600_000, +1), 600_100),
+        )
+        val failures = steps.filter { it.actual != it.expected }.map { "${it.name}: expected ${it.expected}, got ${it.actual}" }
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
+    }
 }
