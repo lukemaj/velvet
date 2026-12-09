@@ -988,6 +988,10 @@ class VelvetPlayerController(
         val code = httpError.responseCode
         if (code != 404 && code != 410) return false
         if (req.source !is StreamSource.RemoteTorrent) return false
+        val failedUri = httpError.dataSpec.uri
+        if (failedUri.toString() in addonSubtitleUris) return false
+        val videoUri = currentResolvedUrl?.let(Uri::parse)
+        if (videoUri != null && !sameOrigin(failedUri, videoUri)) return false
         if (expiredUrlRecoveries >= 2) return false
 
         expiredUrlRecoveries++
@@ -1598,6 +1602,11 @@ class VelvetPlayerController(
          */
         internal fun addonSubtitleIdentity(sub: ExternalSubtitle): String =
             "${sub.addonId.orEmpty()}|${sub.id}|${sub.url.trim()}"
+
+        private fun sameOrigin(a: Uri, b: Uri): Boolean =
+            a.scheme.equals(b.scheme, ignoreCase = true) &&
+                a.host.equals(b.host, ignoreCase = true) &&
+                a.port == b.port
         private val MEDIA_AUDIO_ATTRIBUTES = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)

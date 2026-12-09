@@ -191,6 +191,7 @@ class PlayerState(
     private var loadedSkipDurationMs: Long = 0L
     private var lastSyncedOffsetKey: SubtitleOffsetKey? = null
     private var lastSyncedOffsetEngine: PlayerEngine? = null
+    private var pendingSubtitlePick: Pair<PlayerEngine, com.velvet.core.model.tracks.TrackRef?>? = null
     private var offsetEditedForKey: Boolean = false
     private val latestOffsetByKey = java.util.concurrent.ConcurrentHashMap<SubtitleOffsetKey, Long>()
     private val offsetWriteMutex = kotlinx.coroutines.sync.Mutex()
@@ -529,6 +530,7 @@ class PlayerState(
         subtitleOffsetMs = 0L
         lastSyncedOffsetKey = null
         lastSyncedOffsetEngine = null
+        pendingSubtitlePick = null
         offsetEditedForKey = false
         offsetLoadJob?.cancel()
         skipLoadJob?.cancel()
@@ -603,7 +605,16 @@ class PlayerState(
 
     private fun syncSubtitleOffsetIfNeeded(force: Boolean = false) {
         val e = engine ?: return
-        val active = e.tracks.selectedTextTrack
+        val live = e.tracks.selectedTextTrack
+        val pending = pendingSubtitlePick
+        if (!force && pending != null && pending.first === e) {
+            if (live?.ref != pending.second) return
+            pendingSubtitlePick = null
+        }
+        syncSubtitleOffsetFor(e, live, force = force)
+    }
+
+    private fun syncSubtitleOffsetFor(e: PlayerEngine, active: LiveTextTrack?, force: Boolean) {
         if (active == null || !active.offsetAdjustable) {
             if (force || lastSyncedOffsetKey != null || lastSyncedOffsetEngine !== e || subtitleOffsetMs != 0L) {
                 offsetLoadJob?.cancel()
@@ -844,6 +855,7 @@ class PlayerState(
 
     private fun pickAudioTrack(audioTracks: List<LiveAudioTrack>, index: Int) {
         val picked = audioTracks.getOrNull(index) ?: return
+        pendingSubtitlePick = null
         engine?.selectAudioTrack(picked.ref)
         val memory = TrackSelectionEngine.rememberAudio(audioTracks.map { it.candidate }, picked.candidate)
         currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(audio = memory)
@@ -877,11 +889,15 @@ class PlayerState(
     }
 
     private fun pickSubtitleTrack(textTracks: List<LiveTextTrack>, picked: LiveTextTrack?) {
-        engine?.selectSubtitleTrack(picked?.ref)
+        val e = engine
+        e?.selectSubtitleTrack(picked?.ref)
         val memory = TrackSelectionEngine.rememberSubtitle(textTracks.map { it.candidate }, picked?.candidate)
         currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(subtitle = memory)
         persistScope.launch { runCatching { data.trackMemory.rememberSubtitle(titleId, memory) } }
-        syncSubtitleOffsetIfNeeded(force = true)
+        if (e != null) {
+            pendingSubtitlePick = e to picked?.ref
+            syncSubtitleOffsetFor(e, picked, force = true)
+        }
     }
 
     private fun openTiming() {

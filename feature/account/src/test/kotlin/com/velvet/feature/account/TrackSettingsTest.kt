@@ -217,4 +217,18 @@ class TrackSettingsTest {
         state.onRemoteKey(RemoteKey.Enter)
         assertFalse(state.menu.isOpen)
     }
+
+    @Test
+    fun settingsListContentPaddingAccommodatesFocusedRowScaleWithoutClipping() {
+        val horizontalOverflowEachSide = SETTINGS_LIST_ROW_WIDTH_PX * (SETTINGS_LIST_FOCUS_SCALE - 1f) / 2f
+        val verticalOverflowEachSide = 108f * (SETTINGS_LIST_FOCUS_SCALE - 1f) / 2f
+        assertTrue(
+            "horizontal contentPadding ($SETTINGS_LIST_HORIZONTAL_PADDING_PX) must exceed 1.02 scale overflow ($horizontalOverflowEachSide)",
+            SETTINGS_LIST_HORIZONTAL_PADDING_PX >= horizontalOverflowEachSide,
+        )
+        assertTrue(
+            "vertical contentPadding ($SETTINGS_LIST_VERTICAL_PADDING_PX) must exceed 1.02 scale overflow ($verticalOverflowEachSide)",
+            SETTINGS_LIST_VERTICAL_PADDING_PX >= verticalOverflowEachSide,
+        )
+    }
 }

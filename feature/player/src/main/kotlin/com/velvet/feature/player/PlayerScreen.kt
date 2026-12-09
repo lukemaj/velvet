@@ -344,7 +344,7 @@ private fun TopLine(state: PlayerState, item: PlaybackItem, engine: PlayerEngine
                 if (source.dynamicRange.isNotBlank()) Chip(source.dynamicRange, large = true)
                 // The badge warns that a lossless track the TV cannot pass through is being
                 // decoded. Formats that are always decoded, such as AAC, get no warning.
-                val pcm = source.decodesToPcm && (engine.decodingToPcm ?: (engine.tracks.selectedAudioIndex <= 0))
+                val pcm = showPcmBadge(source, engine.decodingToPcm, engine.tracks)
                 if (pcm) {
                     val (label, why) = pcmBadge(source)
                     Chip("", large = true, borderColor = VelvetColors.Amber) {

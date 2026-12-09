@@ -141,5 +141,6 @@ data class PlayerTracks(
     val text: List<LiveTextTrack> = emptyList(),
 ) {
     val selectedAudioIndex: Int get() = audio.indexOfFirst { it.selected }
+    val selectedAudioTrack: LiveAudioTrack? get() = audio.firstOrNull { it.selected }
     val selectedTextTrack: LiveTextTrack? get() = text.firstOrNull { it.selected }
 }

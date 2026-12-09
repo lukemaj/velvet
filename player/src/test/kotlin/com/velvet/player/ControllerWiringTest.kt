@@ -573,4 +573,47 @@ class ControllerWiringTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun subtitle404Or410NeverTriggersTorrentExpiredUrlRecovery() {
+        val videoUrl = "http://127.0.0.1:1/video.mkv"
+        val subUrl = "https://subs.invalid/missing.srt"
+        val torrentReq = request().copy(
+            source = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0),
+            simulateExpiredUrl = videoUrl,
+            externalSubtitles = listOf(
+                ExternalSubtitle(id = "s1", lang = "en", url = subUrl, addonId = "addon.subs", format = SubtitleFormat.SRT),
+            ),
+        )
+        started(torrentReq)
+
+        // A 404 on an external subtitle URL must NEVER trigger torrent URL re-resolution.
+        val sub404 = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+            404, "Not Found", null, emptyMap(), DataSpec(Uri.parse(subUrl)), ByteArray(0),
+        )
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sub 404", sub404, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS),
+        )
+        assertEquals("subtitle 404 must not enter RECOVERING_EXPIRED_URL", "ERROR", controller.uiState.value.status)
+
+        // A 410 on another non-video URL also must not trigger torrent URL re-resolution.
+        started(torrentReq)
+        val other410 = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+            410, "Gone", null, emptyMap(), DataSpec(Uri.parse("https://other.invalid/redirected-sub")), ByteArray(0),
+        )
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sub 410", other410, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS),
+        )
+        assertEquals("non-video 410 must not enter RECOVERING_EXPIRED_URL", "ERROR", controller.uiState.value.status)
+
+        // A 404 on the video's own URL still triggers expired-URL recovery.
+        started(torrentReq)
+        val video404 = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+            404, "Not Found", null, emptyMap(), DataSpec(Uri.parse(videoUrl)), ByteArray(0),
+        )
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("video 404", video404, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS),
+        )
+        assertEquals("video 404 triggers torrent URL recovery", "RECOVERING_EXPIRED_URL", controller.uiState.value.status)
+    }
 }

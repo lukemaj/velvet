@@ -5,6 +5,8 @@ import com.velvet.core.model.tracks.AudioOutput
 import com.velvet.core.model.tracks.LanguageCodes
 import com.velvet.core.model.tracks.LiveAudioTrack
 import com.velvet.core.model.tracks.LiveTextTrack
+import com.velvet.core.model.tracks.PlayerTracks
+import com.velvet.feature.api.SourceOption
 import com.velvet.ui.MenuItem
 import java.util.Locale
 import kotlin.math.abs
@@ -82,8 +84,7 @@ fun audioTrackMenuItem(track: LiveAudioTrack): MenuItem {
         if (extraLabel != null) add(extraLabel)
     }
 
-    val isLosslessReceiverCodec = c.codec in setOf(MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_DTS_X)
-    val pcmTag = if (c.output == AudioOutput.DECODED && isLosslessReceiverCodec) {
+    val pcmTag = if (isLosslessDecodedToPcm(track)) {
         if (channels != null) "PCM $channels" else "PCM"
     } else {
         null
@@ -95,6 +96,31 @@ fun audioTrackMenuItem(track: LiveAudioTrack): MenuItem {
         tag = pcmTag,
     )
 }
+
+/** True when a lossless receiver codec (TrueHD, DTS-HD, DTS:X) is being decoded to PCM. */
+internal fun isLosslessDecodedToPcm(track: LiveAudioTrack): Boolean =
+    track.candidate.output == AudioOutput.DECODED && track.candidate.codec in LOSSLESS_RECEIVER_CODECS
+
+/**
+ * Whether the player top bar shows the PCM warning badge. Real playback supplies [engineDecodingToPcm];
+ * preview/demo mode falls back to the currently selected audio track's actual output.
+ */
+internal fun showPcmBadge(
+    source: SourceOption,
+    engineDecodingToPcm: Boolean?,
+    tracks: PlayerTracks,
+): Boolean {
+    if (!source.decodesToPcm) return false
+    if (engineDecodingToPcm != null) return engineDecodingToPcm
+    val selected = tracks.selectedAudioTrack ?: return true
+    return isLosslessDecodedToPcm(selected)
+}
+
+private val LOSSLESS_RECEIVER_CODECS = setOf(
+    MimeTypes.AUDIO_TRUEHD,
+    MimeTypes.AUDIO_DTS_HD,
+    MimeTypes.AUDIO_DTS_X,
+)
 
 /** Short format name for a subtitle MIME type. */
 fun shortSubtitleFormat(mimeType: String?): String? = when (mimeType?.lowercase(Locale.ENGLISH)) {

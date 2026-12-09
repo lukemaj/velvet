@@ -62,6 +62,7 @@ class PlayerM4WiringTest {
         initialTracks: PlayerTracks = PlayerTracks(),
         var posMs: Long = 0L,
         override val endsOnStop: Boolean = false,
+        private val deferSubtitleTrackUpdate: Boolean = false,
     ) : PlayerEngine {
         override var playing: Boolean = true
         override var ended: Boolean = false
@@ -94,7 +95,9 @@ class PlayerM4WiringTest {
         }
         override fun selectSubtitleTrack(ref: TrackRef?) {
             selectedSubtitles += ref
-            tracks = tracks.copy(text = tracks.text.map { it.copy(selected = it.ref == ref) })
+            if (!deferSubtitleTrackUpdate) {
+                tracks = tracks.copy(text = tracks.text.map { it.copy(selected = it.ref == ref) })
+            }
         }
         override fun setSubtitleOffsetMs(offsetMs: Long) {
             appliedOffsets += offsetMs
@@ -681,5 +684,113 @@ class PlayerM4WiringTest {
         preview.selectAudioTrack(enAudio.ref)
         preview.selectAudioTrack(jaAudio.ref)
         assertNull(preview.tracks.selectedTextTrack)
+    }
+
+    @Test
+    fun demoModePcmBadgeUsesSelectedTrackDecodingNotIndexZero() {
+        val pcmSource = SourceOption(
+            id = "s0", quality = "4K", dynamicRange = "Dolby Vision", audio = "TrueHD 7.1 Atmos",
+            sizeBytes = 60_000_000_000L, addonName = "Demo", decodesToPcm = true,
+        )
+        val ddpPassthrough = LiveAudioTrack(
+            ref = TrackRef(0, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(0, 0), language = "en", output = AudioOutput.PASSTHROUGH,
+                isAtmos = true, channelCount = 6, codec = MimeTypes.AUDIO_E_AC3_JOC,
+            ),
+            selected = false,
+        )
+        val trueHdDecoded = LiveAudioTrack(
+            ref = TrackRef(1, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(1, 0), language = "en", output = AudioOutput.DECODED,
+                isAtmos = true, channelCount = 8, codec = MimeTypes.AUDIO_TRUEHD,
+            ),
+            selected = false,
+        )
+        val aacDecoded = LiveAudioTrack(
+            ref = TrackRef(2, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(2, 0), language = "en", output = AudioOutput.DECODED,
+                channelCount = 2, codec = MimeTypes.AUDIO_AAC,
+            ),
+            selected = false,
+        )
+
+        // Index 0 is passthrough E-AC-3 Atmos -> badge stays hidden even though selectedAudioIndex == 0.
+        assertFalse(
+            showPcmBadge(
+                pcmSource,
+                engineDecodingToPcm = null,
+                tracks = PlayerTracks(audio = listOf(ddpPassthrough.copy(selected = true), trueHdDecoded, aacDecoded)),
+            ),
+        )
+        // Index 1 is decoded lossless TrueHD -> badge shows even though selectedAudioIndex == 1.
+        assertTrue(
+            showPcmBadge(
+                pcmSource,
+                engineDecodingToPcm = null,
+                tracks = PlayerTracks(audio = listOf(ddpPassthrough, trueHdDecoded.copy(selected = true), aacDecoded)),
+            ),
+        )
+        // AAC is always decoded -> no PCM warning badge.
+        assertFalse(
+            showPcmBadge(
+                pcmSource,
+                engineDecodingToPcm = null,
+                tracks = PlayerTracks(audio = listOf(ddpPassthrough, trueHdDecoded, aacDecoded.copy(selected = true))),
+            ),
+        )
+        // Real engine report wins when present.
+        assertTrue(
+            showPcmBadge(
+                pcmSource,
+                engineDecodingToPcm = true,
+                tracks = PlayerTracks(audio = listOf(ddpPassthrough.copy(selected = true))),
+            ),
+        )
+    }
+
+    @Test
+    fun pickSubtitleTrackSyncsOffsetDirectlyBeforeEngineTracksCatchUp() = runTest {
+        val offsets = InMemorySubtitleOffsetRepository()
+        val keyEn = SubtitleOffsetKey.of("series:tt0000001", "tt0000001:1:2", streamA, srtTrack.offsetTrackKey)
+        val keyPl = SubtitleOffsetKey.of("series:tt0000001", "tt0000001:1:2", streamA, addonSrtTrack.offsetTrackKey)
+        offsets.set(keyEn, 400L)
+        offsets.set(keyPl, -300L)
+
+        // Simulate ControllerEngine where selectSubtitleTrack updates tracks asynchronously.
+        val engine = FakeEngine(
+            measuredDurationMs = 3_600_000L,
+            initialTracks = sampleTracks,
+            deferSubtitleTrackUpdate = true,
+        )
+        val state = makePlayer(engineFactory = { _, _ -> engine }, offsets = offsets)
+        runCurrent()
+        assertEquals(400L, state.subtitleOffsetMs)
+
+        // Pick Polish addon subtitle from Subtitles menu while engine.tracks still reports English.
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter) // Subtitles menu (focused on index 2 = English)
+        state.onRemoteKey(RemoteKey.Down)  // index 3 = Polish addon
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+
+        assertEquals("engine.tracks is still stale (English)", srtTrack.ref, engine.tracks.selectedTextTrack?.ref)
+        assertEquals("offset sync uses picked Polish track directly", -300L, state.subtitleOffsetMs)
+        assertEquals(-300L, engine.appliedOffsets.last())
+
+        // An intervening refresh() before engine.tracks catches up must not revert to stale English offset.
+        state.refresh()
+        runCurrent()
+        assertEquals(-300L, state.subtitleOffsetMs)
+        assertEquals(-300L, engine.appliedOffsets.last())
+
+        // Once engine.tracks catches up to Polish, offset stays -300 ms.
+        engine.tracks = engine.tracks.copy(text = engine.tracks.text.map { it.copy(selected = it.ref == addonSrtTrack.ref) })
+        state.refresh()
+        runCurrent()
+        assertEquals(-300L, state.subtitleOffsetMs)
     }
 }

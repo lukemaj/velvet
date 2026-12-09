@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -225,19 +226,39 @@ class SettingsState(
 }
 
 private const val SETTINGS_VISIBLE = 7
+internal const val SETTINGS_LIST_ROW_WIDTH_PX = 1240
+internal const val SETTINGS_LIST_FOCUS_SCALE = 1.02f
+internal const val SETTINGS_LIST_HORIZONTAL_PADDING_PX = 16
+internal const val SETTINGS_LIST_VERTICAL_PADDING_PX = 4
 
 @Composable
 fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
-        Column(Modifier.padding(start = 60.px, top = 190.px).width(1240.px)) {
-            VText("Settings", 30, Modifier.padding(start = 20.px, bottom = 14.px), weight = 700, letterSpacingEm = -0.01f)
+        Column(
+            Modifier
+                .padding(start = (60 - SETTINGS_LIST_HORIZONTAL_PADDING_PX).px, top = 190.px)
+                .width((SETTINGS_LIST_ROW_WIDTH_PX + SETTINGS_LIST_HORIZONTAL_PADDING_PX * 2).px),
+        ) {
+            VText(
+                "Settings", 30,
+                Modifier.padding(start = (20 + SETTINGS_LIST_HORIZONTAL_PADDING_PX).px, bottom = 14.px),
+                weight = 700, letterSpacingEm = -0.01f,
+            )
             ColumnScroll(state.focus, ROWS, state.listState, pitch = 114, visible = SETTINGS_VISIBLE)
-            LazyColumn(Modifier.height((114 * SETTINGS_VISIBLE).px), state = state.listState, userScrollEnabled = false) {
+            LazyColumn(
+                Modifier.height((114 * SETTINGS_VISIBLE + SETTINGS_LIST_VERTICAL_PADDING_PX * 2).px),
+                state = state.listState,
+                contentPadding = PaddingValues(
+                    horizontal = SETTINGS_LIST_HORIZONTAL_PADDING_PX.px,
+                    vertical = SETTINGS_LIST_VERTICAL_PADDING_PX.px,
+                ),
+                userScrollEnabled = false,
+            ) {
                 items(state.rows.size) { i ->
                     val row = state.rows[i]
                     val focused by state.focus.focusedState(ROWS, i)
                     ListRow(
-                        focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
+                        focused, minHeight = 108, corner = 22, scale = SETTINGS_LIST_FOCUS_SCALE, paddingH = 22,
                         modifier = Modifier.padding(top = 6.px).height(108.px).zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
                     ) { ink, dim, _ ->
                         Column(Modifier.weight(1f)) {
