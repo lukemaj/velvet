@@ -399,7 +399,8 @@ class FakeVelvetDataClient(
             return LibraryWriteResult.Saved
         }
 
-        override suspend fun removeFromLibrary(itemId: String): LibraryWriteResult {
+        override suspend fun removeFromLibrary(type: String, itemId: String): LibraryWriteResult {
+            if (typeConflict(MetaPreview(itemId, type, itemId))) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[itemId] ?: return LibraryWriteResult.Saved
             current[itemId] = existing.copy(removed = true, temp = false, mtimeEpochMs = existing.mtimeEpochMs + 1000L)

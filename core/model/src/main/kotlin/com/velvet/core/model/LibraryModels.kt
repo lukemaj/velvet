@@ -186,6 +186,19 @@ object LibraryProgressCalculator {
     const val WATCHED_THRESHOLD_COEF = 0.7
     const val CREDITS_THRESHOLD_COEF = 0.9
 
+    /**
+     * Completion fires only when this play crosses the watched threshold from below: watch time at
+     * the play's start ([playStartTimeWatchedMs]) at or under the threshold, and above it now. A
+     * play that starts past the threshold (for example a resume after an explicit "unwatched"
+     * mark) never re-flags the video from its starting position. Null start means no play
+     * context (pure calculator use): only the current watch time counts.
+     */
+    fun crossesWatchedThresholdInThisPlay(playStartTimeWatchedMs: Long?, timeWatchedMs: Long, durationMs: Long): Boolean {
+        val threshold = durationMs.toDouble() * WATCHED_THRESHOLD_COEF
+        if (timeWatchedMs.toDouble() <= threshold) return false
+        return playStartTimeWatchedMs == null || playStartTimeWatchedMs.toDouble() <= threshold
+    }
+
     fun applyProgress(
         prevState: LibraryItemState,
         previousPlaybackPositionMs: Long?,
@@ -200,6 +213,7 @@ object LibraryProgressCalculator {
         sessionTimeWatchedTargetMs: Long? = null,
         sessionOverallTimeWatchedTargetMs: Long? = null,
         alreadyCompletedInSession: Boolean = false,
+        playStartTimeWatchedMs: Long? = null,
     ): ProgressUpdateResult {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -243,7 +257,7 @@ object LibraryProgressCalculator {
 
         val newlyCompleted = clampedDur > 0L &&
             !alreadyFlagged &&
-            timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
+            crossesWatchedThresholdInThisPlay(playStartTimeWatchedMs, timeWatched, clampedDur)
         if (newlyCompleted) {
             flaggedWatched = 1
             timesWatched += 1
@@ -297,6 +311,7 @@ object LibraryProgressCalculator {
         sessionOverallTimeWatchedTargetMs: Long? = null,
         alreadyCompletedInSession: Boolean = false,
         hasPendingSeek: Boolean = false,
+        playStartTimeWatchedMs: Long? = null,
     ): LibraryItemState {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -326,7 +341,7 @@ object LibraryProgressCalculator {
 
         val newlyCompleted = clampedDur > 0L &&
             !alreadyFlagged &&
-            timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
+            crossesWatchedThresholdInThisPlay(playStartTimeWatchedMs, timeWatched, clampedDur)
         if (newlyCompleted) {
             flaggedWatched = 1
             timesWatched += 1
