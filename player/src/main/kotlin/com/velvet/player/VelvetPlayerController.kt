@@ -51,6 +51,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -111,6 +115,8 @@ class VelvetPlayerController(
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** Resume writes; [release] waits (bounded) for them before the store closes. */
+    private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { prettyPrint = true }
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -192,6 +198,8 @@ class VelvetPlayerController(
      * the real record (for example a longer position saved on another source).
      */
     private var resumeSaveArmed: Boolean = false
+    /** The viewer sought on the current source: its position is a real position even before a frame. */
+    private var viewerSought: Boolean = false
     private var windowClosedNs: Long = -1L
     private var startupTimelineLogged: Boolean = false
     private var coveredAfterFirstFrameMs: Double = -1.0
@@ -474,6 +482,7 @@ class VelvetPlayerController(
 
     fun seekTo(positionMs: Long) {
         val exo = player ?: return
+        viewerSought = true
         val counters = readCounters()
         metricsTracker.onSeekOrTrackSwitchStarted(
             nowNs = System.nanoTime(),
@@ -532,6 +541,7 @@ class VelvetPlayerController(
             persistResumePositionNow()
         } else {
             metricsTracker.onResumed(System.nanoTime())
+            startup.onPlaybackResumed()
             exo.play()
         }
     }
@@ -565,6 +575,11 @@ class VelvetPlayerController(
         persistResumePositionNow()
         releasePlayerInternal(saveResume = false)
         scope.cancel()
+        // The caller closes the store next: let the last saves (onStop's, this one) finish, bounded.
+        runBlocking {
+            withTimeoutOrNull(SAVE_DRAIN_TIMEOUT_MS) { saveScope.coroutineContext.job.children.toList().joinAll() }
+        }
+        saveScope.cancel()
     }
 
     fun buildTelemetryReport(): PlaybackTelemetryReport {
@@ -777,7 +792,8 @@ class VelvetPlayerController(
         val req = currentRequest ?: return null
         val pos = positionMs
         val dur = durationMs
-        if (pos <= 0L || dur <= 0L) return null
+        // 0 is a real position (the viewer rewound to the start); only an unknown duration is skipped.
+        if (pos < 0L || dur <= 0L) return null
         val record = PlaybackResumeRecord(
             contentKey = req.contentKey,
             source = req.source,
@@ -786,7 +802,7 @@ class VelvetPlayerController(
             updatedAtMs = System.currentTimeMillis(),
             // No lastResolvedUrl: the stream URL always comes from the requested source.
         )
-        scope.launch(Dispatchers.IO) {
+        saveScope.launch {
             runCatching { resumeStore.save(record) }
         }
         return pos
@@ -802,7 +818,7 @@ class VelvetPlayerController(
 
         expiredUrlRecoveries++
         val recoveringPlayer = player
-        val savedPos = recoveringPlayer?.currentPosition?.takeIf { it > 0L }
+        val savedPos = viewerPosition(recoveringPlayer)
         markStartup("expiredHttp$code")
         logRedacted("EXPIRED_URL_HTTP_$code fixture=${req.fixtureId} recovering=true")
         updateUiSnapshot("RECOVERING_EXPIRED_URL")
@@ -816,7 +832,7 @@ class VelvetPlayerController(
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
                 currentResolvedUrl = freshUrl
-                saveResume(latestViewerPosition(recoveringPlayer, resumePos), recoveringPlayer?.duration ?: C.TIME_UNSET)
+                saveResume(viewerPosition(recoveringPlayer) ?: resumePos, recoveringPlayer?.duration ?: C.TIME_UNSET)
             },
             apply = { freshUrl, resumePos ->
                 RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existingPlayer ->
@@ -825,7 +841,7 @@ class VelvetPlayerController(
                     currentRequest = now
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
                     // A seek made while the fresh URL was resolving wins over the position at the 404/410.
-                    val startPos = latestViewerPosition(existingPlayer, resumePos)
+                    val startPos = viewerPosition(existingPlayer) ?: resumePos.coerceAtLeast(0L)
                     existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
@@ -853,9 +869,16 @@ class VelvetPlayerController(
         return true
     }
 
-    /** The player's current position (it follows viewer seeks even after an error), else [fallbackMs]. */
-    private fun latestViewerPosition(player: ExoPlayer?, fallbackMs: Long): Long =
-        player?.currentPosition?.takeIf { it > 0L } ?: fallbackMs.coerceAtLeast(0L)
+    /**
+     * The viewer's position on [player], or null when there is none yet: nothing of this source was
+     * shown and the viewer has not sought, so the player only holds the requested start position.
+     * 0 is a real position (the start). The player's position follows seeks even after an error.
+     */
+    private fun viewerPosition(player: ExoPlayer?): Long? {
+        val exo = player ?: return null
+        if (!resumeSaveArmed && !viewerSought) return null
+        return exo.currentPosition.coerceAtLeast(0L)
+    }
 
     private fun handleOneShotPcmRetryIfApplicable(error: PlaybackException): Boolean {
         if (pcmFallbackActive) return false
@@ -1033,6 +1056,7 @@ class VelvetPlayerController(
         windowStartNs = -1L
         windowClosedNs = -1L
         resumeSaveArmed = false
+        viewerSought = false
         tailCompleted = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
@@ -1267,6 +1291,7 @@ class VelvetPlayerController(
 
     companion object {
         const val TELEMETRY_TAG = "VelvetTelemetry"
+        private const val SAVE_DRAIN_TIMEOUT_MS = 500L
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
 
         init {

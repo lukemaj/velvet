@@ -272,4 +272,63 @@ class ResumeAndRecoveryTest {
         release()
         assertEquals(30_000L, controller.playerForTest!!.currentPosition)
     }
+
+    private fun waitForRecord(what: String, condition: (PlaybackResumeRecord?) -> Boolean): PlaybackResumeRecord? {
+        waitUntil(what) { condition(record()) }
+        return record()
+    }
+
+    @Test
+    fun recoveryPersistsTheLatestViewerPosition() {
+        startAndLoad(gatedTorrent())
+        showFirstFrame()
+        controller.seekTo(5_000L)
+        val release = pendingRecovery() // 404 at 5 s
+        controller.seekTo(30_000L) // the viewer seeks while the fresh URL resolves
+        release()
+        assertEquals(30_000L, waitForRecord("save at 30 s") { it?.positionMs == 30_000L }?.positionMs)
+    }
+
+    @Test
+    fun aSeekToTheStartDuringRecoveryResumesAndSavesAtZero() {
+        startAndLoad(gatedTorrent())
+        showFirstFrame()
+        controller.seekTo(20_000L)
+        val release = pendingRecovery()
+        controller.seekTo(0L) // back to the start: 0 is a position, not "none"
+        release()
+        assertEquals(0L, controller.playerForTest!!.currentPosition)
+        assertEquals(0L, waitForRecord("save at 0") { it != null }?.positionMs)
+    }
+
+    @Test
+    fun aRewindToTheStartIsSavedAtZero() {
+        startAndLoad(direct("b"))
+        controller.seekTo(30_000L)
+        showFirstFrame()
+        controller.seekTo(0L)
+        controller.onStop()
+        assertEquals(0L, waitForRecord("save at 0") { it != null }?.positionMs)
+    }
+
+    @Test
+    fun releaseWaitsForTheLastSaveBeforeTheStoreCloses() {
+        val written = java.util.concurrent.atomic.AtomicBoolean(false)
+        val realDao = db.playbackResumeDao()
+        val slowDao = object : com.velvet.core.storage.PlaybackResumeDao by realDao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) {
+                kotlinx.coroutines.delay(300)
+                realDao.upsert(entity)
+                written.set(true)
+            }
+        }
+        controller.release()
+        controller = VelvetPlayerController(ApplicationProvider.getApplicationContext(), PlaybackResumeStore(slowDao))
+        startAndLoad(direct("b"))
+        showFirstFrame()
+        controller.seekTo(10_000L)
+        controller.onStop() // Home: the save starts
+        controller.release() // onDestroy right after: the store closes next
+        assertTrue("the last save finished before release returned", written.get())
+    }
 }

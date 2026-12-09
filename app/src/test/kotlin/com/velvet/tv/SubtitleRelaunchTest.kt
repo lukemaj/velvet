@@ -146,4 +146,38 @@ class SubtitleRelaunchTest {
         assertTrue(prepare, prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/a.mp4")))
         assertTrue("position from Room: $prepare", prepare.contains("startPosMs=20000"))
     }
+
+    @Test
+    fun savedStateKeepsOnlyVelvetsOwnExtras() {
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/a.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx")
+            .putExtra("com.example.FOREIGN_BLOB", ByteArray(64 * 1024))
+            .putExtra("android.intent.extra.REFERRER_NAME", "launcher")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        val out = android.os.Bundle()
+        launched.saveInstanceState(out)
+        val kept = out.getBundle(MainActivity.STATE_PLAYING_EXTRAS)!!.keySet()
+        org.junit.Assert.assertEquals(setOf(MainActivity.EXTRA_STREAM_URL, MainActivity.EXTRA_CONTENT_KEY), kept)
+    }
+
+    @Test
+    fun aRecreatedActivityKeepsAManuallyEnteredStream() {
+        val launched = Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        val root = launched.get().window.decorView
+        fun <T : android.view.View> all(view: android.view.View, type: Class<T>): List<T> =
+            (if (type.isInstance(view)) listOf(type.cast(view)!!) else emptyList()) +
+                ((view as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it), type) } } ?: emptyList())
+        val inputs = all(root, android.widget.EditText::class.java)
+        inputs[1].setText("http://127.0.0.1:9/manual.mp4") // [0] server URL, [1] stream URL
+        all(root, android.widget.Button::class.java).single { it.text == "Play Stream" }.performClick()
+        waitFor { prepareLine() != null }
+        ShadowLog.clear()
+
+        launched.recreate()
+        waitFor { prepareLine() != null }
+
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/manual.mp4")))
+    }
 }

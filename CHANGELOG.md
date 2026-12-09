@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.17] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 9: position 0 is a real position, gate pause clears on resume, saved state keeps only Velvet extras, release waits for the last save, calls tracked until body close
+
 ## [0.1.16] - 2026-12-09
 
 ### Changed

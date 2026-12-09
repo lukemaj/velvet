@@ -261,4 +261,22 @@ class ControllerWiringTest {
         assertTrue("revealed at the first frame", controller.startupRevealedForTest)
         assertFalse("scoring stays paused", controller.scoringEligibleForTest)
     }
+
+    @Test
+    fun resumingBeforeAPausedRebuildShowsAFrameWaitsForAudioAgain() {
+        started(request())
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        controller.togglePlayPause() // pause
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+        controller.togglePlayPause() // resume before the rebuilt player shows anything
+
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        assertFalse("playing again: the cover waits for audio, not the paused rule", controller.startupRevealedForTest)
+    }
 }
