@@ -95,12 +95,21 @@ class DetailsStateTest {
     )
 
     private class Plays : DetailsNavigator {
-        val startedWith = mutableListOf<Int?>()
+        val startedWith = mutableListOf<SourceOption?>()
+        val occurrences = mutableListOf<Int>()
         val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
         override fun openDetails(titleId: String) = Unit
         val chosen = mutableListOf<Boolean>()
-        override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) {
-            startedWith += sourceIndex
+        override fun play(
+            titleId: String,
+            season: Int?,
+            episode: Int?,
+            selectedSource: SourceOption?,
+            sourceChosen: Boolean,
+            sourceOccurrence: Int,
+        ) {
+            startedWith += selectedSource
+            occurrences += sourceOccurrence
             episodesStarted += season to episode
             chosen += sourceChosen
         }
@@ -126,7 +135,7 @@ class DetailsStateTest {
 
         // Non-manual Play hands null so PlayerState ranks with the latest remembered pick and language.
         state.onRemoteKey(RemoteKey.Enter)
-        assertEquals("non-manual Play delegates ranking to PlayerState", listOf<Int?>(null, null), nav.startedWith)
+        assertEquals("non-manual Play delegates ranking to PlayerState", listOf<SourceOption?>(null, null), nav.startedWith)
     }
 
     @Test
@@ -217,7 +226,7 @@ class DetailsStateTest {
         state.onRemoteKey(RemoteKey.Left)
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf(false, false, true), nav.chosen)
-        assertEquals("only manual sheet pick passes a fixed index", listOf<Int?>(null, null, 1), nav.startedWith)
+        assertEquals("only manual sheet pick passes the selected SourceOption", listOf<SourceOption?>(null, null, offered[1]), nav.startedWith)
     }
 
 
@@ -321,11 +330,12 @@ class DetailsStateTest {
 
         // Pressing Play without a manual pick hands null so PlayerState ranks with known language.
         state.onRemoteKey(RemoteKey.Enter)
-        assertEquals(listOf<Int?>(null), nav.startedWith)
+        assertEquals(listOf<SourceOption?>(null), nav.startedWith)
+        assertEquals(listOf(0), nav.occurrences)
         assertEquals(listOf(false), nav.chosen)
 
         // Second screen: if the viewer manually picks the 4K Russian dub before language arrives,
-        // arriving language must NOT overwrite their manual pick, and Play receives index 0 with sourceChosen = true.
+        // arriving language must NOT overwrite their manual pick, and Play receives rus4k with sourceChosen = true.
         val gate2 = kotlinx.coroutines.CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
         asyncRatings = { gate2.await() }
         val nav2 = Plays()
@@ -341,7 +351,8 @@ class DetailsStateTest {
         assertEquals("manual pick must stay at index 0 when language arrives later", 0, state2.sourceIndex)
         state2.onRemoteKey(RemoteKey.Left)  // Back to Play button
         state2.onRemoteKey(RemoteKey.Enter)
-        assertEquals(listOf<Int?>(0), nav2.startedWith)
+        assertEquals(listOf<SourceOption?>(rus4k), nav2.startedWith)
+        assertEquals(listOf(0), nav2.occurrences)
         assertEquals(listOf(true), nav2.chosen)
     }
 
