@@ -1,12 +1,16 @@
 package com.velvet.core.storage.data
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StremioUser
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.model.TraktToken
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -85,6 +89,57 @@ class VelvetDataStorageTest {
         assertEquals("""{"step":2}""", pending.single().payloadJson)
         assertTrue(db2.completedScrobbleDao().exists("STOP:MOVIE:tt5551234:s1"))
         db2.close()
+    }
+
+    @Test
+    fun openingVersion1DatabaseFileWithDroppedTableDoesNotCrash() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.deleteDatabase(VelvetDataDatabase.DB_NAME)
+        val dbFile = context.getDatabasePath(VelvetDataDatabase.DB_NAME)
+        dbFile.parentFile?.mkdirs()
+
+        // Seed a realistic pre-release version-1 SQLite file containing the dropped table and old identity hash.
+        val legacyDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            legacyDb.execSQL(
+                "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY, identity_hash TEXT)",
+            )
+            legacyDb.execSQL(
+                "INSERT OR REPLACE INTO room_master_table (id, identity_hash) VALUES (42, 'legacy_v1_identity_hash')",
+            )
+            legacyDb.execSQL(
+                "CREATE TABLE IF NOT EXISTS pending_episode_watch_intents (compositeKey TEXT NOT NULL PRIMARY KEY, accountScope TEXT NOT NULL, itemId TEXT NOT NULL, itemType TEXT NOT NULL, itemName TEXT NOT NULL, videoId TEXT NOT NULL, watched INTEGER NOT NULL, updatedAtMs INTEGER NOT NULL)",
+            )
+            legacyDb.execSQL(
+                "INSERT INTO pending_episode_watch_intents VALUES ('stremio:u1|tt1|tt1:1:1', 'stremio:u1', 'tt1', 'series', 'Legacy', 'tt1:1:1', 1, 1000)",
+            )
+            legacyDb.execSQL(
+                "CREATE TABLE IF NOT EXISTS sync_metadata (`key` TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL, updatedAtMs INTEGER NOT NULL)",
+            )
+            legacyDb.execSQL(
+                "INSERT INTO sync_metadata VALUES ('legacy_v1_key', 'old', 500)",
+            )
+            legacyDb.version = 1
+        } finally {
+            legacyDb.close()
+        }
+
+        // Opening via production VelvetDataDatabase.create(context) must upgrade cleanly without crashing!
+        val upgraded = VelvetDataDatabase.create(context)
+        try {
+            withContext(Dispatchers.IO) {
+                // Pre-release destructive migration resets v1 tables and recreates current v2 schema cleanly.
+                assertEquals(null, upgraded.syncMetadataDao().get("legacy_v1_key"))
+                upgraded.syncMetadataDao().upsert(SyncMetadataEntity("upgrade_check", "ok", 1234L))
+                assertEquals("ok", upgraded.syncMetadataDao().get("upgrade_check")?.value)
+                assertTrue(upgraded.libraryItemDao().getAll().isEmpty())
+                assertTrue(upgraded.offlineMutationDao().getAllPending().isEmpty())
+            }
+            assertEquals(2, upgraded.openHelper.readableDatabase.version)
+        } finally {
+            upgraded.close()
+            context.deleteDatabase(VelvetDataDatabase.DB_NAME)
+        }
     }
 
     @Test

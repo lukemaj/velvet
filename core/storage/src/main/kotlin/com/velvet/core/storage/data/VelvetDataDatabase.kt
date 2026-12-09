@@ -11,9 +11,10 @@ import androidx.room.migration.Migration
  * personal lists, offline write queue, completed scrobbles, and sync timestamps).
  * Kept separate from Milestone 1's frozen `VelvetDatabase` (`velvet.db`).
  *
- * Schema versioning policy: all future schema changes must add an explicit [Migration] to
- * [MIGRATIONS] (never destructive fallback on user offline queues). Room schema export
- * (`ksp { arg("room.schemaLocation", ...) }`) will be enabled in `:core:storage/build.gradle.kts`
+ * Schema versioning policy: pre-release v1 uses [RoomDatabase.Builder.fallbackToDestructiveMigration]
+ * because Room holds only caches and queues (credentials live in [SecureCredentialsStore]). Real
+ * explicit [Migration] entries in [MIGRATIONS] start at the first public release, and Room schema
+ * export (`ksp { arg("room.schemaLocation", ...) }`) will be enabled in `:core:storage/build.gradle.kts`
  * once Milestone 1 unfreezes existing build files.
  */
 @Database(
@@ -30,7 +31,7 @@ import androidx.room.migration.Migration
         ConsumedTraktHistoryEntity::class,
         SyncMetadataEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class VelvetDataDatabase : RoomDatabase() {
@@ -56,6 +57,8 @@ abstract class VelvetDataDatabase : RoomDatabase() {
                 DB_NAME,
             )
                 .addMigrations(*MIGRATIONS)
+                // Pre-release only: real schema migrations start at the first release.
+                .fallbackToDestructiveMigration()
                 .build()
 
         fun createInMemory(context: Context): VelvetDataDatabase =
