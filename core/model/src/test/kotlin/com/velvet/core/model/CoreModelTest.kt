@@ -44,11 +44,11 @@ class CoreModelTest {
 
     @Test
     fun telemetryRedactorStripsUrlsIpsHashesTrackersAndSensitiveHeaders() {
-        val raw = "Failed http://10.0.0.5:11470/0123456789abcdef0123456789abcdef01234567/0 " +
-            "from 10.0.0.5 with dht:0123456789abcdef0123456789abcdef01234567 " +
+        val raw = "Failed http://192.0.2.5:11470/0123456789abcdef0123456789abcdef01234567/0 " +
+            "from 192.0.2.5 with dht:0123456789abcdef0123456789abcdef01234567 " +
             "and tracker:udp://t.example:80/announce"
         val redacted = TelemetryRedactor.redactText(raw)
-        assertFalse(redacted.contains("10.0.0.5"))
+        assertFalse(redacted.contains("192.0.2.5"))
         assertFalse(redacted.contains("0123456789abcdef0123456789abcdef01234567"))
         assertFalse(redacted.contains("t.example"))
         assertTrue(redacted.contains("[REDACTED_URL:"))

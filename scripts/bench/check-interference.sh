@@ -26,7 +26,8 @@ echo "INTERFERENCE screencap_hits=${SCREENCAP_HITS} fence_warn=${FENCE_HITS} sys
 
 if [[ "$SCREENCAP_HITS" -gt 0 || "$FENCE_HITS" -ge 3 ]]; then
   echo "CONTAMINATED: External screencap or capture interference detected (screencap=${SCREENCAP_HITS} fence_burst=${FENCE_HITS})." >&2
-  printf '%s\n' "$SCREENCAP_MATCHES" "$FENCE_MATCHES" | sed '/^$/d' | head -n 5 >&2
+  # Print only the time and tag of matching lines; message bodies may carry private data.
+  printf '%s\n' "$SCREENCAP_MATCHES" "$FENCE_MATCHES" | sed '/^$/d' | sed -E 's/^([0-9-]+ [0-9:.]+ [A-Z]\/[^(:]*).*/\1/' | head -n 5 >&2
   exit 1
 fi
 exit 0

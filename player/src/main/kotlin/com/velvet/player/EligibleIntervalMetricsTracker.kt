@@ -11,6 +11,9 @@ import com.velvet.core.model.FreezeKind
  *   and every seek or audio/subtitle track switch until first frame rendered after
  *   STATE_READY plus 2 s.
  * - Drop rate computed from DecoderCounters snapshots at eligible interval boundaries.
+ * - Render callbacks arrive after the frame's render time. An interval therefore closes at
+ *   its real boundary, and callbacks that arrive later but carry a render time at or before
+ *   that boundary are still credited to the closed interval before its end-edge gap is scored.
  */
 class EligibleIntervalMetricsTracker(
     private val freezeThresholdNs: Long = DEFAULT_FREEZE_THRESHOLD_NS,
@@ -18,7 +21,6 @@ class EligibleIntervalMetricsTracker(
 ) {
     private enum class Phase {
         EXCLUDED_STARTUP,
-        EXCLUDED_STARTUP_WAIT_FIRST_FRAME_AFTER_READY,
         EXCLUDED_PENDING_READY,
         EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY,
         EXCLUDED_POST_READY_COOLDOWN,
@@ -31,7 +33,8 @@ class EligibleIntervalMetricsTracker(
     private var scoringArmed: Boolean = true
     private var cooldownEndNs: Long = 0L
     private var startupFirstFrameNs: Long = -1L
-    private var startupTransitionGapMs: Double = 0.0
+    private var startupTransitionGapMs: Double = -1.0
+    private var pendingClose: PendingClose? = null
     private val callbackLagSamplesNs = LongArray(CALLBACK_LAG_WINDOW)
     private var callbackLagSampleCount: Int = 0
     private var callbackLagCursor: Int = 0
@@ -86,7 +89,6 @@ class EligibleIntervalMetricsTracker(
     @Synchronized
     fun onPlayerReady(nowNs: Long) {
         when (phase) {
-            Phase.EXCLUDED_STARTUP -> phase = Phase.EXCLUDED_STARTUP_WAIT_FIRST_FRAME_AFTER_READY
             Phase.EXCLUDED_PENDING_READY -> phase = Phase.EXCLUDED_WAIT_FIRST_FRAME_AFTER_READY
             else -> Unit
         }
@@ -159,18 +161,25 @@ class EligibleIntervalMetricsTracker(
         onFrameRenderedCallbacks++
         recordCallbackDeliveryLag(callbackNowNs - renderTimeNs)
         updateLatestCounters(countersRendered, countersDropped)
+        recordStartupTransition(renderTimeNs)
+
+        val pending = pendingClose
+        if (pending != null) {
+            if (renderTimeNs <= pending.endNs) {
+                // Late callback for a frame rendered before the interval closed.
+                pending.recordFrame(renderTimeNs)
+                return
+            }
+            finalizePendingClose()
+        }
 
         when (phase) {
             Phase.EXCLUDED_STARTUP -> {
-                // Ignore pre-STATE_READY initial poster frames painted while AudioTrack/buffering is still starting.
-            }
-
-            Phase.EXCLUDED_STARTUP_WAIT_FIRST_FRAME_AFTER_READY -> {
-                // First rendered frame after STATE_READY begins the 2 s hardware/audio settle cooldown
-                // (symmetric with seek/track-switch settle) while recording startup Frame 0->1 gap separately.
-                startupFirstFrameNs = renderTimeNs
-                cooldownEndNs = renderTimeNs + postReadyCooldownNs
-                phase = Phase.EXCLUDED_POST_READY_COOLDOWN
+                // Spec: only startup before the first rendered frame is excluded.
+                if (scoringArmed) {
+                    openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
+                    lastFrameInIntervalNs = renderTimeNs
+                }
             }
 
             Phase.EXCLUDED_PENDING_READY -> {
@@ -188,10 +197,6 @@ class EligibleIntervalMetricsTracker(
             }
 
             Phase.EXCLUDED_POST_READY_COOLDOWN -> {
-                if (startupFirstFrameNs >= 0L && startupTransitionGapMs == 0.0) {
-                    startupTransitionGapMs = (renderTimeNs - startupFirstFrameNs).coerceAtLeast(0L) / 1_000_000.0
-                    startupFirstFrameNs = -1L
-                }
                 if (scoringArmed && renderTimeNs >= cooldownEndNs) {
                     openEligibleInterval(cooldownEndNs, countersRendered, countersDropped)
                     checkStartEdgeAndRecordFrame(renderTimeNs)
@@ -226,6 +231,7 @@ class EligibleIntervalMetricsTracker(
 
     @Synchronized
     fun snapshot(): Snapshot {
+        finalizePendingClose()
         val total = eligibleRenderedFrames + eligibleDroppedFrames
         val dropRatePct = if (total <= 0L) 0.0 else (eligibleDroppedFrames.toDouble() / total.toDouble()) * 100.0
         val maxFreeze = freezes.maxOfOrNull { it.durationMs } ?: 0.0
@@ -241,7 +247,6 @@ class EligibleIntervalMetricsTracker(
             maxFreezeMs = maxFreeze,
             freezes = freezes.toList(),
             seekLatenciesMs = seekLatenciesMs.toList(),
-            startupTransitionGapMs = startupTransitionGapMs,
         )
     }
 
@@ -258,31 +263,7 @@ class EligibleIntervalMetricsTracker(
     }
 
     private fun checkStartEdgeAndRecordFrame(renderTimeNs: Long) {
-        if (lastFrameInIntervalNs < 0L) {
-            val startGapNs = renderTimeNs - intervalStartNs
-            if (startGapNs >= freezeThresholdNs) {
-                freezes.add(
-                    FreezeEvent(
-                        startNs = intervalStartNs,
-                        endNs = renderTimeNs,
-                        durationMs = startGapNs / 1_000_000.0,
-                        kind = FreezeKind.INTERVAL_START_EDGE,
-                    ),
-                )
-            }
-        } else {
-            val gapNs = renderTimeNs - lastFrameInIntervalNs
-            if (gapNs >= freezeThresholdNs) {
-                freezes.add(
-                    FreezeEvent(
-                        startNs = lastFrameInIntervalNs,
-                        endNs = renderTimeNs,
-                        durationMs = gapNs / 1_000_000.0,
-                        kind = FreezeKind.INTER_FRAME,
-                    ),
-                )
-            }
-        }
+        recordGap(lastFrameInIntervalNs, intervalStartNs, renderTimeNs)
         lastFrameInIntervalNs = renderTimeNs
     }
 
@@ -291,22 +272,15 @@ class EligibleIntervalMetricsTracker(
         countersRendered: Long,
         countersDropped: Long,
     ) {
-        val alignedEndNs = endNs - estimatedCallbackLagNs()
-        val clampedEndNs = maxOf(alignedEndNs, intervalStartNs)
+        val clampedEndNs = maxOf(endNs, intervalStartNs)
         totalEligibleDurationNs += (clampedEndNs - intervalStartNs)
-
-        val anchorNs = if (lastFrameInIntervalNs >= 0L) lastFrameInIntervalNs else intervalStartNs
-        val endGapNs = clampedEndNs - anchorNs
-        if (endGapNs >= freezeThresholdNs) {
-            freezes.add(
-                FreezeEvent(
-                    startNs = anchorNs,
-                    endNs = clampedEndNs,
-                    durationMs = endGapNs / 1_000_000.0,
-                    kind = FreezeKind.INTERVAL_END_EDGE,
-                ),
-            )
-        }
+        // The end-edge gap is scored once every callback rendered at or before the boundary has arrived.
+        finalizePendingClose()
+        pendingClose = PendingClose(
+            startNs = intervalStartNs,
+            endNs = clampedEndNs,
+            lastFrameNs = lastFrameInIntervalNs,
+        )
 
         val deltaRendered = (countersRendered - intervalStartRendered).coerceAtLeast(0L)
         val deltaDropped = (countersDropped - intervalStartDropped).coerceAtLeast(0L)
@@ -315,8 +289,69 @@ class EligibleIntervalMetricsTracker(
         lastFrameInIntervalNs = -1L
     }
 
+    /** Gap that a callback-delivered frame at [renderTimeNs] closes inside a pending or open interval. */
+    private fun recordGap(previousNs: Long, intervalStart: Long, renderTimeNs: Long) {
+        if (previousNs < 0L) {
+            val startGapNs = renderTimeNs - intervalStart
+            if (startGapNs >= freezeThresholdNs) {
+                freezes.add(FreezeEvent(intervalStart, renderTimeNs, startGapNs / 1_000_000.0, FreezeKind.INTERVAL_START_EDGE))
+            }
+        } else {
+            val gapNs = renderTimeNs - previousNs
+            if (gapNs >= freezeThresholdNs) {
+                freezes.add(FreezeEvent(previousNs, renderTimeNs, gapNs / 1_000_000.0, FreezeKind.INTER_FRAME))
+            }
+        }
+    }
+
+    private fun finalizePendingClose() {
+        val pending = pendingClose ?: return
+        pendingClose = null
+        val anchorNs = if (pending.lastFrameNs >= 0L) pending.lastFrameNs else pending.startNs
+        val endGapNs = pending.endNs - anchorNs
+        if (endGapNs >= freezeThresholdNs) {
+            freezes.add(
+                FreezeEvent(
+                    startNs = anchorNs,
+                    endNs = pending.endNs,
+                    durationMs = endGapNs / 1_000_000.0,
+                    kind = FreezeKind.INTERVAL_END_EDGE,
+                ),
+            )
+        }
+    }
+
+    private fun recordStartupTransition(renderTimeNs: Long) {
+        if (startupTransitionGapMs >= 0.0) return
+        if (startupFirstFrameNs < 0L) {
+            startupFirstFrameNs = renderTimeNs
+        } else {
+            startupTransitionGapMs = (renderTimeNs - startupFirstFrameNs).coerceAtLeast(0L) / 1_000_000.0
+        }
+    }
+
+    /** Record-only diagnostic: gap between the first and second rendered frames of the session (-1 if unknown). */
+    @Synchronized
+    internal fun startupTransitionGapMs(): Double = startupTransitionGapMs
+
+    /** End of the running post-READY cooldown, or null when the tracker is not in that cooldown. */
+    @Synchronized
+    internal fun pendingCooldownEndNs(): Long? =
+        if (phase == Phase.EXCLUDED_POST_READY_COOLDOWN) cooldownEndNs else null
+
     @Synchronized
     internal fun estimatedCallbackLagMs(): Double = estimatedCallbackLagNs() / 1_000_000.0
+
+    private inner class PendingClose(
+        val startNs: Long,
+        val endNs: Long,
+        var lastFrameNs: Long,
+    ) {
+        fun recordFrame(renderTimeNs: Long) {
+            recordGap(lastFrameNs, startNs, renderTimeNs)
+            lastFrameNs = renderTimeNs
+        }
+    }
 
     private fun recordCallbackDeliveryLag(rawLagNs: Long) {
         val clamped = rawLagNs.coerceIn(0L, MAX_CALLBACK_DELIVERY_LAG_NS)
@@ -351,7 +386,6 @@ class EligibleIntervalMetricsTracker(
         val maxFreezeMs: Double,
         val freezes: List<FreezeEvent>,
         val seekLatenciesMs: List<Long>,
-        val startupTransitionGapMs: Double = 0.0,
     )
 
     companion object {

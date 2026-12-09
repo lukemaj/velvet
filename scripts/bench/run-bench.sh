@@ -105,6 +105,7 @@ BENCH_DONE_SEEN=0
 SF_SUMMARY=""
 AUDIO_HAL_SUMMARY=""
 INTERFERENCE_REPORT=""
+CONTAMINATED=0
 
 while true; do
   NOW_TS="$(date +%s)"
@@ -122,7 +123,8 @@ while true; do
     kill "$INT_PID" 2>/dev/null || true
     wait "$INT_PID" 2>/dev/null || true
     INT_PID=""
-    INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1 || true)"
+    CONTAMINATED=0
+    INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
 
     SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk '/SurfaceView\[com\.velvet\.tv\.debug.*\(BLAST\)/{p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
     AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | LC_ALL=C awk '/^Output thread/{p=25} p>0{print;p--}' | LC_ALL=C grep -iE 'Output thread|HAL format|Processing format|Standby:|underrun|xrun|Frames written' | head -n 25 || true)"
@@ -171,4 +173,8 @@ if [[ -n "${OUT_DIR:-}" ]]; then
 fi
 
 adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+if [[ "$CONTAMINATED" -eq 1 ]]; then
+  echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
+  exit 3
+fi
 [[ "$BENCH_DONE_SEEN" -eq 1 ]]
