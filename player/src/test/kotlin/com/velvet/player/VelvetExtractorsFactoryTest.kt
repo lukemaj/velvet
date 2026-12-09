@@ -1,5 +1,13 @@
 package com.velvet.player
 
+import android.net.Uri
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.extractor.DefaultExtractorInput
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
@@ -10,8 +18,11 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.extractor.TrackOutput
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 @OptIn(UnstableApi::class)
+@RunWith(RobolectricTestRunner::class)
 class VelvetExtractorsFactoryTest {
 
     private class RecordingTrackOutput : TrackOutput {
@@ -78,6 +89,70 @@ class VelvetExtractorsFactoryTest {
         assertEquals(2, recorder.formats.size)
         assertEquals(MimeTypes.VIDEO_DOLBY_VISION, recorder.formats[1].sampleMimeType)
         assertEquals(1, recorder.metadataCount)
+    }
+
+    @Test
+    fun addsMatroskaRoleFlagsToTheTrackFormat() {
+        val recorder = RecordingTrackOutput()
+        val guarded = Eac3JocAndFormatGuardTrackOutput(recorder, C.TRACK_TYPE_AUDIO, extraRoleFlags = C.ROLE_FLAG_COMMENTARY)
+        guarded.format(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).setRoleFlags(C.ROLE_FLAG_MAIN).build())
+        assertEquals(C.ROLE_FLAG_MAIN or C.ROLE_FLAG_COMMENTARY, recorder.formats.single().roleFlags)
+    }
+
+    /** EBML element: id bytes, an 8-byte size, the data. */
+    private fun el(id: Long, data: ByteArray): ByteArray {
+        val idBytes = generateSequence(id) { it ushr 8 }.takeWhile { it != 0L }.map { it.toByte() }.toList().reversed().toByteArray()
+        val size = ByteArray(8).also { b -> b[0] = 0x01; for (i in 1..7) b[i] = (data.size.toLong() ushr (8 * (7 - i))).toByte() }
+        return idBytes + size + data
+    }
+    private fun el(id: Long, vararg children: ByteArray) = el(id, children.fold(ByteArray(0)) { acc, c -> acc + c })
+    private fun uint(id: Long, value: Long) = el(id, byteArrayOf(value.toByte()))
+    private fun str(id: Long, value: String) = el(id, value.toByteArray())
+    private fun float(id: Long, value: Float) = el(id, java.nio.ByteBuffer.allocate(4).putFloat(value).array())
+
+    private fun audioTrack(number: Long, legacy: String, bcp47: String?) = el(
+        0xAE,
+        uint(0xD7, number), uint(0x73C5, number), uint(0x83, 2), str(0x86, "A_AC3"),
+        str(0x22B59C, legacy),
+        *listOfNotNull(bcp47?.let { str(0x22B59D, it) }).toTypedArray(),
+        el(0xE1, float(0xB5, 48_000f), uint(0x9F, 2)),
+    )
+
+    @Test
+    fun matroskaLanguageBcp47IsPreferredOverTheLegacyLanguage() {
+        // A minimal MKV: two AC-3 tracks whose legacy Language is "por" and whose LanguageBCP47 is
+        // pt-BR and pt-PT, and a third with only the legacy Language.
+        val header = el(
+            0x1A45DFA3,
+            uint(0x4286, 1), uint(0x42F7, 1), uint(0x42F2, 4), uint(0x42F3, 8), str(0x4282, "matroska"), uint(0x4287, 4), uint(0x4285, 2),
+        )
+        val segment = el(
+            0x18538067,
+            el(0x1549A966, el(0x2AD7B1, byteArrayOf(0x0F, 0x42, 0x40))),
+            el(0x1654AE6B, audioTrack(1, "por", "pt-BR"), audioTrack(2, "por", "pt-PT"), audioTrack(3, "por", null)),
+            el(0x1F43B675, uint(0xE7, 0), el(0xA3, byteArrayOf(0x81.toByte(), 0, 0, 0x80.toByte(), 0x0B, 0x77, 0, 0))),
+        )
+        val file = header + segment
+        val extractor = VelvetExtractorsFactory().createExtractors().single { it is MatroskaJocAndFormatGuardExtractor }
+        val outputs = linkedMapOf<Int, RecordingTrackOutput>()
+        var tracksEnded = false
+        extractor.init(
+            object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = RecordingTrackOutput().also { outputs[id] = it }
+                override fun endTracks() {
+                    tracksEnded = true
+                }
+                override fun seekMap(seekMap: SeekMap) = Unit
+            },
+        )
+        val source = ByteArrayDataSource(file).apply { open(DataSpec(Uri.EMPTY)) }
+        val input = DefaultExtractorInput(source, 0, file.size.toLong())
+        val position = PositionHolder()
+        var guard = 0
+        while (!tracksEnded && guard++ < 1_000) {
+            if (extractor.read(input, position) == Extractor.RESULT_END_OF_INPUT) break
+        }
+        assertEquals(listOf("pt-br", "pt-pt", "pt"), outputs.values.map { it.formats.last().language?.lowercase() })
     }
 
     @Test

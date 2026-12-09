@@ -1,0 +1,28 @@
+package com.velvet.core.storage.data
+
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+
+/**
+ * Adds the viewer's per-title track memory ([TitleTrackMemoryEntity]) and per-stream subtitle
+ * timing ([SubtitleOffsetEntity]); every other table is untouched.
+ */
+val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `title_track_memory` (" +
+                "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `audioCodec` TEXT, `audioChannels` INTEGER, " +
+                "`audioLabel` TEXT, `audioRole` TEXT, `audioOrdinal` INTEGER, `subtitleState` TEXT, " +
+                "`subtitleLanguage` TEXT, `subtitleForced` INTEGER NOT NULL, " +
+                "`subtitleHearingImpaired` INTEGER NOT NULL, `subtitleLabel` TEXT, " +
+                "`subtitleExternal` INTEGER NOT NULL, `subtitleCommentary` INTEGER NOT NULL, " +
+                "`subtitleOrdinal` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`titleId`))",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `subtitle_offset` (" +
+                "`titleId` TEXT NOT NULL, `videoId` TEXT NOT NULL, `sourceKey` TEXT NOT NULL, " +
+                "`trackKey` TEXT NOT NULL, `offsetMs` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`titleId`, `videoId`, `sourceKey`, `trackKey`))",
+        )
+    }
+}

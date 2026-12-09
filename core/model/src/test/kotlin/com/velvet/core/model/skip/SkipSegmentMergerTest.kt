@@ -1,0 +1,248 @@
+package com.velvet.core.model.skip
+
+import com.velvet.core.model.skip.SkipSegmentType.CREDITS
+import com.velvet.core.model.skip.SkipSegmentType.INTRO
+import com.velvet.core.model.skip.SkipSegmentType.PREVIEW
+import com.velvet.core.model.skip.SkipSegmentType.RECAP
+import com.velvet.core.model.skip.SkipSource.ANI_SKIP
+import com.velvet.core.model.skip.SkipSource.CHAPTERS
+import com.velvet.core.model.skip.SkipSource.INTRO_DB
+import com.velvet.core.model.skip.SkipSource.THE_INTRO_DB
+import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
+import org.junit.Test
+
+class SkipSegmentMergerTest {
+
+    private fun seg(source: SkipSource, type: SkipSegmentType, start: Long?, end: Long?) =
+        SkipEvidence.Segment(source, type, start, end)
+
+    private fun scene(source: SkipSource, start: Long, end: Long?) = SkipEvidence.ProtectedScene(source, start, end)
+
+    private fun out(type: SkipSegmentType, start: Long, end: Long?, source: SkipSource) = SkipSegment(type, start, end, source)
+
+    private data class Case(
+        val name: String,
+        val evidence: List<SkipEvidence>,
+        val durationMs: Long?,
+        val expected: List<SkipSegment>,
+    )
+
+    private val cases = listOf(
+        Case(
+            "Skip Credits stops at a declared post-credits scene start",
+            listOf(seg(INTRO_DB, CREDITS, 100_000, null), scene(INTRO_DB, 150_000, 170_000)),
+            200_000,
+            listOf(out(CREDITS, 100_000, 150_000, INTRO_DB)),
+        ),
+        Case(
+            "a scene from another source protects the winning source's credits",
+            listOf(seg(THE_INTRO_DB, CREDITS, 100_000, 200_000), seg(INTRO_DB, CREDITS, 90_000, 200_000), scene(INTRO_DB, 160_000, null)),
+            200_000,
+            listOf(out(CREDITS, 100_000, 160_000, THE_INTRO_DB)),
+        ),
+        Case(
+            "content between two credits spans of one source is a scene; both spans stay",
+            listOf(seg(THE_INTRO_DB, CREDITS, 7_039_000, 7_512_000), seg(THE_INTRO_DB, CREDITS, 7_546_000, 7_561_000)),
+            7_600_000,
+            listOf(out(CREDITS, 7_039_000, 7_512_000, THE_INTRO_DB), out(CREDITS, 7_546_000, 7_561_000, THE_INTRO_DB)),
+        ),
+        Case(
+            "a gap scene found in one source clips a span that crosses it",
+            listOf(
+                seg(THE_INTRO_DB, CREDITS, 100_000, 120_000),
+                seg(THE_INTRO_DB, CREDITS, 130_000, 140_000),
+                seg(INTRO_DB, INTRO, 110_000, 135_000),
+            ),
+            null,
+            listOf(
+                out(CREDITS, 100_000, 120_000, THE_INTRO_DB),
+                out(INTRO, 110_000, 120_000, INTRO_DB),
+                out(CREDITS, 130_000, 140_000, THE_INTRO_DB),
+            ),
+        ),
+        Case(
+            "a span starting inside a scene restarts after it",
+            listOf(seg(INTRO_DB, CREDITS, 150_000, 190_000), scene(INTRO_DB, 140_000, 160_000)),
+            200_000,
+            listOf(out(CREDITS, 160_000, 190_000, INTRO_DB)),
+        ),
+        Case(
+            "a span starting inside a scene of unknown length is dropped",
+            listOf(seg(INTRO_DB, CREDITS, 150_000, 190_000), scene(CHAPTERS, 140_000, null)),
+            200_000,
+            emptyList(),
+        ),
+        Case(
+            "to-the-end credits with an unknown duration still stop at the scene",
+            listOf(seg(THE_INTRO_DB, CREDITS, 100_000, null), scene(INTRO_DB, 150_000, 170_000)),
+            null,
+            listOf(out(CREDITS, 100_000, 150_000, THE_INTRO_DB)),
+        ),
+        Case(
+            "per type the most trusted source wins whole; others fill missing types",
+            listOf(
+                seg(INTRO_DB, INTRO, 10_000, 70_000),
+                seg(THE_INTRO_DB, INTRO, 12_000, 60_000),
+                seg(CHAPTERS, INTRO, 11_000, 61_000),
+                seg(ANI_SKIP, RECAP, 0, 9_000),
+                seg(INTRO_DB, CREDITS, 1_300_000, 1_400_000),
+                seg(ANI_SKIP, CREDITS, 1_290_000, 1_400_000),
+            ),
+            1_400_000,
+            listOf(
+                out(RECAP, 0, 9_000, ANI_SKIP),
+                out(INTRO, 11_000, 61_000, CHAPTERS),
+                out(CREDITS, 1_300_000, 1_400_000, INTRO_DB),
+            ),
+        ),
+        Case(
+            "null start means the beginning, null end the duration",
+            listOf(seg(THE_INTRO_DB, INTRO, null, 23_346), seg(THE_INTRO_DB, CREDITS, 1_332_115, null)),
+            1_400_000,
+            listOf(out(INTRO, 0, 23_346, THE_INTRO_DB), out(CREDITS, 1_332_115, 1_400_000, THE_INTRO_DB)),
+        ),
+        Case(
+            "null end with unknown duration stays open",
+            listOf(seg(THE_INTRO_DB, CREDITS, 1_332_115, null)),
+            null,
+            listOf(out(CREDITS, 1_332_115, null, THE_INTRO_DB)),
+        ),
+        Case(
+            "clamped to the media, and empty, inverted, too short or out-of-media spans are dropped",
+            listOf(
+                seg(INTRO_DB, INTRO, 5_000, 5_500),
+                seg(INTRO_DB, RECAP, 9_000, 8_000),
+                seg(INTRO_DB, CREDITS, 90_000, 150_000),
+                seg(THE_INTRO_DB, PREVIEW, 120_000, 130_000),
+            ),
+            100_000,
+            listOf(out(CREDITS, 90_000, 100_000, INTRO_DB)),
+        ),
+        Case(
+            "a source whose spans are all unusable does not hide the next source",
+            listOf(seg(THE_INTRO_DB, CREDITS, 110_000, 120_000), seg(INTRO_DB, CREDITS, 90_000, 100_000)),
+            100_000,
+            listOf(out(CREDITS, 90_000, 100_000, INTRO_DB)),
+        ),
+        Case(
+            "a span swallowed by a scene does not hide the next source",
+            listOf(seg(CHAPTERS, CREDITS, 150_000, 160_000), scene(INTRO_DB, 140_000, null), seg(INTRO_DB, CREDITS, 100_000, 150_000)),
+            200_000,
+            listOf(out(CREDITS, 100_000, 140_000, INTRO_DB)),
+        ),
+        Case(
+            "a duration of zero or less is unknown",
+            listOf(seg(THE_INTRO_DB, CREDITS, 1_332_115, null)),
+            Long.MIN_VALUE + 1,
+            listOf(out(CREDITS, 1_332_115, null, THE_INTRO_DB)),
+        ),
+        Case(
+            "a scene gap shorter than a second still blocks a skip across it",
+            listOf(seg(THE_INTRO_DB, CREDITS, 100_000, 120_000), seg(THE_INTRO_DB, CREDITS, 120_500, 140_000), seg(INTRO_DB, RECAP, 110_000, 130_000)),
+            200_000,
+            listOf(out(CREDITS, 100_000, 120_000, THE_INTRO_DB), out(RECAP, 110_000, 120_000, INTRO_DB), out(CREDITS, 120_500, 140_000, THE_INTRO_DB)),
+        ),
+        Case(
+            "scenes are applied in time order whatever order the sources gave them",
+            listOf(seg(INTRO_DB, CREDITS, 150_000, 300_000), scene(THE_INTRO_DB, 155_000, 170_000), scene(INTRO_DB, 150_000, 160_000)),
+            300_000,
+            listOf(out(CREDITS, 170_000, 300_000, INTRO_DB)),
+        ),
+        Case(
+            "another cut reported: IntroDB credits are ignored, its intro and scenes kept",
+            listOf(
+                SkipEvidence.OtherCut(THE_INTRO_DB),
+                seg(INTRO_DB, INTRO, 10_000, 70_000),
+                seg(INTRO_DB, CREDITS, 7_000_000, 7_500_000),
+                scene(INTRO_DB, 7_400_000, null),
+                seg(ANI_SKIP, CREDITS, 7_100_000, 7_500_000),
+            ),
+            7_560_000,
+            listOf(out(INTRO, 10_000, 70_000, INTRO_DB), out(CREDITS, 7_100_000, 7_400_000, ANI_SKIP)),
+        ),
+        Case("no evidence", emptyList(), 100_000, emptyList()),
+    )
+
+    @Test
+    fun mergeTable() {
+        val failures = cases.mapNotNull { case ->
+            val actual = SkipSegmentMerger.merge(case.evidence, case.durationMs)
+            if (actual == case.expected) null else "${case.name}:\n  expected ${case.expected}\n  got      $actual"
+        }
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
+    }
+
+    @Test
+    fun chapterTitlesAreClassified() {
+        val chapters = listOf(
+            ContainerChapter("Previously on", 0),
+            ContainerChapter("Opening Credits", 30_000),
+            ContainerChapter("Chapter 3", 90_000),
+            ContainerChapter("Prologue", 95_000),
+            ContainerChapter(null, 100_000),
+            ContainerChapter("End Credits", 1_200_000),
+            ContainerChapter("Post-Credits Scene", 1_300_000),
+            ContainerChapter("ED", 1_330_000),
+            ContainerChapter("Preview", 1_390_000),
+        )
+        val expected = listOf(
+            seg(CHAPTERS, RECAP, 0, 30_000),
+            seg(CHAPTERS, INTRO, 30_000, 90_000),
+            seg(CHAPTERS, CREDITS, 1_200_000, 1_300_000),
+            scene(CHAPTERS, 1_300_000, 1_330_000),
+            seg(CHAPTERS, CREDITS, 1_330_000, 1_390_000),
+            seg(CHAPTERS, PREVIEW, 1_390_000, 1_400_000),
+        )
+        assertEquals(expected, SkipSegmentMerger.chapterEvidence(chapters.shuffled(java.util.Random(7)), 1_400_000))
+        assertEquals(
+            listOf(seg(CHAPTERS, INTRO, 0, null)),
+            SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("OP", 0)), null),
+        )
+    }
+
+    @Test
+    fun storyChaptersThatMerelyContainASkipWordSayNothing() {
+        val chapters = listOf(
+            ContainerChapter("Chapter 1", 0),
+            ContainerChapter("Alternate Ending", 80_000),
+            ContainerChapter("A Happy Ending", 85_000),
+            ContainerChapter("Next Time, Gadget", 88_000),
+            ContainerChapter("Previously Unseen Footage", 90_000),
+            ContainerChapter("The Opening Night", 93_000),
+            ContainerChapter("End Credits.", 98_000),
+        )
+        assertEquals(
+            listOf(seg(CHAPTERS, CREDITS, 98_000, 100_000)),
+            SkipSegmentMerger.chapterEvidence(chapters, 100_000),
+        )
+    }
+
+    @Test
+    fun creditsChaptersAroundTheFilmDoNotMakeItAProtectedScene() {
+        // Two "Credits" chapters with the film between them: chapters name their scenes, so the
+        // gap rule (for database sources) does not turn the film into a scene.
+        val chapters = listOf(ContainerChapter("Credits", 0), ContainerChapter("Story", 60_000), ContainerChapter("Credits", 5_000_000))
+        val evidence = SkipSegmentMerger.chapterEvidence(chapters, 5_400_000) + seg(INTRO_DB, RECAP, 70_000, 100_000)
+        assertEquals(
+            listOf(out(CREDITS, 0, 60_000, CHAPTERS), out(RECAP, 70_000, 100_000, INTRO_DB), out(CREDITS, 5_000_000, 5_400_000, CHAPTERS)),
+            SkipSegmentMerger.merge(evidence, 5_400_000),
+        )
+    }
+
+    @Test
+    fun chaptersFeedTheMergerAndTheirSceneProtectsCredits() {
+        val chapters = listOf(
+            ContainerChapter("Episode", 0),
+            ContainerChapter("Credits", 1_200_000),
+            ContainerChapter("Mid-credits scene", 1_250_000),
+            ContainerChapter("Credits", 1_280_000),
+        )
+        val evidence = SkipSegmentMerger.chapterEvidence(chapters, 1_300_000) +
+            seg(INTRO_DB, CREDITS, 1_190_000, 1_300_000)
+        assertEquals(
+            listOf(out(CREDITS, 1_200_000, 1_250_000, CHAPTERS), out(CREDITS, 1_280_000, 1_300_000, CHAPTERS)),
+            SkipSegmentMerger.merge(evidence, 1_300_000),
+        )
+    }
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (v0.3.9)
+
 ## [0.3.9] - 2026-12-09
 
 ### Changed
