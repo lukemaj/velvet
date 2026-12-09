@@ -320,4 +320,25 @@ class DetailsStateTest {
         assertEquals("Season 1", seasonLabel(1))
         assertEquals("Season 2", seasonLabel(2))
     }
+
+    @Test
+    fun ratingsEnrichmentAndLiveEpisodeProgressCoexistOnSeries() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        asyncRatings = { gate.await() }
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 1, fraction = 0.4f, remainingMinutes = 20))
+
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(0.4f, state.episodeProgress(1)?.fraction)
+
+        gate.complete(com.velvet.feature.api.TitleRatings(trakt = "8.8", imdb = "9.0"))
+        runCurrent()
+        assertEquals(listOf("Trakt 8.8", "IMDb 9.0"), state.details?.title?.ratings?.chips())
+        assertEquals(0.4f, state.episodeProgress(1)?.fraction)
+
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.6f, remainingMinutes = 15))
+        runCurrent()
+        assertEquals(listOf("Trakt 8.8", "IMDb 9.0"), state.details?.title?.ratings?.chips())
+        assertEquals(0.6f, state.episodeProgress(2)?.fraction)
+    }
 }
