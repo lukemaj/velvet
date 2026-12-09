@@ -374,6 +374,7 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
             sizeBytes = labels.sizeBytes,
             infoHash = torrent?.infoHash,
             fileIdx = torrent?.fileIdx,
+            subtitleSignature = subtitles.joinToString(",") { "${it.lang}:${it.id}:${it.label.orEmpty()}" },
         ),
     )
 }

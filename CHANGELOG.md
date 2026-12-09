@@ -10,25 +10,31 @@
 
 ### Changed
 
-- Milestone 4 original language: forward-merge feat/ratings (1206dc0, v0.4.2) and pass originalLanguage through refreshed source fallback
+- Milestone 4 original language: forward-merge feat/ratings (v0.4.2) and pass originalLanguage through refreshed source fallback
 
 ## [0.4.2] - 2026-12-09
 
 ### Changed
 
-- Milestone 4 ratings: forward-merge feat/m4-ui-wiring (fb251a9, v0.4.1) and verify ratings with live episode progress
+- Milestone 4 ratings: forward-merge feat/m4-ui-wiring (v0.4.1) and verify ratings with live episode progress
 
 ## [0.4.1] - 2026-12-09
 
 ### Changed
 
-- Milestone 4 UI wiring: track menus, subtitle timing, skip prompt, and forward-merge of feat/m4-core-logic (34ebab2, v0.4.0)
+- Milestone 4 UI wiring: track menus, subtitle timing, skip prompt, lazy external subtitles, and forward-merge of feat/m4-core-logic (v0.4.0)
 
 ## [0.4.0] - 2026-12-09
 
 ### Added
 
-- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (660b5c2, v0.3.6)
+- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (89ae2df, v0.3.7)
+
+## [0.3.7] - 2026-12-09
+
+### Changed
+
+- Milestone 3 pre-merge fixes: resume pending Watch Next episode on onStart, supersede pending lookups on Back/navigation, preserve chosen row for shared-stream options, and guard PlayerState start against post-release engine creation
 
 ## [0.3.6] - 2026-12-09
 
