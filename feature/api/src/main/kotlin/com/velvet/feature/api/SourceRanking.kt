@@ -182,6 +182,7 @@ fun stableStreamKey(
     sizeBytes: Long?,
     infoHash: String? = null,
     fileIdx: Int? = null,
+    subtitleSignature: String = "",
 ): String {
     val identity = listOf(
         addonId.trim(),
@@ -194,6 +195,7 @@ fun stableStreamKey(
         sizeBytes?.toString().orEmpty(),
         infoHash.orEmpty().lowercase(),
         fileIdx?.toString().orEmpty(),
+        subtitleSignature.trim(),
     ).joinToString("\u0000")
     return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
 }
@@ -242,7 +244,9 @@ fun matchRefreshedSourceIndex(
     if (exactStream != null) {
         val exactMatches = fresh.indices.filter { fresh[it].stream?.let(::sourceFingerprint) == exactStream }
         if (exactMatches.isNotEmpty()) {
-            return exactMatches.getOrElse(preferredOccurrence) { exactMatches.first() }
+            val sameIdentityExact = exactMatches.filter { fresh[it].sameStableIdentityAs(wanted) }
+            val pool = sameIdentityExact.ifEmpty { exactMatches }
+            return pool.getOrElse(preferredOccurrence) { pool.first() }
         }
     }
     val stableMatches = fresh.indices.filter { fresh[it].sameStableIdentityAs(wanted) }
