@@ -7823,4 +7823,117 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_repeatRemoveAfterPromotedRemovalTrakt503ReturnsQueuedOfflineAndRetainsOrder() = runTest {
+        val prefsName = "issue16_r6_repeat_rem_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
+
+        installR15StremioRemote()
+        val baseStremioDispatcher = stremioServer.dispatcher
+        val failGetForId = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val traktRemoveFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val traktAddFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val traktOps = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val peek = request.body.clone().readUtf8()
+                val blockedId = failGetForId.get()
+                if (request.path == "/api/datastoreGet" && blockedId != null && peek.contains("\"$blockedId\"")) {
+                    return MockResponse().setResponseCode(503)
+                }
+                return baseStremioDispatcher.dispatch(request)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> {
+                    if (traktAddFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        traktOps.add("add")
+                        MockResponse().setResponseCode(201)
+                            .setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                "/sync/watchlist/remove" -> {
+                    if (traktRemoveFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        traktOps.add("remove")
+                        MockResponse().setResponseCode(200)
+                            .setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            // 1. Seed key1 on watchlist, queue deferred REMOVE (id=1), then queue newer ADD for key2 (id=2).
+            val imdb1 = MetaPreview("tt6660001", "movie", "Repeat Remove Order Movie")
+            val tmdb1 = MetaPreview("tmdb:6660001", "movie", "Repeat Remove Order Movie")
+            val ids1 = TraktMediaIds(imdb = "tt6660001", tmdb = 6660001)
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(imdb1, add = true, explicitIds = ids1))
+            traktOps.clear()
+
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(imdb1, add = false))
+
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            failGetForId.set(imdb1.id)
+            traktAddFails.set(true)
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(tmdb1, add = true, explicitIds = ids1))
+            failGetForId.set(null)
+            traktAddFails.set(false)
+
+            // 2. Flush promotes id=1 in-place (deleting local watchlist_items row) and hits Trakt 503.
+            traktRemoveFails.set(true)
+            val failedFlush = owned.account.flushOfflineQueue()
+            assertEquals(0, failedFlush.succeeded)
+            assertEquals(2, failedFlush.failed)
+            assertTrue(traktOps.isEmpty())
+
+            // 3. Repeating toggleWatchlist(imdb1, add = false) while Trakt 503 persists MUST return QueuedOffline
+            //    (never Synced before Trakt acks!) and retain queue order ahead of key2's ADD!
+            assertEquals(
+                "repeat remove while promoted Trakt removal is unacknowledged must return QueuedOffline",
+                WatchlistToggleResult.QueuedOffline,
+                owned.watchlist.toggleWatchlist(imdb1, add = false),
+            )
+            assertTrue("repeat remove must not overtake or trigger newer ADD while 503 persists", traktOps.isEmpty())
+
+            // 4. Trakt recovers: flush sends REMOVE (key1) FIRST, then ADD (key2) SECOND!
+            traktRemoveFails.set(false)
+            val recoveredFlush = owned.account.flushOfflineQueue()
+            assertEquals(2, recoveredFlush.succeeded)
+            assertEquals(0, recoveredFlush.failed)
+            assertEquals(listOf("remove", "add"), traktOps.toList())
+
+            // 5. Repeat remove AFTER Trakt recovers directly sends & acks the queued removal and returns Synced.
+            traktOps.clear()
+            val imdb2 = MetaPreview("tt6660002", "movie", "Repeat Remove Ack Movie")
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(imdb2, add = true))
+            traktOps.clear()
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(imdb2, add = false))
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            traktRemoveFails.set(true)
+            assertEquals(1, owned.account.flushOfflineQueue().failed)
+
+            traktRemoveFails.set(false)
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(imdb2, add = false))
+            assertEquals(listOf("remove"), traktOps.toList())
+            assertEquals(0, owned.account.flushOfflineQueue().succeeded)
+        } finally {
+            owned.closeActor()
+        }
+    }
 }

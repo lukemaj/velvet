@@ -3451,6 +3451,7 @@ class DefaultVelvetDataClient private constructor(
             val startTrakt = plan.traktSession as? TraktSessionState.Connected
             val maxSupersededId = plan.maxSupersededId
             var enqueuedRowId: Long? = null
+            var pendingTraktRemoveRowId: Long? = null
             var traktEnqueueFailure: WatchlistToggleResult? = null
             var noLocalTraktRow = false
             var deferredAlreadyHandled = false
@@ -3530,6 +3531,15 @@ class DefaultVelvetDataClient private constructor(
                                     maxId = maxSupersededId,
                                 )
                             }
+                            // Preserve any already-queued Trakt removal for this key in place so
+                            // repeating remove after local watchlist_items deletion (e.g. promoted
+                            // deferred removal hitting Trakt 503) never bypasses the pending row
+                            // or reorders it behind newer intents.
+                            pendingTraktRemoveRowId = database.offlineMutationDao().findByDedupeKey(
+                                accountScope = liveTrakt.accountScope,
+                                mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE,
+                                dedupeKey = key.storageKey,
+                            )?.id
                             notifyAccountChangedInActor()
                         }
                     }
@@ -3818,8 +3828,9 @@ class DefaultVelvetDataClient private constructor(
                 return WatchlistToggleExecutionOutcome(failure, deferredOutcome)
             }
 
-            // 4. Stremio and local commit/cancellation succeeded. If Trakt has no mutation, done.
-            if (startTrakt == null || traktMutation == null) {
+            // 4. Stremio and local commit/cancellation succeeded. If Trakt has no mutation and no
+            //    already-queued Trakt removal is still pending for this key, done.
+            if (startTrakt == null || (traktMutation == null && pendingTraktRemoveRowId == null)) {
                 if (deferredRowId != null) {
                     runActorNonCancellable {
                         database.offlineMutationDao().deleteByIdAndType(
@@ -3834,12 +3845,13 @@ class DefaultVelvetDataClient private constructor(
                 )
             }
 
-            // 4. Send ordered durable Trakt mutation and map through the single result table.
+            // 5. Send ordered durable Trakt mutation and map through the single result table.
             //    Remove the active outcome slot in finally so it is retained until consumed or cancelled
             //    without any bounded LRU eviction.
-            val rowId = enqueuedRowId
+            val rowId = enqueuedRowId ?: pendingTraktRemoveRowId
+            val trackActiveSlot = enqueuedRowId != null && deferredRowId == null
             val traktSendResult = try {
-                if (deferredRowId == null) {
+                if (trackActiveSlot) {
                     onBeforeDirectTraktWatchlistSend?.invoke()
                 }
                 // Older queued intents go first; when replaying from flush/in-order queue, earlier
@@ -3852,7 +3864,7 @@ class DefaultVelvetDataClient private constructor(
                         expectedTraktKey = startTrakt.key,
                         dedupeKey = key.storageKey,
                         expectedRowId = rowId,
-                        reportActiveToggleOutcome = deferredRowId == null,
+                        reportActiveToggleOutcome = trackActiveSlot,
                     )
                 } else {
                     runActorNonCancellable {
@@ -3862,12 +3874,13 @@ class DefaultVelvetDataClient private constructor(
                                 TraktMutationSendResult.SESSION_CHANGED
                             database.offlineMutationDao().findById(rowId) != null ->
                                 TraktMutationSendResult.QUEUED_OFFLINE
-                            else -> activeToggleOutcomeSlots[rowId] ?: TraktMutationSendResult.ALREADY_HANDLED
+                            else -> (if (trackActiveSlot) activeToggleOutcomeSlots[rowId] else null)
+                                ?: TraktMutationSendResult.ALREADY_HANDLED
                         }
                     }
                 }
             } finally {
-                if (deferredRowId == null && rowId != null) {
+                if (trackActiveSlot && rowId != null) {
                     runActorNonCancellable { activeToggleOutcomeSlots.remove(rowId) }
                 }
             }
