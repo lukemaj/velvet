@@ -18,6 +18,7 @@ class TrackSelectionEngineTest {
         default: Boolean = false,
         commentary: Boolean = false,
         describesVideo: Boolean = false,
+        codec: String? = null,
     ) = AudioTrackCandidate(
         ref = TrackRef(index, 0),
         language = language,
@@ -28,6 +29,7 @@ class TrackSelectionEngineTest {
         output = output,
         isAtmos = atmos,
         channelCount = channels,
+        codec = codec,
     )
 
     private fun sub(
@@ -59,6 +61,12 @@ class TrackSelectionEngineTest {
     )
 
     private fun pick(index: Int) = AudioChoice.Track(TrackRef(index, 0))
+
+    private companion object {
+        const val AC3 = "audio/ac3"
+        const val EAC3 = "audio/eac3"
+        const val TRUEHD = "audio/true-hd"
+    }
 
     // Defaults are the user's settings: audio English then Polish, spoken = the audio list,
     // subtitles in English.
@@ -111,8 +119,42 @@ class TrackSelectionEngineTest {
             TrackPreferences(audioLanguages = listOf("zh-Hant", "zh-Hans")),
         ),
         AudioCase("ISO 639-2 bibliographic and BCP 47 forms match", listOf(audio(0, "en-US"), audio(1, "ger")), pick(1), TrackPreferences(audioLanguages = listOf("deu"))),
-        AudioCase("a remembered pick for the title wins", listOf(audio(0, "en", PASSTHROUGH, channels = 8), audio(1, "ja")), pick(1), memory = TitleTrackMemory(audioLanguage = "jpn")),
-        AudioCase("a remembered language this file lacks falls back to the list", listOf(audio(0, "de"), audio(1, "en")), pick(1), memory = TitleTrackMemory(audioLanguage = "ja")),
+        AudioCase(
+            "a remembered pick for the title wins",
+            listOf(audio(0, "en", PASSTHROUGH, channels = 8), audio(1, "jpn")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 1)),
+        ),
+        AudioCase(
+            "a remembered stereo pick stays stereo",
+            listOf(audio(0, "en", PASSTHROUGH, channels = 6, atmos = true, codec = EAC3), audio(1, "en", PASSTHROUGH, channels = 2, codec = AC3, label = "Stereo")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", standard = true, ordinal = 3)),
+        ),
+        AudioCase(
+            "a remembered pick is found by codec and channels when the label changed",
+            listOf(audio(0, "en", PASSTHROUGH, channels = 6, atmos = true, codec = EAC3), audio(1, "en", DECODED, channels = 8, codec = TRUEHD, label = "Dolby TrueHD")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", TRUEHD, 8, "TrueHD 7.1", standard = true, ordinal = 0)),
+        ),
+        AudioCase(
+            "a hand-picked commentary track is restored",
+            listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", DECODED, channels = 2, codec = AC3, label = "Director's Commentary")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", standard = false, ordinal = 2)),
+        ),
+        AudioCase(
+            "position is the last resort within the remembered language",
+            listOf(audio(0, "en", channels = 6), audio(1, "en", channels = 2)),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", "audio/x-unknown", 7, null, standard = true, ordinal = 1)),
+        ),
+        AudioCase(
+            "a remembered language this file lacks falls back to the list",
+            listOf(audio(0, "de"), audio(1, "en")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 0)),
+        ),
         AudioCase("no audio tracks: leave it to the player", emptyList(), AudioChoice.PlayerDefault),
     )
 
@@ -145,6 +187,18 @@ class TrackSelectionEngineTest {
         TextCase("spoken audio: forced detected from the label", "pl", listOf(sub(0, "pl"), sub(1, "pol", label = "Polski (forced)")), subPick(1)),
         TextCase("spoken audio: a forced track in another language stays off", "pl", listOf(sub(0, "en", forced = true)), TextChoice.Off),
         TextCase("spoken audio: embedded forced before addon forced", "en", listOf(sub(0, "en", forced = true, external = true), sub(1, "en", forced = true)), subPick(1)),
+        TextCase("spoken audio: a non-forced label is not forced", "en", listOf(sub(0, "en", label = "English (non-forced)"), sub(1, "en", label = "Not Forced")), TextChoice.Off),
+        TextCase("spoken audio: forced as a whole word", "en", listOf(sub(0, "en", label = "Unforced"), sub(1, "en", label = "Forced Narrative")), subPick(1)),
+        TextCase(
+            "spoken audio: a commentary track is never the forced one",
+            "en",
+            listOf(sub(0, "en", forced = true, commentary = true), sub(1, "en", forced = true, label = "Commentary"), sub(2, "en", forced = true)),
+            subPick(2),
+        ),
+        TextCase("spoken audio: only commentary forced tracks stay off", "en", listOf(sub(0, "en", forced = true, commentary = true)), TextChoice.Off),
+        TextCase("unspoken audio: forced listed first is not the full subtitle", "ja", listOf(sub(0, "en", forced = true), sub(1, "en")), subPick(1)),
+        TextCase("unspoken audio: SDH listed first loses to standard", "ja", listOf(sub(0, "en", sdh = true), sub(1, "en")), subPick(1)),
+        TextCase("unspoken audio: a non-forced label is a full subtitle", "ja", listOf(sub(0, "en", label = "English non-forced")), subPick(0)),
         TextCase("audio of unknown language: treated as spoken", null, listOf(sub(0, "en")), TextChoice.Off),
         TextCase("unspoken audio: English full subtitles, not SDH, forced or commentary", "ja", englishSet + sub(3, "en", label = "Commentary"), subPick(0)),
         TextCase(
@@ -198,6 +252,20 @@ class TrackSelectionEngineTest {
             TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = true, label = "English SDH")),
         ),
         TextCase(
+            "remembered flags come before the label",
+            "ja",
+            listOf(sub(0, "en", label = "English", sdh = true), sub(1, "en", label = "Full")),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English")),
+        ),
+        TextCase(
+            "remembered addon pick beats an embedded track with the same label",
+            "ja",
+            listOf(sub(0, "en", label = "English"), sub(1, "en", label = "English", external = true)),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English", external = true)),
+        ),
+        TextCase(
             "a remembered pick wins over spoken-audio off",
             "en",
             listOf(sub(0, "pl")),
@@ -232,10 +300,13 @@ class TrackSelectionEngineTest {
         val episode1Audio = listOf(audio(0, "en", PASSTHROUGH), audio(1, "ja"))
         val episode1Subs = listOf(sub(0, "en", label = "Signs"), sub(1, "en", label = "Full Dialogue"))
         val memory = TitleTrackMemory(
-            audioLanguage = TrackSelectionEngine.rememberAudio(episode1Audio[1]),
+            audio = TrackSelectionEngine.rememberAudio(episode1Audio, episode1Audio[1]),
             subtitle = TrackSelectionEngine.rememberSubtitle(episode1Subs[1]),
         )
-        assertEquals(TitleTrackMemory("ja", SubtitleMemory.Track("en", false, false, "Full Dialogue")), memory)
+        assertEquals(
+            TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 1), SubtitleMemory.Track("en", false, false, "Full Dialogue")),
+            memory,
+        )
 
         val episode2Audio = listOf(audio(3, "jpn"), audio(4, "eng", PASSTHROUGH))
         val episode2Subs = listOf(sub(5, "eng", label = "Full Dialogue"), sub(6, "eng", label = "Signs"))

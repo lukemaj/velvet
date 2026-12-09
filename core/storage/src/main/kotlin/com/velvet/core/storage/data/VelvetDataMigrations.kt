@@ -11,16 +11,17 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS `title_track_memory` (" +
-                "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `subtitleState` TEXT, " +
+                "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `audioCodec` TEXT, `audioChannels` INTEGER, " +
+                "`audioLabel` TEXT, `audioStandard` INTEGER, `audioOrdinal` INTEGER, `subtitleState` TEXT, " +
                 "`subtitleLanguage` TEXT, `subtitleForced` INTEGER NOT NULL, " +
                 "`subtitleHearingImpaired` INTEGER NOT NULL, `subtitleLabel` TEXT, " +
-                "`updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`titleId`))",
+                "`subtitleExternal` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`titleId`))",
         )
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS `subtitle_offset` (" +
                 "`titleId` TEXT NOT NULL, `videoId` TEXT NOT NULL, `sourceKey` TEXT NOT NULL, " +
-                "`offsetMs` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
-                "PRIMARY KEY(`titleId`, `videoId`, `sourceKey`))",
+                "`trackKey` TEXT NOT NULL, `offsetMs` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`titleId`, `videoId`, `sourceKey`, `trackKey`))",
         )
     }
 }

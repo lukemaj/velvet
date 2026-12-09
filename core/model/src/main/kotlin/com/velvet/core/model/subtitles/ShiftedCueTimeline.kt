@@ -57,29 +57,23 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
         }
     }
 
-    /** Whether anything is left to show at or after [positionUs] with [offsetUs] applied. */
-    fun hasCuesAtOrAfter(positionUs: Long, offsetUs: Long): Boolean {
-        val t = positionUs - offsetUs
-        return entries.indices.any { i -> entries[i].startUs >= t || covers(i, t) }
-    }
-
     /**
-     * Drops entries that ended more than [retainUs] before the shifted position. What is kept is
-     * what a later offset change by up to [retainUs] can bring back on screen.
+     * The next time after [positionUs] (with [offsetUs] applied, in renderer time) at which the cues
+     * on screen change: a later entry starts or a showing one ends. Null when nothing will change,
+     * which is the end for a finished stream even if an open-ended entry is still on screen.
      */
-    fun discardEndedBefore(positionUs: Long, offsetUs: Long, retainUs: Long) {
-        val cutoff = positionUs - offsetUs - retainUs
-        val keepFrom = when (mode) {
-            // A replacing entry ends when the next one starts, so only drop entries before the one
-            // that was showing at the cutoff.
-            Mode.REPLACE -> entries.indexOfLast { it.startUs <= cutoff }.coerceAtLeast(0)
-            Mode.MERGE -> 0
+    fun nextChangeAfter(positionUs: Long, offsetUs: Long): Long? {
+        val t = positionUs - offsetUs
+        var next: Long? = null
+        for (i in entries.indices) {
+            val start = entries[i].startUs
+            val candidate = when {
+                start > t -> start
+                else -> endOf(i)?.takeIf { it > t }
+            } ?: continue
+            if (next == null || candidate < next) next = candidate
         }
-        val ended = entries.indices
-            .filter { i -> i < keepFrom || endOf(i)?.let { it <= cutoff } == true }
-            .map { entries[it] }
-            .toSet()
-        entries.removeAll(ended)
+        return next?.let { it + offsetUs }
     }
 
     fun clear() = entries.clear()

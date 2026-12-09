@@ -5,23 +5,31 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Transaction
-import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.AudioMemory
 import com.velvet.core.model.tracks.SubtitleMemory
+import com.velvet.core.model.tracks.TitleTrackMemory
 
 /**
- * The audio and subtitle choice the viewer last made by hand for one title (series or movie), keyed by its
- * Stremio meta id. [subtitleState] is null when no subtitle choice was made, [SUBTITLE_OFF] or
- * [SUBTITLE_TRACK]; the subtitle columns describe the track only for [SUBTITLE_TRACK].
+ * The audio and subtitle choice the viewer last made by hand for one title (series or movie),
+ * keyed by its Stremio meta id. The audio columns hold an [AudioMemory] when [audioOrdinal] is set.
+ * [subtitleState] is null when no subtitle choice was made, [SUBTITLE_OFF] or [SUBTITLE_TRACK]; the
+ * subtitle columns describe the track only for [SUBTITLE_TRACK].
  */
 @Entity(tableName = "title_track_memory")
 data class TitleTrackMemoryEntity(
     @PrimaryKey val titleId: String,
     val audioLanguage: String?,
+    val audioCodec: String?,
+    val audioChannels: Int?,
+    val audioLabel: String?,
+    val audioStandard: Boolean?,
+    val audioOrdinal: Int?,
     val subtitleState: String?,
     val subtitleLanguage: String?,
     val subtitleForced: Boolean,
     val subtitleHearingImpaired: Boolean,
     val subtitleLabel: String?,
+    val subtitleExternal: Boolean,
     val updatedAtMs: Long,
 ) {
     companion object {
@@ -37,17 +45,31 @@ abstract class TitleTrackMemoryDao {
 
     @Query(
         "INSERT OR IGNORE INTO title_track_memory " +
-            "(titleId, subtitleForced, subtitleHearingImpaired, updatedAtMs) VALUES (:titleId, 0, 0, :nowMs)",
+            "(titleId, subtitleForced, subtitleHearingImpaired, subtitleExternal, updatedAtMs) " +
+            "VALUES (:titleId, 0, 0, 0, :nowMs)",
     )
     protected abstract suspend fun ensureRow(titleId: String, nowMs: Long)
 
-    @Query("UPDATE title_track_memory SET audioLanguage = :language, updatedAtMs = :nowMs WHERE titleId = :titleId")
-    protected abstract suspend fun updateAudio(titleId: String, language: String?, nowMs: Long)
+    @Query(
+        "UPDATE title_track_memory SET audioLanguage = :language, audioCodec = :codec, " +
+            "audioChannels = :channels, audioLabel = :label, audioStandard = :standard, " +
+            "audioOrdinal = :ordinal, updatedAtMs = :nowMs WHERE titleId = :titleId",
+    )
+    protected abstract suspend fun updateAudio(
+        titleId: String,
+        language: String?,
+        codec: String?,
+        channels: Int,
+        label: String?,
+        standard: Boolean,
+        ordinal: Int,
+        nowMs: Long,
+    )
 
     @Query(
         "UPDATE title_track_memory SET subtitleState = :state, subtitleLanguage = :language, " +
             "subtitleForced = :forced, subtitleHearingImpaired = :hearingImpaired, subtitleLabel = :label, " +
-            "updatedAtMs = :nowMs WHERE titleId = :titleId",
+            "subtitleExternal = :external, updatedAtMs = :nowMs WHERE titleId = :titleId",
     )
     protected abstract suspend fun updateSubtitle(
         titleId: String,
@@ -56,13 +78,17 @@ abstract class TitleTrackMemoryDao {
         forced: Boolean,
         hearingImpaired: Boolean,
         label: String?,
+        external: Boolean,
         nowMs: Long,
     )
 
     @Transaction
-    open suspend fun setAudio(titleId: String, language: String?, nowMs: Long) {
+    open suspend fun setAudio(titleId: String, memory: AudioMemory, nowMs: Long) {
         ensureRow(titleId, nowMs)
-        updateAudio(titleId, language, nowMs)
+        updateAudio(
+            titleId, memory.language, memory.codec, memory.channelCount, memory.label, memory.standard,
+            memory.ordinal, nowMs,
+        )
     }
 
     @Transaction
@@ -73,10 +99,11 @@ abstract class TitleTrackMemoryDao {
         forced: Boolean,
         hearingImpaired: Boolean,
         label: String?,
+        external: Boolean,
         nowMs: Long,
     ) {
         ensureRow(titleId, nowMs)
-        updateSubtitle(titleId, state, language, forced, hearingImpaired, label, nowMs)
+        updateSubtitle(titleId, state, language, forced, hearingImpaired, label, external, nowMs)
     }
 
     @Query("DELETE FROM title_track_memory WHERE titleId = :titleId")
@@ -90,12 +117,12 @@ class TitleTrackMemoryStore(
 ) {
     suspend fun get(titleId: String): TitleTrackMemory? = dao.get(titleId)?.toModel()
 
-    suspend fun rememberAudio(titleId: String, language: String?) = dao.setAudio(titleId, language, nowMs())
+    suspend fun rememberAudio(titleId: String, memory: AudioMemory) = dao.setAudio(titleId, memory, nowMs())
 
     suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
         when (memory) {
             SubtitleMemory.Off ->
-                dao.setSubtitle(titleId, TitleTrackMemoryEntity.SUBTITLE_OFF, null, false, false, null, nowMs())
+                dao.setSubtitle(titleId, TitleTrackMemoryEntity.SUBTITLE_OFF, null, false, false, null, false, nowMs())
             is SubtitleMemory.Track -> dao.setSubtitle(
                 titleId,
                 TitleTrackMemoryEntity.SUBTITLE_TRACK,
@@ -103,6 +130,7 @@ class TitleTrackMemoryStore(
                 memory.forced,
                 memory.hearingImpaired,
                 memory.label,
+                memory.external,
                 nowMs(),
             )
         }
@@ -111,11 +139,13 @@ class TitleTrackMemoryStore(
     suspend fun forget(titleId: String) = dao.delete(titleId)
 
     private fun TitleTrackMemoryEntity.toModel() = TitleTrackMemory(
-        audioLanguage = audioLanguage,
+        audio = audioOrdinal?.let { ordinal ->
+            AudioMemory(audioLanguage, audioCodec, audioChannels ?: 0, audioLabel, audioStandard ?: true, ordinal)
+        },
         subtitle = when (subtitleState) {
             TitleTrackMemoryEntity.SUBTITLE_OFF -> SubtitleMemory.Off
             TitleTrackMemoryEntity.SUBTITLE_TRACK ->
-                SubtitleMemory.Track(subtitleLanguage, subtitleForced, subtitleHearingImpaired, subtitleLabel)
+                SubtitleMemory.Track(subtitleLanguage, subtitleForced, subtitleHearingImpaired, subtitleLabel, subtitleExternal)
             else -> null
         },
     )

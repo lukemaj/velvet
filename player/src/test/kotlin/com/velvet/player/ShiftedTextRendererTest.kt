@@ -69,7 +69,7 @@ class ShiftedTextRendererTest {
             }
             val sample = samples[next++]
             val bytes = encoder.encode(
-                listOf(Cue.Builder().setText(sample.text).build()),
+                if (sample.text.isEmpty()) emptyList() else listOf(Cue.Builder().setText(sample.text).build()),
                 sample.durationMs?.let { it * 1000 } ?: C.TIME_UNSET,
             )
             buffer.ensureSpaceForWrite(bytes.size)
@@ -96,6 +96,7 @@ class ShiftedTextRendererTest {
     )
 
     private val srt = listOf(Sample("A", 1_000, 2_000), Sample("B", 2_000, 2_000), Sample("C", 10_000, 2_000))
+    private val pgs = listOf(Sample("A", 1_000, null), Sample("", 2_000, null), Sample("B", 3_000, null), Sample("", 4_000, null))
     private val tx3g = listOf(Sample("A", 1_000, null), Sample("B", 3_000, null), Sample("C", 5_000, 1_000))
 
     private val scenarios = listOf(
@@ -143,6 +144,30 @@ class ShiftedTextRendererTest {
             ),
         ),
         Scenario(
+            "a paused offset change of ten minutes brings back cues read long ago",
+            Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
+            srt + Sample("D", 610_000, 1_000),
+            listOf(
+                At(610_500, listOf("D")),
+                Offset(609_000, 610_500, listOf("A")),
+                Offset(0, 610_500, listOf("D")),
+            ),
+        ),
+        Scenario(
+            "replacing cues with empty clears (PGS): shifted both ways",
+            Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE,
+            pgs,
+            listOf(
+                At(1_500, listOf("A")),
+                At(2_500, emptyList()),
+                At(3_500, listOf("B")),
+                At(4_500, emptyList()),
+                Offset(-1_000, 1_500, emptyList()),
+                Offset(-2_000, 1_500, listOf("B")),
+                Offset(1_500, 4_500, listOf("B")),
+            ),
+        ),
+        Scenario(
             "no offset matches the cue times",
             Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
             srt,
@@ -159,16 +184,21 @@ class ShiftedTextRendererTest {
         }
     }
 
+    private val period = MediaSource.MediaPeriodId(Any())
+
+    private fun cuesFormat(behavior: Int, id: String = "1") = Format.Builder()
+        .setId(id)
+        .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
+        .setCueReplacementBehavior(behavior)
+        .build()
+
     private fun enabled(behavior: Int, samples: List<Sample>): Triple<ShiftedTextRenderer, CuesStream, RecordingOutput> {
         val output = RecordingOutput()
         val renderer = ShiftedTextRenderer(output, outputLooper = null)
-        val format = Format.Builder()
-            .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
-            .setCueReplacementBehavior(behavior)
-            .build()
+        val format = cuesFormat(behavior)
         val stream = CuesStream(format, samples)
         renderer.init(0, PlayerId.UNSET, Clock.DEFAULT)
-        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, MediaSource.MediaPeriodId(Any()))
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, period)
         // A single item: its only period is the final stream, so end of stream is final.
         renderer.setCurrentStreamFinal()
         renderer.start()
@@ -217,6 +247,46 @@ class ShiftedTextRendererTest {
         assertFalse(renderer.isEnded)
         renderer.render(13_000_000, 0)
         assertTrue(renderer.isEnded)
+    }
+
+    @Test
+    fun endsAtEndOfStreamDespiteAnOpenEndedEmptyClear() {
+        val (renderer, _, output) = enabled(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, pgs)
+        renderer.render(3_500_000, 0)
+        assertEquals(listOf("B"), output.onScreen)
+        assertFalse(renderer.isEnded)
+        renderer.render(4_500_000, 0)
+        assertTrue(renderer.isEnded)
+    }
+
+    @Test
+    fun theOffsetAndEarlierCuesSurviveATrackSwitchAndBack() {
+        val (renderer, _, output) = enabled(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, srt)
+        renderer.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, 1_000L)
+        renderer.render(1_500_000, 0)
+        assertEquals(emptyList<String>(), output.onScreen)
+
+        fun switchTo(format: Format, stream: CuesStream, positionMs: Long) {
+            renderer.stop()
+            renderer.disable()
+            renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, positionMs * 1000, false, true, 0, 0, period)
+            renderer.setCurrentStreamFinal()
+            renderer.start()
+        }
+
+        val polish = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = "2")
+        switchTo(polish, CuesStream(polish, listOf(Sample("P", 2_000, 2_000))), 1_500)
+        renderer.render(2_500_000, 0)
+        assertEquals(emptyList<String>(), output.onScreen)
+        renderer.render(3_100_000, 0)
+        assertEquals("the offset stays after a track change", listOf("P"), output.onScreen)
+
+        // Back to the first track at 3.5 s: its source delivers only cues still running (B, C);
+        // A, read before the switch, comes from the kept timeline.
+        val english = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = "1")
+        switchTo(english, CuesStream(english, srt).apply { seekTo(3_500_000) }, 3_500)
+        renderer.render(3_500_000, 0)
+        assertEquals(listOf("A", "B"), output.onScreen)
     }
 
     @Test

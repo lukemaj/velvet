@@ -50,9 +50,13 @@ object Media3TrackSelection {
                         flaggedCommentary = (format.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
                         flaggedDescribesVideo = (format.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
                         output = if (isPassthrough(format)) AudioOutput.PASSTHROUGH else AudioOutput.DECODED,
+                        // MKV E-AC-3 JOC is upgraded to AUDIO_E_AC3_JOC and TrueHD Atmos marked by
+                        // VelvetExtractorsFactory's stream sniff; a label naming Atmos also counts.
                         isAtmos = format.sampleMimeType == MimeTypes.AUDIO_E_AC3_JOC ||
+                            TrueHdAtmos.isMarked(format) ||
                             format.label?.contains("atmos", ignoreCase = true) == true,
                         channelCount = format.channelCount.coerceAtLeast(0),
+                        codec = format.sampleMimeType,
                     )
                     C.TRACK_TYPE_TEXT -> text += TextTrackCandidate(
                         ref = ref,

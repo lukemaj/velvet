@@ -37,10 +37,14 @@ import com.velvet.core.model.subtitles.ShiftedCueTimeline
  * tracks); Velvet shifts embedded tracks too, since remuxed releases are often mistimed as well and
  * one control for every track is simpler on a remote.
  *
- * Limits: formats Media3 still decodes in the renderer (CEA-608/708 captions) stay with the stock
- * `TextRenderer` without an offset. After a seek to a part never buffered and more than
- * [RETAIN_PAST_US] from anything read, a positive offset cannot bring back a cue that ended before
- * the seek position, because the source does not deliver it again.
+ * Every sample read is kept, encoded as Media3 stored it (PGS bitmaps stay PNG-compressed), per text
+ * track of the current media item: seeks, track switches and offset changes of any size, paused or
+ * playing, re-derive the screen from the full timeline. A track's cues are decoded only while they
+ * are on screen. Tracks other than the current one are dropped oldest first beyond
+ * [MAX_OTHER_TRACKS_BYTES].
+ *
+ * Limit: formats Media3 still decodes in the renderer (CEA-608/708 captions) stay with the stock
+ * `TextRenderer` without an offset.
  */
 @OptIn(UnstableApi::class)
 class ShiftedTextRenderer(
@@ -52,11 +56,26 @@ class ShiftedTextRenderer(
     private val cueDecoder = CueDecoder()
     private val inputBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
     private val formatHolder = FormatHolder()
-    private val timeline = ShiftedCueTimeline<Cue>()
+
+    /** One read sample, kept encoded; equal bytes mean the same sample delivered again. */
+    private class EncodedCues(val bytes: ByteArray, val timeUs: Long) {
+        var decoded: List<Cue>? = null
+        override fun equals(other: Any?) = other is EncodedCues && other.timeUs == timeUs && other.bytes.contentEquals(bytes)
+        override fun hashCode() = bytes.contentHashCode() * 31 + timeUs.hashCode()
+    }
+
+    private class TrackTimeline(val timeline: ShiftedCueTimeline<EncodedCues>) {
+        var bytes = 0L
+    }
+
+    /** Timelines of the current media item's text tracks, least recently used first. */
+    private val timelines = LinkedHashMap<String, TrackTimeline>(4, 0.75f, true)
+    private var periodUid: Any? = null
+    private var current: TrackTimeline? = null
 
     private var offsetUs = 0L
     private var inputEnded = false
-    private var lastOutput: List<ShiftedCueTimeline.Entry<Cue>> = emptyList()
+    private var lastOutput: List<ShiftedCueTimeline.Entry<EncodedCues>> = emptyList()
     private var lastPositionUs = C.TIME_UNSET
 
     override fun getName(): String = NAME
@@ -84,17 +103,26 @@ class ShiftedTextRenderer(
         offsetUs: Long,
         mediaPeriodId: MediaSource.MediaPeriodId,
     ) {
-        timeline.clear()
-        timeline.mode = if (formats[0].cueReplacementBehavior == Format.CUE_REPLACEMENT_BEHAVIOR_MERGE) {
+        if (mediaPeriodId.periodUid != periodUid) {
+            // Another media item: its times and track ids are unrelated to the ones kept.
+            timelines.clear()
+            periodUid = mediaPeriodId.periodUid
+        }
+        val format = formats[0]
+        val key = "${format.id}|${format.language}|${format.label}"
+        val mode = if (format.cueReplacementBehavior == Format.CUE_REPLACEMENT_BEHAVIOR_MERGE) {
             ShiftedCueTimeline.Mode.MERGE
         } else {
             ShiftedCueTimeline.Mode.REPLACE
         }
+        current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline(mode)) }
+        inputEnded = false
+        trimOtherTracks()
     }
 
-    // The timeline is kept across seeks (same stream, same time base): cues read before a seek can
-    // still be needed when a positive offset holds them on screen past the seek position, and the
-    // source does not deliver again a cue that ended before it. Re-delivered cues are ignored.
+    // Seeks keep the timeline: cues read before a seek stay available to any offset, and the
+    // source does not deliver again a cue that ended before the seek position. Re-delivered cues
+    // are ignored.
     override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
         inputEnded = false
         lastPositionUs = positionUs
@@ -103,22 +131,33 @@ class ShiftedTextRenderer(
 
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
         readBufferedSamples()
+        val timeline = current?.timeline ?: return
         val active = timeline.activeAt(positionUs, offsetUs)
         if (active != lastOutput) output(active, active.maxOfOrNull { it.startUs + offsetUs } ?: positionUs)
-        timeline.discardEndedBefore(positionUs, offsetUs, RETAIN_PAST_US)
         lastPositionUs = positionUs
     }
 
     override fun isReady(): Boolean = true
 
-    override fun isEnded(): Boolean =
-        inputEnded && lastPositionUs != C.TIME_UNSET && !timeline.hasCuesAtOrAfter(lastPositionUs, offsetUs)
+    // Ended once the stream is read to its end and nothing on screen will change again, as Media3's
+    // TextRenderer does: an open-ended last cue (often an empty clear) does not hold playback.
+    override fun isEnded(): Boolean {
+        val timeline = current?.timeline ?: return inputEnded
+        return inputEnded && lastPositionUs != C.TIME_UNSET && timeline.nextChangeAfter(lastPositionUs, offsetUs) == null
+    }
 
+    // Disabled when subtitles are turned off or the player stops; the timelines stay for this media
+    // item so turning a track back on shows its earlier cues at once.
     override fun onDisabled() {
-        timeline.clear()
         inputEnded = false
         output(emptyList(), lastPositionUs.takeIf { it != C.TIME_UNSET } ?: 0L)
         lastPositionUs = C.TIME_UNSET
+        current = null
+    }
+
+    override fun onReset() {
+        timelines.clear()
+        periodUid = null
     }
 
     override fun handleMessage(msg: Message): Boolean {
@@ -127,6 +166,7 @@ class ShiftedTextRenderer(
     }
 
     private fun readBufferedSamples() {
+        val track = current ?: return
         var reads = 0
         while (!inputEnded && reads++ < MAX_READS_PER_RENDER) {
             when (readSource(formatHolder, inputBuffer, 0)) {
@@ -136,20 +176,44 @@ class ShiftedTextRenderer(
                     } else {
                         inputBuffer.flip()
                         val data = inputBuffer.data!!
-                        val cues = cueDecoder.decode(inputBuffer.timeUs, data.array(), data.arrayOffset(), data.limit())
-                        timeline.add(cues.startTimeUs, cues.durationUs.takeIf { it != C.TIME_UNSET }, cues.cues)
+                        val bytes = data.array().copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
+                        val timing = cueDecoder.decode(inputBuffer.timeUs, bytes, 0, bytes.size)
+                        val sample = EncodedCues(bytes, inputBuffer.timeUs)
+                        val durationUs = timing.durationUs.takeIf { it != C.TIME_UNSET }
+                        if (track.timeline.add(timing.startTimeUs, durationUs, listOf(sample))) track.bytes += bytes.size
                     }
                     inputBuffer.clear()
                 }
                 C.RESULT_FORMAT_READ -> Unit
-                else -> return
+                else -> {
+                    inputBuffer.clear()
+                    return
+                }
             }
         }
     }
 
-    private fun output(active: List<ShiftedCueTimeline.Entry<Cue>>, rendererTimeUs: Long) {
+    private fun trimOtherTracks() {
+        var others = timelines.values.filter { it !== current }.sumOf { it.bytes }
+        val iterator = timelines.values.iterator()
+        while (others > MAX_OTHER_TRACKS_BYTES && iterator.hasNext()) {
+            val track = iterator.next()
+            if (track === current) continue
+            others -= track.bytes
+            iterator.remove()
+        }
+    }
+
+    private fun output(active: List<ShiftedCueTimeline.Entry<EncodedCues>>, rendererTimeUs: Long) {
+        // Decoded cues (bitmaps included) live only while on screen.
+        lastOutput.filter { it !in active }.forEach { entry -> entry.cues.forEach { it.decoded = null } }
         lastOutput = active
-        val group = CueGroup(active.flatMap { it.cues }, rendererTimeUs - streamOffsetUs)
+        val cues = active.flatMap { entry ->
+            entry.cues.flatMap { sample ->
+                sample.decoded ?: cueDecoder.decode(sample.timeUs, sample.bytes, 0, sample.bytes.size).cues.also { sample.decoded = it }
+            }
+        }
+        val group = CueGroup(cues, rendererTimeUs - streamOffsetUs)
         val handler = outputHandler
         if (handler != null) handler.obtainMessage(0, group).sendToTarget() else deliver(group)
     }
@@ -166,8 +230,8 @@ class ShiftedTextRenderer(
         /** Renderer message carrying the offset in milliseconds as a [Long]. */
         const val MSG_SET_SUBTITLE_OFFSET_MS = Renderer.MSG_CUSTOM_BASE + 1
 
-        /** Past cues kept so that raising the offset by up to this much brings them back on screen. */
-        const val RETAIN_PAST_US = 10_000_000L
+        /** Encoded cues kept for text tracks other than the current one, across the media item. */
+        const val MAX_OTHER_TRACKS_BYTES = 16L * 1024 * 1024
 
         private const val MAX_READS_PER_RENDER = 64
 

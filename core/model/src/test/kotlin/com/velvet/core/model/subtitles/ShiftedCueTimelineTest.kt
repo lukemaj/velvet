@@ -93,46 +93,52 @@ class ShiftedCueTimelineTest {
     }
 
     @Test
-    fun discardKeepsWhatAnOffsetChangeCanBringBack() {
-        val spread = listOf(Sample("A", 0, 1_000), Sample("B", 10_000, 1_000), Sample("C", 20_000, 1_000))
-        timeline(MERGE, spread).apply {
-            discardEndedBefore(25_000_000, 0, 10_000_000)
-            assertEquals(listOf("C"), activeAt(20_500_000, 0).flatMap { it.cues })
-            assertEquals(1, size)
-        }
-        timeline(MERGE, spread).apply {
-            discardEndedBefore(25_000_000, 10_000_000, 10_000_000)
-            assertEquals(2, size)
-            assertEquals(listOf("B"), activeAt(20_500_000, 10_000_000).flatMap { it.cues })
-        }
-        timeline(REPLACE, listOf(Sample("A", 0, null), Sample("B", 10_000, null), Sample("C", 20_000, null))).apply {
-            discardEndedBefore(25_000_000, 0, 2_000_000)
-            assertEquals(1, size)
-            assertEquals(listOf("C"), activeAt(25_000_000, 0).flatMap { it.cues })
-        }
+    fun theWholeTimelineIsKeptSoALargeOffsetChangeBringsOldCuesBack() {
+        val spread = listOf(Sample("A", 0, 1_000), Sample("B", 10_000, 1_000), Sample("C", 600_000, 1_000))
+        val t = timeline(MERGE, spread)
+        assertEquals(listOf("C"), t.activeAt(600_500_000, 0).flatMap { it.cues })
+        // Ten minutes later on screen, read long ago: still there.
+        assertEquals(listOf("A"), t.activeAt(600_500_000, 600_000_000).flatMap { it.cues })
+        assertEquals(3, t.size)
     }
 
+    private data class Change(val name: String, val mode: ShiftedCueTimeline.Mode, val samples: List<Sample>, val positionMs: Long, val offsetMs: Long, val expectedMs: Long?)
+
     @Test
-    fun cuesLeftAfterPosition() {
-        val t = timeline(MERGE, overlapping)
-        assertTrue(t.hasCuesAtOrAfter(3_900_000, 0))
-        assertFalse(t.hasCuesAtOrAfter(4_000_000, 0))
-        assertTrue(t.hasCuesAtOrAfter(4_000_000, 500_000))
-        t.clear()
-        assertFalse(t.hasCuesAtOrAfter(0, 0))
+    fun nextChangeTable() {
+        val cases = listOf(
+            Change("merge: next start", MERGE, overlapping, 500, 0, 1_000),
+            Change("merge: end of the showing cue", MERGE, overlapping, 3_500, 0, 4_000),
+            Change("merge: shifted by the offset", MERGE, overlapping, 3_500, 1_000, 4_000),
+            Change("merge: nothing after the last end", MERGE, overlapping, 4_000, 0, null),
+            Change("replace: next entry starts", REPLACE, replacing, 2_000, 0, 3_000),
+            Change("replace: open-ended last entry never changes", REPLACE, replacing, 3_500, 0, null),
+            Change("replace: an entry with an end", REPLACE, listOf(Sample("A", 1_000, 1_000), Sample("B", 3_000, null)), 1_500, 0, 2_000),
+            Change("replace: negative offset", REPLACE, replacing, 1_500, -1_000, 2_000),
+            Change("empty", MERGE, emptyList(), 0, 0, null),
+        )
+        val failures = cases.mapNotNull { c ->
+            val actual = timeline(c.mode, c.samples).nextChangeAfter(c.positionMs * 1000, c.offsetMs * 1000)
+            val expected = c.expectedMs?.let { it * 1000 }
+            if (actual == expected) null else "${c.name}: expected $expected, got $actual"
+        }
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
     }
 
     @Test
     fun offsetKeyHashesTheSourceAndSeparatesReleases() {
-        val a = SubtitleOffsetKey.of("tt0000001", "tt0000001:1:2", StreamSource.RemoteTorrent("ABCDEF", fileIdx = 1))
-        val sameLowercase = SubtitleOffsetKey.of("tt0000001", "tt0000001:1:2", StreamSource.RemoteTorrent("abcdef", fileIdx = 1))
-        val otherFile = SubtitleOffsetKey.of("tt0000001", "tt0000001:1:2", StreamSource.RemoteTorrent("abcdef", fileIdx = 2))
-        val http = SubtitleOffsetKey.of("tt0000001", "tt0000001", StreamSource.DirectHttp("https://example.invalid/v.mkv"))
+        val a = SubtitleOffsetKey.of("tt0000001", "tt0000001:1:2", StreamSource.RemoteTorrent("ABCDEF", fileIdx = 1), SubtitleOffsetKey.embeddedTrack("3"))
+        val sameLowercase = SubtitleOffsetKey.of("tt0000001", "tt0000001:1:2", StreamSource.RemoteTorrent("abcdef", fileIdx = 1), SubtitleOffsetKey.embeddedTrack("3"))
+        val otherFile = SubtitleOffsetKey.of("tt0000001", "tt0000001:1:2", StreamSource.RemoteTorrent("abcdef", fileIdx = 2), SubtitleOffsetKey.embeddedTrack("3"))
+        val http = SubtitleOffsetKey.of("tt0000001", "tt0000001", StreamSource.DirectHttp("https://example.invalid/v.mkv"), SubtitleOffsetKey.embeddedTrack("3"))
         assertEquals(a, sameLowercase)
         assertNotEquals(a.sourceKey, otherFile.sourceKey)
         assertTrue(a.sourceKey.matches(Regex("torrent:[0-9a-f]{64}")))
         assertTrue(http.sourceKey.matches(Regex("http:[0-9a-f]{64}")))
         assertFalse(a.sourceKey.contains("abcdef"))
+        val addon = SubtitleOffsetKey.addonTrack("https://subs.example.invalid/1.srt?token=x")
+        assertTrue(addon.matches(Regex("addon:[0-9a-f]{64}")))
+        assertNotEquals(a, a.copy(trackKey = addon))
     }
 
     @Test

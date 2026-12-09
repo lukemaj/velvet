@@ -5,6 +5,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
 import androidx.media3.common.Format
+import androidx.media3.common.Metadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableBitArray
 import androidx.media3.common.util.ParsableByteArray
@@ -18,7 +19,9 @@ import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.mkv.EbmlProcessor
 import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import java.io.IOException
 
 /**
@@ -29,6 +32,11 @@ import java.io.IOException
  * 2. When a transient HTTP timeout causes `ProgressiveMediaPeriod` to reset `SampleQueue`
  *    (clearing `upstreamFormat`) and retry via `Extractor.seek()`, re-emitting each track's last
  *    [Format] prevents Media3 1.9.0's `SampleQueue.commitSample` `NullPointerException`.
+ * 3. [MatroskaExtractor] skips the `FlagCommentary`, `FlagHearingImpaired` and `FlagVisualImpaired`
+ *    track flags; [TrackFlagsMatroskaExtractor] reads them into the format's role flags, so automatic
+ *    track choice sees a flagged commentary or audio-description track.
+ * 4. TrueHD carries no Atmos MIME type; the first major sync's "16-channel presentation" bit marks
+ *    the format with [TrueHdAtmos] metadata.
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
@@ -48,7 +56,10 @@ internal class VelvetExtractorsFactory(
         Array(extractors.size) { idx ->
             val extractor = extractors[idx]
             if (extractor is MatroskaExtractor) {
-                MatroskaJocAndFormatGuardExtractor(extractor)
+                // Same configuration DefaultExtractorsFactory uses by default (this factory never
+                // forwards subtitle settings to it): parsed subtitles, no extra Matroska flags.
+                val withFlags = TrackFlagsMatroskaExtractor()
+                MatroskaJocAndFormatGuardExtractor(withFlags) { trackNumber -> withFlags.roleFlags(trackNumber) }
             } else {
                 extractor
             }
@@ -58,6 +69,7 @@ internal class VelvetExtractorsFactory(
 @OptIn(UnstableApi::class)
 internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
+    private val roleFlagsFor: (trackNumber: Int) -> Int = { 0 },
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
 
@@ -70,6 +82,7 @@ internal class MatroskaJocAndFormatGuardExtractor(
                     val wrapped = Eac3JocAndFormatGuardTrackOutput(
                         delegate = output.track(id, type),
                         trackType = type,
+                        extraRoleFlags = roleFlagsFor(id),
                     )
                     trackedOutputs.add(wrapped)
                     return wrapped
@@ -109,6 +122,7 @@ internal class MatroskaJocAndFormatGuardExtractor(
 internal class Eac3JocAndFormatGuardTrackOutput(
     private val delegate: TrackOutput,
     private val trackType: Int,
+    private val extraRoleFlags: Int = 0,
 ) : TrackOutput {
     private var lastFormat: Format? = null
     private var formatNeedsReemit: Boolean = false
@@ -123,10 +137,16 @@ internal class Eac3JocAndFormatGuardTrackOutput(
         }
     }
 
-    override fun format(format: Format) {
+    override fun format(incoming: Format) {
+        val format = if (extraRoleFlags != 0 && incoming.roleFlags and extraRoleFlags != extraRoleFlags) {
+            incoming.buildUpon().setRoleFlags(incoming.roleFlags or extraRoleFlags).build()
+        } else {
+            incoming
+        }
         lastFormat = format
         formatNeedsReemit = false
-        if (trackType == C.TRACK_TYPE_AUDIO && format.sampleMimeType == MimeTypes.AUDIO_E_AC3 && sniffBuffer == null) {
+        val sniffable = format.sampleMimeType == MimeTypes.AUDIO_E_AC3 || format.sampleMimeType == MimeTypes.AUDIO_TRUEHD
+        if (trackType == C.TRACK_TYPE_AUDIO && sniffable && sniffBuffer == null) {
             jocSniffNeeded = true
             sniffBuffer = ByteArray(MAX_SNIFF_BYTES)
             sniffLength = 0
@@ -175,18 +195,21 @@ internal class Eac3JocAndFormatGuardTrackOutput(
             val len = sniffLength
             sniffBuffer = null
             sniffLength = 0
-            if (buf != null && len >= MIN_EAC3_HEADER_BYTES) {
-                val detectedMime = sniffEac3MimeType(buf, len)
-                val current = lastFormat
-                if (detectedMime == MimeTypes.AUDIO_E_AC3_JOC && current != null && current.sampleMimeType != MimeTypes.AUDIO_E_AC3_JOC) {
-                    val upgraded = current.buildUpon()
-                        .setSampleMimeType(MimeTypes.AUDIO_E_AC3_JOC)
-                        .build()
-                    lastFormat = upgraded
-                    formatNeedsReemit = false
-                    firstSampleCommitted = true
-                    delegate.format(upgraded)
-                }
+            val current = lastFormat
+            val upgraded = when {
+                buf == null || current == null -> null
+                current.sampleMimeType == MimeTypes.AUDIO_TRUEHD ->
+                    if (sniffTrueHdAtmos(buf, len) && !TrueHdAtmos.isMarked(current)) TrueHdAtmos.mark(current) else null
+                len >= MIN_EAC3_HEADER_BYTES && sniffEac3MimeType(buf, len) == MimeTypes.AUDIO_E_AC3_JOC &&
+                    current.sampleMimeType != MimeTypes.AUDIO_E_AC3_JOC ->
+                    current.buildUpon().setSampleMimeType(MimeTypes.AUDIO_E_AC3_JOC).build()
+                else -> null
+            }
+            if (upgraded != null) {
+                lastFormat = upgraded
+                formatNeedsReemit = false
+                firstSampleCommitted = true
+                delegate.format(upgraded)
             }
         }
         if (formatNeedsReemit || !firstSampleCommitted) {
@@ -211,6 +234,23 @@ internal class Eac3JocAndFormatGuardTrackOutput(
         private const val MIN_EAC3_HEADER_BYTES = 16
         private const val READ_CHUNK_BYTES = 4096
 
+        /**
+         * True when the first TrueHD major sync (`F8 72 6F BA`) in [bytes] sets the "16-channel
+         * presentation is present" bit, the top bit of `substream_info`, 17 bytes after the sync
+         * word (layout as parsed by MediaInfoLib `File_Ac3.cpp` and FFmpeg `mlp_parse.c`).
+         */
+        internal fun sniffTrueHdAtmos(bytes: ByteArray, length: Int): Boolean {
+            val limit = minOf(length, bytes.size) - 18
+            for (i in 0 until limit.coerceAtLeast(0)) {
+                if (bytes[i] == 0xF8.toByte() && bytes[i + 1] == 0x72.toByte() &&
+                    bytes[i + 2] == 0x6F.toByte() && bytes[i + 3] == 0xBA.toByte()
+                ) {
+                    return bytes[i + 17].toInt() and 0x80 != 0
+                }
+            }
+            return false
+        }
+
         internal fun sniffEac3MimeType(bytes: ByteArray, length: Int): String? {
             if (length < MIN_EAC3_HEADER_BYTES) return null
             // Verify E-AC-3 syncword 0x0B 0x77 before invoking Ac3Util bit reader.
@@ -219,5 +259,65 @@ internal class Eac3JocAndFormatGuardTrackOutput(
                 Ac3Util.parseAc3SyncframeInfo(ParsableBitArray(bytes, length)).mimeType
             }.getOrNull()
         }
+    }
+}
+
+/** Marks a TrueHD format whose stream carries a Dolby Atmos (16-channel) presentation. */
+@OptIn(UnstableApi::class)
+object TrueHdAtmos : Metadata.Entry {
+    fun isMarked(format: Format): Boolean {
+        val metadata = format.metadata ?: return false
+        return (0 until metadata.length()).any { metadata.get(it) === this }
+    }
+
+    internal fun mark(format: Format): Format =
+        format.buildUpon()
+            .setMetadata(format.metadata?.copyWithAppendedEntries(this) ?: Metadata(this))
+            .build()
+
+    override fun toString(): String = "TrueHdAtmos"
+}
+
+/**
+ * [MatroskaExtractor] that also reads `FlagHearingImpaired` (0x55AB), `FlagVisualImpaired` (0x55AC)
+ * and `FlagCommentary` (0x55AF), which Media3 1.9.0 skips, as Media3 role flags per track number.
+ */
+@OptIn(UnstableApi::class)
+internal class TrackFlagsMatroskaExtractor : MatroskaExtractor(DefaultSubtitleParserFactory(), 0) {
+    private val pending = java.util.IdentityHashMap<Any, Int>()
+    private val byTrackNumber = HashMap<Int, Int>()
+
+    fun roleFlags(trackNumber: Int): Int = byTrackNumber[trackNumber] ?: 0
+
+    override fun getElementType(id: Int): Int =
+        if (id in ROLE_BY_ELEMENT) EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT else super.getElementType(id)
+
+    override fun integerElement(id: Int, value: Long) {
+        val role = ROLE_BY_ELEMENT[id]
+        if (role == null) {
+            super.integerElement(id, value)
+            return
+        }
+        if (value == 1L) {
+            val track = getCurrentTrack(id)
+            pending[track] = (pending[track] ?: 0) or role
+        }
+    }
+
+    override fun endMasterElement(id: Int) {
+        if (id == ID_TRACK_ENTRY) {
+            val track = getCurrentTrack(id)
+            pending.remove(track)?.let { byTrackNumber[track.number] = it }
+        }
+        super.endMasterElement(id)
+    }
+
+    private companion object {
+        const val ID_TRACK_ENTRY = 0xAE
+        val ROLE_BY_ELEMENT = mapOf(
+            0x55AB to C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND,
+            0x55AC to C.ROLE_FLAG_DESCRIBES_VIDEO,
+            0x55AF to C.ROLE_FLAG_COMMENTARY,
+        )
     }
 }

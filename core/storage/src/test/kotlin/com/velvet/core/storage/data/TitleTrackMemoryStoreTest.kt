@@ -5,6 +5,7 @@ import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.AudioMemory
 import com.velvet.core.model.tracks.SubtitleMemory
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +21,9 @@ import org.robolectric.RobolectricTestRunner
 class TitleTrackMemoryStoreTest {
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
-    private val offsetKey = SubtitleOffsetKey("tt0000002", "tt0000002:1:1", "torrent:" + "0".repeat(64))
+    private val offsetKey = SubtitleOffsetKey("tt0000002", "tt0000002:1:1", "torrent:" + "0".repeat(64), "embedded:3")
+    private val japanese = AudioMemory("ja", "audio/ac3", 2, "Stereo", standard = true, ordinal = 1)
+    private val english = AudioMemory("en", "audio/true-hd", 8, null, standard = true, ordinal = 0)
 
     @Test
     fun audioAndSubtitleChoicesAreRememberedIndependently() = runBlocking {
@@ -30,19 +33,19 @@ class TitleTrackMemoryStoreTest {
             val store = TitleTrackMemoryStore(db.titleTrackMemoryDao()) { clock }
             assertNull(store.get("tt0000001"))
 
-            store.rememberAudio("tt0000001", "ja")
-            assertEquals(TitleTrackMemory(audioLanguage = "ja"), store.get("tt0000001"))
+            store.rememberAudio("tt0000001", japanese)
+            assertEquals(TitleTrackMemory(audio = japanese), store.get("tt0000001"))
 
             clock = 2_000L
-            val full = SubtitleMemory.Track("en", forced = false, hearingImpaired = true, label = "English SDH")
+            val full = SubtitleMemory.Track("en", forced = false, hearingImpaired = true, label = "English SDH", external = true)
             store.rememberSubtitle("tt0000001", full)
-            assertEquals(TitleTrackMemory("ja", full), store.get("tt0000001"))
+            assertEquals(TitleTrackMemory(japanese, full), store.get("tt0000001"))
 
             store.rememberSubtitle("tt0000001", SubtitleMemory.Off)
-            assertEquals(TitleTrackMemory("ja", SubtitleMemory.Off), store.get("tt0000001"))
+            assertEquals(TitleTrackMemory(japanese, SubtitleMemory.Off), store.get("tt0000001"))
 
-            store.rememberAudio("tt0000001", "en")
-            assertEquals(TitleTrackMemory("en", SubtitleMemory.Off), store.get("tt0000001"))
+            store.rememberAudio("tt0000001", english)
+            assertEquals(TitleTrackMemory(english, SubtitleMemory.Off), store.get("tt0000001"))
             assertEquals(2_000L, db.titleTrackMemoryDao().get("tt0000001")?.updatedAtMs)
 
             store.rememberSubtitle("kitsu:1", SubtitleMemory.Track(null, forced = true, hearingImpaired = false, label = null))
@@ -50,7 +53,7 @@ class TitleTrackMemoryStoreTest {
                 TitleTrackMemory(null, SubtitleMemory.Track(null, true, false, null)),
                 store.get("kitsu:1"),
             )
-            assertEquals(TitleTrackMemory("en", SubtitleMemory.Off), store.get("tt0000001"))
+            assertEquals(TitleTrackMemory(english, SubtitleMemory.Off), store.get("tt0000001"))
 
             store.forget("tt0000001")
             assertNull(store.get("tt0000001"))
@@ -60,16 +63,18 @@ class TitleTrackMemoryStoreTest {
     }
 
     @Test
-    fun subtitleOffsetsAreKeptPerTitleVideoAndSource() = runBlocking {
+    fun subtitleOffsetsAreKeptPerTitleVideoSourceAndTrack() = runBlocking {
         val db = VelvetDataDatabase.createInMemory(context)
         try {
             val store = SubtitleOffsetStore(db.subtitleOffsetDao()) { 1_000L }
             val otherRelease = offsetKey.copy(sourceKey = "http:" + "1".repeat(64))
             val otherEpisode = offsetKey.copy(videoId = "tt0000002:1:2")
+            val addonTrack = offsetKey.copy(trackKey = SubtitleOffsetKey.addonTrack("https://subs.example.invalid/1.srt"))
             val cases = listOf(
                 offsetKey to 250L,
                 otherRelease to -1_500L,
                 otherEpisode to 0L,
+                addonTrack to 1_200L,
             )
             cases.forEach { (key, offset) -> store.set(key, offset) }
             cases.forEach { (key, offset) -> assertEquals("offset for $key", offset, store.get(key)) }
@@ -77,11 +82,12 @@ class TitleTrackMemoryStoreTest {
             store.set(offsetKey, 500)
             assertEquals(500L, store.get(offsetKey))
             assertEquals(-1_500L, store.get(otherRelease))
+            assertEquals(1_200L, store.get(addonTrack))
 
             // Back to zero removes the row.
             store.set(offsetKey, 0)
             assertEquals(0L, store.get(offsetKey))
-            assertNull(db.subtitleOffsetDao().get(offsetKey.titleId, offsetKey.videoId, offsetKey.sourceKey))
+            assertNull(db.subtitleOffsetDao().get(offsetKey.titleId, offsetKey.videoId, offsetKey.sourceKey, offsetKey.trackKey))
         } finally {
             db.close()
         }
@@ -114,8 +120,8 @@ class TitleTrackMemoryStoreTest {
             withContext(Dispatchers.IO) {
                 assertEquals("v2", migrated.syncMetadataDao().get("kept_across_migration")?.value)
                 val store = TitleTrackMemoryStore(migrated.titleTrackMemoryDao())
-                store.rememberAudio("tt0000002", "de")
-                assertEquals(TitleTrackMemory(audioLanguage = "de"), store.get("tt0000002"))
+                store.rememberAudio("tt0000002", english)
+                assertEquals(TitleTrackMemory(audio = english), store.get("tt0000002"))
                 val offsets = SubtitleOffsetStore(migrated.subtitleOffsetDao())
                 offsets.set(offsetKey, -750)
                 assertEquals(-750L, offsets.get(offsetKey))

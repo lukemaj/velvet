@@ -22,11 +22,13 @@ data class AudioTrackCandidate(
     val flaggedDescribesVideo: Boolean = false,
     val output: AudioOutput = AudioOutput.DECODED,
     /**
-     * Dolby Atmos (E-AC-3 JOC or TrueHD). Media3 marks only MP4 E-AC-3 JOC by format; for MKV and
-     * TrueHD the adapter reads it from the track label.
+     * Dolby Atmos (E-AC-3 JOC or TrueHD), from the stream: Velvet's Matroska guard sniffs the first
+     * E-AC-3 syncframe and TrueHD major sync; a label naming Atmos also counts.
      */
     val isAtmos: Boolean = false,
     val channelCount: Int = 0,
+    /** The sample MIME type, e.g. `audio/true-hd`; part of a remembered pick's identity. */
+    val codec: String? = null,
 )
 
 /** One playable subtitle track; [external] is true for addon subtitles loaded beside the stream. */
@@ -60,20 +62,35 @@ data class TrackPreferences(
  * over the settings next time.
  */
 data class TitleTrackMemory(
-    val audioLanguage: String? = null,
+    val audio: AudioMemory? = null,
     val subtitle: SubtitleMemory? = null,
+)
+
+/**
+ * A hand-picked audio track, remembered by what it is (track ids move between episodes): language,
+ * codec, channels, label, whether it was a standard track, and its position among the audio tracks
+ * as a last resort. A stereo pick stays stereo.
+ */
+data class AudioMemory(
+    val language: String?,
+    val codec: String?,
+    val channelCount: Int,
+    val label: String?,
+    val standard: Boolean,
+    val ordinal: Int,
 )
 
 sealed interface SubtitleMemory {
     /** The viewer turned subtitles off for this title. */
     data object Off : SubtitleMemory
 
-    /** Tracks change id between episodes, so a choice is remembered by what it is. */
+    /** A hand-picked subtitle track, remembered by what it is: flags first, then label and source. */
     data class Track(
         val language: String?,
         val forced: Boolean,
         val hearingImpaired: Boolean,
         val label: String?,
+        val external: Boolean = false,
     ) : SubtitleMemory
 }
 
