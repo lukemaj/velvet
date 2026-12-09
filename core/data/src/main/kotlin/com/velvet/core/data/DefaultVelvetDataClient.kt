@@ -1556,6 +1556,38 @@ class DefaultVelvetDataClient private constructor(
     }
 
     /**
+     * Single authoritative resolver whenever a caller holding [deferredRowId] discovers the row
+     * is no longer [OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE]: if another flush promoted it
+     * in-place to a Trakt watchlist row, delegate to [sendTraktWatchlistMutationForItem] (which
+     * sends it, awaits an in-flight send, or returns [TraktMutationSendResult.QUEUED_OFFLINE] to
+     * keep later queue items blocked); only return [TraktMutationSendResult.ALREADY_HANDLED] once
+     * the row is genuinely gone.
+     */
+    private suspend fun resolveNonDeferredRowOutcome(
+        expectedTraktKey: TraktSessionKey,
+        deferredRowId: Long,
+    ): TraktMutationSendResult {
+        val promoted = runActorNonCancellable {
+            val liveRow = database.offlineMutationDao().findById(deferredRowId)
+            if (liveRow != null && liveRow.mutationType in OfflineMutationTypes.TRAKT_WATCHLIST_TYPES) {
+                liveRow.dedupeKey to liveRow.id
+            } else {
+                null
+            }
+        }
+        return if (promoted != null) {
+            sendTraktWatchlistMutationForItem(
+                expectedTraktKey = expectedTraktKey,
+                dedupeKey = promoted.first,
+                expectedRowId = promoted.second,
+                reportActiveToggleOutcome = false,
+            )
+        } else {
+            TraktMutationSendResult.ALREADY_HANDLED
+        }
+    }
+
+    /**
      * Sends queued Trakt watchlist intents of the bound account strictly in queue order and stops
      * at the first one that stays queued, so a newer intent never reaches Trakt before an older
      * one. Trakt names a title by any of its ids, so intents under two Velvet keys can target one
@@ -3387,7 +3419,15 @@ class DefaultVelvetDataClient private constructor(
                 return WatchlistToggleExecutionOutcome(WatchlistToggleResult.QueuedOffline)
             }
             if (plan.deferredAlreadyHandled) {
-                return WatchlistToggleExecutionOutcome(WatchlistToggleResult.Synced, TraktMutationSendResult.ALREADY_HANDLED)
+                val resolved = if (deferredRowId != null && requiredTraktKey != null) {
+                    resolveNonDeferredRowOutcome(requiredTraktKey, deferredRowId)
+                } else {
+                    TraktMutationSendResult.ALREADY_HANDLED
+                }
+                return WatchlistToggleExecutionOutcome(
+                    mapToggleWatchlistResult(item.id, LibraryWriteResult.Saved, resolved),
+                    resolved,
+                )
             }
             if (plan.droppedOtherAccount) {
                 return WatchlistToggleExecutionOutcome(
@@ -3413,7 +3453,6 @@ class DefaultVelvetDataClient private constructor(
             var enqueuedRowId: Long? = null
             var traktEnqueueFailure: WatchlistToggleResult? = null
             var noLocalTraktRow = false
-            var nothingToRemove = false
             var deferredAlreadyHandled = false
             // Unmapped-for-Trakt is reported only after the Stremio row's type was checked (D-3).
             var unmappedInGate = plan.unmappedForTrakt
@@ -3473,7 +3512,11 @@ class DefaultVelvetDataClient private constructor(
                 if (noLocalTraktRow && startTrakt != null) {
                     val cancelDeferred: suspend () -> Unit = {
                         val liveTrakt = readTraktSessionInActor()
-                        if (liveTrakt is TraktSessionState.Connected && liveTrakt.key == startTrakt.key) {
+                        if (liveTrakt.isUnreadable) {
+                            traktEnqueueFailure = WatchlistToggleResult.NotSaved("credentials_unreadable")
+                        } else if (liveTrakt !is TraktSessionState.Connected || liveTrakt.key != startTrakt.key) {
+                            traktEnqueueFailure = WatchlistToggleResult.SessionChanged
+                        } else {
                             if (deferredRowId != null) {
                                 database.offlineMutationDao().deleteByIdAndType(
                                     deferredRowId,
@@ -3492,7 +3535,6 @@ class DefaultVelvetDataClient private constructor(
                     }
                     val hasActiveRemoteBookmark = baseItem != null && !baseItem.removed
                     if (!hasActiveRemoteBookmark) {
-                        nothingToRemove = true
                         return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.LocalOnlyCommit(cancelDeferred)
                     }
                     val subPlan = WatchlistSyncEngine.buildTogglePlan(
@@ -3666,18 +3708,15 @@ class DefaultVelvetDataClient private constructor(
             }
 
             if (deferredAlreadyHandled) {
-                return WatchlistToggleExecutionOutcome(WatchlistToggleResult.Synced, TraktMutationSendResult.ALREADY_HANDLED)
-            }
-            if (nothingToRemove) {
-                if (deferredRowId != null) {
-                    runActorNonCancellable {
-                        database.offlineMutationDao().deleteByIdAndType(
-                            deferredRowId,
-                            OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
-                        )
-                    }
+                val resolved = if (deferredRowId != null && startTrakt != null) {
+                    resolveNonDeferredRowOutcome(startTrakt.key, deferredRowId)
+                } else {
+                    TraktMutationSendResult.ALREADY_HANDLED
                 }
-                return WatchlistToggleExecutionOutcome(WatchlistToggleResult.Synced, TraktMutationSendResult.SUCCEEDED)
+                return WatchlistToggleExecutionOutcome(
+                    mapToggleWatchlistResult(item.id, LibraryWriteResult.Saved, resolved),
+                    resolved,
+                )
             }
             if (unmappedInGate && stremioResult == LibraryWriteResult.NotSaved(UNMAPPED_FOR_TRAKT)) {
                 if (deferredRowId != null) {
@@ -3694,8 +3733,8 @@ class DefaultVelvetDataClient private constructor(
                 )
             }
 
-            // If Stremio did NOT save, return the Stremio failure immediately (zero local watchlist
-            // or Trakt queue rows left behind!).
+            // If Stremio (or LocalOnlyCommit) did NOT succeed, return the failure immediately —
+            // never mask failed persistence or cancellation as Synced!
             if (stremioResult !is LibraryWriteResult.Saved &&
                 stremioResult !is LibraryWriteResult.SavedWithoutEpisodeBitfield &&
                 stremioResult !is LibraryWriteResult.Throttled
@@ -3759,21 +3798,8 @@ class DefaultVelvetDataClient private constructor(
                 return WatchlistToggleExecutionOutcome(mapped, deferredOutcome)
             }
 
-            // 3. Stremio succeeded. If Trakt is disconnected or had no mutation, we are done.
-            if (startTrakt == null || traktMutation == null) {
-                if (deferredRowId != null) {
-                    runActorNonCancellable {
-                        database.offlineMutationDao().deleteByIdAndType(
-                            deferredRowId,
-                            OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
-                        )
-                    }
-                }
-                return WatchlistToggleExecutionOutcome(
-                    mapToggleWatchlistResult(item.id, stremioResult, traktSendResult = null),
-                    TraktMutationSendResult.SUCCEEDED,
-                )
-            }
+            // 3. Surface any Trakt commit / deferred-cancellation failure BEFORE treating a
+            //    no-Trakt-mutation write or LocalOnlyCommit as Synced!
             traktEnqueueFailure?.let { failure ->
                 val deferredOutcome = when (failure) {
                     WatchlistToggleResult.SessionChanged -> {
@@ -3790,6 +3816,22 @@ class DefaultVelvetDataClient private constructor(
                     else -> TraktMutationSendResult.QUEUED_OFFLINE
                 }
                 return WatchlistToggleExecutionOutcome(failure, deferredOutcome)
+            }
+
+            // 4. Stremio and local commit/cancellation succeeded. If Trakt has no mutation, done.
+            if (startTrakt == null || traktMutation == null) {
+                if (deferredRowId != null) {
+                    runActorNonCancellable {
+                        database.offlineMutationDao().deleteByIdAndType(
+                            deferredRowId,
+                            OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                        )
+                    }
+                }
+                return WatchlistToggleExecutionOutcome(
+                    mapToggleWatchlistResult(item.id, stremioResult, traktSendResult = null),
+                    TraktMutationSendResult.SUCCEEDED,
+                )
             }
 
             // 4. Send ordered durable Trakt mutation and map through the single result table.

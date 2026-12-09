@@ -7536,4 +7536,291 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_promotionAfterBothFlushesClaimedBlocksLaterAddForSameTraktTitleAcrossEntryPoints(): Unit = runBlocking {
+        val prefsName = "issue16_r5_claim_race_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
+
+        val remote = installR15StremioRemote()
+        val baseStremioDispatcher = stremioServer.dispatcher
+        val failGetForId = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val traktRemoveFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val traktAddFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val traktOps = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val peek = request.body.clone().readUtf8()
+                val blockedId = failGetForId.get()
+                if (request.path == "/api/datastoreGet" && blockedId != null && peek.contains("\"$blockedId\"")) {
+                    return MockResponse().setResponseCode(503)
+                }
+                return baseStremioDispatcher.dispatch(request)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> {
+                    if (traktAddFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        traktOps.add("add")
+                        MockResponse().setResponseCode(201)
+                            .setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                "/sync/watchlist/remove" -> {
+                    if (traktRemoveFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        traktOps.add("remove")
+                        MockResponse().setResponseCode(200)
+                            .setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val hookActive = java.util.concurrent.atomic.AtomicBoolean(false)
+        val claimSeq = java.util.concurrent.atomic.AtomicInteger(0)
+        var bothClaimed = java.util.concurrent.CountDownLatch(2)
+        var releaseSecondClaimer = java.util.concurrent.CountDownLatch(1)
+
+        val owned = DefaultVelvetDataClient.createForTesting(
+            database = db,
+            credentialsStore = store,
+            addonClient = StremioAddonClient(),
+            accountClient = StremioAccountClient(apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/')),
+            traktClient = TraktClient(apiBaseUrl = traktServer.url("/").toString().trimEnd('/')),
+            clockMs = { clock.get() },
+            onBeforeDeferredToggleExecution = {
+                if (hookActive.get()) {
+                    val seq = claimSeq.incrementAndGet()
+                    bothClaimed.countDown()
+                    assertTrue("both callers must claim deferred row before promotion", bothClaimed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    if (seq == 2) {
+                        releaseSecondClaimer.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+            },
+        )
+        try {
+            // --- Part A: Two concurrent flushOfflineQueue() calls both claim deferred REMOVE before promotion ---
+            val imdb1 = MetaPreview("tt5550001", "movie", "Claim Race Movie 1")
+            val tmdb1 = MetaPreview("tmdb:5550001", "movie", "Claim Race Movie 1")
+            val ids1 = TraktMediaIds(imdb = "tt5550001", tmdb = 5550001)
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(imdb1, add = true, explicitIds = ids1))
+            traktOps.clear()
+
+            // Queue deferred REMOVE (id=1) while Stremio is unreadable.
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(imdb1, add = false))
+
+            // Recover Stremio; fail GET for tt5550001 temporarily so deferred REMOVE stays DEFERRED while
+            // newer ADD for tmdb:5550001 queues strictly AFTER it (id=2).
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            failGetForId.set(imdb1.id)
+            traktAddFails.set(true)
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(tmdb1, add = true, explicitIds = ids1))
+            failGetForId.set(null)
+            traktAddFails.set(false)
+            traktRemoveFails.set(true)
+
+            // Both Flush 1 and Flush 2 claim deferred REMOVE (id=1) BEFORE Flush 1 promotes it in-place and hits 503.
+            hookActive.set(true)
+            val flush1 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            val flush2 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(bothClaimed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // Wait for Flush 1 (seq==1) to promote id=1 in-place and fail Trakt 503, then release Flush 2 (seq==2).
+            flush1.await()
+            releaseSecondClaimer.countDown()
+            flush2.await()
+            hookActive.set(false)
+
+            assertTrue(
+                "Flush 2 must NOT send newer ADD ahead of promoted-but-still-pending REMOVE; saw $traktOps",
+                traktOps.isEmpty(),
+            )
+
+            // Trakt recovers: Flush 3 MUST send REMOVE first, then ADD second so final remote state is ADDED!
+            traktRemoveFails.set(false)
+            val flush3 = owned.account.flushOfflineQueue()
+            assertEquals(2, flush3.succeeded)
+            assertEquals(0, flush3.failed)
+            assertEquals(listOf("remove", "add"), traktOps.toList())
+
+            // --- Part B: Direct toggleWatchlist (sendQueuedWatchlistIntentsInOrder) vs Flush 1 claiming before promotion ---
+            traktOps.clear()
+            claimSeq.set(0)
+            bothClaimed = java.util.concurrent.CountDownLatch(2)
+            releaseSecondClaimer = java.util.concurrent.CountDownLatch(1)
+
+            val imdb2 = MetaPreview("tt5550002", "movie", "Claim Race Movie 2")
+            val tmdb2 = MetaPreview("tmdb:5550002", "movie", "Claim Race Movie 2")
+            val ids2 = TraktMediaIds(imdb = "tt5550002", tmdb = 5550002)
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(imdb2, add = true, explicitIds = ids2))
+            traktOps.clear()
+
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(imdb2, add = false))
+
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            traktRemoveFails.set(true)
+            hookActive.set(true)
+
+            val flushJob = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            val directAddJob = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(tmdb2, add = true, explicitIds = ids2) }
+            assertTrue(bothClaimed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // Whichever coroutine got seq==1 finishes promoting id and hitting 503; wait briefly then release seq==2.
+            val firstDone = kotlinx.coroutines.selects.select<String> {
+                flushJob.onAwait { "flush" }
+                directAddJob.onAwait { "direct" }
+            }
+            releaseSecondClaimer.countDown()
+            val directResult = if (firstDone == "direct") {
+                flushJob.await()
+                directAddJob.await()
+            } else {
+                directAddJob.await()
+            }
+            hookActive.set(false)
+
+            assertEquals("direct add must stay QueuedOffline behind promoted-but-pending REMOVE", WatchlistToggleResult.QueuedOffline, directResult)
+            assertTrue("direct add must NOT overtake promoted REMOVE; saw $traktOps", traktOps.isEmpty())
+
+            traktRemoveFails.set(false)
+            val finalFlush = owned.account.flushOfflineQueue()
+            assertEquals(2, finalFlush.succeeded)
+            assertEquals(listOf("remove", "add"), traktOps.toList())
+        } finally {
+            releaseSecondClaimer.countDown()
+            owned.closeActor()
+        }
+    }
+
+    @Test
+    fun issue16_removeDeferredAddDoesNotMaskTraktFaultStremioFaultOrSignOutBeforeCancellation(): Unit = runBlocking {
+        val prefsName = "issue16_r5_cancel_faults_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validStremioUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
+        val validTraktTokenEnc = requireNotNull(prefs.getString("trakt_token_enc", null))
+
+        val remote = installR15StremioRemote()
+        val baseStremioDispatcher = stremioServer.dispatcher
+        val onNextDatastoreGet = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        val traktPosts = java.util.concurrent.atomic.AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/api/datastoreGet") {
+                    onNextDatastoreGet.getAndSet(null)?.invoke()
+                }
+                if (request.path == "/api/login") {
+                    return MockResponse().setBody("""{"result":{"authKey":"auth_u1","user":{"_id":"u1","email":"u1@example.invalid"}}}""")
+                }
+                if (request.path == "/api/addonCollectionGet") {
+                    return MockResponse().setBody("""{"result":{"addons":[]}}""")
+                }
+                return baseStremioDispatcher.dispatch(request)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> {
+                    traktPosts.incrementAndGet()
+                    MockResponse().setResponseCode(201)
+                        .setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            // --- Subcase A: Trakt fault during Stremio GET while removing a deferred add ---
+            val movieA = MetaPreview("tt5550101", "movie", "Trakt Fault Cancel")
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movieA, add = true))
+
+            prefs.edit().putString("stremio_user_enc", validStremioUserEnc).commit()
+            onNextDatastoreGet.set {
+                prefs.edit().putString("trakt_token_enc", cipher.encrypt("{corrupt_trakt")).commit()
+            }
+            val removeResA = owned.watchlist.toggleWatchlist(movieA, add = false)
+            assertEquals(
+                "Trakt fault during Stremio GET must NOT return Synced while deferred add remains queued",
+                WatchlistToggleResult.NotSaved("credentials_unreadable"),
+                removeResA,
+            )
+
+            // Recover Trakt: retrying remove cancels the deferred add cleanly so flush sends nothing.
+            prefs.edit().putString("trakt_token_enc", validTraktTokenEnc).commit()
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movieA, add = false))
+            val flushA = owned.account.flushOfflineQueue()
+            assertEquals(0, flushA.succeeded)
+            assertEquals(0, traktPosts.get())
+            assertEquals(null, remote.bookmarkActive(movieA.id))
+
+            // --- Subcase B: Stremio fault during Stremio GET (before LocalOnlyCommit) while removing a deferred add ---
+            val movieB = MetaPreview("tt5550102", "movie", "Stremio Fault Cancel")
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movieB, add = true))
+
+            prefs.edit().putString("stremio_user_enc", validStremioUserEnc).commit()
+            onNextDatastoreGet.set {
+                prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt_mid_get")).commit()
+            }
+            val removeResB = owned.watchlist.toggleWatchlist(movieB, add = false)
+            assertEquals(
+                "Stremio fault before LocalOnlyCommit must NOT mask failed cancellation as Synced",
+                WatchlistToggleResult.NotSaved("credentials_unreadable"),
+                removeResB,
+            )
+
+            // Recover Stremio: retrying remove cancels the deferred add cleanly.
+            prefs.edit().putString("stremio_user_enc", validStremioUserEnc).commit()
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movieB, add = false))
+            val flushB = owned.account.flushOfflineQueue()
+            assertEquals(0, flushB.succeeded)
+            assertEquals(0, traktPosts.get())
+            assertEquals(null, remote.bookmarkActive(movieB.id))
+
+            // --- Subcase C: Sign-out during Stremio GET (before LocalOnlyCommit) while removing a deferred add ---
+            val movieC = MetaPreview("tt5550103", "movie", "SignOut Cancel")
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movieC, add = true))
+
+            prefs.edit().putString("stremio_user_enc", validStremioUserEnc).commit()
+            onNextDatastoreGet.set {
+                runBlocking { owned.account.signOutStremio() }
+            }
+            val removeResC = owned.watchlist.toggleWatchlist(movieC, add = false)
+            assertEquals(
+                "sign-out before LocalOnlyCommit must return SessionChanged, never Synced",
+                WatchlistToggleResult.SessionChanged,
+                removeResC,
+            )
+
+            // Even after re-signing in as u1, the pre-sign-out deferred add is dropped (never replayed!).
+            assertEquals("u1", owned.account.signInStremioWithPassword("u1@example.invalid", "pw").id)
+            val flushC = owned.account.flushOfflineQueue()
+            assertEquals(0, flushC.succeeded)
+            assertEquals(1, flushC.droppedAsStale)
+            assertEquals(0, traktPosts.get())
+            assertEquals(null, remote.bookmarkActive(movieC.id))
+        } finally {
+            owned.closeActor()
+        }
+    }
 }
