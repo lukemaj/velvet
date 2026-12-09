@@ -226,15 +226,50 @@ class AppNavigatorTest {
 
 
     @Test
+    fun aLauncherCardLookedUpWhileStoppedDoesNotOpenAPlayerBehindTheLauncher() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        f.metaGate = CompletableDeferred()
+        nav.openPlayback(PlayLink("series:tt9000101", null, null, videoId = "tt9000101:1:2"))
+        assertEquals(1, nav.stack.size)
+
+        // Viewer presses Home before the episode lookup finishes.
+        nav.onStop()
+        f.metaGate!!.complete(Unit)
+        runCurrent()
+
+        assertEquals("stopped app must not push a player behind the launcher", 1, nav.stack.size)
+        assertTrue(nav.top!!.state is HomeState)
+    }
+
+    @Test
+    fun aWatchNextPlayerPushedWhileStoppedWaitsForOnStartBeforeStartingPlayback() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        nav.onStop()
+
+        // Warm deep link arrives before onStart().
+        nav.openPlayback(PlayLink("movie:tt9000001", null, null))
+        runCurrent()
+        val player = nav.top!!.state as PlayerState
+        assertEquals("nothing starts playing while the activity is stopped", null, player.engine)
+
+        nav.onStart()
+        runCurrent()
+        assertTrue("playback starts once onStart() brings the app to the foreground", player.engine != null || player.failure != null)
+    }
+
+    @Test
     fun aSourcePickedOnTheTitleScreenReachesThePlayerAsTheViewersOwn() = runTest(main) {
         val f = Fixture(backgroundScope, main)
         val nav = navigatorOver(f)
-        nav.play("movie:tt9000001", null, null, 0, sourceChosen = true)
+        val picked = com.velvet.feature.api.SourceOption("s0", "1080p", "", "", null, "Harbor")
+        nav.play("movie:tt9000001", null, null, picked, sourceChosen = true)
         assertTrue((nav.top!!.state as PlayerState).keepsToViewersSource)
 
         // The same source handed over without the viewer having picked it is not.
         nav.close(nav.top!!.state)
-        nav.play("movie:tt9000001", null, null, 0)
+        nav.play("movie:tt9000001", null, null, picked)
         assertEquals(false, (nav.top!!.state as PlayerState).keepsToViewersSource)
     }
 
@@ -243,11 +278,123 @@ class AppNavigatorTest {
     fun theNextEpisodesPlayerIsToldItContinuesABinge() = runTest(main) {
         val f = Fixture(backgroundScope, main)
         val nav = navigatorOver(f)
-        nav.play("series:tt9000101", 1, 1, 0)
+        nav.play("series:tt9000101", 1, 1, null)
         assertEquals(false, (nav.top!!.state as PlayerState).continuesBinge)
 
         nav.playNext("series:tt9000101", 1, 2, 0)
         assertEquals("one player, the next episode's", 2, nav.stack.size)
         assertTrue((nav.top!!.state as PlayerState).continuesBinge)
+    }
+
+    @Test
+    fun playFromDetailsAfterSourceListReordersStartsSameSourceByStableIdentityNotRowIndex() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val harborV1 = com.velvet.feature.api.SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/harbor.mp4?token=expired"),
+            refreshKey = "stable-harbor",
+        )
+        val inserted720 = com.velvet.feature.api.SourceOption(
+            "s0", "720p", "", "AAC", 900_000_000L, "NewAddon",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/new720.mp4"),
+            refreshKey = "stable-new720",
+        )
+        val harborV2 = harborV1.copy(
+            id = "s1",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/harbor.mp4?token=fresh"),
+        )
+        val best4k = com.velvet.feature.api.SourceOption(
+            "s1", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Best",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/best4k.mp4"),
+            refreshKey = "stable-best4k",
+        )
+        var playbackSources = listOf(inserted720, harborV2)
+        val base = f.real.data
+        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(harborV1)
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
+                base.titles.playback(titleId, season, episode)?.copy(sources = playbackSources)
+        }
+        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
+
+        // Details loads Harbor at index 0; viewer presses Play after the addon reordered its fresh list.
+        nav.openDetails("movie:tt9000001")
+        runCurrent()
+        nav.onKey(RemoteKey.Enter)
+        runCurrent()
+        val reorderedPlayer = nav.top!!.state as PlayerState
+        assertEquals(
+            "Play resolves Harbor at index 1 in the reordered list instead of blind index 0",
+            "https://cdn.invalid/harbor.mp4?token=fresh",
+            (reorderedPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
+
+        // Back on Details; if Harbor disappears completely, Play falls back to ranking (best4k at index 1), not blind index 0.
+        nav.onKey(RemoteKey.Back)
+        playbackSources = listOf(inserted720, best4k)
+        nav.onKey(RemoteKey.Enter)
+        runCurrent()
+        val fallbackPlayer = nav.top!!.state as PlayerState
+        assertEquals(
+            "Play falls back to normal ranking when the previously selected source disappeared",
+            "https://cdn.invalid/best4k.mp4",
+            (fallbackPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
+    }
+
+    @Test
+    fun manuallyPickingSecondOfTwoIdenticalMetadataDirectStreamsStartsSecondUrl() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val mirror1 = com.velvet.feature.api.SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
+            refreshKey = "harbor-same",
+        )
+        val mirror2 = mirror1.copy(
+            id = "s1",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"),
+        )
+        val mirror1v2 = mirror1.copy(id = "s0", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v2"))
+        val mirror2v2 = mirror2.copy(id = "s1", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
+        var playbackSources = listOf(mirror1, mirror2)
+        val base = f.real.data
+        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(mirror1, mirror2)
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
+                base.titles.playback(titleId, season, episode)?.copy(sources = playbackSources)
+        }
+        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
+
+        // Open Details -> Source sheet -> pick the second identical-metadata stream -> Play.
+        nav.openDetails("movie:tt9000001")
+        runCurrent()
+        nav.onKey(RemoteKey.Right) // Source button
+        nav.onKey(RemoteKey.Enter) // open Source sheet
+        nav.onKey(RemoteKey.Down)  // focus second mirror
+        nav.onKey(RemoteKey.Enter) // select second mirror
+        nav.onKey(RemoteKey.Left)  // Play button
+        nav.onKey(RemoteKey.Enter) // Play
+        runCurrent()
+
+        val exactPlayer = nav.top!!.state as PlayerState
+        assertEquals(
+            "unchanged list starts the second mirror's exact URL instead of the first",
+            "https://cdn.invalid/mirror2.mp4?token=v1",
+            (exactPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
+
+        // Back on Details; both URLs rotate -> Play still matches the second mirror by occurrence.
+        nav.onKey(RemoteKey.Back)
+        playbackSources = listOf(mirror1v2, mirror2v2)
+        nav.onKey(RemoteKey.Enter)
+        runCurrent()
+        val rotatedPlayer = nav.top!!.state as PlayerState
+        assertEquals(
+            "rotated URLs still match the second mirror among equal refresh keys",
+            "https://cdn.invalid/mirror2.mp4?token=v2",
+            (rotatedPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
     }
 }
