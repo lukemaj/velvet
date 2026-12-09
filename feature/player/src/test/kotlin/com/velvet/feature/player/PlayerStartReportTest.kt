@@ -1575,4 +1575,67 @@ class PlayerStartReportTest {
         assertEquals(2, engines.size)
         assertEquals(emptyList<String>(), asked)
     }
+
+    private fun kotlinx.coroutines.test.TestScope.seriesEpisode(reports: MutableList<PlaybackReport>, engines: MutableList<SlowToDecideEngine>): PlayerState {
+        offered = listOf(torrent("a", 90).copy(bingeGroup = "relay-4k"), torrent("b", 40))
+        return PlayerState(
+            "series:fixture", 1, 1, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+    }
+
+    @Test
+    fun aStreamLeftStandingAtItsMeasuredEndHadEndedThoughItsEngineHadNotSaidSo() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = seriesEpisode(mutableListOf(), engines)
+        runCurrent()
+        // Played to the last frame; the engine has not yet reported the end when Home is pressed.
+        watchedTo(state, engines.single(), 65 * minute)
+        assertEquals(false, engines.single().ended)
+        state.onStop()
+        state.onStart()
+        runCurrent()
+        assertEquals("not started over at its end", 1, engines.size)
+        assertEquals(listOf("next s1 e2"), asked)
+    }
+
+    @Test
+    fun aStreamWhoseEngineSaidItEndedHadEndedWhateverLengthWasMeasured() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = seriesEpisode(mutableListOf(), engines)
+        runCurrent()
+        // The engine reports the end. Its position stands short of the length it measured,
+        // as it does for a file whose header says more than it holds.
+        watchedTo(state, engines.single(), 64 * minute)
+        engines.single().ended = true
+        state.onStop()
+        state.onStart()
+        runCurrent()
+        assertEquals(1, engines.size)
+        assertEquals(listOf("next s1 e2"), asked)
+    }
+
+    @Test
+    fun leavingAndComingBackWhileTheNextEpisodeIsLookedUpOpensItOnce() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = seriesEpisode(mutableListOf(), engines)
+        runCurrent()
+        watchedTo(state, engines.single(), 65 * minute)
+        // The episode ends in front of the viewer, and the look-up of the next one begins.
+        episodesGate = CompletableDeferred()
+        engines.single().ended = true
+        state.refresh()
+        runCurrent()
+        assertEquals(emptyList<String>(), asked)
+
+        // Home, and back, before that look-up has answered.
+        state.onStop()
+        state.onStart()
+        runCurrent()
+        episodesGate!!.complete(Unit)
+        runCurrent()
+        assertEquals("one look-up, one next episode", listOf("next s1 e2"), asked)
+        assertEquals(1, engines.size)
+    }
 }
