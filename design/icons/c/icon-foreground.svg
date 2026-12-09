@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="432" height="432" viewBox="0 0 432 432"><defs>
+<linearGradient id="fga" gradientUnits="userSpaceOnUse" x1="0" y1="304" x2="0" y2="134"><stop offset="0" stop-color="#FFFFFF"/><stop offset=".3" stop-color="#FFE2A6"/><stop offset="1" stop-color="#FFC55C"/></linearGradient>
+<linearGradient id="fgc" gradientUnits="userSpaceOnUse" x1="0" y1="304" x2="0" y2="134"><stop offset="0" stop-color="#FFC55C" stop-opacity=".62"/><stop offset=".7" stop-color="#FFC55C" stop-opacity=".12"/><stop offset="1" stop-color="#FFC55C" stop-opacity="0"/></linearGradient>
+<filter id="fgg" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="14"/></filter>
+</defs>
+<polygon points="136,134 296,134 216,304" fill="url(#fgc)"/>
+<polyline points="136,134 216,304 296,134" fill="none" stroke="#FFC55C" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" opacity=".55" filter="url(#fgg)"/>
+<polyline points="136,134 216,304 296,134" fill="none" stroke="url(#fga)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/></svg>
