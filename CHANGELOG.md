@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.7] - 2026-12-09
+
+### Changed
+
+- Startup phase telemetry (process start, resume lookup, URL resolution, prepare, expired-URL 404, READY, first frame, audio playout, reveal) to split the am-kill resume time
+
 ## [0.1.6] - 2026-12-09
 
 ### Changed

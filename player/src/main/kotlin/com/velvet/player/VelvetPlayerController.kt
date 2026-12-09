@@ -149,6 +149,8 @@ class VelvetPlayerController(
     private var revealTimeoutRunnable: Runnable? = null
     private var startupTimelineLogged: Boolean = false
     private var coveredAfterFirstFrameMs: Double = -1.0
+    /** Startup phase timestamps (elapsedRealtime ms), logged once at the reveal. */
+    private val startupMarks = LinkedHashMap<String, Long>()
     private var revealReason: StartupVideoGate.Reason? = null
     private var windowClosed: Boolean = false
     private var windowStartMonoMs: Long = -1L
@@ -187,8 +189,21 @@ class VelvetPlayerController(
         applyStartupCover()
     }
 
+    private fun markStartup(phase: String) {
+        if (!startupMarks.containsKey(phase)) startupMarks[phase] = SystemClock.elapsedRealtime()
+    }
+
+    /** One line splitting startup into phases, relative to the app process start. */
+    private fun logStartupPhases() {
+        val processStart = android.os.Process.getStartElapsedRealtime()
+        val phases = startupMarks.entries.joinToString(" ") { (k, v) -> "$k=${v - processStart}" }
+        logRedacted("STARTUP_PHASES fixture=${currentRequest?.fixtureId} msSinceProcessStart: $phases")
+    }
+
     private fun revealVideo(reason: StartupVideoGate.Reason?) {
         if (reason == null) return
+        markStartup("reveal")
+        logStartupPhases()
         revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         revealTimeoutRunnable = null
         applyStartupCover()
@@ -228,14 +243,18 @@ class VelvetPlayerController(
         )
 
         val sessionToken = sessionGuard.begin()
+        startupMarks.clear()
+        markStartup("start")
         val flow = StartFlow(
             guard = sessionGuard,
             lookupResume = {
-                if (sanitizedRequest.resumeFromSaved) {
+                val record = if (sanitizedRequest.resumeFromSaved) {
                     runCatching { resumeStore.get(sanitizedRequest.contentKey) }.getOrNull()
                 } else {
                     null
                 }
+                markStartup("resumeLookup")
+                record
             },
             resolveUrl = { savedRecord ->
                 when {
@@ -246,6 +265,7 @@ class VelvetPlayerController(
                 }
             },
             build = { url, savedRecord ->
+                markStartup("urlResolved")
                 currentResolvedUrl = url
                 buildAndStartExoPlayer(
                     request = sanitizedRequest,
@@ -384,6 +404,7 @@ class VelvetPlayerController(
         exo.playWhenReady = true
         exo.prepare()
 
+        markStartup("prepare")
         logRedacted(
             "PREPARE fixture=${request.fixtureId} subs=${request.subtitlesEnabled} " +
                 "forcePcm=$forcePcm startPosMs=$startPositionMs modes=$supportedDisplayModesCount",
@@ -717,6 +738,7 @@ class VelvetPlayerController(
         expiredUrlRecoveries++
         val recoveringPlayer = player
         val savedPos = recoveringPlayer?.currentPosition?.takeIf { it > 0L }
+        markStartup("expiredHttp$code")
         logRedacted("EXPIRED_URL_HTTP_$code fixture=${req.fixtureId} recovering=true")
         updateUiSnapshot("RECOVERING_EXPIRED_URL")
 
@@ -750,6 +772,7 @@ class VelvetPlayerController(
                     existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
                     existingPlayer.playWhenReady = true
                     existingPlayer.prepare()
+                    markStartup("freshPrepare")
                     logRedacted(
                         "PREPARE fixture=${req.fixtureId} subs=${req.subtitlesEnabled} " +
                             "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
@@ -1034,6 +1057,7 @@ class VelvetPlayerController(
                 }
 
                 Player.STATE_READY -> {
+                    markStartup("ready")
                     metricsTracker.onPlayerReady(System.nanoTime())
                     updateUiSnapshot("READY")
                 }
@@ -1052,6 +1076,7 @@ class VelvetPlayerController(
             if (!firstFrameRendered) {
                 firstFrameRendered = true
                 ttffMs = (SystemClock.elapsedRealtime() - prepareStartMonoMs).coerceAtLeast(0L)
+                markStartup("firstFrame")
                 logRedacted("FIRST_FRAME fixture=${req.fixtureId} ttffMs=$ttffMs")
                 startSeekScheduleIfConfigured(req)
                 if (!req.windowStartsAfterLastSeek && req.windowSec > 0) {
@@ -1062,6 +1087,7 @@ class VelvetPlayerController(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            if (!tracks.isEmpty) markStartup("tracks")
             ensureSubtitleTrackSelectedIfEnabled(tracks)
             ensurePreferredAudioTrackSelected(tracks)
             if (!tracks.isEmpty) {
@@ -1093,6 +1119,7 @@ class VelvetPlayerController(
 
     private val analyticsListener = object : AnalyticsListener {
         override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+            markStartup("audioPlayout")
             if (audioPlayoutStartNs < 0L) {
                 val nowNs = System.nanoTime()
                 audioPlayoutStartNs = nowNs - (System.currentTimeMillis() - playoutStartSystemTimeMs) * 1_000_000L
