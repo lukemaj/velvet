@@ -3,6 +3,8 @@ package com.velvet.core.model.tracks
 import com.velvet.core.model.tracks.AudioOutput.DECODED
 import com.velvet.core.model.tracks.AudioOutput.PASSTHROUGH
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
@@ -76,6 +78,11 @@ class TrackSelectionEngineTest {
     private val audioCases = listOf(
         AudioCase("first list language the file offers: English", listOf(audio(0, "pl", PASSTHROUGH, channels = 8), audio(1, "eng")), pick(1)),
         AudioCase("Polish when there is no English", listOf(audio(0, "de"), audio(1, "pol")), pick(1)),
+        AudioCase(
+            "no list language: the default's language matched loosely, so zh-Hant default groups with plain zh 5.1",
+            listOf(audio(0, "zh-Hant", channels = 2, default = true), audio(1, "zh", channels = 6), audio(2, "ja", channels = 8)),
+            pick(1),
+        ),
         AudioCase(
             "passthrough Atmos beats TrueHD Atmos decoded to PCM with more channels and the default flag",
             listOf(
@@ -496,6 +503,26 @@ class TrackSelectionEngineTest {
                 { audioPick(listOf(audio(0, "zh"), audio(1, "zh-yue")), audioMemory("zh-yue")) },
                 pick(1),
             ),
+            Row(
+                "a bare pt row (stereo AC-3 \"Mix B\" at 0): both mixes now stereo E-AC-3, Mix B at 1 wins",
+                { audioPick(listOf(audio(0, "pt", channels = 2, codec = EAC3, label = "Mix A"), audio(1, "pt", channels = 2, codec = EAC3, label = "Mix B")), audioMemory("pt", codec = AC3, channels = 2, label = "Mix B", ordinal = 0)) },
+                pick(1),
+            ),
+            Row(
+                "the label outweighs channels and codec together",
+                { audioPick(listOf(audio(0, "pt", channels = 2, codec = AC3, label = "Mix A"), audio(1, "pt", channels = 6, codec = EAC3, label = "Mix B")), audioMemory("pt", codec = AC3, channels = 2, label = "Mix B", ordinal = 0)) },
+                pick(1),
+            ),
+            Row(
+                "zh-yue and yue are the same language",
+                { audioPick(listOf(audio(0, "zh"), audio(1, "yue")), audioMemory("zh-yue")) },
+                pick(1),
+            ),
+            Row(
+                "a hr pick finds Media3's hbs-hrv",
+                { audioPick(listOf(audio(0, "hbs-srp"), audio(1, "hbs-hrv")), audioMemory("hr")) },
+                pick(1),
+            ),
         )
         val failures = rows.mapNotNull { row ->
             val actual = row.actual()
@@ -503,7 +530,7 @@ class TrackSelectionEngineTest {
         }
         if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
         assertEquals("ca-valencia", LanguageCodes.fullTag("ca-valencia"))
-        assertEquals("zh-yue-hk", LanguageCodes.fullTag("zh-yue-HK"))
+        assertEquals("yue-hk", LanguageCodes.fullTag("zh-yue-HK"))
         assertEquals("zh-hant-tw", LanguageCodes.fullTag("zh-TW"))
     }
 
@@ -559,6 +586,19 @@ class TrackSelectionEngineTest {
             "heb" to "he", "pt-BR" to "pt", "und" to null, "" to null, null to null,
         )
         forms.forEach { (input, expected) -> assertEquals("normalize($input)", expected, LanguageCodes.normalize(input)) }
+        // The macrolanguage forms Media3 1.9.0 writes (Util.normalizeLanguageCode) reduce to the individual language.
+        val media3 = mapOf(
+            "hbs-hrv" to "hr", "hbs-srp" to "sr", "hbs-bos" to "bs", "zh-cmn" to "zh", "no-nob" to "nb",
+            "no-nno" to "nn", "ms-ind" to "id", "ar-arb" to "ar", "ak-twi" to "tw", "zh-yue" to "yue", "yue" to "yue",
+            "zh-cmn-Hant-TW" to "zh-hant", "cmn" to "zh",
+        )
+        media3.forEach { (input, expected) -> assertEquals("normalize($input)", expected, LanguageCodes.normalize(input)) }
+        assertTrue(LanguageCodes.same("hbs-hrv", "hr"))
+        assertTrue(LanguageCodes.same("ms-ind", "ind"))
+        assertFalse(LanguageCodes.same("hbs-hrv", "hbs-srp"))
+        assertFalse(LanguageCodes.same("zh-yue", "zh"))
+        val preferCroatian = TrackPreferences(audioLanguages = listOf("hr", "en"))
+        assertEquals(pick(1), TrackSelectionEngine.select(listOf(audio(0, "en"), audio(1, "hbs-hrv")), emptyList(), preferCroatian).audio)
         val pairs = listOf(
             Triple("zh", "zh-Hant", true), Triple("zh-Hans", "zh-Hant", false), Triple("zh-Hant-TW", "zh-hant", true),
             Triple("eng", "en-GB", true), Triple(null, "en", false), Triple("und", "und", false),

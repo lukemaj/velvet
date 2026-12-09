@@ -5,12 +5,14 @@ package com.velvet.core.model.tracks
  * Issue #7 (2026-12-09), which replace the Stremio-Kai rule set:
  *
  * - A pick the viewer made by hand for this title (series or movie) wins. Audio is found by
- *   language, codec, channels and label, then codec and channels, then channels, then its position;
- *   with none of those, its language leads the list. Subtitles are found by language and the
- *   forced and SDH flags first, then label and source; a remembered subtitle this file does not
- *   have falls through to the rules below rather than to another variant.
+ *   language, then the track matching most of the remembered label, channels and codec (the label
+ *   counting most), then its position; with none in that language, its language leads the list.
+ *   Subtitles are found by language and the forced and SDH flags first, then label and source; a
+ *   remembered subtitle this file does not have falls through to the rules below rather than to
+ *   another variant.
  * - Audio: the first language in [TrackPreferences.audioLanguages] the file offers. With none of
- *   them present, the language of the file's default track.
+ *   them present, the language of the file's default track (same language, any region or a
+ *   compatible script).
  * - Within that language: passthrough Atmos first (E-AC-3 JOC by format in MP4, otherwise "Atmos" or
  *   "JOC" in the label), then the most channels, then the codec (TrueHD, DTS-HD, E-AC-3, DTS, AC-3,
  *   AAC), then passthrough before decoding to PCM, the default flag and track order. Commentary and
@@ -85,8 +87,13 @@ object TrackSelectionEngine {
             if (pool.isNotEmpty()) return bestAudio(pool)
         }
         val anchor = eligible.firstOrNull { it.isDefault } ?: eligible.first()
-        val anchorLanguage = LanguageCodes.normalize(anchor.language)
-        return bestAudio(eligible.filter { LanguageCodes.normalize(it.language) == anchorLanguage })
+        // The same loose match as the language list; an undetermined default groups with the other undetermined tracks.
+        val group = if (LanguageCodes.normalize(anchor.language) == null) {
+            eligible.filter { LanguageCodes.normalize(it.language) == null }
+        } else {
+            eligible.filter { LanguageCodes.same(it.language, anchor.language) }
+        }
+        return bestAudio(group)
     }
 
     private fun rememberedAudio(tracks: List<AudioTrackCandidate>, memory: AudioMemory): AudioTrackCandidate? {
@@ -97,11 +104,12 @@ object TrackSelectionEngine {
             language = { it.language },
             // Only tracks of the same role: a normal pick never comes back as commentary or description.
             eligible = { it.role() == memory.role },
-            tieBreakers = listOf(
-                { it.codec == memory.codec && it.channelCount == memory.channelCount && it.label.normalizedLabel() == label },
-                { it.codec == memory.codec && it.channelCount == memory.channelCount },
-                { it.channelCount == memory.channelCount },
-            ),
+            // The label says most about which mix it was; channels outweigh the codec.
+            score = {
+                (if (it.label.normalizedLabel() == label) 4 else 0) +
+                    (if (it.channelCount == memory.channelCount) 2 else 0) +
+                    (if (it.codec == memory.codec) 1 else 0)
+            },
             ordinal = memory.ordinal,
             best = ::bestAudio,
         )
@@ -115,14 +123,15 @@ object TrackSelectionEngine {
      *    zh-Hant-TW and zh-Hant-HK, pt and pt-BR either way).
      * 3. Another script (zh-Hant vs zh-Hans) or language never: the rules decide instead.
      * A remembered bare language ("pt", from an older row) takes groups 1 and 2 together. Within the
-     * group, [tieBreakers] in order, then the remembered position, then [best].
+     * group, the tracks matching the most remembered attributes ([score]), then the remembered
+     * position, then [best].
      */
     private fun <C> restore(
         tracks: List<C>,
         rememberedLanguage: String?,
         language: (C) -> String?,
         eligible: (C) -> Boolean,
-        tieBreakers: List<(C) -> Boolean>,
+        score: (C) -> Int,
         ordinal: Int,
         best: (List<C>) -> C,
     ): C? {
@@ -132,11 +141,9 @@ object TrackSelectionEngine {
         val groups = if (LanguageCodes.isBareLanguage(rememberedLanguage)) listOf(exact + compatible) else listOf(exact, compatible)
         for (group in groups) {
             if (group.isEmpty()) continue
-            for (tie in tieBreakers) {
-                val hits = group.filter(tie)
-                if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == ordinal } ?: hits.first()
-            }
-            return group.firstOrNull { tracks.indexOf(it) == ordinal } ?: best(group)
+            val top = group.maxOf(score)
+            val closest = group.filter { score(it) == top }
+            return closest.firstOrNull { tracks.indexOf(it) == ordinal } ?: best(closest)
         }
         return null
     }
@@ -187,7 +194,7 @@ object TrackSelectionEngine {
                     it.isHearingImpaired() == memory.hearingImpaired &&
                     it.isCommentary() == memory.commentary
             },
-            tieBreakers = listOf({ sameLabel(it) && it.external == memory.external }, sameLabel, { it.external == memory.external }),
+            score = { (if (sameLabel(it)) 2 else 0) + (if (it.external == memory.external) 1 else 0) },
             ordinal = memory.ordinal,
             best = { it.first() },
         )

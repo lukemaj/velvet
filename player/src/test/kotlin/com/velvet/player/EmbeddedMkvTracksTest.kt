@@ -119,6 +119,33 @@ class EmbeddedMkvTracksTest {
     }
 
     @Test
+    fun croatianInMedia3sMacrolanguageFormMatchesAPreferredHr() {
+        // FFmpeg-made 1 s files with an English and a Croatian AAC track, the Croatian one tagged
+        // with the legacy ISO 639-2 code "hrv" (no Matroska LanguageBCP47). Media3 1.9.0 turns it
+        // into "hbs-hrv"; the preference [hr, en] must still pick Croatian.
+        for (name in listOf("lang-eng-hrv-1s.mkv", "lang-eng-hrv-1s.mp4")) {
+            val clip = File(dir, name).apply {
+                writeBytes(this@EmbeddedMkvTracksTest.javaClass.getResourceAsStream("/media/$name")!!.readBytes())
+            }
+            player = ExoPlayer.Builder(context, VelvetRenderersFactory(context, ObservingMediaCodecAdapterFactory(context, { _, _ -> })))
+                .setMediaSourceFactory(DefaultMediaSourceFactory(context, VelvetExtractorsFactory()))
+                .build()
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .build()
+            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(clip)))
+            player.prepare()
+            waitUntil("$name tracks") { !player.currentTracks.isEmpty }
+            val tracks = Tracks(player.currentTracks.groups.map { g -> Tracks.Group(g.mediaTrackGroup, false, IntArray(g.length) { C.FORMAT_HANDLED }, BooleanArray(g.length)) })
+            val candidates = Media3TrackSelection.candidates(tracks, isPassthrough = { false })
+            assertEquals(name, listOf("en", "hbs-hrv"), candidates.audio.map { it.language })
+            val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, TrackPreferences(audioLanguages = listOf("hr", "en")))
+            assertEquals(name, AudioChoice.Track(candidates.audio[1].ref), selection.audio)
+            player.release()
+        }
+    }
+
+    @Test
     fun audioDescriptionIsKnownAtAnnouncementAndTheChoiceFollowsChannels() {
         // FFmpeg-made MKV: E-AC-3 5.1 whose first frame header was patched to a JOC (Atmos) header,
         // a 2-channel TrueHD track, and an AAC track flagged FlagVisualImpaired. No label mentions
@@ -149,10 +176,18 @@ class EmbeddedMkvTracksTest {
         val tracks = Tracks(announced.groups.map { g -> Tracks.Group(g.mediaTrackGroup, false, IntArray(g.length) { C.FORMAT_HANDLED }, BooleanArray(g.length)) })
         val candidates = Media3TrackSelection.candidates(tracks, isPassthrough = { false })
         assertTrue("FlagVisualImpaired read", candidates.audio[2].flaggedDescribesVideo)
-        assertEquals(listOf(MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_AAC), candidates.audio.map { it.codec })
-        // No Atmos known yet: most channels first, so the 5.1 E-AC-3, not the description track.
-        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, TrackPreferences())
-        assertEquals(AudioChoice.Track(candidates.audio[0].ref), selection.audio)
-
+        // The JOC upgrade runs on the loading thread at the first E-AC-3 sample, while the playback
+        // thread announces the tracks from each sample queue's latest format
+        // (ProgressiveMediaPeriod.maybeFinishPrepare reads SampleQueue.getUpstreamFormat), so the
+        // first announcement may carry either form. The choice must be the same for both.
+        assertTrue(candidates.audio[0].codec, candidates.audio[0].codec in setOf(MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC))
+        assertEquals(listOf(MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_AAC), candidates.audio.drop(1).map { it.codec })
+        val eac3 = candidates.audio[0]
+        for (announced in listOf(eac3.copy(codec = MimeTypes.AUDIO_E_AC3, isAtmos = false), eac3.copy(codec = MimeTypes.AUDIO_E_AC3_JOC, isAtmos = true))) {
+            // Most channels first (Atmos or not, decoded here), so the 5.1 E-AC-3, not the description track.
+            val audio = listOf(announced) + candidates.audio.drop(1)
+            val selection = TrackSelectionEngine.select(audio, candidates.text, TrackPreferences())
+            assertEquals(announced.codec, AudioChoice.Track(eac3.ref), selection.audio)
+        }
     }
 }

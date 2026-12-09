@@ -5,7 +5,8 @@ import java.util.Locale
 /**
  * Reduces a language tag to its primary ISO 639-1 subtag so "eng", "en" and "en-US" compare equal.
  * Containers write ISO 639-2 (often the bibliographic form, "ger" or "fre"), Media3 normalizes to
- * BCP 47, and settings may hold either.
+ * BCP 47 (writing some languages in macrolanguage form, "hbs-hrv" for Croatian), and settings may
+ * hold either. Every form reduces to the individual language before any comparison.
  */
 object LanguageCodes {
     private val bibliographic = mapOf(
@@ -15,6 +16,9 @@ object LanguageCodes {
         "tib" to "bo", "wel" to "cy",
     )
     private val legacy = mapOf("iw" to "he", "in" to "id", "ji" to "yi")
+
+    /** Individual languages that stand for their macrolanguage: Mandarin is "zh", Standard Arabic "ar". */
+    private val macrolanguageDefault = mapOf("cmn" to "zh", "arb" to "ar")
     private val undetermined = setOf("und", "mis", "mul", "zxx", "qaa")
 
     private val terminologyToIso1: Map<String, String> = buildMap {
@@ -25,7 +29,7 @@ object LanguageCodes {
         putAll(bibliographic)
     }
 
-    /** A parsed BCP 47 tag: language (with any extlang), script, region and variants, lowercase. */
+    /** A parsed BCP 47 tag: the individual language, script, region and variants, lowercase. */
     private data class Tag(val language: String, val script: String?, val region: String?, val variants: List<String>) {
         fun full(): String = (listOf(language) + listOfNotNull(script, region) + variants).joinToString("-")
     }
@@ -34,14 +38,12 @@ object LanguageCodes {
         val subtags = tag?.trim()?.lowercase()?.split('-', '_')?.filter { it.isNotEmpty() }.orEmpty()
         val first = subtags.firstOrNull()
         if (first.isNullOrEmpty() || first in undetermined) return null
-        val iso1 = if (first.length == 3) terminologyToIso1[first] ?: first else first
-        var language = legacy[iso1] ?: iso1
         var i = 1
-        // extlang: up to three 3-letter subtags right after the language (zh-yue: Cantonese).
-        while (i < subtags.size && i <= 3 && subtags[i].length == 3 && subtags[i].all(Char::isLetter)) {
-            language += "-" + subtags[i]
-            i++
-        }
+        // An extlang names the individual language within a macrolanguage, and BCP 47 prefers it
+        // alone: Media3 writes "hrv" as "hbs-hrv", "ind" as "ms-ind", "nob" as "no-nob", "cmn" as
+        // "zh-cmn"; zh-yue is yue (Cantonese).
+        val individual = if (i < subtags.size && subtags[i].length == 3 && subtags[i].all(Char::isLetter)) subtags[i++] else first
+        val language = iso1(macrolanguageDefault[individual] ?: individual)
         var script: String? = null
         if (i < subtags.size && subtags[i].length == 4 && subtags[i].all(Char::isLetter)) script = subtags[i++]
         var region: String? = null
@@ -65,6 +67,11 @@ object LanguageCodes {
         return Tag(language, script, region, variants)
     }
 
+    private fun iso1(code: String): String {
+        val iso1 = if (code.length == 3) terminologyToIso1[code] ?: code else code
+        return legacy[iso1] ?: iso1
+    }
+
     /**
      * The comparable form: the language plus a script when the tag names or implies one
      * ("eng" and "en-US" give "en", "zh-Hant-TW" gives "zh-hant"), or null when undetermined.
@@ -72,9 +79,10 @@ object LanguageCodes {
     fun normalize(tag: String?): String? = parse(tag)?.let { t -> t.script?.let { "${t.language}-$it" } ?: t.language }
 
     /**
-     * The full comparable tag: language (with extlang), script, region and variants ("pt-BR" gives
-     * "pt-br", "zh-TW" gives "zh-hant-tw", "spa-419" gives "es-419", "ca-valencia" stays), or null
-     * when undetermined. A remembered pick stores this.
+     * The full comparable tag: individual language, script, region and variants ("pt-BR" gives
+     * "pt-br", "zh-TW" gives "zh-hant-tw", "spa-419" gives "es-419", "ca-valencia" stays, "hbs-hrv"
+     * gives "hr", "zh-yue-HK" gives "yue-hk"), or null when undetermined. A remembered pick stores
+     * this.
      */
     fun fullTag(tag: String?): String? = parse(tag)?.full()
 

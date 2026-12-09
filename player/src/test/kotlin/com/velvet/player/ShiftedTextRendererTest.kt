@@ -343,6 +343,49 @@ class ShiftedTextRendererTest {
         }
     }
 
+    /** The longest "big …" text whose encoded sample is at most [bytes] long, and that encoded size. */
+    private fun cueOfAtMost(bytes: Int, durationMs: Long): Pair<String, Int> {
+        val encoder = CueEncoder()
+        fun size(text: String) = encoder.encode(listOf(Cue.Builder().setText(text).build()), durationMs * 1000).size
+        var text = "big "
+        while (size(text + "x") <= bytes) text += "x"
+        return text to size(text)
+    }
+
+    @Test
+    fun anOversizedCueIsHeldOnceNotTwice() {
+        // A 2 KiB budget and one cue of about 9,950 bytes encoded: held at its size plus 128 bytes,
+        // with no second copy left in the read buffer.
+        val (text, encoded) = cueOfAtMost(9_950, 5_000)
+        assertTrue(encoded in 9_900..9_950)
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE)
+        val output = RecordingOutput()
+        val renderer = started(format, CuesStream(format, listOf(Sample(text, 1_000, 5_000))), 2L * 1024, output)
+        renderer.render(1_500_000, 0)
+        assertEquals(listOf("big"), output.onScreen.map { it.substringBefore(' ') })
+        assertTrue("retained ${renderer.retainedBytes} for a $encoded B cue", renderer.retainedBytes <= encoded + 128L)
+    }
+
+    @Test
+    fun anOversizedCueOfAnotherTrackIsDroppedOnATrackSwitch() {
+        val (text, encoded) = cueOfAtMost(9_950, 9_000)
+        val english = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = "1")
+        val output = RecordingOutput()
+        val renderer = started(english, CuesStream(english, listOf(Sample(text, 1_000, 9_000))), 2L * 1024, output)
+        renderer.render(1_500_000, 0)
+        assertTrue(renderer.retainedBytes >= encoded)
+
+        val polish = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = "2")
+        renderer.stop()
+        renderer.disable()
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(polish), CuesStream(polish, listOf(Sample("P", 2_000, 1_000))), 1_500_000, false, true, 0, 0, period)
+        renderer.setCurrentStreamFinal()
+        renderer.start()
+        renderer.render(2_500_000, 0)
+        assertEquals(listOf("P"), output.onScreen)
+        assertTrue("retained ${renderer.retainedBytes} after the switch", renderer.retainedBytes < encoded)
+    }
+
     @Test
     fun aNegativeOffsetBeyondTheBufferShowsNothingStale() {
         val cues = (0 until 120).map { Sample("S$it", it * 1_000L, 800) }

@@ -142,6 +142,13 @@ class ShiftedTextRenderer(
         val format = formats[0]
         val key = "${format.id}|${format.language}|${format.label}"
         current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline()) }
+        // An oversized cue of another track is not kept: its memory is outside the budget.
+        oversized?.let { (track, entry) ->
+            if (track !== current) {
+                track.timeline.remove(entry)
+                oversized = null
+            }
+        }
         inputEnded = false
         enforceBudget(startPositionUs)
     }
@@ -229,7 +236,15 @@ class ShiftedTextRenderer(
                         inputBuffer.clear()
                         return
                     }
-                    val bytes = data.array().copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
+                    val array = data.array()
+                    val bytes = if (data.arrayOffset() == 0 && array.size == data.limit()) {
+                        // The read buffer was sized to this sample: hold its array itself and let the
+                        // buffer allocate anew, so the sample is never in memory twice.
+                        inputBuffer.data = null
+                        array
+                    } else {
+                        array.copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
+                    }
                     val timeUs = inputBuffer.timeUs
                     inputBuffer.clear()
                     // Take the peeked sample from the stream without copying it again.
@@ -257,6 +272,15 @@ class ShiftedTextRenderer(
             }
         }
     }
+
+    /**
+     * Bytes this renderer keeps alive: the held history, the oversized cue if any (each at its
+     * encoded size plus [CUE_OVERHEAD_BYTES]) and the read buffer.
+     */
+    internal val retainedBytes: Long
+        get() = heldBytes +
+            (oversized?.second?.cues?.sumOf { it.bytes.size.toLong() + CUE_OVERHEAD_BYTES } ?: 0L) +
+            (inputBuffer.data?.capacity()?.toLong() ?: 0L)
 
     /** Encoded bytes of cue history held for all tracks. */
     internal val heldBytes: Long get() = timelines.values.sumOf { it.bytes }
