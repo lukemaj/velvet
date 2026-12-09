@@ -29,3 +29,5 @@ scratch/
 bench-out/
 *.log
 *.png
+# App resources are not captures.
+!tv/src/main/res/**/*.png
