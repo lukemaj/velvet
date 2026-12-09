@@ -199,6 +199,7 @@ object LibraryProgressCalculator {
         explicitElapsedMs: Long? = null,
         sessionTimeWatchedTargetMs: Long? = null,
         sessionOverallTimeWatchedTargetMs: Long? = null,
+        alreadyCompletedInSession: Boolean = false,
     ): ProgressUpdateResult {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -208,7 +209,8 @@ object LibraryProgressCalculator {
 
         val baseTimeWatched = if (resetPlay) 0L else prevState.timeWatchedMs
         val baseOverallTimeWatched = prevState.overallTimeWatchedMs
-        var flaggedWatched = if (resetPlay) 0 else prevState.flaggedWatched
+        val alreadyFlagged = alreadyCompletedInSession || (!resetPlay && prevState.flaggedWatched != 0)
+        var flaggedWatched = if (alreadyFlagged) 1 else 0
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield
 
@@ -240,7 +242,7 @@ object LibraryProgressCalculator {
         }
 
         val newlyCompleted = clampedDur > 0L &&
-            flaggedWatched == 0 &&
+            !alreadyFlagged &&
             timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
         if (newlyCompleted) {
             flaggedWatched = 1
@@ -293,6 +295,7 @@ object LibraryProgressCalculator {
         isNewPlaySession: Boolean = false,
         sessionTimeWatchedTargetMs: Long? = null,
         sessionOverallTimeWatchedTargetMs: Long? = null,
+        alreadyCompletedInSession: Boolean = false,
     ): LibraryItemState {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -315,12 +318,13 @@ object LibraryProgressCalculator {
         } else {
             baseOverallTimeWatched + deltaMs
         }
-        var flaggedWatched = if (resetPlay) 0 else prevState.flaggedWatched
+        val alreadyFlagged = alreadyCompletedInSession || (!resetPlay && prevState.flaggedWatched != 0)
+        var flaggedWatched = if (alreadyFlagged) 1 else 0
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield
 
         val newlyCompleted = clampedDur > 0L &&
-            flaggedWatched == 0 &&
+            !alreadyFlagged &&
             timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
         if (newlyCompleted) {
             flaggedWatched = 1

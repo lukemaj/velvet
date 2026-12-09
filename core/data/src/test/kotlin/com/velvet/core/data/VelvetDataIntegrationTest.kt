@@ -2348,7 +2348,8 @@ class VelvetDataIntegrationTest {
         assertEquals("240s movie at 120s must NOT be falsely marked watched", 0, at120.state.timesWatched)
         assertEquals(0, at120.state.flaggedWatched)
 
-        // Earlier lost-ack sequence: t=121..150s stores 150s then loses ACK (#6); t=151..180s succeeds (#7) at exact 180s!
+        // Earlier lost-ack sequence: t=121..150s stores 150s then loses ACK (#6);
+        // retries stay throttled for 30s (even across 70% at 169s!), then t=180s succeeds (#7) at exact 180s!
         for (sec in 121..149) {
             clock.addAndGet(1_000L)
             assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
@@ -2357,24 +2358,18 @@ class VelvetDataIntegrationTest {
         assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(movie, 150_000L, duration))
         for (sec in 151..179) {
             clock.addAndGet(1_000L)
-            val res = client.library.recordPlaybackProgress(movie, sec * 1_000L, duration)
-            if (sec < 169) {
-                assertEquals(LibraryWriteResult.Throttled, res)
-            } else if (sec == 169) {
-                // Crossing 70% threshold (169s > 168s) pushes immediately (#7 succeeds)!
-                assertEquals(LibraryWriteResult.Saved, res)
-            } else {
-                assertEquals(LibraryWriteResult.Throttled, res)
-            }
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(movie, sec * 1_000L, duration))
         }
-        val at169 = client.library.observeItem(movie.id).first()!!
-        assertEquals(169_000L, at169.state.timeWatchedMs)
-        assertEquals(169_000L, at169.state.overallTimeWatchedMs)
-        assertEquals(1, at169.state.timesWatched)
-        assertEquals(1, at169.state.flaggedWatched)
+        clock.addAndGet(1_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movie, 180_000L, duration))
+        val at180 = client.library.observeItem(movie.id).first()!!
+        assertEquals(180_000L, at180.state.timeWatchedMs)
+        assertEquals(180_000L, at180.state.overallTimeWatchedMs)
+        assertEquals(1, at180.state.timesWatched)
+        assertEquals(1, at180.state.flaggedWatched)
 
         // Finish at 190s: first finish (#8) stores 190s then loses ACK (502); retry (#9) succeeds at exact 190s!
-        clock.addAndGet(11_000L)
+        clock.addAndGet(10_000L)
         assertEquals(LibraryWriteResult.Offline, client.library.finishPlaybackSession(movie, 190_000L, duration))
         assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(movie, 190_000L, duration))
         val at190 = client.library.observeItem(movie.id).first()!!
@@ -2483,21 +2478,182 @@ class VelvetDataIntegrationTest {
         assertEquals(1, completedRewatch.state.flaggedWatched)
         assertEquals("Second viewing after failed opening PUT must count twice", 2, completedRewatch.state.timesWatched)
 
-        // Case 3 (Lost-ack guard): Rewatch whose opening PUT fails AND completion PUT at 75s stores
-        // timesWatched=3 with a lost ACK (502); later 90s tick must NOT double-increment to 4!
+        // Case 3 (Lost-ack completion after established session): t=0 commits (resetPendingCommit=false),
+        // completion PUT at 75s stores timesWatched=3 & flaggedWatched=1 with lost ACK (502);
+        // later 90s tick sees remote flaggedWatched==1 and does NOT double-increment to 4!
         assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m2, 95_000L, dur))
-        failNextPut.set(true)
         clock.addAndGet(30_000L)
-        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
         loseNextPutAckAfterStore.set(true)
         clock.addAndGet(75_000L)
         assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 75_000L, dur))
-        clock.addAndGet(15_000L)
+        clock.addAndGet(30_000L)
         assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 90_000L, dur))
         val afterLostAckRewatch = client.library.observeItem(m2.id).first()!!
         assertEquals(90_000L, afterLostAckRewatch.state.timeWatchedMs)
         assertEquals(1, afterLostAckRewatch.state.flaggedWatched)
-        assertEquals("Lost-ack completion on rewatch must NOT double-increment timesWatched", 3, afterLostAckRewatch.state.timesWatched)
+        assertEquals("Lost-ack completion after established session must NOT double-increment timesWatched", 3, afterLostAckRewatch.state.timesWatched)
+    }
+
+    // --- Round 11: Explicit PlaySession state machine (GPT cases a, b, c) & Claude outage throttle past 70% ---
+
+    @Test
+    fun playSessionStateMachine_gptCasesA_B_C_andOutageThrottlePast70Percent() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remoteById = Collections.synchronizedMap(mutableMapOf<String, String>())
+        val failNextGet = AtomicBoolean(false)
+        val failNextPut = AtomicBoolean(false)
+        val outageAll = AtomicBoolean(false)
+        val getCount = AtomicInteger(0)
+
+        val metaServer = MockWebServer().apply { start() }
+        metaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path?.contains("tt_r11_a") == true -> MockResponse().setBody(
+                    """{"meta":{"id":"tt_r11_a","type":"series","name":"Series A","videos":[{"id":"tt_r11_a:1:1","season":1,"episode":1},{"id":"tt_r11_a:1:2","season":1,"episode":2}]}}""",
+                )
+                request.path?.contains("tt_r11_b") == true -> MockResponse().setBody(
+                    """{"meta":{"id":"tt_r11_b","type":"series","name":"Series B","videos":[{"id":"tt_r11_b:1:1","season":1,"episode":1},{"id":"tt_r11_b:1:2","season":1,"episode":2}]}}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        getCount.incrementAndGet()
+                        if (outageAll.get() || failNextGet.compareAndSet(true, false)) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            val matched = remoteById.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                            MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                        }
+                    }
+                    "/api/datastorePut" -> {
+                        if (outageAll.get() || failNextPut.compareAndSet(true, false)) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                            val id = parsed?.jsonObject?.get("_id")?.toString()?.trim('"')
+                            if (id != null) remoteById[id] = parsed.toString()
+                            MockResponse().setBody("""{"result":{"success":true}}""")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        try {
+            val addon = AddonDescriptor(transportUrl = metaServer.url("/manifest.json").toString(), manifest = AddonManifest("meta.r11", "1.0.0", "Meta R11", types = listOf("series"), resources = listOf(ManifestResource("meta"))))
+            db.installedAddonDao().insertAll(listOf(InstalledAddonEntity(addon.transportUrl, "meta.r11", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())))
+
+            val dur = 100_000L
+
+            // GPT Case (a): opening GET fails, mark playing episode watched, progress 30s, finish 75s ->
+            // MUST have 1 watch (NOT 2) and 0s offset (NOT 75s)!
+            val seriesA = MetaPreview("tt_r11_a", "series", "Series A")
+            val epA1 = "tt_r11_a:1:1"
+            failNextGet.set(true)
+            assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(seriesA, 0L, dur, videoId = epA1, isNewPlaySession = true))
+            assertEquals(LibraryWriteResult.Saved, client.library.markEpisodeWatched(seriesA, videoId = epA1, watched = true))
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(seriesA, 30_000L, dur, videoId = epA1))
+            clock.addAndGet(45_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(seriesA, 75_000L, dur, videoId = epA1))
+            val resA = client.library.observeItem(seriesA.id).first()!!
+            assertEquals("GPT case (a): explicitly marked episode must count 1 watch, not 2", 1, resA.state.timesWatched)
+            assertEquals("GPT case (a): finish after explicit mark must clear offset to 0", 0L, resA.state.timeOffsetMs)
+            assertEquals(1, resA.state.flaggedWatched)
+
+            // GPT Case (b): complete ep1, rewatch ep1 with failed opening PUT, mark ep2 watched, finish ep1 at 75% ->
+            // MUST count 3 watches (ep1 first + ep2 mark + ep1 rewatch), NOT 2!
+            val seriesB = MetaPreview("tt_r11_b", "series", "Series B")
+            val epB1 = "tt_r11_b:1:1"
+            val epB2 = "tt_r11_b:1:2"
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(seriesB, 0L, dur, videoId = epB1, isNewPlaySession = true))
+            clock.addAndGet(75_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(seriesB, 75_000L, dur, videoId = epB1))
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(seriesB, 95_000L, dur, videoId = epB1))
+            assertEquals(1, client.library.observeItem(seriesB.id).first()!!.state.timesWatched)
+
+            // Rewatch ep1 with failed opening PUT, then mark ep2 watched, then finish ep1 at 75%!
+            failNextPut.set(true)
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(seriesB, 0L, dur, videoId = epB1, isNewPlaySession = true))
+            assertEquals(LibraryWriteResult.Saved, client.library.markEpisodeWatched(seriesB, videoId = epB2, watched = true))
+            assertEquals(2, client.library.observeItem(seriesB.id).first()!!.state.timesWatched)
+            clock.addAndGet(75_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(seriesB, 75_000L, dur, videoId = epB1))
+            val resB = client.library.observeItem(seriesB.id).first()!!
+            assertEquals("GPT case (b): ep2 mark must NOT swallow ep1 rewatch completion (expect 3 watches)", 3, resB.state.timesWatched)
+            assertEquals(1, resB.state.flaggedWatched)
+            val bfB = StremioWatchedBitfield.constructAndResize(resB.state.watchedBitfield, listOf(epB1, epB2))
+            assertTrue(bfB.getVideo(epB1))
+            assertTrue(bfB.getVideo(epB2))
+
+            // GPT Case (c): 85s viewing, rewatch with failed opening GET, mark movie unwatched, finish at 10s ->
+            // MUST write 10s watched (95s overall), 10s offset (NOT 85s), 0 completions (NOT 1)!
+            val movieC = MetaPreview("tt_r11_c", "movie", "Movie C")
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieC, 0L, dur, isNewPlaySession = true))
+            clock.addAndGet(85_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(movieC, 85_000L, dur))
+            assertEquals(85_000L, client.library.observeItem(movieC.id).first()!!.state.timeWatchedMs)
+            assertEquals(1, client.library.observeItem(movieC.id).first()!!.state.timesWatched)
+
+            failNextGet.set(true)
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(movieC, 0L, dur, isNewPlaySession = true))
+            assertEquals(LibraryWriteResult.Saved, client.library.markWatched(movieC, watched = false))
+            clock.addAndGet(10_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(movieC, 10_000L, dur))
+            val resC = client.library.observeItem(movieC.id).first()!!
+            assertEquals("GPT case (c): timeWatched must be 10s, not 95s", 10_000L, resC.state.timeWatchedMs)
+            assertEquals(95_000L, resC.state.overallTimeWatchedMs)
+            assertEquals("GPT case (c): timeOffset must be 10s, not 85s", 10_000L, resC.state.timeOffsetMs)
+            assertEquals("GPT case (c): must NOT be marked complete", 0, resC.state.timesWatched)
+            assertEquals(0, resC.state.flaggedWatched)
+
+            // Claude's note: during an outage past 70%, ticks MUST throttle retries to <= 1 GET per 30s!
+            val movieOutage = MetaPreview("tt_r11_out", "movie", "Outage Past 70")
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieOutage, 0L, dur, isNewPlaySession = true))
+            for (sec in 1..70) {
+                clock.addAndGet(1_000L)
+                client.library.recordPlaybackProgress(movieOutage, sec * 1_000L, dur)
+            }
+            val getsBeforeOutage = getCount.get()
+            outageAll.set(true)
+            // First tick past 70% (71s): pushes immediately and fails (1 GET).
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(movieOutage, 71_000L, dur))
+            assertEquals(getsBeforeOutage + 1, getCount.get())
+
+            // Next 29 one-second ticks (72s..100s, ALL past 70%) MUST be throttled with ZERO GETs!
+            for (sec in 72..100) {
+                clock.addAndGet(1_000L)
+                assertEquals(
+                    "Outage tick at ${sec}s past 70% must be throttled",
+                    LibraryWriteResult.Throttled,
+                    client.library.recordPlaybackProgress(movieOutage, sec * 1_000L, dur),
+                )
+            }
+            assertEquals("Zero extra GETs allowed during 30s outage retry window past 70%", getsBeforeOutage + 1, getCount.get())
+
+            // At 101s (30s after 71s): retries ONCE!
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(movieOutage, 100_000L, dur))
+            assertEquals(getsBeforeOutage + 2, getCount.get())
+
+            // Outage recovers at +30s: completion succeeds cleanly once!
+            outageAll.set(false)
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieOutage, 100_000L, dur))
+            assertEquals(1, client.library.observeItem(movieOutage.id).first()!!.state.timesWatched)
+        } finally {
+            metaServer.shutdown()
+        }
     }
 
     // --- Round 9 Fix #4 & Claude Note: Active toggle outcome never evicted by >256 completions & flush counts alreadyHandled ---
