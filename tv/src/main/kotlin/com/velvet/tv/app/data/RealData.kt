@@ -122,26 +122,34 @@ class RealData(
      */
     val accountKnown: Boolean get() = session.value?.signedIn == true
 
-    // False from the moment a wipe is due until one has fully succeeded.
+    /**
+     * What is left to do of an account boundary. It is on record on the TV as
+     * well, so a boundary that was cut short is picked up at the next start.
+     * The steps are done in order, each may be repeated without harm, and the
+     * record only moves on when a step has really succeeded:
+     *
+     * - [SignOut]: the account is still to be logged out of this TV. Then [Wipe].
+     * - [Wipe]: Trakt is still to be disconnected and everything stored wiped.
+     *   Then the new owner, or nobody, is put on record and nothing is pending.
+     */
+    private enum class Pending(val marker: String) { SignOut(AccountOwner.SIGN_OUT_DUE), Wipe(AccountOwner.WIPE_DUE) }
+
     @Volatile
-    private var clean = false
+    private var pending: Pending? = null
+
+    // Who is put on record as holding the TV once the pending wipe is done.
+    private var ownerAfterWipe: String? = null
 
     /**
      * True while what is stored on this TV may be used: an account is known and
-     * no wipe is outstanding. While it is false the app works from throwaway
+     * no boundary is unfinished. While it is false the app works from throwaway
      * tables and publishes nothing to the launcher, so nothing of an earlier
      * account can be read and nothing of this one lands beside it.
      */
-    val localStoresOpen: Boolean get() = accountKnown && clean
+    val localStoresOpen: Boolean get() = accountKnown && pending == null
 
     /** Grows with every account change. Whatever was started under an earlier number belongs to an account that left. */
     val sessionNumber: Int get() = epoch
-
-    // The record of whose data this TV holds, and with it whether the stores may be used.
-    private fun record(holder: String?) {
-        owner.scope = holder
-        clean = holder != AccountOwner.WIPE_DUE
-    }
 
     // Account changes are taken one at a time: a wipe always finishes before the next account begins.
     private val boundary = Mutex()
@@ -179,31 +187,42 @@ class RealData(
         synchronized(caches) { if (startedIn == epoch) write() }
     }
 
-    /**
-     * An account boundary: this TV keeps nothing across it. Everything in memory
-     * is hidden and a wipe is put on record as due. Then everything stored is
-     * wiped, a few times over if it does not work at once, and only when that
-     * is done is [newOwner] written down as the one whose data this TV holds.
-     * If it never works the record stays "wipe due": the next account may browse,
-     * on throwaway tables only, and the wipe is tried again every few minutes
-     * and at every start.
-     */
-    private suspend fun wipeFor(newOwner: String?) {
-        hide()
-        withContext(io) {
-            record(AccountOwner.WIPE_DUE)
-            finishWipe(newOwner, attempts = WIPE_ATTEMPTS)
-        }
+    // Begins a boundary: from here on [what] is pending, in memory at once and on record if
+    // the record can be written. If it cannot, memory still holds for as long as the app runs.
+    private fun begin(what: Pending, newOwner: String?) {
+        pending = what
+        ownerAfterWipe = newOwner
+        owner.record(what.marker)
     }
 
-    // Tries the wipe that is on record as due. True when it worked and [newOwner] is on record instead.
-    private suspend fun finishWipe(newOwner: String?, attempts: Int): Boolean {
-        repeat(attempts) { attempt ->
-            if (attempt > 0) delay(WIPE_RETRY_MS * attempt)
-            if (runCatching { local.wipe() }.getOrDefault(false)) {
-                record(newOwner)
-                return true
-            }
+    /**
+     * Does what is left of the pending boundary, once. True when nothing is
+     * pending any more. A step that fails ends the attempt where it stands; the
+     * next attempt starts at the same step.
+     */
+    private suspend fun settle(): Boolean {
+        if (pending == Pending.SignOut) {
+            if (runCatching { client.account.signOutStremio() }.isFailure) return false
+            // The logout is done and must never be done again: by the next attempt someone else may be signed in.
+            pending = Pending.Wipe
+            owner.record(Pending.Wipe.marker)
+        }
+        if (pending == Pending.Wipe) {
+            // Trakt belongs to the account that left. It goes before anything is recorded as clean.
+            if (runCatching { client.account.disconnectTrakt() }.isFailure) return false
+            if (!runCatching { local.wipe() }.getOrDefault(false)) return false
+            // Only a record that was really written counts.
+            if (!owner.record(ownerAfterWipe)) return false
+            pending = null
+        }
+        return true
+    }
+
+    // A few attempts in a row, for a step that fails once and then works.
+    private suspend fun settleNow(): Boolean {
+        repeat(SETTLE_ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(SETTLE_RETRY_MS * attempt)
+            if (settle()) return true
         }
         return false
     }
@@ -211,19 +230,17 @@ class RealData(
     /**
      * Signs the account out of this TV, all of it: Trakt is disconnected too,
      * since the TV holds one account at a time. Returns when nothing of the
-     * account is left here (or the wipe is on record as still due); only then
-     * may a sign-in screen be shown.
+     * account is left here, or what is left is on record as still to do; only
+     * then may a sign-in screen be shown.
      *
-     * The wipe is put on record before the first network call, so a sign-out
-     * that is killed half way is finished at the next start.
+     * The sign-out is put on record before the first call that can fail or be
+     * interrupted, so one that is killed half way is finished at the next start.
      */
     suspend fun signOut() = boundary.withLock {
         hide()
         withContext(io) {
-            record(AccountOwner.WIPE_DUE)
-            runCatching { client.account.disconnectTrakt() }
-            runCatching { client.account.signOutStremio() }
-            finishWipe(null, attempts = WIPE_ATTEMPTS)
+            begin(Pending.SignOut, newOwner = null)
+            settleNow()
         }
     }
 
@@ -323,9 +340,9 @@ class RealData(
     val watchNext: Flow<List<ContinueItem>> = session.filterNotNull().flatMapLatest { now ->
         flow {
             if (!now.signedIn) emit(emptyList())
-            // With a wipe outstanding the launcher may still hold an earlier account's cards,
+            // With a boundary unfinished the launcher may still hold an earlier account's cards,
             // and nothing of this account is put beside them.
-            else watchNextDue.filter { it == now.number && clean }.collect { emit(continueWatching.first()) }
+            else watchNextDue.filter { it == now.number && pending == null }.collect { emit(continueWatching.first()) }
         }
     }
 
@@ -634,49 +651,85 @@ class RealData(
     // declared above, and must not run before every one of them exists.
     init {
         scope.launch(io) {
-            clean = owner.scope != AccountOwner.WIPE_DUE
             var first = true
-            client.account.observeAccountState().collect { state ->
-                val now = state.stremioUser?.id?.takeIf { state.stremioSignedIn }?.let(::accountScopeOf) ?: NO_ACCOUNT
-                boundary.withLock {
-                    if (now == NO_ACCOUNT) {
-                        // No user can be read. That is a sign-out, or stored credentials that would
-                        // not open just now; this class cannot tell which. Either way nothing of
-                        // the account is shown. Nothing stored is wiped here: [signOut] does that,
-                        // and the same account coming back finds its data.
-                        if (first) session.value = AccountSession(epoch, signedIn = false)
-                        else if (current != NO_ACCOUNT) hide()
-                        // A wipe that failed or was cut short last time is tried again at every start.
-                        if (first && !clean) finishWipe(null, attempts = WIPE_ATTEMPTS)
-                    } else {
-                        val held = owner.scope
-                        // A clean TV takes its first owner as it is. Anyone else's data, or a
-                        // wipe still due, goes before this account is given the stores.
-                        if (held == null) record(now)
-                        else if (held != now) wipeFor(now)
-                        if (now != current) {
-                            synchronized(caches) {
-                                current = now
-                                session.value = AccountSession(epoch, signedIn = true)
-                            }
-                            // An account that appears while the app runs is synced here, whoever signed it in.
-                            if (!first) sync()
-                        }
-                    }
+            // Only who is signed in matters here: every report is reduced to that. The same user
+            // reported again, with a newer sync time or anything else changed, changes nothing below.
+            client.account.observeAccountState()
+                .map { state -> state.stremioUser?.id?.takeIf { state.stremioSignedIn }?.let(::accountScopeOf) ?: NO_ACCOUNT }
+                .collect { now ->
+                    boundary.withLock { accountIs(now, first) }
+                    first = false
                 }
-                first = false
+        }
+    }
+
+    // Takes note of who the data layer says is signed in. [atStart] is true for the first report after the app started.
+    private suspend fun accountIs(now: String, atStart: Boolean) {
+        if (atStart) {
+            // A boundary that was cut short last time is finished before anything is shown.
+            pending = when (owner.scope) {
+                AccountOwner.SIGN_OUT_DUE -> Pending.SignOut
+                AccountOwner.WIPE_DUE -> Pending.Wipe
+                else -> null
             }
+            if (pending != null) {
+                val wasSigningOut = pending == Pending.SignOut
+                session.value = AccountSession(epoch, signedIn = false)
+                settleNow()
+                // A sign-out that has just gone through leaves this report out of date: it may
+                // still name the account that was signed out. The data layer reports again.
+                if (wasSigningOut) return
+            }
+        }
+        if (pending == Pending.SignOut) {
+            // The logout has not gone through yet. Whoever the data layer names, nobody is let in.
+            if (atStart) session.value = AccountSession(epoch, signedIn = false) else if (current != NO_ACCOUNT) hide()
+            return
+        }
+        if (now == NO_ACCOUNT) {
+            // No user can be read. That is a sign-out, or stored credentials that would not open
+            // just now; this class cannot tell which. Either way nothing of the account is shown.
+            // Nothing stored is wiped here: [signOut] does that, and the same account coming back
+            // finds its data.
+            if (atStart) session.value = AccountSession(epoch, signedIn = false) else if (current != NO_ACCOUNT) hide()
+            return
+        }
+        if (pending == null) {
+            val held = owner.scope
+            if (held == null) {
+                // A clean TV takes its first owner as it is. If that cannot be written down the
+                // stores stay shut until it can.
+                if (!owner.record(now)) begin(Pending.Wipe, newOwner = now)
+            } else if (held != now) {
+                // Someone else's data is on this TV. It goes before this account is given the stores.
+                hide()
+                begin(Pending.Wipe, newOwner = now)
+                settleNow()
+            }
+        } else {
+            // A wipe is still due. This account is let in to browse, with the stores shut, and
+            // is the one the TV will be recorded for once the wipe is done.
+            ownerAfterWipe = now
+        }
+        if (now != current) {
+            if (current != NO_ACCOUNT) hide()
+            synchronized(caches) {
+                current = now
+                session.value = AccountSession(epoch, signedIn = true)
+            }
+            // An account that appears while the app runs is synced here, whoever signed it in.
+            if (!atStart) sync()
         }
     }
 
     init {
-        // A wipe that could not be done is tried again every few minutes for as long as the app
-        // runs. Until it works the stores stay shut; when it does, they open for whoever is signed in.
+        // A boundary that could not be finished is tried again every few minutes for as long as
+        // the app runs. Until it is, the stores stay shut; then they open for whoever is signed in.
         scope.launch(io) {
             while (true) {
-                delay(WIPE_AGAIN_MS)
+                delay(SETTLE_AGAIN_MS)
                 boundary.withLock {
-                    if (!clean && finishWipe(current.takeIf { it != NO_ACCOUNT }, attempts = 1) && accountKnown) watchNextDue.tryEmit(epoch)
+                    if (pending != null && settle() && accountKnown) watchNextDue.tryEmit(epoch)
                 }
             }
         }
@@ -696,9 +749,9 @@ class RealData(
         const val LIBRARY_WRITE_MS = 30_000L
         const val TRENDING_WAIT_MS = 8_000L
         const val NO_ACCOUNT = "none"
-        const val WIPE_ATTEMPTS = 3
-        const val WIPE_RETRY_MS = 500L
-        const val WIPE_AGAIN_MS = 5 * 60_000L
+        const val SETTLE_ATTEMPTS = 3
+        const val SETTLE_RETRY_MS = 500L
+        const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
 
@@ -709,19 +762,34 @@ class RealData(
 
 /**
  * Whose data this TV holds, remembered across restarts: a short hash of the
- * account's id, null for a TV that holds nothing, or [WIPE_DUE] from the
- * moment a wipe begins until it has fully succeeded.
+ * account's id, or null for a TV that holds nothing. While an account
+ * boundary is unfinished it holds a marker instead: [SIGN_OUT_DUE] from the
+ * moment a sign-out begins until the account is logged out, then [WIPE_DUE]
+ * until Trakt is disconnected and everything stored is wiped.
  */
 interface AccountOwner {
-    var scope: String?
+    val scope: String?
+
+    /** Writes the record through to disk. False when it could not be written: then it does not count as recorded. */
+    fun record(holder: String?): Boolean
 
     companion object {
+        const val SIGN_OUT_DUE = "sign-out-due"
         const val WIPE_DUE = "wipe-due"
     }
 }
 
 class InMemoryAccountOwner : AccountOwner {
     override var scope: String? = null
+
+    /** A disk that will not take the write. */
+    var refusesWrites = false
+
+    override fun record(holder: String?): Boolean {
+        if (refusesWrites) return false
+        scope = holder
+        return true
+    }
 }
 
 /**

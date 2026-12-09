@@ -1,12 +1,18 @@
 package com.velvet.tv.app.data
 
+import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.core.storage.PlaybackResumeEntity
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 /** Which resume table a player engine is handed, and what becomes of what it writes. */
+@OptIn(ExperimentalCoroutinesApi::class)
 class ResumeTablesTest {
     private val stored = TemporaryResumeRows()
     private var open = true
@@ -61,5 +67,31 @@ class ResumeTablesTest {
         // An engine of the new session writes as usual.
         tables.forEngine().upsert(row("movie:z", 1_000L))
         assertEquals(1_000L, stored.getByContentKey("movie:z")?.positionMs)
+    }
+
+    @Test
+    fun theWipeWaitsForAWriteThatIsUnderWayAndNeverRunsThroughIt() = runTest {
+        // A table whose write takes as long as the test lets it.
+        val writeMayFinish = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        val slow = object : PlaybackResumeDao by TemporaryResumeRows() {
+            override suspend fun upsert(entity: PlaybackResumeEntity) {
+                events += "write begins"
+                writeMayFinish.await()
+                events += "write ends"
+            }
+        }
+        val slowTables = ResumeTables(slow, open = { true }, session = { 1 })
+        val write = launch { slowTables.forEngine().upsert(row("movie:x")) }
+        runCurrent()
+        val wipe = launch { slowTables.wipe { events += "rows deleted" } }
+        runCurrent()
+
+        assertEquals("the delete does not cut into the write", listOf("write begins"), events)
+        writeMayFinish.complete(Unit)
+        write.join()
+        wipe.join()
+        // Deleted after the write, so the row it wrote is gone too.
+        assertEquals(listOf("write begins", "write ends", "rows deleted"), events)
     }
 }

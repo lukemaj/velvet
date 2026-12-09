@@ -113,6 +113,12 @@ internal class Fixture(
     /** What a sign-out asked of the data layer, in order, and what the TV had on record when it logged out. */
     val signOutCalls = mutableListOf<String>()
 
+    /** Trakt does not answer: disconnecting it fails. */
+    var traktCannotBeReached = false
+
+    /** The account cannot be logged out just now. */
+    var logoutFails = false
+
     /** When set, a search that has already been sent waits here for its answer. */
     var searchGate: CompletableDeferred<Unit>? = null
 
@@ -135,12 +141,14 @@ internal class Fixture(
             override fun observeAccountState(): Flow<AccountState> = this@Fixture.account
 
             override suspend fun disconnectTrakt() {
-                signOutCalls += "disconnectTrakt"
+                signOutCalls += "disconnectTrakt with ${owner.scope} on record"
+                if (traktCannotBeReached) throw java.io.IOException("trakt")
                 fake.account.disconnectTrakt()
             }
 
             override suspend fun signOutStremio() {
                 signOutCalls += "signOutStremio with ${owner.scope} on record"
+                if (logoutFails) throw java.io.IOException("logout")
                 fake.account.signOutStremio()
                 // As the data layer does: after the logout it reports no user.
                 this@Fixture.account.value = noUser

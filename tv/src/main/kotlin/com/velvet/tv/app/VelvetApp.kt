@@ -82,12 +82,11 @@ suspend fun wipeLocalData(picks: StoredSourcePicks, tables: ResumeTables, resume
 /** Whose stored data this TV holds, kept across restarts. See [AccountOwner]. Read and written off the main thread. */
 class StoredAccountOwner(context: Context) : AccountOwner {
     private val prefs = context.getSharedPreferences("account_owner", Context.MODE_PRIVATE)
-    override var scope: String?
-        get() = prefs.getString("scope", null)
-        // Written through before returning: a wipe that is about to start must be on record even if the process dies in it.
-        set(value) {
-            prefs.edit().putString("scope", value).commit()
-        }
+    override val scope: String? get() = prefs.getString("scope", null)
+
+    // Written through before returning: a boundary that is about to start must be on record even
+    // if the process dies in it. The answer says whether it is.
+    override fun record(holder: String?): Boolean = prefs.edit().putString("scope", holder).commit()
 }
 
 /**

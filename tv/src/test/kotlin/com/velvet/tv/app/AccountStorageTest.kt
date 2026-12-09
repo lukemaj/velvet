@@ -257,4 +257,33 @@ class AccountStorageTest {
         first.tables.forEngine().upsert(entity("movie:b|source|server"))
         assertNotNull(rawTable.get("movie:b|source|server"))
     }
+
+    @Test
+    fun choicesKeptInMemoryForOneAccountAreNotThereForTheNext() = runTest {
+        val app = app()
+        // The launcher will not let its cards go: from the first boundary on, the stores stay shut.
+        launcher.deletesFail = true
+        app.adapter.account.value = signedInAs("user-b")
+        until("B is let in") { app.adapter.real.accountKnown }
+        assertFalse(app.adapter.real.localStoresOpen)
+        app.picks.remember("movie:x", SourcePick("bb22", "group-b"))
+        assertEquals(SourcePick("bb22", "group-b"), app.picks.pickFor("movie:x"))
+
+        // B signs out; the wipe still cannot be finished. C signs in.
+        app.adapter.real.signOut()
+        app.adapter.account.value = signedInAs("user-c")
+        until("C is let in") { app.adapter.real.accountKnown }
+
+        assertFalse(app.adapter.real.localStoresOpen)
+        assertNull("C does not get B's choice", app.picks.pickFor("movie:x"))
+    }
+
+    @Test
+    fun aRecordTheDiskTookIsReadBackAfterARestart() = runTest {
+        val owner = StoredAccountOwner(context)
+        assertTrue(owner.record(AccountOwner.SIGN_OUT_DUE))
+        assertEquals(AccountOwner.SIGN_OUT_DUE, StoredAccountOwner(context).scope)
+        assertTrue(owner.record(null))
+        assertNull(StoredAccountOwner(context).scope)
+    }
 }
