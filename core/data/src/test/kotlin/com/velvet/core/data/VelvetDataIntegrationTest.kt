@@ -1796,6 +1796,7 @@ class VelvetDataIntegrationTest {
             DefaultVelvetDataClient.TraktMutationSendResult.QUEUED_OFFLINE,
             DefaultVelvetDataClient.TraktMutationSendResult.UNMATCHED,
             DefaultVelvetDataClient.TraktMutationSendResult.SESSION_CHANGED,
+            DefaultVelvetDataClient.TraktMutationSendResult.Rejected("account_limit"),
         )
         for (stremio in stremioCases) {
             for (trakt in traktCases) {
@@ -1815,6 +1816,7 @@ class VelvetDataIntegrationTest {
                         DefaultVelvetDataClient.TraktMutationSendResult.QUEUED_OFFLINE -> WatchlistToggleResult.QueuedOffline
                         DefaultVelvetDataClient.TraktMutationSendResult.UNMATCHED -> WatchlistToggleResult.UnmatchedOnTrakt("tt_tbl")
                         DefaultVelvetDataClient.TraktMutationSendResult.SESSION_CHANGED -> WatchlistToggleResult.SessionChanged
+                        is DefaultVelvetDataClient.TraktMutationSendResult.Rejected -> WatchlistToggleResult.RejectedByTrakt("tt_tbl", trakt.reason)
                     }
                 }
                 assertEquals("Table mismatch for stremio=$stremio, trakt=$trakt", expected, actual)
@@ -1870,7 +1872,8 @@ class VelvetDataIntegrationTest {
         )
         db.watchlistDao().upsert(
             WatchlistItemEntity(
-                id = seededWatchlistItem.id,
+                // Rows are stored under their (type, id) key.
+                id = seededWatchlistItem.key.storageKey,
                 type = seededWatchlistItem.type,
                 title = seededWatchlistItem.title,
                 year = seededWatchlistItem.year,
@@ -4879,6 +4882,9 @@ class VelvetDataIntegrationTest {
         val failPosts = AtomicBoolean(false)
         val postLog = CopyOnWriteArrayList<String>()
 
+        /** HTTP status Trakt answers for a POST naming this Trakt id (for example 420 account limit). */
+        val rejectStatusByTraktId: MutableMap<Long, Int> = java.util.concurrent.ConcurrentHashMap()
+
         /** Runs (blocking) after the watchlist GET captured its snapshot and before it answers. */
         @Volatile var afterWatchlistSnapshot: (() -> Unit)? = null
     }
@@ -4914,6 +4920,9 @@ class VelvetDataIntegrationTest {
                         val remove = path.endsWith("/remove")
                         if (fake.failPosts.get()) return MockResponse().setResponseCode(503)
                         val titles = resolve(request.body.readUtf8())
+                        titles.firstNotNullOfOrNull { fake.rejectStatusByTraktId[it.trakt] }?.let { status ->
+                            return MockResponse().setResponseCode(status)
+                        }
                         titles.forEach { t ->
                             if (remove) fake.listed.remove(t.trakt) else fake.listed.add(t.trakt)
                             fake.postLog.add((if (remove) "remove:" else "add:") + t.trakt)
@@ -5025,7 +5034,13 @@ class VelvetDataIntegrationTest {
         fake.listed.add(9301L)
         installR15TraktWatchlist(fake)
 
-        // Trakt is down: a removal under the TMDB id is queued.
+        // The title is bookmarked under its TMDB id; then, with Trakt down, that bookmark is removed
+        // and the removal is queued.
+        assertEquals(
+            WatchlistToggleResult.Synced,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9301", "movie", "Order Movie"), add = true),
+        )
+        fake.postLog.clear()
         fake.failPosts.set(true)
         assertEquals(
             WatchlistToggleResult.QueuedOffline,
@@ -5460,5 +5475,352 @@ class VelvetDataIntegrationTest {
         assertEquals(1, client.watchlist.observeHomePersonalLists().first().size)
         assertEquals(1, client.watchlist.observePersonalListItems("list_left").first().size)
         assertTrue(client.watchlist.observeIsOnWatchlist("movie", "tt_trakt_only").first())
+    }
+
+    // --- Round 16 probes ---
+
+    private fun r16StopDispatcher(
+        firstStopResponse: AtomicReference<(() -> MockResponse)?>,
+        historyWatchedAt: AtomicLong,
+        stopPosts: AtomicInteger,
+    ): Dispatcher = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            val path = request.path.orEmpty()
+            return when {
+                path == "/scrobble/stop" -> {
+                    stopPosts.incrementAndGet()
+                    firstStopResponse.getAndSet(null)?.invoke()
+                        ?: MockResponse().setBody("""{"id":${990_000L + stopPosts.get()},"action":"scrobble","progress":95.0}""")
+                }
+                path.startsWith("/sync/history") -> MockResponse()
+                    .setHeader("X-Pagination-Page-Count", "1")
+                    .setBody(
+                        """[{"id":990001,"watched_at":"${Instant.ofEpochMilli(historyWatchedAt.get())}","type":"movie","movie":{"ids":{"imdb":"tt_r16_stop","trakt":9900}}}]""",
+                    )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+    }
+
+    private fun r16Stop(session: String) = TraktScrobbleRequest(
+        action = TraktScrobbleAction.STOP,
+        mediaType = TraktMediaType.MOVIE,
+        ids = TraktMediaIds(imdb = "tt_r16_stop"),
+        progressPercent = 95.0,
+        sessionId = session,
+        occurredAtEpochMs = clock.get(),
+    )
+
+    @Test
+    fun round16_stopReplayClaimsOwnEntryReportedInWholeSecondsAfterMsPrecisionSend() = runTest {
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        // Device clock with milliseconds; the first POST's 503 carries no Date header, so the bound
+        // comes from the device send time.
+        clock.set(1_760_000_000_437L)
+        val send = clock.get()
+        val first = AtomicReference<(() -> MockResponse)?>({ MockResponse().setResponseCode(503) })
+        // Trakt recorded the play 50 ms after the send and reports watched_at in whole seconds.
+        val watchedAt = AtomicLong(Math.floorDiv(send + 50L, 1000L) * 1000L)
+        val stopPosts = AtomicInteger(0)
+        traktServer.dispatcher = r16StopDispatcher(first, watchedAt, stopPosts)
+
+        assertTrue(client.scrobble.scrobble(r16Stop("r16_ms")) is ScrobbleExecutionResult.QueuedOffline)
+        clock.addAndGet(60_000L)
+        assertEquals(1, client.account.flushOfflineQueue().succeeded)
+        assertEquals("The play's own entry must be claimed without a second STOP", 1, stopPosts.get())
+        assertTrue(db.consumedTraktHistoryDao().exists("trakt:alice:990001"))
+    }
+
+    @Test
+    fun round16_stopReplayNeverClaimsEntryBeforeDelayedFirstResponseDate() = runTest {
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val send = clock.get()
+        fun httpDate(epochMs: Long): String =
+            java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(Instant.ofEpochMilli(epochMs).atZone(java.time.ZoneOffset.UTC))
+        // The first POST's 503 arrives 4 s later, dated send + 4 s.
+        val first = AtomicReference<(() -> MockResponse)?>({
+            clock.addAndGet(4_000L)
+            MockResponse().setResponseCode(503).setHeader("Date", httpDate(send + 4_000L))
+        })
+        val watchedAt = AtomicLong(send + 2_000L)
+        val stopPosts = AtomicInteger(0)
+        traktServer.dispatcher = r16StopDispatcher(first, watchedAt, stopPosts)
+
+        assertTrue(client.scrobble.scrobble(r16Stop("r16_delay")) is ScrobbleExecutionResult.QueuedOffline)
+        clock.addAndGet(60_000L)
+        assertEquals(1, client.account.flushOfflineQueue().succeeded)
+        assertEquals("An entry 2 s before the first response's Date must not be claimed", 2, stopPosts.get())
+        assertFalse(db.consumedTraktHistoryDao().exists("trakt:alice:990001"))
+    }
+
+    @Test
+    fun round16_terminalTraktRejectionDropsIntentRollsBackAndNeverBlocksLaterIntents() = runTest {
+        connectR15Accounts()
+        installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(
+                R15TraktWatchlist.Title("movie", 9611L, imdb = "tt9611000", tmdb = 9611L, name = "Limit Movie"),
+                R15TraktWatchlist.Title("movie", 9612L, imdb = "tt9612000", tmdb = 9612L, name = "Later Movie"),
+                R15TraktWatchlist.Title("movie", 9613L, imdb = "tt9613000", tmdb = 9613L, name = "Bad Request Movie"),
+            ),
+        )
+        installR15TraktWatchlist(fake)
+        val limited = MetaPreview("tt9611000", "movie", "Limit Movie")
+        val later = MetaPreview("tt9612000", "movie", "Later Movie")
+        val badRequest = MetaPreview("tt9613000", "movie", "Bad Request Movie")
+
+        // Direct toggle: HTTP 420 (account limit) is final.
+        fake.rejectStatusByTraktId[9611L] = 420
+        assertEquals(
+            WatchlistToggleResult.RejectedByTrakt(limited.id, "account_limit"),
+            client.watchlist.toggleWatchlist(limited, add = true),
+        )
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", limited.id).first())
+        assertFalse("Mirror flag rolled back", db.libraryItemDao().getById(limited.id)!!.velvetAddedMirror)
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+        // Queued behind a rejected intent: the later intent still reaches Trakt.
+        fake.failPosts.set(true)
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(badRequest, add = true))
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(later, add = true))
+        fake.failPosts.set(false)
+        fake.rejectStatusByTraktId[9613L] = 422
+        val flush = client.account.flushOfflineQueue()
+        assertEquals(1, flush.rejected)
+        assertEquals(1, flush.succeeded)
+        assertEquals(0, flush.failed)
+        assertTrue(9612L in fake.listed)
+        assertTrue(client.watchlist.observeIsOnWatchlist("movie", later.id).first())
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", badRequest.id).first())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+        // Retryable statuses stay queued.
+        fake.rejectStatusByTraktId[9611L] = 429
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(limited, add = true))
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+    }
+
+    @Test
+    fun round16_seriesResumeWithoutVideoIdKeepsTheRemoteEpisodeId() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        // Another device left the series at S1E3; this device's Room is empty (fresh sign-in).
+        remote.rows("auth_u1")["tt_r16_ser"] =
+            """{"_id":"tt_r16_ser","name":"Resume Show","type":"series","removed":false,"temp":false,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"timeOffset":600000,"duration":2400000,"timeWatched":600000,"video_id":"tt_r16_ser:1:3","timesWatched":0,"flaggedWatched":0}}"""
+        val show = MetaPreview("tt_r16_ser", "series", "Resume Show")
+        val play = client.library.openPlaySession(show, videoId = null, isNewPlay = false)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 610_000L, 2_400_000L))
+        val state = remote.state("auth_u1", show.id)!!
+        assertEquals("tt_r16_ser:1:3", state["video_id"].toString().trim('"'))
+        assertEquals(610_000L, state.num("timeOffset"))
+        assertEquals("tt_r16_ser:1:3", client.library.observeItem(show.id).first()!!.state.videoId)
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(play, 620_000L, 2_400_000L))
+        assertEquals("tt_r16_ser:1:3", remote.state("auth_u1", show.id)!!["video_id"].toString().trim('"'))
+    }
+
+    @Test
+    fun round16_completionRefetchesMetaWhenCachedOrderLacksThePlayingEpisode() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        val metaServer = MockWebServer().apply { start() }
+        metaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody(
+                """{"meta":{"id":"tt_r16_new","type":"series","name":"New Episode Show","videos":[{"id":"tt_r16_new:1:1","season":1,"episode":1},{"id":"tt_r16_new:1:2","season":1,"episode":2}]}}""",
+            )
+        }
+        try {
+            val addon = AddonDescriptor(
+                transportUrl = metaServer.url("/manifest.json").toString(),
+                manifest = AddonManifest("meta.r16", "1.0.0", "Meta R16", types = listOf("series"), resources = listOf(ManifestResource("meta"))),
+            )
+            db.installedAddonDao().insertAll(
+                listOf(InstalledAddonEntity(addon.transportUrl, "meta.r16", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())),
+            )
+            // A fresh cache entry from before episode 2 aired.
+            val stale = MetaItem(
+                id = "tt_r16_new", type = "series", name = "New Episode Show",
+                videos = listOf(VideoEpisode(id = "tt_r16_new:1:1", title = "E1", season = 1, episode = 1)),
+            )
+            db.metaCacheDao().upsert(MetaCacheEntity("series|tt_r16_new", "series", "tt_r16_new", json.encodeToString(MetaItem.serializer(), stale), clock.get()))
+
+            val show = MetaPreview("tt_r16_new", "series", "New Episode Show")
+            val play = client.library.openPlaySession(show, videoId = "tt_r16_new:1:2", isNewPlay = true)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 0L, 100_000L))
+            clock.addAndGet(80_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 80_000L, 100_000L))
+            val bits = StremioWatchedBitfield.constructAndResize(
+                remote.state("auth_u1", show.id)!!["watched"].toString().trim('"'),
+                listOf("tt_r16_new:1:1", "tt_r16_new:1:2"),
+            )
+            assertTrue(bits.getVideo("tt_r16_new:1:2"))
+            assertTrue("Metadata must have been refetched", metaServer.requestCount >= 1)
+        } finally {
+            metaServer.shutdown()
+        }
+    }
+
+    @Test
+    fun round16_removingAShowNeverTouchesAMovieStremioBookmarkWithTheSameId() = runTest {
+        connectR15Accounts()
+        val remote = installR15StremioRemote()
+        remote.rows("auth_u1")["tmdb:9701"] =
+            """{"_id":"tmdb:9701","name":"Same Number Movie","type":"movie","removed":false,"temp":false,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{}}"""
+        val fake = R15TraktWatchlist(
+            listOf(
+                R15TraktWatchlist.Title("movie", 9711L, imdb = null, tmdb = 9701L, name = "Same Number Movie"),
+                R15TraktWatchlist.Title("show", 9712L, imdb = null, tmdb = 9701L, name = "Same Number Show"),
+            ),
+        )
+        fake.listed.addAll(listOf(9711L, 9712L))
+        installR15TraktWatchlist(fake)
+        assertEquals(2, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        val putsBefore = remote.puts.get()
+
+        assertEquals(
+            WatchlistToggleResult.Synced,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9701", "series", "Same Number Show"), add = false),
+        )
+        assertEquals(listOf("remove:9712"), fake.postLog.toList())
+        assertEquals("The movie's Stremio row must not be written", putsBefore, remote.puts.get())
+        assertEquals(true, remote.bookmarkActive("tmdb:9701"))
+        assertTrue(client.watchlist.observeIsOnWatchlist("movie", "tmdb:9701").first())
+        assertFalse(client.watchlist.observeIsOnWatchlist("series", "tmdb:9701").first())
+    }
+
+    @Test
+    fun round16_removingAKeyWithNoBookmarkIsANoOp() = runTest {
+        connectR15Accounts()
+        val remote = installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(R15TraktWatchlist.Title("movie", 9801L, imdb = "tt9801000", tmdb = 9801L, name = "Kept Movie")),
+        )
+        fake.listed.add(9801L)
+        installR15TraktWatchlist(fake)
+        assertEquals(1, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        val putsBefore = remote.puts.get()
+
+        assertEquals(
+            WatchlistToggleResult.Synced,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9801", "movie", "Kept Movie"), add = false),
+        )
+        assertTrue("No Trakt removal for a key that is not bookmarked", fake.postLog.isEmpty())
+        assertEquals(putsBefore, remote.puts.get())
+        assertTrue(9801L in fake.listed)
+        assertEquals(1, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        assertTrue(client.watchlist.observeIsOnWatchlist("movie", "tt9801000").first())
+    }
+
+    @Test
+    fun round16_syncKeepsTheKeyTheUserBookmarkedWhenTwoLocalRowsNameOneTitle() = runTest {
+        connectR15Accounts()
+        installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(R15TraktWatchlist.Title("movie", 9901L, imdb = "tt9901000", tmdb = 9901L, name = "Two Keys Movie")),
+        )
+        fake.listed.add(9901L)
+        installR15TraktWatchlist(fake)
+        // First sync stores the title under its IMDb id; then the user bookmarks it in Velvet from
+        // an addon that uses TMDB ids.
+        assertEquals(1, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        clock.addAndGet(1_000L)
+        assertEquals(
+            WatchlistToggleResult.Synced,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9901", "movie", "Two Keys Movie"), add = true),
+        )
+        clock.addAndGet(1_000L)
+        assertEquals(1, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        assertTrue("The key the user bookmarked must stay present", client.watchlist.observeIsOnWatchlist("movie", "tmdb:9901").first())
+        assertEquals(1, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        assertTrue(client.watchlist.observeIsOnWatchlist("movie", "tmdb:9901").first())
+    }
+
+    @Test
+    fun round16_queuedIntentsKeepInsertionOrderWhenTheWallClockMovesBack() = runTest {
+        connectR15Accounts()
+        installR15StremioRemote()
+        val fake = R15TraktWatchlist(
+            listOf(R15TraktWatchlist.Title("movie", 9951L, imdb = "tt9951000", tmdb = 9951L, name = "Clock Movie")),
+        )
+        installR15TraktWatchlist(fake)
+        assertEquals(
+            WatchlistToggleResult.Synced,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9951", "movie", "Clock Movie"), add = true),
+        )
+        fake.postLog.clear()
+        fake.failPosts.set(true)
+        assertEquals(
+            WatchlistToggleResult.QueuedOffline,
+            client.watchlist.toggleWatchlist(MetaPreview("tmdb:9951", "movie", "Clock Movie"), add = false),
+        )
+        // The device clock is corrected backwards before the next intent.
+        clock.addAndGet(-600_000L)
+        assertEquals(
+            WatchlistToggleResult.QueuedOffline,
+            client.watchlist.toggleWatchlist(MetaPreview("tt9951000", "movie", "Clock Movie"), add = true),
+        )
+        fake.failPosts.set(false)
+        assertEquals(2, client.account.flushOfflineQueue().succeeded)
+        assertEquals(listOf("remove:9951", "add:9951"), fake.postLog.toList())
+        assertTrue("The user's last intent (add) wins on Trakt", 9951L in fake.listed)
+    }
+
+    @Test
+    fun round16_accountSwitchAfterMetadataDecisionNeverSendsTitleToNewAccountAddon(): Unit = runBlocking {
+        val remote = installR15StremioRemote()
+        val metaA = MockWebServer().apply { start() }
+        val metaB = MockWebServer().apply { start() }
+        val body = """{"meta":{"id":"tt_r16_pin","type":"series","name":"Pinned Show","videos":[{"id":"tt_r16_pin:1:1","season":1,"episode":1},{"id":"tt_r16_pin:1:2","season":1,"episode":2}]}}"""
+        listOf(metaA, metaB).forEach { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody(body)
+            }
+        }
+        fun addonEntity(server: MockWebServer, id: String): InstalledAddonEntity {
+            val addon = AddonDescriptor(
+                transportUrl = server.url("/manifest.json").toString(),
+                manifest = AddonManifest(id, "1.0.0", id, types = listOf("series"), resources = listOf(ManifestResource("meta"))),
+            )
+            return InstalledAddonEntity(addon.transportUrl, id, 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())
+        }
+        val switchOnce = AtomicBoolean(true)
+        lateinit var hooked: DefaultVelvetDataClient
+        hooked = DefaultVelvetDataClient.createForTesting(
+            database = db,
+            credentialsStore = credsStore,
+            accountClient = StremioAccountClient(
+                apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
+                linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
+            ),
+            clockMs = { clock.get() },
+            progressSyncIntervalMs = 30_000L,
+            // Runs after the write decided it needs episode metadata, before an addon is chosen.
+            onEpisodeOrderFetchDecidedForTesting = {
+                if (switchOnce.compareAndSet(true, false)) {
+                    hooked.account.signOutStremio()
+                    credsStore.saveStremioSession("auth_b", StremioUser(id = "user_b"))
+                    db.installedAddonDao().insertAll(listOf(addonEntity(metaB, "meta.b")))
+                }
+            },
+        )
+        try {
+            credsStore.saveStremioSession("auth_a", StremioUser(id = "user_a"))
+            db.installedAddonDao().insertAll(listOf(addonEntity(metaA, "meta.a")))
+            val show = MetaPreview("tt_r16_pin", "series", "Pinned Show")
+            val play = hooked.library.openPlaySession(show, videoId = "tt_r16_pin:1:2", isNewPlay = true)
+            assertEquals(LibraryWriteResult.Saved, hooked.library.recordPlaybackProgress(play, 0L, 100_000L))
+            db.metaCacheDao().deleteAll()
+            clock.addAndGet(80_000L)
+            assertEquals(LibraryWriteResult.SessionChanged, hooked.library.recordPlaybackProgress(play, 80_000L, 100_000L))
+            assertFalse("The hook must have run", switchOnce.get())
+            assertEquals("A's title must never reach B's addon", 0, metaB.requestCount)
+            assertNull(db.metaCacheDao().get("series|${show.id}"))
+            assertTrue(remote.rows("auth_b").isEmpty())
+        } finally {
+            hooked.closeActor()
+            metaA.shutdown()
+            metaB.shutdown()
+        }
     }
 }

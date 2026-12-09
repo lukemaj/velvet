@@ -601,12 +601,27 @@ class M2DomainLogicTest {
             listOf(WatchlistKey.of("movie", "tmdb:550"), WatchlistKey.of("series", "tmdb:550")),
             learned.map { it.key },
         )
-        // Two local entries naming the same row are ambiguous: the default IMDb id wins.
-        val localImdbMovie = WatchlistItem(id = "tt0137523", type = "movie", title = "Movie", ids = TraktMediaIds(imdb = "tt0137523"))
-        val ambiguous = WatchlistSyncEngine.canonicalizeTraktWatchlist(
+        // Two local entries naming the same row: the one the user bookmarked in Velvet wins, then
+        // the newest, then the smallest id; never a key the user did not use.
+        val localImdbMovie = WatchlistItem(
+            id = "tt0137523", type = "movie", title = "Movie",
+            ids = TraktMediaIds(imdb = "tt0137523", tmdb = 550L), listedAtEpochMs = 5_000L,
+        )
+        val bookmarkedTmdb = WatchlistSyncEngine.canonicalizeTraktWatchlist(
+            traktRows = listOf(movieRow),
+            knownLocal = listOf(localImdbMovie, localTmdbMovie),
+            velvetBookmarkedKeys = setOf(WatchlistKey.of("movie", "tmdb:550")),
+        )
+        assertEquals(listOf(WatchlistKey.of("movie", "tmdb:550")), bookmarkedTmdb.map { it.key })
+        val newest = WatchlistSyncEngine.canonicalizeTraktWatchlist(
             traktRows = listOf(movieRow),
             knownLocal = listOf(localTmdbMovie, localImdbMovie),
         )
-        assertEquals(listOf(WatchlistKey.of("movie", "tt0137523")), ambiguous.map { it.key })
+        assertEquals(listOf(WatchlistKey.of("movie", "tt0137523")), newest.map { it.key })
+        val swapped = WatchlistSyncEngine.canonicalizeTraktWatchlist(
+            traktRows = listOf(movieRow),
+            knownLocal = listOf(localImdbMovie, localTmdbMovie),
+        )
+        assertEquals("Order of local rows must not change the choice", newest.map { it.key }, swapped.map { it.key })
     }
 }

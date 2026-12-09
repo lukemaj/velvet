@@ -176,10 +176,11 @@ interface PersonalListDao {
 
 @Dao
 interface OfflineMutationDao {
-    @Query("SELECT * FROM offline_mutations ORDER BY createdAtMs ASC, id ASC")
+    // Queue order is insertion order (autoincrement id), never the wall clock, which can move back.
+    @Query("SELECT * FROM offline_mutations ORDER BY id ASC")
     suspend fun getAllPending(): List<OfflineMutationEntity>
 
-    @Query("SELECT * FROM offline_mutations WHERE accountScope = :accountScope ORDER BY createdAtMs ASC, id ASC")
+    @Query("SELECT * FROM offline_mutations WHERE accountScope = :accountScope ORDER BY id ASC")
     suspend fun getPendingForAccount(accountScope: String): List<OfflineMutationEntity>
 
     @Query("SELECT COUNT(*) FROM offline_mutations")

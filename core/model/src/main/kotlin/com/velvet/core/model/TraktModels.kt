@@ -296,7 +296,8 @@ data class WatchlistTogglePlan(
     val addToWatchlist: Boolean,
     val traktMutation: TraktWatchlistMutation?,
     val unmappedForTrakt: Boolean,
-    val stremioLibraryMutation: StremioLibraryItem,
+    /** Null when the Stremio row with this id is another type's title: leave it untouched. */
+    val stremioLibraryMutation: StremioLibraryItem?,
     val markAsVelvetAddedMirror: Boolean,
 )
 
@@ -349,7 +350,11 @@ object WatchlistSyncEngine {
             null
         }
 
-        val updatedLibraryItem = if (existingLibraryItem != null) {
+        val sameTypeRow = existingLibraryItem == null ||
+            WatchlistKey.normalizeType(existingLibraryItem.type) == WatchlistKey.normalizeType(item.type)
+        val updatedLibraryItem = if (!sameTypeRow) {
+            null
+        } else if (existingLibraryItem != null) {
             existingLibraryItem.copy(
                 name = item.name.ifBlank { existingLibraryItem.name },
                 poster = item.poster ?: existingLibraryItem.poster,
@@ -376,7 +381,7 @@ object WatchlistSyncEngine {
             traktMutation = traktMutation,
             unmappedForTrakt = unmappedForTrakt,
             stremioLibraryMutation = updatedLibraryItem,
-            markAsVelvetAddedMirror = addToWatchlist && traktConnected && !unmappedForTrakt &&
+            markAsVelvetAddedMirror = addToWatchlist && traktConnected && !unmappedForTrakt && sameTypeRow &&
                 (existingLibraryItem == null || existingLibraryItem.removed),
         )
     }
@@ -385,8 +390,9 @@ object WatchlistSyncEngine {
      * Maps each Trakt watchlist row to exactly one canonical [WatchlistKey]:
      * - By default the IMDb `tt` id, else `tmdb:<n>` (see [TraktMediaIds.canonicalContentId]), with the
      *   row's own type, so a movie and a show sharing a TMDB number never collide.
-     * - A row instead keeps the id of a Velvet-known entry in [knownLocal] when exactly one entry of the
-     *   same type was sent to Trakt with ids naming that row (a title bookmarked under `tmdb:<n>` stays
+     * - A row instead keeps the id of a Velvet-known entry in [knownLocal] when a same-type entry
+     *   was sent to Trakt with ids naming that row (several: the one in [velvetBookmarkedKeys], then
+     *   the newest, then the smallest id) (a title bookmarked under `tmdb:<n>` stays
      *   bookmarked under that id after Trakt reports its IMDb id). This runs only here, at sync time,
      *   to pick the row's single id; lookups and toggles never match across ids.
      * The returned rows carry Trakt's full ids as send data for later removals. Rows without any
@@ -395,6 +401,7 @@ object WatchlistSyncEngine {
     fun canonicalizeTraktWatchlist(
         traktRows: List<WatchlistItem>,
         knownLocal: List<WatchlistItem>,
+        velvetBookmarkedKeys: Set<WatchlistKey> = emptySet(),
     ): List<WatchlistItem> {
         val result = LinkedHashMap<WatchlistKey, WatchlistItem>()
         for (row in traktRows) {
@@ -404,7 +411,13 @@ object WatchlistSyncEngine {
                     local.ids.hasAnyTraktMappableId() &&
                     local.ids.matches(row.ids)
             }
-            val canonicalId = identified.singleOrNull()?.id
+            // Several known entries can name one Trakt title; keep the one the user bookmarked in
+            // Velvet (mirror or intent), then the newest, then the smallest id, so the choice is
+            // deterministic and the user's own key never disappears.
+            val preferred = identified.minWithOrNull(
+                compareBy<WatchlistItem>({ it.key !in velvetBookmarkedKeys }, { -it.listedAtEpochMs }, { it.id }),
+            )
+            val canonicalId = preferred?.id
                 ?: row.ids.canonicalContentId()
                 ?: continue
             val canonical = row.copy(id = canonicalId, type = rowType, source = WatchlistSource.TRAKT)
