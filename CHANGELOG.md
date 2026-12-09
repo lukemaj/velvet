@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.25] - 2026-12-09
+
+### Changed
+
+- Matroska guard re-sends track formats on every new load (fixes UnexpectedLoaderException after a timed-out open); 32 KB read-ahead buffer under the extractors (about 0.5 s faster MKV starts)
+
 ## [0.1.24] - 2026-12-09
 
 ### Changed

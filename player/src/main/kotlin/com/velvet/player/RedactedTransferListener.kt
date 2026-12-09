@@ -21,6 +21,8 @@ class RedactedTransferListener(
     private var backwardJumps: Int = 0
     private var maxBackwardJumpBytes: Long = 0L
     private var totalBytesTransferred: Long = 0L
+    /** Network read calls (one per DataSource read that reached the network source). */
+    private var networkReads: Long = 0L
     private var lastEndOffsetBytes: Long = -1L
     private val opensPerSeek = mutableListOf<Int>()
 
@@ -78,11 +80,15 @@ class RedactedTransferListener(
         bytesTransferred: Int,
     ) {
         if (!isNetwork || bytesTransferred <= 0) return
+        networkReads++
         totalBytesTransferred += bytesTransferred.toLong()
         if (lastEndOffsetBytes >= 0L) {
             lastEndOffsetBytes += bytesTransferred.toLong()
         }
     }
+
+    @Synchronized
+    internal fun networkReads(): Long = networkReads
 
     @Synchronized
     override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit

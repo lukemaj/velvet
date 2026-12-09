@@ -79,4 +79,43 @@ class VelvetExtractorsFactoryTest {
         assertEquals(MimeTypes.VIDEO_DOLBY_VISION, recorder.formats[1].sampleMimeType)
         assertEquals(1, recorder.metadataCount)
     }
+
+    @Test
+    fun aNewLoadAfterAFailedOpenReemitsEachTracksFormat() {
+        // Media3 retries a load whose open() timed out with fresh sample queues and a new input,
+        // without an extractor seek or a read IOException; the next sample must carry a format.
+        val recorder = RecordingTrackOutput()
+        val videoFormat = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION).build()
+        val fake = object : androidx.media3.extractor.Extractor {
+            lateinit var track: TrackOutput
+            override fun sniff(input: androidx.media3.extractor.ExtractorInput) = true
+            override fun init(output: androidx.media3.extractor.ExtractorOutput) {
+                track = output.track(0, C.TRACK_TYPE_VIDEO)
+                track.format(videoFormat)
+                output.endTracks()
+            }
+            override fun read(input: androidx.media3.extractor.ExtractorInput, seekPosition: androidx.media3.extractor.PositionHolder): Int {
+                track.sampleMetadata(0L, C.BUFFER_FLAG_KEY_FRAME, 0, 0, null)
+                return androidx.media3.extractor.Extractor.RESULT_CONTINUE
+            }
+            override fun seek(position: Long, timeUs: Long) = Unit
+            override fun release() = Unit
+        }
+        val guarded = MatroskaJocAndFormatGuardExtractor(fake)
+        guarded.init(object : androidx.media3.extractor.ExtractorOutput {
+            override fun track(id: Int, type: Int) = recorder
+            override fun endTracks() = Unit
+            override fun seekMap(seekMap: androidx.media3.extractor.SeekMap) = Unit
+        })
+        fun input() = androidx.media3.extractor.DefaultExtractorInput({ _, _, _ -> C.RESULT_END_OF_INPUT }, 0, C.LENGTH_UNSET.toLong())
+        val first = input()
+        guarded.read(first, androidx.media3.extractor.PositionHolder())
+        guarded.read(first, androidx.media3.extractor.PositionHolder())
+        val formatsBeforeRetry = recorder.formats.size
+        guarded.read(input(), androidx.media3.extractor.PositionHolder()) // the retried load
+
+        assertEquals("format re-sent for the retried load", formatsBeforeRetry + 1, recorder.formats.size)
+        assertEquals(3, recorder.metadataCount)
+    }
 }
+

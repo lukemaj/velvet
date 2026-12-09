@@ -405,7 +405,8 @@ class VelvetPlayerController(
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
-            .setDataSourceFactory(httpFactory)
+            // Extractors read element headers a few bytes at a time; serve those from memory.
+            .setDataSourceFactory(ReadAheadDataSource.Factory(httpFactory))
             .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
 
         val observingCodecFactory = ObservingMediaCodecAdapterFactory(
@@ -1161,6 +1162,7 @@ class VelvetPlayerController(
     internal val startupRevealedForTest: Boolean get() = startup.revealed
     internal val scoredWindowStartNsForTest: Long get() = windowStartNs
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
+    internal val networkReadsForTest: Long get() = transferListener?.networkReads() ?: 0L
     internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 

@@ -518,4 +518,25 @@ class ResumeAndRecoveryTest {
         assertEquals(0L, controller.playerForTest!!.currentPosition)
         assertEquals("/a.mp4", controller.playerForTest!!.currentMediaItem!!.localConfiguration!!.uri.path)
     }
+
+    @Test
+    fun anMkvIsReadThroughTheReadAheadBuffer() {
+        // Matroska element headers are read a few bytes at a time; without the read-ahead buffer each
+        // of those is its own network read (about one per byte of the index).
+        val mkv = javaClass.getResourceAsStream("/media/black-16x16-120s.mkv")!!.readBytes()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
+                val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
+                val to = range?.getOrNull(1)?.toLongOrNull() ?: (mkv.size - 1L)
+                return MockResponse().setResponseCode(if (range != null) 206 else 200)
+                    .apply { if (range != null) setHeader("Content-Range", "bytes $from-$to/${mkv.size}") }
+                    .setBody(Buffer().write(mkv, from.toInt(), (to - from + 1).toInt()))
+            }
+        }
+        startAndLoad(direct("clip").copy(source = StreamSource.DirectHttp(server.url("/clip.mkv").toString())))
+        val reads = controller.networkReadsForTest
+        assertTrue("network reads for a ${mkv.size} B MKV: $reads", reads in 1..40)
+    }
 }
+

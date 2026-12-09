@@ -60,6 +60,8 @@ internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
+    /** The input of the current load; a new one means Media3 (re)opened the source. */
+    private var currentInput: ExtractorInput? = null
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
@@ -84,6 +86,14 @@ internal class MatroskaJocAndFormatGuardExtractor(
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         try {
+            if (input !== currentInput) {
+                // A new load: after a failed open (e.g. a timed-out request for an uncached piece)
+                // Media3 retries with reset sample queues, without an extractor seek or a read
+                // IOException. Re-send each track's format before its next sample, or Media3
+                // 1.9.0's SampleQueue.commitSample throws a NullPointerException.
+                if (currentInput != null) for (track in trackedOutputs) track.onExtractorSeek()
+                currentInput = input
+            }
             delegate.read(input, seekPosition)
         } catch (e: IOException) {
             for (track in trackedOutputs) {
