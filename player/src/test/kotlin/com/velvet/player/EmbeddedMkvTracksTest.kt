@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
@@ -115,5 +116,47 @@ class EmbeddedMkvTracksTest {
         waitUntil("B by -250 ms") { onScreen == listOf("B") }
         showsAt(9_800, listOf("C"))
         showsAt(11_800, emptyList())
+    }
+
+    @Test
+    fun atmosAndAudioDescriptionAreKnownWhenTheTracksAreFirstAnnounced() {
+        // FFmpeg-made MKV: E-AC-3 5.1 whose first frame header was patched to a JOC (Atmos) header,
+        // TrueHD whose first major sync has the 16-channel presentation bit set, and an AAC track
+        // flagged FlagVisualImpaired. No label mentions Atmos or description.
+        val clip = File(dir, "atmos.mkv").apply {
+            writeBytes(this@EmbeddedMkvTracksTest.javaClass.getResourceAsStream("/media/atmos-flags-16x16-2s.mkv")!!.readBytes())
+        }
+        player = ExoPlayer.Builder(context, VelvetRenderersFactory(context, ObservingMediaCodecAdapterFactory(context, { _, _ -> })))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context, VelvetExtractorsFactory()))
+            .build()
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .build()
+        var firstAnnounced: Tracks? = null
+        player.addListener(
+            object : Player.Listener {
+                override fun onTracksChanged(tracks: Tracks) {
+                    if (firstAnnounced == null && !tracks.isEmpty) firstAnnounced = tracks
+                }
+            },
+        )
+        player.setMediaItem(MediaItem.fromUri(Uri.fromFile(clip)))
+        player.prepare()
+        waitUntil("tracks") { firstAnnounced != null }
+
+        val announced = firstAnnounced!!
+        val audioFormats = announced.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.map { it.getTrackFormat(0) }
+        assertEquals(MimeTypes.AUDIO_E_AC3_JOC, audioFormats[0].sampleMimeType)
+        assertTrue("TrueHD Atmos marked", TrueHdAtmos.isMarked(audioFormats[1]))
+        assertTrue(!TrueHdAtmos.isMarked(audioFormats[0]))
+
+        val tracks = Tracks(announced.groups.map { g -> Tracks.Group(g.mediaTrackGroup, false, IntArray(g.length) { C.FORMAT_HANDLED }, BooleanArray(g.length)) })
+        val candidates = Media3TrackSelection.candidates(tracks, isPassthrough = { it.sampleMimeType == MimeTypes.AUDIO_TRUEHD })
+        assertEquals(listOf(true, true, false), candidates.audio.map { it.isAtmos })
+        assertTrue("FlagVisualImpaired read", candidates.audio[2].flaggedDescribesVideo)
+        // Passthrough Atmos first: the 2-channel TrueHD Atmos beats the 6-channel E-AC-3 decoded here.
+        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, TrackPreferences())
+        assertEquals(AudioChoice.Track(candidates.audio[1].ref), selection.audio)
     }
 }

@@ -37,6 +37,8 @@ import java.io.IOException
  *    track choice sees a flagged commentary or audio-description track.
  * 4. TrueHD carries no Atmos MIME type; the first major sync's "16-channel presentation" bit marks
  *    the format with [TrueHdAtmos] metadata.
+ * Both sniffs finish before the tracks are announced (`endTracks` is held until then), so the track
+ * list Media3 exposes, and the automatic track choice made from it, already carries the Atmos fact.
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
@@ -72,10 +74,19 @@ internal class MatroskaJocAndFormatGuardExtractor(
     private val roleFlagsFor: (trackNumber: Int) -> Int = { 0 },
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
+    private var downstream: ExtractorOutput? = null
+
+    // endTracks() is held back until every E-AC-3 and TrueHD track's first frame has been sniffed,
+    // so the player's track list (and the automatic track choice) already carries the Atmos fact.
+    // Samples keep flowing meanwhile; a track whose first frame does not come within
+    // MAX_SAMPLES_BEFORE_END_TRACKS samples, or the end of input, releases the hold.
+    private var endTracksHeld = false
+    private var samplesWhileHeld = 0
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
     override fun init(output: ExtractorOutput) {
+        downstream = output
         delegate.init(
             object : ExtractorOutput {
                 override fun track(id: Int, type: Int): TrackOutput {
@@ -83,21 +94,41 @@ internal class MatroskaJocAndFormatGuardExtractor(
                         delegate = output.track(id, type),
                         trackType = type,
                         extraRoleFlags = roleFlagsFor(id),
+                        onSampleCommitted = ::onSampleCommitted,
                     )
                     trackedOutputs.add(wrapped)
                     return wrapped
                 }
 
-                override fun endTracks() = output.endTracks()
+                override fun endTracks() {
+                    if (trackedOutputs.any { it.awaitingSniff }) {
+                        endTracksHeld = true
+                        samplesWhileHeld = 0
+                    } else {
+                        output.endTracks()
+                    }
+                }
 
                 override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
             },
         )
     }
 
+    private fun onSampleCommitted() {
+        if (!endTracksHeld) return
+        samplesWhileHeld++
+        if (trackedOutputs.none { it.awaitingSniff } || samplesWhileHeld > MAX_SAMPLES_BEFORE_END_TRACKS) releaseEndTracks()
+    }
+
+    private fun releaseEndTracks() {
+        if (!endTracksHeld) return
+        endTracksHeld = false
+        downstream?.endTracks()
+    }
+
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         try {
-            delegate.read(input, seekPosition)
+            delegate.read(input, seekPosition).also { if (it == Extractor.RESULT_END_OF_INPUT) releaseEndTracks() }
         } catch (e: IOException) {
             for (track in trackedOutputs) {
                 track.onExtractorSeek()
@@ -116,6 +147,10 @@ internal class MatroskaJocAndFormatGuardExtractor(
         trackedOutputs.clear()
         delegate.release()
     }
+
+    private companion object {
+        const val MAX_SAMPLES_BEFORE_END_TRACKS = 2_000
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -123,6 +158,7 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     private val delegate: TrackOutput,
     private val trackType: Int,
     private val extraRoleFlags: Int = 0,
+    private val onSampleCommitted: () -> Unit = {},
 ) : TrackOutput {
     private var lastFormat: Format? = null
     private var formatNeedsReemit: Boolean = false
@@ -130,6 +166,9 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     private var jocSniffNeeded: Boolean = false
     private var sniffBuffer: ByteArray? = null
     private var sniffLength: Int = 0
+
+    /** True while this track's first frame has yet to be sniffed for Atmos. */
+    val awaitingSniff: Boolean get() = jocSniffNeeded
 
     fun onExtractorSeek() {
         if (lastFormat != null) {
@@ -218,6 +257,7 @@ internal class Eac3JocAndFormatGuardTrackOutput(
             lastFormat?.let { delegate.format(it) }
         }
         delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+        onSampleCommitted()
     }
 
     private fun appendSniffBytes(src: ByteArray, offset: Int, length: Int) {
