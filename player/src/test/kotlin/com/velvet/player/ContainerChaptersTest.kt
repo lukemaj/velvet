@@ -334,7 +334,7 @@ class ContainerChaptersTest {
         assertEquals(
             listOf(
                 ContainerChapter("Opening", 0L, 40_000L),
-                ContainerChapter(null, 5_000L, null),
+                ContainerChapter("Nested Sub", 5_000L, null),
                 ContainerChapter(null, 40_000L, 120_000L),
             ),
             captured,
@@ -568,7 +568,7 @@ class ContainerChaptersTest {
         assertEquals(
             listOf(
                 ContainerChapter("End Credits", 1_200_000L, 1_440_000L),
-                ContainerChapter(null, 1_250_000L, null),
+                ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L),
             ),
             chapters,
         )
@@ -578,6 +578,56 @@ class ContainerChaptersTest {
         )
         assertEquals(
             listOf(SkipSegment(CREDITS, 1_200_000L, 1_250_000L, CHAPTERS)),
+            merged,
+        )
+    }
+
+    @Test
+    fun nestedMidCreditsSceneInsideOrdinaryChapterProtectsRemoteCredits() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        val nestedMidCreditsScene = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_250_000_000_000L) + // 20:50
+                ebmlUint(0x92, 1_290_000_000_000L) + // 21:30
+                ebmlElement(0x80, ebmlString(0x85, "Mid-credits scene")),
+        )
+        val ordinaryChapterWithNestedScene = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_080_000_000_000L) + // 18:00
+                ebmlUint(0x92, 1_440_000_000_000L) + // 24:00
+                ebmlElement(0x80, ebmlString(0x85, "Chapter 12")) +
+                nestedMidCreditsScene,
+        )
+        val edition = ebmlElement(0x45B9, ordinaryChapterWithNestedScene)
+        val stream = ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, edition))
+
+        val chapters = extractMkvChaptersFromBytes(stream)
+        assertEquals(
+            listOf(
+                ContainerChapter("Chapter 12", 1_080_000L, 1_440_000L),
+                ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L),
+            ),
+            chapters,
+        )
+        val remoteCredits = listOf(
+            com.velvet.core.model.skip.SkipEvidence.Segment(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                type = CREDITS,
+                startMs = 1_200_000L, // 20:00
+                endMs = 1_440_000L, // 24:00
+            ),
+        )
+        val merged = SkipSegmentMerger.merge(
+            SkipSegmentMerger.chapterEvidence(chapters, durationMs = 1_440_000L) + remoteCredits,
+            durationMs = 1_440_000L,
+        )
+        assertEquals(
+            listOf(
+                SkipSegment(CREDITS, 1_200_000L, 1_250_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB),
+            ),
             merged,
         )
     }

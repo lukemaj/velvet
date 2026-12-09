@@ -419,8 +419,9 @@ internal class TrackFlagsMatroskaExtractor(
         var hidden: Boolean = false,
         var enabled: Boolean = true,
         var hasExternalSegment: Boolean = false,
+        var currentDisplay: ChapterDisplayDraft? = null,
         val displays: MutableList<ChapterDisplayDraft> = mutableListOf(),
-        val nestedBoundaries: MutableList<ContainerChapter> = mutableListOf(),
+        val nestedChapters: MutableList<ContainerChapter> = mutableListOf(),
     )
 
     private data class EditionDraft(
@@ -435,7 +436,6 @@ internal class TrackFlagsMatroskaExtractor(
     private val editions = mutableListOf<EditionDraft>()
     private var currentEdition: EditionDraft? = null
     private val chapterStack = ArrayDeque<ChapterDraft>()
-    private var currentDisplay: ChapterDisplayDraft? = null
 
     /** Chapters extracted from the chosen edition, if any. */
     var extractedChapters: List<ContainerChapter> = emptyList()
@@ -475,16 +475,12 @@ internal class TrackFlagsMatroskaExtractor(
             ID_EDITION_ENTRY -> if (inChapters) {
                 currentEdition = EditionDraft()
                 chapterStack.clear()
-                currentDisplay = null
             }
             ID_CHAPTER_ATOM -> if (currentEdition != null) {
                 chapterStack.addLast(ChapterDraft())
-                if (chapterStack.size == 1) {
-                    currentDisplay = null
-                }
             }
-            ID_CHAPTER_DISPLAY -> if (chapterStack.size == 1) {
-                currentDisplay = ChapterDisplayDraft()
+            ID_CHAPTER_DISPLAY -> {
+                chapterStack.lastOrNull()?.currentDisplay = ChapterDisplayDraft()
             }
             else -> super.startMasterElement(id, contentPosition, contentSize)
         }
@@ -493,11 +489,11 @@ internal class TrackFlagsMatroskaExtractor(
     override fun stringElement(id: Int, value: String) {
         when (id) {
             ID_LANGUAGE_BCP47 -> if (value.isNotBlank()) pendingLanguage[getCurrentTrack(id)] = value.trim()
-            ID_CHAP_LANGUAGE -> if (chapterStack.size == 1) {
-                currentDisplay?.language = value.trim().takeIf { it.isNotEmpty() }
+            ID_CHAP_LANGUAGE -> {
+                chapterStack.lastOrNull()?.currentDisplay?.language = value.trim().takeIf { it.isNotEmpty() }
             }
-            ID_CHAP_LANGUAGE_BCP47 -> if (chapterStack.size == 1) {
-                currentDisplay?.languageBcp47 = value.trim().takeIf { it.isNotEmpty() }
+            ID_CHAP_LANGUAGE_BCP47 -> {
+                chapterStack.lastOrNull()?.currentDisplay?.languageBcp47 = value.trim().takeIf { it.isNotEmpty() }
             }
             else -> super.stringElement(id, value)
         }
@@ -513,7 +509,7 @@ internal class TrackFlagsMatroskaExtractor(
                 }
             }
             ID_CHAP_STRING -> {
-                val display = if (chapterStack.size == 1) currentDisplay else null
+                val display = chapterStack.lastOrNull()?.currentDisplay
                 if (display == null || contentSize <= 0 || contentSize > MAX_CHAP_STRING_BYTES) {
                     if (contentSize > 0) input.skipFully(contentSize)
                     return
@@ -556,42 +552,34 @@ internal class TrackFlagsMatroskaExtractor(
     override fun endMasterElement(id: Int) {
         when (id) {
             ID_CHAPTER_DISPLAY -> {
-                if (chapterStack.size == 1) {
-                    currentDisplay?.let { chapterStack.lastOrNull()?.displays?.add(it) }
-                    currentDisplay = null
+                chapterStack.lastOrNull()?.let { atom ->
+                    atom.currentDisplay?.let { atom.displays.add(it) }
+                    atom.currentDisplay = null
                 }
             }
             ID_CHAPTER_ATOM -> {
                 val draft = chapterStack.removeLastOrNull() ?: return
                 val valid = !draft.hidden && draft.enabled && !draft.hasExternalSegment && draft.startNs != null
-                if (chapterStack.isEmpty()) {
-                    if (valid) {
-                        val startMs = draft.startNs!! / 1_000_000L
-                        val endMs = draft.endNs?.let { it / 1_000_000L }?.takeIf { it > startMs }
-                        currentEdition?.chapters?.add(
-                            ContainerChapter(
-                                title = selectChapterTitle(draft.displays),
-                                startMs = startMs,
-                                endMs = endMs,
-                            ),
-                        )
-                        currentEdition?.chapters?.addAll(draft.nestedBoundaries)
-                    }
-                    currentDisplay = null
-                } else if (valid) {
-                    // Preserve nested ChapterAtoms as unclassified boundaries so sub-chapters
-                    // (e.g. a mid-credits scene nested inside credits) still terminate the parent span.
-                    val startMs = draft.startNs!! / 1_000_000L
-                    val parent = chapterStack.last()
-                    parent.nestedBoundaries += ContainerChapter(title = null, startMs = startMs, endMs = null)
-                    parent.nestedBoundaries += draft.nestedBoundaries
+                if (!valid) return
+                val startMs = draft.startNs!! / 1_000_000L
+                val endMs = draft.endNs?.let { it / 1_000_000L }?.takeIf { it > startMs }
+                val chapter = ContainerChapter(
+                    title = selectChapterTitle(draft.displays),
+                    startMs = startMs,
+                    endMs = endMs,
+                )
+                val target = if (chapterStack.isEmpty()) {
+                    currentEdition?.chapters
+                } else {
+                    chapterStack.last().nestedChapters
                 }
+                target?.add(chapter)
+                target?.addAll(draft.nestedChapters)
             }
             ID_EDITION_ENTRY -> {
                 currentEdition?.let { editions.add(it) }
                 currentEdition = null
                 chapterStack.clear()
-                currentDisplay = null
             }
             ID_CHAPTERS -> {
                 val eligible = editions.filter {
@@ -620,7 +608,6 @@ internal class TrackFlagsMatroskaExtractor(
         editions.clear()
         currentEdition = null
         chapterStack.clear()
-        currentDisplay = null
     }
 
     private fun selectChapterTitle(displays: List<ChapterDisplayDraft>): String? {

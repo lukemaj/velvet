@@ -87,8 +87,12 @@ object SkipSegmentMerger {
     fun chapterEvidence(chapters: List<ContainerChapter>, durationMs: Long?): List<SkipEvidence> {
         val sorted = chapters.filter { it.startMs >= 0L }.sortedBy { it.startMs }
         val knownDuration = durationMs?.takeIf { it > 0 }
-        return sorted.mapIndexedNotNull { i, chapter ->
-            val nextChapter = sorted.drop(i + 1).firstOrNull { it.startMs > chapter.startMs }
+        var nextIdx = 0
+        return sorted.mapIndexedNotNull { _, chapter ->
+            while (nextIdx < sorted.size && sorted[nextIdx].startMs <= chapter.startMs) {
+                nextIdx++
+            }
+            val nextChapter = sorted.getOrNull(nextIdx)
             val nextStart = nextChapter?.startMs
             val explicitEnd = chapter.endMs?.takeIf { it > chapter.startMs }
             val boundedEnd = when {
