@@ -18,7 +18,6 @@ import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.pick
 import com.velvet.feature.api.notice
 import com.velvet.feature.api.catalogRuntimeMs
-import com.velvet.feature.api.stableIdentityOccurrence
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.MenuHost
 import com.velvet.ui.MenuItem
@@ -46,7 +45,7 @@ interface DetailsNavigator {
         episode: Int?,
         selectedSource: SourceOption?,
         sourceChosen: Boolean = false,
-        sourceOccurrence: Int = 0,
+        previousSources: List<SourceOption> = emptyList(),
     )
 
     /** Removes that screen from the stack, wherever it sits by now. */
@@ -116,16 +115,16 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        // Hand Play the chosen SourceOption (with its stable-identity occurrence) only
-                        // when the viewer manually picked one here; otherwise hand null so PlayerState
-                        // ranks with the latest remembered pick and original language.
+                        // Hand Play the chosen SourceOption only when the viewer manually picked one
+                        // here; otherwise hand null so PlayerState ranks with the latest remembered
+                        // pick and original language.
                         0 -> nav.play(
                             titleId,
                             current?.first,
                             current?.second,
                             sources.getOrNull(sourceIndex).takeIf { sourcesLoaded && pickedHere },
                             sourceChosen = sourcesLoaded && pickedHere,
-                            sourceOccurrence = if (sourcesLoaded && pickedHere) stableIdentityOccurrence(sources, sourceIndex) else 0,
+                            previousSources = if (sourcesLoaded && pickedHere) sources else emptyList(),
                         )
                         1 -> openSheet()
                         // The buttons show what the data layer holds, so a change that was not
@@ -155,15 +154,7 @@ class DetailsState(
             Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
                 sourceIndex = i
                 pickedHere = true
-                sources.getOrNull(i)?.let {
-                    remembering = true
-                    try {
-                        data.sourcePicks.remember(titleId, it.pick)
-                        selfPickChange = data.sourcePicks.changes.value
-                    } finally {
-                        remembering = false
-                    }
-                }
+                sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
                 closeSheet()
             }),
         ),
@@ -175,8 +166,6 @@ class DetailsState(
     // The source shown was picked in this screen's sheet, for the sources now loaded. Not one
     // remembered from before, and not one the ranking chose.
     private var pickedHere = false
-    private var remembering = false
-    private var selfPickChange = -1
 
     // Loads the sources of the episode Play starts (or of the movie). They come from every
     // addon and can take seconds; the page does not wait for them.
@@ -184,7 +173,6 @@ class DetailsState(
         sourcesJob?.cancel()
         sourcesLoaded = false
         pickedHere = false
-        selfPickChange = -1
         val cur = current
         sourcesJob = scope.launch {
             val found = data.titles.sources(titleId, cur?.first, cur?.second)
@@ -194,16 +182,13 @@ class DetailsState(
             // The viewer's own choice for this title, else the best picture and sound. It is read
             // now and again whenever it changes: this screen stays open under the player, and a
             // source chosen there is the one the label names and Play starts with.
-            data.sourcePicks.changes.collect { change ->
-                if (!remembering && change != selfPickChange) {
-                    sourceIndex = chooseSource(
-                        sources,
-                        data.sourcePicks.pickFor(titleId),
-                        runtimeMs,
-                        originalLanguage = details?.title?.originalLanguage,
-                    )
-                    pickedHere = false
-                }
+            data.sourcePicks.changes.collect {
+                sourceIndex = chooseSource(
+                    sources,
+                    data.sourcePicks.pickFor(titleId),
+                    runtimeMs,
+                    originalLanguage = details?.title?.originalLanguage,
+                )
                 sourcesLoaded = true
             }
         }

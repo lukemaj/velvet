@@ -29,7 +29,6 @@ import com.velvet.feature.api.autoplaySource
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.matchRefreshedSourceIndex
 import com.velvet.feature.api.pick
-import com.velvet.feature.api.stableIdentityOccurrence
 import com.velvet.feature.api.catalogRuntimeMs
 import com.velvet.feature.api.rankedSourceIndices
 import com.velvet.feature.api.firstEpisodeOf
@@ -111,8 +110,8 @@ class PlayerState(
     private val torrentProgress: suspend (StreamSource.RemoteTorrent) -> TorrentProgress? = deps?.torrentProgress ?: { null },
     /** The source selected on Details, matched by stable identity against freshly fetched sources instead of a stale row index. */
     private val initialSource: SourceOption? = null,
-    /** 0-based position of [initialSource] among entries sharing its stable identity. */
-    private val initialSourceOccurrence: Int = 0,
+    /** The source list [initialSource] was chosen from, so unchanged siblings are excluded when matching a rotated mirror. */
+    private val initialSources: List<SourceOption> = emptyList(),
     /** False when the navigator is stopped: the lookup may finish, but playback waits for [onStart]. */
     initiallyStarted: Boolean = true,
 ) : KeyTarget {
@@ -398,7 +397,7 @@ class PlayerState(
             // metadata that arrived in flight informs initial source ranking and refresh fallback.
             val resolvedLoaded = withLatestOriginalLanguage(loaded)
             item = resolvedLoaded
-            // Resolve a handed-in source by exact stream / stable identity occurrence (never a
+            // Resolve a handed-in source by exact stream / stable identity (never a
             // stale row index from Details), falling back to ranking with latest original language.
             val runtimeMs = catalogRuntimeMs(resolvedLoaded.title, resolvedLoaded.episode)
             sourceIndex = when {
@@ -406,7 +405,7 @@ class PlayerState(
                     initialSource,
                     resolvedLoaded.sources,
                     runtimeMs,
-                    preferredOccurrence = initialSourceOccurrence,
+                    previous = initialSources,
                     originalLanguage = resolvedLoaded.title.originalLanguage,
                 )
                 initialSourceIndex != null -> initialSourceIndex
@@ -464,7 +463,6 @@ class PlayerState(
 
     private data class PendingRefresh(
         val wanted: SourceOption,
-        val preferredOccurrence: Int,
         val failedUrl: String?,
         val fromAutoFallback: Boolean,
         val from: SavedPosition,
@@ -549,7 +547,6 @@ class PlayerState(
                 refreshFailedDirectSource(
                     loaded = loaded,
                     wanted = wanted,
-                    preferredOccurrence = stableIdentityOccurrence(loaded.sources, sourceIndex),
                     failedUrl = failedDirectUrl,
                     fromAutoFallback = true,
                     from = carried(),
@@ -604,13 +601,12 @@ class PlayerState(
     private fun refreshFailedDirectSource(
         loaded: PlaybackItem,
         wanted: SourceOption,
-        preferredOccurrence: Int,
         failedUrl: String?,
         fromAutoFallback: Boolean,
         from: SavedPosition,
         paused: Boolean,
     ) {
-        val pending = PendingRefresh(wanted, preferredOccurrence, failedUrl, fromAutoFallback, from, paused)
+        val pending = PendingRefresh(wanted, failedUrl, fromAutoFallback, from, paused)
         pendingRefresh = pending
         refreshJob?.cancel()
         if (!started) return
@@ -631,7 +627,7 @@ class PlayerState(
                         wanted,
                         updated.sources,
                         runtimeMs,
-                        preferredOccurrence = preferredOccurrence,
+                        previous = loaded.sources,
                         originalLanguage = latestOriginalLanguage,
                     )
                     if (fallbackIdx >= 0) startPickedSource(updated, fallbackIdx, from, paused = false) else giveUpOnSources(updated)
@@ -642,7 +638,7 @@ class PlayerState(
                 wanted,
                 fresh,
                 runtimeMs,
-                preferredOccurrence = preferredOccurrence,
+                previous = loaded.sources,
                 originalLanguage = latestOriginalLanguage,
             )
             val freshUrl = (fresh.getOrNull(chosenIndex)?.stream as? StreamSource.DirectHttp)?.url
@@ -1249,7 +1245,6 @@ class PlayerState(
             refreshFailedDirectSource(
                 loaded = loaded,
                 wanted = picked,
-                preferredOccurrence = stableIdentityOccurrence(loaded.sources, i),
                 failedUrl = pickedDirect.url,
                 fromAutoFallback = false,
                 from = carried(),
@@ -1408,7 +1403,6 @@ class PlayerState(
             refreshFailedDirectSource(
                 loaded = loaded,
                 wanted = pending.wanted,
-                preferredOccurrence = pending.preferredOccurrence,
                 failedUrl = pending.failedUrl,
                 fromAutoFallback = pending.fromAutoFallback,
                 from = pending.from,

@@ -28,7 +28,19 @@
 
 ### Added
 
-- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (89ae2df, v0.3.7)
+- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (v0.3.9)
+
+## [0.3.9] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 8: remove unused MediaItem.SubtitleConfiguration plumbing (M4 owns external subtitles) and exclude unchanged siblings when matching rotated mirrors
+
+## [0.3.8] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 7: merge duplicate-stream addon rows with deduplicated subtitle union, remove occurrence plumbing, and wire external subtitles into PlaybackRequest and MediaItem
 
 ## [0.3.7] - 2026-12-09
 

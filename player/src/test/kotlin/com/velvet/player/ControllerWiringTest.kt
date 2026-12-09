@@ -1007,4 +1007,17 @@ class ControllerWiringTest {
         controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
         assertTrue("re-enabling after selectAudioTrack TextChoice.Off must not resurrect stale bitmap cue", shown.last().isEmpty())
     }
+
+    @Test
+    fun externalSubtitlesInPlaybackRequestReachExoPlayerMediaItem() {
+        val subs = listOf(
+            com.velvet.core.model.ExternalSubtitle("sub-en", "eng", "https://subs.invalid/en.srt", label = "English"),
+            com.velvet.core.model.ExternalSubtitle("sub-pl", "pol", "https://subs.invalid/pl.vtt", label = "Polish"),
+        )
+        started(request().copy(subtitlesEnabled = false, externalSubtitles = subs))
+        val configs = controller.playerForTest!!.currentMediaItem!!.localConfiguration!!.subtitleConfigurations
+        assertEquals(listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"), configs.map { it.uri.toString() })
+        assertEquals(listOf("eng", "pol"), configs.map { it.language })
+        assertEquals(listOf("application/x-subrip", "text/vtt"), configs.map { it.mimeType })
+    }
 }

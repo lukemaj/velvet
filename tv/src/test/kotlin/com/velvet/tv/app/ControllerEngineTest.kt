@@ -428,11 +428,11 @@ class ControllerEngineTest {
         )
         val source0 = com.velvet.feature.api.SourceOption(
             id = "src-0", quality = "1080p", dynamicRange = "", audio = "AAC", sizeBytes = 1000L,
-            addonName = "Addon0", stream = sharedStream, subtitles = listOf(subFromRow0),
+            addonName = "Addon0", stream = sharedStream, externalSubtitles = listOf(subFromRow0),
         )
         val source1 = com.velvet.feature.api.SourceOption(
             id = "src-1", quality = "1080p", dynamicRange = "", audio = "AAC", sizeBytes = 1000L,
-            addonName = "Addon1", stream = sharedStream, subtitles = listOf(subFromRow1),
+            addonName = "Addon1", stream = sharedStream, externalSubtitles = listOf(subFromRow1),
         )
         val item = com.velvet.feature.api.PlaybackItem(
             title = com.velvet.feature.api.Title("movie:tt1", "Shared URL", com.velvet.feature.api.TitleKind.Movie),
@@ -499,6 +499,29 @@ class ControllerEngineTest {
         runCurrent()
         assertEquals(expected, engine.chapters)
         assertEquals(20_000L, engine.measuredDurationMs)
+        engine.release()
+    }
+
+    @Test
+    fun controllerEnginePassesExternalSubtitlesIntoPlaybackRequestEvenWhenInitiallyDisabled() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val subs = listOf(
+            com.velvet.core.model.ExternalSubtitle("s1", "eng", "https://subs.invalid/en.srt", label = "English"),
+            com.velvet.core.model.ExternalSubtitle("s2", "pol", "https://subs.invalid/pl.vtt", label = "Polish"),
+        )
+        val engine = ControllerEngine(
+            PlaybackDeps(context, resumeRows = { rows }, serverConfig = { null }, background = backgroundScope),
+            titleKey = "movie:fixture",
+            stream = stream,
+            fallbackDurationMs = 7_200_000L,
+            subtitlesEnabled = false,
+            scope = backgroundScope,
+            start = EngineStart.Opening(SavedPosition(0L, 1_000L)),
+            externalSubtitles = subs,
+            controllers = { player },
+        )
+        runCurrent()
+        assertEquals(subs, player.requests.single().externalSubtitles)
         engine.release()
     }
 }

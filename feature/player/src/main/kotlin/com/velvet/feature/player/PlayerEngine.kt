@@ -382,6 +382,7 @@ class ControllerEngine(
     private val start: EngineStart = EngineStart.Opening(SavedPosition(0L, 0L)),
     /** Builds the player underneath. The app's is Milestone 1's controller. */
     controllers: (PlaybackResumeStore) -> StreamController = { velvetController(deps, it) },
+    /** External subtitle tracks advertised by addons for this stream. */
     private val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     private val titleTrackMemory: TitleTrackMemory? = null,
@@ -679,8 +680,8 @@ fun engineFactory(
     controllers: ((PlaybackResumeStore) -> StreamController)? = null,
 ): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
     if (stream != null && deps != null) {
-        val streamSubtitles = selectedSource()?.takeIf { it.stream == stream }?.subtitles
-            ?: item.sources.firstOrNull { it.stream == stream }?.subtitles.orEmpty()
+        val streamSubtitles = selectedSource()?.takeIf { it.stream == stream }?.externalSubtitles
+            ?: item.sources.firstOrNull { it.stream == stream }?.externalSubtitles.orEmpty()
         ControllerEngine(
             deps = deps,
             titleKey = titleKey,

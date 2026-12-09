@@ -1986,7 +1986,7 @@ class PlayerStartReportTest {
         runCurrent()
         assertEquals(listOf("https://cdn.invalid/harbor.mp4?token=fresh", "https://cdn.invalid/best4k.mp4"), startedUrls)
 
-        // Unchanged list with two identical-metadata direct streams: picking the second starts its own URL.
+        // Unchanged list with two identical-metadata direct streams (distinct URLs): picking the second starts its own URL.
         val mirror1 = harborV1.copy(id = "s0", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"))
         val mirror2 = harborV1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"))
         offered = listOf(mirror1, mirror2)
@@ -1999,10 +1999,65 @@ class PlayerStartReportTest {
             serverMissing = { false },
             sourceChosenByViewer = true,
             initialSource = mirror2,
-            initialSourceOccurrence = 1,
         )
         runCurrent()
         assertEquals("https://cdn.invalid/mirror2.mp4?token=v1", startedUrls.last())
+    }
+
+    @Test
+    fun rotatedSecondMirrorWithUnchangedFirstMirrorResolvesSecondMirrorOnLaunchAndRefresh() = runTest {
+        val mirror1 = SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
+            bingeGroup = "harbor-1080",
+            refreshKey = "harbor-key",
+        )
+        val mirror2V1 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"))
+        val mirror2V2 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
+        val mirror2V3 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v3"))
+
+        // 1. Launch from Details where mirror2 rotated before playback loaded, while mirror1 stayed unchanged.
+        val startedUrls = mutableListOf<String>()
+        var activeEngine: SlowToDecideEngine? = null
+        offered = listOf(mirror1, mirror2V2)
+        val base = data(mutableListOf(), accountPositionMs = 0L)
+        val titles = object : TitleRepository by base.titles {
+            override suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+                val refreshed = listOf(mirror1, mirror2V3)
+                offered = refreshed
+                return refreshed
+            }
+        }
+        val d = VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val state = PlayerState(
+            film.id, null, null, null, d, nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                startedUrls += (stream as StreamSource.DirectHttp).url
+                SlowToDecideEngine(from.positionMs).also { activeEngine = it }
+            },
+            serverMissing = { false },
+            sourceChosenByViewer = true,
+            initialSource = mirror2V1,
+            initialSources = listOf(mirror1, mirror2V1),
+        )
+        runCurrent()
+        assertEquals("launch excludes unchanged mirror1 and picks rotated mirror2", 1, state.sourceIndex)
+        assertEquals(listOf("https://cdn.invalid/mirror2.mp4?token=v2"), startedUrls)
+
+        // 2. Direct failure on viewer-chosen mirror2V2 opens the source sheet; re-picking mirror2
+        // triggers a refresh where only mirror2 rotates to v3 while mirror1 stays unchanged.
+        activeEngine!!.error = "ERROR_CODE_IO_BAD_HTTP_STATUS: 403"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        runCurrent()
+        assertTrue(state.failure != null)
+        state.onRemoteKey(RemoteKey.Enter) // open source list focused on failed mirror2 (index 1)
+        state.onRemoteKey(RemoteKey.Enter) // re-pick failed mirror2 -> refreshFailedDirectSource
+        runCurrent()
+        assertEquals("refresh excludes unchanged mirror1 and picks rotated mirror2", 1, state.sourceIndex)
+        assertEquals(
+            listOf("https://cdn.invalid/mirror2.mp4?token=v2", "https://cdn.invalid/mirror2.mp4?token=v3"),
+            startedUrls,
+        )
     }
 
     @Test

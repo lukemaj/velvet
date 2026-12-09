@@ -191,7 +191,7 @@ class ScreenRegressionTest {
                     episode: Int?,
                     selectedSource: SourceOption?,
                     sourceChosen: Boolean,
-                    sourceOccurrence: Int,
+                    previousSources: List<SourceOption>,
                 ) = Unit
                 override fun openDetails(titleId: String) = Unit
                 override fun close(screen: KeyTarget) = Unit
