@@ -58,7 +58,12 @@ class PlayerStartReportTest {
         var released = false
         override var playing = true
         override var ended = false
-        override val durationMs = 7_200_000L
+        /** What the catalog says the title runs, which is all an engine knows before it reads its stream. */
+        var catalogMs = 7_200_000L
+
+        /** The length read from the stream itself, once it is. */
+        override var measuredDurationMs = 0L
+        override val durationMs get() = measuredDurationMs.takeIf { it > 0L } ?: catalogMs
         override val decodingToPcm: Boolean? = null
         /** The player has buffered enough to play. That is not yet a picture. */
         var ready = false
@@ -90,6 +95,9 @@ class PlayerStartReportTest {
     /** When set, the lookup of a season's episodes waits here, as a slow addon makes it. */
     private var episodesGate: CompletableDeferred<Unit>? = null
 
+    /** The runtime the catalog gives the title. Zero when it gives none. */
+    private var catalogRuntimeMs = 7_200_000L
+
     /** When set, the title's sources are these instead of the usual two. */
     private var offered: List<SourceOption>? = null
 
@@ -115,7 +123,7 @@ class PlayerStartReportTest {
                 listOf(SourceOption("n0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"))
             override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
-                title = film, episode = null, durationMs = 7_200_000L, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
+                title = film, episode = null, durationMs = catalogRuntimeMs, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
                 sources = offered ?: listOf(
                     SourceOption("s0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"),
                     // Plays through the streaming server.
@@ -843,5 +851,207 @@ class PlayerStartReportTest {
 
         advanceTimeBy(NO_PICTURE_MS + 1)
         assertEquals("the next source starts where the viewer asked to be", listOf("a@0", "b@30000"), started)
+    }
+
+    private val minute = 60_000L
+
+    @Test
+    fun aStopWhileAReplacementLoadsIsMeasuredAgainstTheLengthThePlayHadNotTheCatalogs() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        // The catalog says 52 minutes. The episode is 65.
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        engines.single().measuredDurationMs = 65 * minute
+        engines.single().pictureShown = true
+        engines.single().nowMs = 44 * minute
+        runCurrent()
+        state.refresh()
+        assertEquals(65 * minute, state.durationMs)
+
+        // Another source is chosen. It knows only the catalog's runtime; the viewer backs out.
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals("the play is no shorter for the switch", 65 * minute, state.durationMs)
+        state.release()
+
+        val stop = reports.last()
+        assertEquals(PlaybackMoment.Stopped, stop.moment)
+        assertEquals(44 * minute, stop.positionMs)
+        assertEquals("44 of 65 minutes is 67 percent; against the catalog's 52 it would read 84", 65 * minute, stop.durationMs)
+    }
+
+    @Test
+    fun theCatalogsRuntimeStandsOnlyUntilSomethingIsMeasured() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        assertEquals(52 * minute, state.durationMs)
+        // The stream's length is read before its first frame is shown: it counts once a picture is up.
+        engines.single().measuredDurationMs = 65 * minute
+        assertEquals("a loading source's word is not taken yet", 52 * minute, state.durationMs)
+        engines.single().pictureShown = true
+        assertEquals(65 * minute, state.durationMs)
+    }
+
+    @Test
+    fun aJumpWhileAReplacementLoadsIsNotSentBackToTheStart() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        // The catalog gives no runtime at all.
+        catalogRuntimeMs = 0L
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        engines.single().measuredDurationMs = 65 * minute
+        engines.single().pictureShown = true
+        engines.single().nowMs = 44 * minute
+        runCurrent()
+        state.refresh()
+
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals(0L, engines.last().durationMs)
+        // The replacement knows no length yet. The viewer skips ten seconds on, then backs out.
+        state.onRemoteKey(RemoteKey.FastForward)
+        state.release()
+
+        val stop = reports.last()
+        assertEquals("44:10, not the start", 44 * minute + 10_000L, stop.positionMs)
+        assertEquals(65 * minute, stop.durationMs)
+    }
+
+    @Test
+    fun aJumpCannotGoPastTheEndOfThePlay() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 0L
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        engines.single().measuredDurationMs = 65 * minute
+        engines.single().pictureShown = true
+        engines.single().nowMs = 65 * minute - 3_000L
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertEquals(65 * minute, engines.single().positionMs())
+    }
+
+    @Test
+    fun readingsGoOnWhileAMenuIsOpenAndOnlyTheSwitchWaitsForItToClose() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        var readings = 0
+        var bytes = 0L
+        var coming = false
+        val state = player(mutableListOf(), engines, started, backgroundScope, progress = {
+            readings++
+            if (coming) bytes += 1_000_000L
+            TorrentProgress(peers = 4, downloadedBytes = bytes)
+        })
+        runCurrent()
+        openSourceList(state)
+        advanceTimeBy(NO_PICTURE_MS + 2 * PROGRESS_STEP_MS + 1)
+        assertEquals("read at 15, 20, 25 and 30 seconds, menu or no menu", 4, readings)
+        assertEquals("nothing is switched under an open menu", listOf("a@0"), started)
+
+        // The torrent gets going while the list is still open. Closed after the next reading,
+        // the decision is made on that one: it is left alone.
+        coming = true
+        advanceTimeBy(2 * PROGRESS_STEP_MS)
+        state.onRemoteKey(RemoteKey.Back)
+        advanceTimeBy(3 * WATCH_STEP_MS)
+        assertEquals(listOf("a@0"), started)
+    }
+
+    @Test
+    fun aTorrentFoundGoingNowhereUnderAnOpenMenuIsGivenUpWhenTheMenuCloses() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope, progress = { TorrentProgress(peers = 4, downloadedBytes = 0L) })
+        runCurrent()
+        openSourceList(state)
+        advanceTimeBy(NO_PICTURE_MS + 2_000L)
+        assertEquals(listOf("a@0"), started)
+        state.onRemoteKey(RemoteKey.Back)
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        assertEquals("not at the next five-second reading: at once", listOf("a@0", "b@0"), started)
+    }
+
+    @Test
+    fun aPauseFromBeforeTheAppWasLeftDoesNotHoldTheNextSource() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        // Paused while it loads; then Home, and back. The stream starts over, playing.
+        state.onRemoteKey(RemoteKey.Pause)
+        state.onStop()
+        state.onStart()
+        assertEquals(true, engines.last().playing)
+
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(listOf("a@0", "a@0", "b@0"), started)
+        assertEquals("playback had resumed, so the next source plays too", true, engines.last().playing)
+    }
+
+    @Test
+    fun aPauseTakenBackDoesNotHoldTheNextSource() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, mutableListOf(), backgroundScope)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.Pause)
+        state.onRemoteKey(RemoteKey.Play)
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(2, engines.size)
+        assertEquals(true, engines.last().playing)
+    }
+
+    @Test
+    fun aLengthReadJustBeforeASwitchStillCountsForThePlay() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        runCurrent()
+        // The picture and the stream's length arrive, and before anything is reported the viewer switches source.
+        engines.single().measuredDurationMs = 65 * minute
+        engines.single().pictureShown = true
+        chooseSecondSource(state)
+        runCurrent()
+        state.release()
+        assertEquals(65 * minute, reports.last().durationMs)
     }
 }

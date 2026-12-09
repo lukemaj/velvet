@@ -209,7 +209,7 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
 /** Play or pause mark and when the film ends. It reads the ticking position, so only this line follows the clock. */
 @Composable
 private fun PlayState(state: PlayerState, engine: PlayerEngine, modifier: Modifier = Modifier) {
-    val remaining = (engine.durationMs - state.shownPositionMs).coerceAtLeast(0L)
+    val remaining = (state.durationMs - state.shownPositionMs).coerceAtLeast(0L)
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(18.px), verticalAlignment = Alignment.CenterVertically) {
         VelvetIcon(if (engine.playing) VIcon.Pause else VIcon.Play, 40, tint = VelvetColors.white(0.8f))
         VText(
@@ -269,14 +269,14 @@ private fun Option(label: String, icon: VIcon, index: Int, state: PlayerState) {
 
 @Composable
 private fun BoxScope.Timeline(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
-    val remaining = (engine.durationMs - state.shownPositionMs).coerceAtLeast(0L)
+    val remaining = (state.durationMs - state.shownPositionMs).coerceAtLeast(0L)
     val focused by state.focus.focusedState(TIMELINE, 0)
     val p by focusProgress(focused)
-    val duration = engine.durationMs.coerceAtLeast(1L).toFloat()
+    val duration = state.durationMs.coerceAtLeast(1L).toFloat()
     val played by animateFloatAsState(state.shownPositionMs / duration, tween(200), label = "played")
     Column(
         Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 80.px, end = 80.px, bottom = 96.px)
-            .zoneItem(state.focus, TIMELINE, 0, "Timeline", "${clock(state.shownPositionMs)} of ${clock(engine.durationMs)}"),
+            .zoneItem(state.focus, TIMELINE, 0, "Timeline", "${clock(state.shownPositionMs)} of ${clock(state.durationMs)}"),
     ) {
         Box(
             Modifier.fillMaxWidth().height(8.px).drawBehind {

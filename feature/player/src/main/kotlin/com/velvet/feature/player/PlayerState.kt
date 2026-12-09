@@ -167,7 +167,29 @@ class PlayerState(
     // before a source switch still counts for the play.
     private fun notePicture() {
         if (sessionOpen && engine?.hasPlayed == true) shownInThisPlay = true
+        noteLength()
     }
+
+    // The length measured by the last source that showed a picture.
+    private var measuredMs = 0L
+
+    private fun noteLength() {
+        val e = engine ?: return
+        if (e.hasPlayed && e.measuredDurationMs > 0L) measuredMs = e.measuredDurationMs
+    }
+
+    /**
+     * The length of what is playing. The play owns it, not the engine: it is
+     * the length measured by the last source that showed a picture, and a
+     * source that is still loading, which knows only the catalog's runtime or
+     * nothing, never replaces it. The catalog's runtime stands only until
+     * something has been measured.
+     */
+    val durationMs: Long
+        get() = engine?.takeIf { it.hasPlayed }?.measuredDurationMs?.takeIf { it > 0L }
+            ?: measuredMs.takeIf { it > 0L }
+            ?: item?.durationMs?.takeIf { it > 0L }
+            ?: 0L
 
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
@@ -182,8 +204,9 @@ class PlayerState(
             else -> Unit
         }
         if (e.hasPlayed) shownInThisPlay = true
+        noteLength()
         lastProgressReportMs = e.positionMs()
-        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs, seeked, played = shownInThisPlay))
+        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, durationMs, seeked, played = shownInThisPlay))
     }
 
     /** False between the app leaving the screen and coming back. Nothing starts playing then. */
@@ -327,25 +350,31 @@ class PlayerState(
         pictureJob = scope.launch {
             var waitedMs = 0L
             var before: TorrentProgress? = null
+            // What the latest reading said. It stands until the next one.
+            var goingNowhere = false
             while (true) {
                 delay(WATCH_STEP_MS)
                 waitedMs += WATCH_STEP_MS
                 // Away from the screen nothing is tried; coming back starts the stream and this watch again.
                 if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
-                // With a menu open nothing changes under the viewer's hands. It is looked at
-                // again once the menu is closed; a source picked there ends this watch.
-                if (menu.isOpen) continue
-                if (watched.error != null) break
+                // With a menu open nothing changes under the viewer's hands: the decision to
+                // switch waits until it is closed, and a source picked there ends this watch.
+                // The readings go on meanwhile, so the decision is made on fresh ones.
+                val mayDecide = !menu.isOpen
+                if (watched.error != null) {
+                    if (mayDecide) break else continue
+                }
                 if (torrent == null) continue
                 // A reading one step before the first decision, to measure progress against.
                 if (waitedMs == NO_PICTURE_MS - PROGRESS_STEP_MS) before = torrentProgress(torrent)
-                if (waitedMs < NO_PICTURE_MS || (waitedMs - NO_PICTURE_MS) % PROGRESS_STEP_MS != 0L) continue
-                val now = torrentProgress(torrent)
-                if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
-                val earlier = before
-                val moving = now != null && earlier != null && now.peers > 0 && now.downloadedBytes > earlier.downloadedBytes
-                if (!moving && !menu.isOpen) break
-                before = now
+                if (waitedMs >= NO_PICTURE_MS && (waitedMs - NO_PICTURE_MS) % PROGRESS_STEP_MS == 0L) {
+                    val now = torrentProgress(torrent)
+                    if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
+                    val earlier = before
+                    goingNowhere = !(now != null && earlier != null && now.peers > 0 && now.downloadedBytes > earlier.downloadedBytes)
+                    before = now
+                }
+                if (goingNowhere && !menu.isOpen) break
             }
             tryNextSource()
         }
@@ -505,7 +534,10 @@ class PlayerState(
 
     private fun seekBy(deltaMs: Long) {
         val e = engine ?: return
-        e.seekTo((e.positionMs() + deltaMs).coerceIn(0L, e.durationMs))
+        // Bounded by the play's length. A source that is still loading knows none, and that is
+        // no reason to send the viewer back to the start.
+        val length = durationMs
+        e.seekTo((e.positionMs() + deltaMs).coerceAtLeast(0L).let { if (length > 0L) it.coerceAtMost(length) else it })
         jumped(e)
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
@@ -645,6 +677,8 @@ class PlayerState(
         stoppedAt = null
         if (engine?.endsOnStop == true) {
             startEngine(loaded, from)
+            // The stream starts over playing. A Pause from before the app was left is over.
+            viewerPaused = false
             if (problem == null) engine?.let(::announce)
             watchForPicture()
         }

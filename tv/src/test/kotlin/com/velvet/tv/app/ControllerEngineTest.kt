@@ -41,7 +41,10 @@ class ControllerEngineTest {
             requests += request
         }
         override fun togglePlayPause() = Unit
-        override fun seekTo(positionMs: Long) = Unit
+        val seeks = mutableListOf<Long>()
+        override fun seekTo(positionMs: Long) {
+            seeks += positionMs
+        }
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
         override fun attachViews(surface: SurfaceView, subtitles: SubtitleView) = Unit
         override fun detachViews() = Unit
@@ -50,10 +53,10 @@ class ControllerEngineTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
 
-    private fun TestScope.engine(player: Stub, startMs: Long) = ControllerEngine(
+    private fun TestScope.engine(player: Stub, startMs: Long, catalogMs: Long = 7_200_000L) = ControllerEngine(
         PlaybackDeps(context, resumeRows = { TemporaryResumeRows() }, serverConfig = { null }, background = backgroundScope),
         titleKey = "movie:fixture", stream = StreamSource.DirectHttp(url = "https://example.invalid/file"),
-        fallbackDurationMs = 7_200_000L, subtitlesEnabled = false, scope = backgroundScope,
+        fallbackDurationMs = catalogMs, subtitlesEnabled = false, scope = backgroundScope,
         requested = SavedPosition(startMs, 1_000L), controllers = { player },
     )
 
@@ -114,6 +117,35 @@ class ControllerEngineTest {
         runCurrent()
         assertEquals("ERROR_CODE_DECODING_FAILED: MediaCodecVideoDecoderException", engine.error)
         assertFalse("it is not still loading", engine.buffering)
+        engine.release()
+    }
+
+    @Test
+    fun aJumpBeforeThePlayerIsReadyWaitsForItAndIsNotBoundByTheCatalogsRuntime() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val minute = 60_000L
+        // The catalog says 52 minutes; the stream, not read yet, is 65.
+        val engine = engine(player, startMs = 44 * minute, catalogMs = 52 * minute)
+        runCurrent()
+        assertEquals(0L, engine.measuredDurationMs)
+
+        engine.seekTo(54 * minute)
+        assertEquals("a player that is not ready would drop it", emptyList<Long>(), player.seeks)
+        assertEquals("where the viewer asked to be, past the catalog's runtime", 54 * minute, engine.positionMs())
+
+        // The player comes up where it was told to start. That is not where the viewer is.
+        player.uiState.value = PlayerUiState(status = "BUFFERING", playbackState = Player.STATE_BUFFERING, positionMs = 44 * minute, durationMs = 65 * minute)
+        runCurrent()
+        assertEquals(54 * minute, engine.positionMs())
+        assertEquals(65 * minute, engine.measuredDurationMs)
+
+        // Ready: now it is sent there, once.
+        player.uiState.value = player.uiState.value.copy(status = "READY", playbackState = Player.STATE_READY)
+        runCurrent()
+        assertEquals(listOf(54 * minute), player.seeks)
+        player.uiState.value = player.uiState.value.copy(positionMs = 54 * minute + 500L)
+        runCurrent()
+        assertEquals(1, player.seeks.size)
         engine.release()
     }
 }

@@ -37,7 +37,12 @@ import kotlinx.coroutines.launch
 interface PlayerEngine {
     val playing: Boolean
     val ended: Boolean
+
+    /** The stream's length once it is read; until then the title's catalog runtime, which may be wrong or zero. */
     val durationMs: Long
+
+    /** The length read from the stream itself. Zero until it is, and for a stream that has none. */
+    val measuredDurationMs: Long
 
     /** True or false once the audio path is known; null before, or when it cannot be known. */
     val decodingToPcm: Boolean?
@@ -84,6 +89,7 @@ interface VideoOutput {
  * the fake catalog, or an addon source that is listed but not yet resolvable.
  */
 class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : PlayerEngine {
+    override val measuredDurationMs: Long get() = durationMs
     override var playing by mutableStateOf(true)
         private set
     override var ended by mutableStateOf(false)
@@ -245,6 +251,11 @@ class ControllerEngine(
         private set
     private var reportedDurationMs by mutableLongStateOf(0L)
     override val durationMs: Long get() = reportedDurationMs.takeIf { it > 0L } ?: fallbackDurationMs
+    override val measuredDurationMs: Long get() = reportedDurationMs
+
+    // A jump asked for before the player can take it. It is where the viewer wants to be, so
+    // it is the position this engine gives until the player is ready and is sent there.
+    private var pendingSeekMs: Long? = null
     override val video: VideoOutput get() = this
 
     // The controller reports position every few seconds; between reports the
@@ -305,9 +316,20 @@ class ControllerEngine(
             )
             controller.uiState.collect { ui ->
                 if (ui.durationMs > 0L) reportedDurationMs = ui.durationMs
-                if (ui.positionMs > 0L || ready) anchorPositionMs = ui.positionMs
+                val nowReady = ui.playbackState == Player.STATE_READY
+                val pending = pendingSeekMs
+                if (pending != null) {
+                    // The player's own position is where it started, not where the viewer asked
+                    // to be. Once it can seek it is sent there.
+                    if (nowReady) {
+                        pendingSeekMs = null
+                        controller.seekTo(pending)
+                    }
+                } else if (ui.positionMs > 0L || ready) {
+                    anchorPositionMs = ui.positionMs
+                }
                 anchorClockMs = SystemClock.elapsedRealtime()
-                ready = ui.playbackState == Player.STATE_READY
+                ready = nowReady
                 // A failure stays in the state as its message; the status that announced it is
                 // replaced at once by the player going idle. So the message is what is read.
                 if (ui.status == "ERROR" || ui.lastError != null) error = ui.lastError ?: "Playback failed"
@@ -343,7 +365,9 @@ class ControllerEngine(
     override fun positionMs(): Long {
         val advancing = ready && actuallyPlaying
         val pos = if (advancing) anchorPositionMs + (SystemClock.elapsedRealtime() - anchorClockMs) else anchorPositionMs
-        return pos.coerceIn(0L, durationMs.coerceAtLeast(0L).takeIf { it > 0L } ?: Long.MAX_VALUE)
+        // Held within the stream's own length. The catalog's runtime is no bound: the stream
+        // may be longer than the catalog says.
+        return pos.coerceIn(0L, reportedDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
     }
 
     override fun bufferedMs(): Long? = null
@@ -356,10 +380,11 @@ class ControllerEngine(
     }
 
     override fun seekTo(positionMs: Long) {
-        anchorPositionMs = positionMs.coerceAtLeast(0L).let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+        anchorPositionMs = positionMs.coerceAtLeast(0L).let { if (reportedDurationMs > 0L) it.coerceAtMost(reportedDurationMs) else it }
         anchorClockMs = SystemClock.elapsedRealtime()
         ended = false
-        controller.seekTo(anchorPositionMs)
+        // A player that is not ready drops a seek. The jump waits for it.
+        if (ready) controller.seekTo(anchorPositionMs) else pendingSeekMs = anchorPositionMs
     }
 
     override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
