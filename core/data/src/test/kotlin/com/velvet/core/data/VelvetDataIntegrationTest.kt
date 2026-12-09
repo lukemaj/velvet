@@ -2383,6 +2383,123 @@ class VelvetDataIntegrationTest {
         assertEquals(1, at190.state.timesWatched)
     }
 
+    // --- Round 10 Fix #1: Rewatch / new-play reset persists across failed opening GET or PUT ---
+
+    @Test
+    fun rewatchAfterFailedOpeningWrite_appliesNewSessionResetOnceAcrossProgressAndFinish() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remoteById = Collections.synchronizedMap(mutableMapOf<String, String>())
+        val failNextGet = AtomicBoolean(false)
+        val failNextPut = AtomicBoolean(false)
+        val loseNextPutAckAfterStore = AtomicBoolean(false)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        if (failNextGet.compareAndSet(true, false)) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            val matched = remoteById.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                            MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                        }
+                    }
+                    "/api/datastorePut" -> {
+                        val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                        val id = parsed?.jsonObject?.get("_id")?.toString()?.trim('"')
+                        when {
+                            failNextPut.compareAndSet(true, false) -> MockResponse().setResponseCode(503)
+                            loseNextPutAckAfterStore.compareAndSet(true, false) -> {
+                                if (id != null) remoteById[id] = parsed.toString()
+                                MockResponse().setResponseCode(502)
+                            }
+                            else -> {
+                                if (id != null) remoteById[id] = parsed.toString()
+                                MockResponse().setBody("""{"result":{"success":true}}""")
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // Case 1 (GPT probe #1): 65s play of 100s movie, then new play whose first GET fails,
+        // finished at 10s -> MUST write timeWatched=10s, timeOffset=10s, NOT complete (timesWatched=0)!
+        val m1 = MetaPreview("tt_r10_finish", "movie", "New Play Failed Opening GET")
+        val dur = 100_000L
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m1, 0L, dur, isNewPlaySession = true))
+        clock.addAndGet(35_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m1, 35_000L, dur))
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m1, 65_000L, dur))
+        assertEquals(65_000L, client.library.observeItem(m1.id).first()!!.state.timeWatchedMs)
+        assertEquals(65_000L, client.library.observeItem(m1.id).first()!!.state.timeOffsetMs)
+
+        // Start a brand-new play whose opening GET fails with 503!
+        failNextGet.set(true)
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m1, 0L, dur, isNewPlaySession = true))
+        for (sec in 1..9) {
+            clock.addAndGet(1_000L)
+            assertEquals(LibraryWriteResult.Throttled, client.library.recordPlaybackProgress(m1, sec * 1_000L, dur))
+        }
+        clock.addAndGet(1_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m1, 10_000L, dur))
+
+        val afterFinish10 = client.library.observeItem(m1.id).first()!!
+        assertEquals("Finish after failed opening GET must NOT add onto prior play's 65s", 10_000L, afterFinish10.state.timeWatchedMs)
+        assertEquals(75_000L, afterFinish10.state.overallTimeWatchedMs)
+        assertEquals("Finish must NOT restore prior play's 65s resume offset", 10_000L, afterFinish10.state.timeOffsetMs)
+        assertEquals("10s new play must NOT be marked complete", 0, afterFinish10.state.timesWatched)
+        assertEquals(0, afterFinish10.state.flaggedWatched)
+
+        // Case 2 (GPT probe #2): Completed 1st viewing (timesWatched=1), rewatch opening PUT fails 503,
+        // 2nd viewing plays past 70% -> MUST count as timesWatched=2 (not stuck at 1)!
+        val m2 = MetaPreview("tt_r10_rewatch", "movie", "Rewatch Failed Opening PUT")
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
+        clock.addAndGet(75_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 75_000L, dur))
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m2, 95_000L, dur))
+        assertEquals(1, client.library.observeItem(m2.id).first()!!.state.timesWatched)
+        assertEquals(1, client.library.observeItem(m2.id).first()!!.state.flaggedWatched)
+
+        failNextPut.set(true)
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
+        // Next progress write at 30s applies the persisted new-session reset once (flaggedWatched=0, timeWatched=30s).
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 30_000L, dur))
+        val midRewatch = client.library.observeItem(m2.id).first()!!
+        assertEquals(30_000L, midRewatch.state.timeWatchedMs)
+        assertEquals(0, midRewatch.state.flaggedWatched)
+        assertEquals(1, midRewatch.state.timesWatched)
+        // Crossing 70% completes the 2nd viewing -> timesWatched == 2!
+        clock.addAndGet(45_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 75_000L, dur))
+        val completedRewatch = client.library.observeItem(m2.id).first()!!
+        assertEquals(75_000L, completedRewatch.state.timeWatchedMs)
+        assertEquals(1, completedRewatch.state.flaggedWatched)
+        assertEquals("Second viewing after failed opening PUT must count twice", 2, completedRewatch.state.timesWatched)
+
+        // Case 3 (Lost-ack guard): Rewatch whose opening PUT fails AND completion PUT at 75s stores
+        // timesWatched=3 with a lost ACK (502); later 90s tick must NOT double-increment to 4!
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m2, 95_000L, dur))
+        failNextPut.set(true)
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
+        loseNextPutAckAfterStore.set(true)
+        clock.addAndGet(75_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 75_000L, dur))
+        clock.addAndGet(15_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 90_000L, dur))
+        val afterLostAckRewatch = client.library.observeItem(m2.id).first()!!
+        assertEquals(90_000L, afterLostAckRewatch.state.timeWatchedMs)
+        assertEquals(1, afterLostAckRewatch.state.flaggedWatched)
+        assertEquals("Lost-ack completion on rewatch must NOT double-increment timesWatched", 3, afterLostAckRewatch.state.timesWatched)
+    }
+
     // --- Round 9 Fix #4 & Claude Note: Active toggle outcome never evicted by >256 completions & flush counts alreadyHandled ---
 
     @Test

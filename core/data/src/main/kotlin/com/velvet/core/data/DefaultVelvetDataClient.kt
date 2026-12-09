@@ -145,7 +145,8 @@ class DefaultVelvetDataClient private constructor(
         var elapsedMs: Long = 0L,
         var timeWatchedBaselineMs: Long? = null,
         var overallTimeWatchedBaselineMs: Long? = null,
-        val startedWithNewPlaySession: Boolean = false,
+        var initialRemoteTimesWatched: Int? = null,
+        var pendingNewPlayReset: Boolean = false,
     )
 
     // Actor-owned state (accessed EXCLUSIVELY inside `runActor` / `runActorNonCancellable`):
@@ -1464,7 +1465,7 @@ class DefaultVelvetDataClient private constructor(
                     if (isNewPlaySession) {
                         playSessionWatchStates[posKey] = PlaySessionWatchState(
                             elapsedMs = 0L,
-                            startedWithNewPlaySession = true,
+                            pendingNewPlayReset = true,
                         )
                         lastPlaybackPositions.remove(posKey)
                         explicitlyMarkedWatchedInPlay.remove(posKey)
@@ -1485,8 +1486,9 @@ class DefaultVelvetDataClient private constructor(
                         return@executeOnlineStremioLibraryWrite null
                     }
 
+                    val previewNewPlay = isNewPlaySession || sessionState.pendingNewPlayReset
                     val previewBaseTw = sessionState.timeWatchedBaselineMs
-                        ?: if (isNewPlaySession || switchedLocalVideo) 0L else (existing?.state?.timeWatchedMs ?: 0L)
+                        ?: if (previewNewPlay || switchedLocalVideo) 0L else (existing?.state?.timeWatchedMs ?: 0L)
                     val previewBaseOw = sessionState.overallTimeWatchedBaselineMs
                         ?: (existing?.state?.overallTimeWatchedMs ?: 0L)
                     val preview = LibraryProgressCalculator.applyProgress(
@@ -1498,7 +1500,7 @@ class DefaultVelvetDataClient private constructor(
                         nowEpochMs = now,
                         orderedVideoIds = emptyList(),
                         isSeek = isSeek,
-                        isNewPlaySession = isNewPlaySession,
+                        isNewPlaySession = previewNewPlay,
                         sessionTimeWatchedTargetMs = previewBaseTw + sessionState.elapsedMs,
                         sessionOverallTimeWatchedTargetMs = previewBaseOw + sessionState.elapsedMs,
                     )
@@ -1532,8 +1534,20 @@ class DefaultVelvetDataClient private constructor(
 
                 // Idempotent watch time: capture the remote baseline once per play session from the
                 // fresh GET, then every write sets max(currentRemote, baseline + sessionElapsed).
+                // Persist pendingNewPlayReset across opening GET/PUT failures and apply it once in
+                // whichever write (progress or finish) first commits, while guarding against double
+                // completion if an earlier lost-ack write already incremented remote timesWatched.
+                val remoteTimesWatched = baseItem?.state?.timesWatched ?: 0
+                if (sessionState.initialRemoteTimesWatched == null) {
+                    sessionState.initialRemoteTimesWatched = remoteTimesWatched
+                }
+                val alreadyCompletedInThisSession =
+                    remoteTimesWatched > sessionState.initialRemoteTimesWatched!!
+                val effectiveNewPlay =
+                    (isNewPlaySession || sessionState.pendingNewPlayReset) && !alreadyCompletedInThisSession
+
                 if (sessionState.timeWatchedBaselineMs == null) {
-                    sessionState.timeWatchedBaselineMs = if (isNewPlaySession || sessionState.startedWithNewPlaySession || switchedVideo) {
+                    sessionState.timeWatchedBaselineMs = if (effectiveNewPlay || switchedVideo) {
                         0L
                     } else {
                         baseItem?.state?.timeWatchedMs ?: 0L
@@ -1553,7 +1567,7 @@ class DefaultVelvetDataClient private constructor(
                     nowEpochMs = now,
                     orderedVideoIds = orderedVideoIds,
                     isSeek = isSeek,
-                    isNewPlaySession = isNewPlaySession,
+                    isNewPlaySession = effectiveNewPlay,
                     sessionTimeWatchedTargetMs = targetTimeWatched,
                     sessionOverallTimeWatchedTargetMs = targetOverallTimeWatched,
                 )
@@ -1589,9 +1603,10 @@ class DefaultVelvetDataClient private constructor(
                             matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                         ),
                         onCommitInActor = {
-                            if (isNewPlaySession || switchedVideo) {
+                            if (effectiveNewPlay || switchedVideo) {
                                 explicitlyMarkedWatchedInPlay.remove(posKey)
                             }
+                            sessionState.pendingNewPlayReset = false
                             closedPlaySessionKeys.remove(posKey)
                             if (stateKey != posKey) {
                                 playSessionWatchStates[posKey] = sessionState
@@ -1650,8 +1665,15 @@ class DefaultVelvetDataClient private constructor(
                 val stateKey = if (playSessionWatchStates.containsKey(posKey)) posKey else (finishPosKey ?: posKey)
                 val sessionState = playSessionWatchStates.getOrPut(stateKey) { PlaySessionWatchState() }
                 val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
+                val remoteTimesWatched = baseItem?.state?.timesWatched ?: 0
+                if (sessionState.initialRemoteTimesWatched == null) {
+                    sessionState.initialRemoteTimesWatched = remoteTimesWatched
+                }
+                val alreadyCompletedInThisSession =
+                    remoteTimesWatched > sessionState.initialRemoteTimesWatched!!
+                val effectiveNewPlay = sessionState.pendingNewPlayReset && !alreadyCompletedInThisSession
                 if (sessionState.timeWatchedBaselineMs == null) {
-                    sessionState.timeWatchedBaselineMs = if (switchedVideo) {
+                    sessionState.timeWatchedBaselineMs = if (effectiveNewPlay || switchedVideo) {
                         0L
                     } else {
                         baseItem?.state?.timeWatchedMs ?: 0L
@@ -1669,6 +1691,7 @@ class DefaultVelvetDataClient private constructor(
                     explicitlyMarkedWatchedInPlay = explicitMark,
                     videoId = targetVideoId,
                     orderedVideoIds = orderedVideoIds,
+                    isNewPlaySession = effectiveNewPlay,
                     sessionTimeWatchedTargetMs = targetTimeWatched,
                     sessionOverallTimeWatchedTargetMs = targetOverallTimeWatched,
                 )

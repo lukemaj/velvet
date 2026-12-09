@@ -292,6 +292,44 @@ class M2DomainLogicTest {
     }
 
     @Test
+    fun libraryProgressCalculator_keepsHigherRemoteTimeWatchedAndOverallTimeWatched() {
+        val higherRemote = LibraryItemState(
+            videoId = "tt_max_1",
+            timeOffsetMs = 120_000L,
+            timeWatchedMs = 120_000L,
+            overallTimeWatchedMs = 200_000L,
+            durationMs = 300_000L,
+            flaggedWatched = 0,
+            timesWatched = 0,
+        )
+
+        val progress = LibraryProgressCalculator.applyProgress(
+            prevState = higherRemote,
+            previousPlaybackPositionMs = 50_000L,
+            positionMs = 80_000L,
+            durationMs = 300_000L,
+            videoId = "tt_max_1",
+            nowEpochMs = 500_000L,
+            sessionTimeWatchedTargetMs = 80_000L,
+            sessionOverallTimeWatchedTargetMs = 150_000L,
+        )
+        assertEquals("Higher remote timeWatched must be kept over lower session target", 120_000L, progress.state.timeWatchedMs)
+        assertEquals("Higher remote overallTimeWatched must be kept over lower session target", 200_000L, progress.state.overallTimeWatchedMs)
+
+        val ended = LibraryProgressCalculator.applyPlaybackEnded(
+            prevState = higherRemote,
+            positionMs = 80_000L,
+            durationMs = 300_000L,
+            nowEpochMs = 510_000L,
+            videoId = "tt_max_1",
+            sessionTimeWatchedTargetMs = 80_000L,
+            sessionOverallTimeWatchedTargetMs = 150_000L,
+        )
+        assertEquals("Higher remote timeWatched must be kept on playback end", 120_000L, ended.timeWatchedMs)
+        assertEquals("Higher remote overallTimeWatched must be kept on playback end", 200_000L, ended.overallTimeWatchedMs)
+    }
+
+    @Test
     fun traktScrobblePolicy_alwaysAllowsDirectScrobbleWhenConnectedAndDeduplicatesReplay() {
         val stopRequest = TraktScrobbleRequest(
             action = TraktScrobbleAction.STOP,
