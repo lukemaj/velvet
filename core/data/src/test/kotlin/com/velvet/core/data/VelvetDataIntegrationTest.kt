@@ -6844,8 +6844,8 @@ class VelvetDataIntegrationTest {
     }
 
     @Test
-    fun issue16_watchlistMutationWithCorruptStremioUserAtProcessStartResolvesOnceReadable() = runTest {
-        val prefsName = "issue16_wl_${System.nanoTime()}"
+    fun issue16_singlePublicWatchlistToggleDuringUnreadableCredentialsFlushesOnceStremioFirstAfterRecovery() = runTest {
+        val prefsName = "issue16_wl_single_${System.nanoTime()}"
         val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
         store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
         store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
@@ -6854,61 +6854,181 @@ class VelvetDataIntegrationTest {
         val validUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
         prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
 
-        val watchlistPosts = java.util.concurrent.atomic.AtomicInteger(0)
-        val traktOffline = java.util.concurrent.atomic.AtomicBoolean(false)
+        val callOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val stremioPutFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val traktPosts = java.util.concurrent.atomic.AtomicInteger(0)
+        val stremioPuts = java.util.concurrent.atomic.AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> {
+                    callOrder.add("stremio:datastoreGet")
+                    MockResponse().setBody("""{"result":[]}""")
+                }
+                "/api/datastorePut" -> {
+                    callOrder.add("stremio:datastorePut")
+                    stremioPuts.incrementAndGet()
+                    if (stremioPutFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+            }
+        }
         traktServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/sync/watchlist" -> {
-                    if (traktOffline.get()) {
-                        MockResponse().setResponseCode(503)
-                    } else {
-                        watchlistPosts.incrementAndGet()
-                        MockResponse().setResponseCode(201).setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
-                    }
+                    callOrder.add("trakt:/sync/watchlist")
+                    traktPosts.incrementAndGet()
+                    MockResponse().setResponseCode(201).setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
                 }
                 else -> MockResponse().setResponseCode(200).setBody("[]")
             }
         }
-        installR15StremioRemote()
 
         val owned = newClientOn(store)
         try {
-            val movie = MetaPreview("tt_issue16_wl", "movie", "Watchlist Movie")
-            // 1. Stremio-first invariant: while Stremio credentials are unreadable, public toggle is refused.
-            assertEquals(WatchlistToggleResult.NotSaved("credentials_unreadable"), owned.watchlist.toggleWatchlist(movie, add = true))
-            assertEquals(0, watchlistPosts.get())
+            val movie = MetaPreview("tt_issue16_single", "movie", "Single Toggle Movie")
 
-            // 2. Stremio recovers while Trakt is offline: public toggle succeeds into the offline queue.
-            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
-            traktOffline.set(true)
+            // 1. Exactly ONE public toggleWatchlist during unreadable Stremio credentials defers the whole operation
+            //    without mutating Room or calling Stremio/Trakt.
             assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie, add = true))
-            assertEquals(0, watchlistPosts.get())
+            assertTrue("no network calls while Stremio credentials are unreadable", callOrder.isEmpty())
+            assertTrue("Room watchlist must stay untouched until Stremio saves", db.watchlistDao().getAll().isEmpty())
+            assertNull("Room library must stay untouched until Stremio saves", db.libraryItemDao().getById(movie.id))
+
+            // 2. Flushing while Stremio is STILL unreadable holds the deferred toggle untouched.
+            val heldFlush = owned.account.flushOfflineQueue()
+            assertEquals(0, heldFlush.succeeded)
+            assertEquals(0, heldFlush.droppedAsStale)
+            assertEquals(1, heldFlush.failed)
+            assertTrue(callOrder.isEmpty())
+
+            // 3. Stremio recovers to the SAME account, but Stremio PUT fails (503): Stremio-first invariant
+            //    MUST hold (no Trakt POST, no Room mutation, deferred row stays queued for retry).
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            stremioPutFails.set(true)
+            val stremioOfflineFlush = owned.account.flushOfflineQueue()
+            assertEquals(0, stremioOfflineFlush.succeeded)
+            assertEquals(0, stremioOfflineFlush.droppedAsStale)
+            assertEquals(1, stremioOfflineFlush.failed)
+            assertEquals("Stremio PUT must be attempted before Trakt", 1, stremioPuts.get())
+            assertEquals("Trakt MUST NOT be called when Stremio fails", 0, traktPosts.get())
+            assertTrue("Room watchlist must stay untouched when Stremio fails", db.watchlistDao().getAll().isEmpty())
+            assertNull("Room library must stay untouched when Stremio fails", db.libraryItemDao().getById(movie.id))
+
+            // 4. Stremio succeeds -> flush completes the SINGLE original toggle once with NO second toggleWatchlist call!
+            callOrder.clear()
+            stremioPutFails.set(false)
+            val recoveredFlush = owned.account.flushOfflineQueue()
+            assertEquals("single deferred toggle must flush successfully once", 1, recoveredFlush.succeeded)
+            assertEquals(0, recoveredFlush.failed)
+            assertEquals(0, recoveredFlush.droppedAsStale)
+            assertEquals(
+                "Stremio GET+PUT MUST precede Trakt watchlist POST",
+                listOf("stremio:datastoreGet", "stremio:datastorePut", "trakt:/sync/watchlist"),
+                callOrder.toList(),
+            )
+            assertEquals(1, traktPosts.get())
+            assertTrue(owned.watchlist.observeWatchlist().first().any { it.id == movie.id })
+            assertNotNull(db.libraryItemDao().getById(movie.id))
+
+            // 5. Subsequent flush is a no-op (intent already completed).
+            val secondFlush = owned.account.flushOfflineQueue()
+            assertEquals(0, secondFlush.succeeded)
+            assertEquals(0, secondFlush.failed)
+            assertEquals(0, secondFlush.droppedAsStale)
+            assertEquals(1, traktPosts.get())
         } finally {
             owned.closeActor()
         }
+    }
 
-        // 3. Process restarts with Stremio temporarily unreadable again: queued public watchlist toggle is held, never dropped.
-        prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt_again")).commit()
-        traktOffline.set(false)
-        val restarted = newClientOn(store)
+    @Test
+    fun issue16_deferredWatchlistToggleDroppedOnExplicitAccountSwitchAndSignOut() = runTest {
+        // Case A: Explicit switch to a different account (with no prior Room owner marker) must drop prior deferred toggle.
+        val prefsNameA = "issue16_wl_switch_${System.nanoTime()}"
+        val storeA = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsNameA)
+        storeA.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        storeA.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        storeA.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        context.getSharedPreferences(prefsNameA, Context.MODE_PRIVATE)
+            .edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+
+        val stremioPuts = java.util.concurrent.atomic.AtomicInteger(0)
+        val traktPosts = java.util.concurrent.atomic.AtomicInteger(0)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/login" -> {
+                    val body = request.body.readUtf8()
+                    val uid = if (body.contains("u1@")) "u1" else "u2"
+                    MockResponse().setBody("""{"result":{"authKey":"auth_$uid","user":{"_id":"$uid","email":"$uid@example.invalid"}}}""")
+                }
+                "/api/datastorePut" -> {
+                    stremioPuts.incrementAndGet()
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> {
+                    traktPosts.incrementAndGet()
+                    MockResponse().setResponseCode(201).setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val clientA = newClientOn(storeA)
         try {
-            val heldFlush = restarted.account.flushOfflineQueue()
-            assertEquals(0, heldFlush.succeeded)
-            assertEquals("queued public watchlist toggle must not be dropped while Stremio is unreadable", 0, heldFlush.droppedAsStale)
-            assertEquals(0, watchlistPosts.get())
-
-            // 4. Stremio recovers: flush sends the queued watchlist toggle, and a fresh public toggle syncs immediately.
-            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
-            val flush = restarted.account.flushOfflineQueue()
-            assertEquals("queued public watchlist toggle must send once Stremio recovers", 1, flush.succeeded)
-            assertEquals(0, flush.droppedAsStale)
-            assertEquals(1, watchlistPosts.get())
-
-            val movie2 = MetaPreview("tt_issue16_wl2", "movie", "Watchlist Movie 2")
-            assertEquals(WatchlistToggleResult.Synced, restarted.watchlist.toggleWatchlist(movie2, add = true))
-            assertEquals(2, watchlistPosts.get())
+            val movieA = MetaPreview("tt_issue16_switch", "movie", "Switch Movie")
+            assertEquals(WatchlistToggleResult.QueuedOffline, clientA.watchlist.toggleWatchlist(movieA, add = true))
+            assertEquals("u2", clientA.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            val flushA = clientA.account.flushOfflineQueue()
+            assertEquals(0, flushA.succeeded)
+            assertEquals("explicit account switch must drop prior deferred watchlist toggle", 1, flushA.droppedAsStale)
+            assertEquals(0, stremioPuts.get())
+            assertEquals(0, traktPosts.get())
+            assertTrue(clientA.watchlist.observeWatchlist().first().isEmpty())
         } finally {
-            restarted.closeActor()
+            clientA.closeActor()
+        }
+
+        // Case B: Explicit sign-out (even if u1 later signs back in) must never apply a pre-sign-out deferred toggle.
+        val prefsNameB = "issue16_wl_signout_${System.nanoTime()}"
+        val storeB = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsNameB)
+        storeB.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        storeB.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        storeB.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        // Seed Room owner as u1 first.
+        val seed = newClientOn(storeB)
+        try {
+            seed.account.flushOfflineQueue()
+        } finally {
+            seed.closeActor()
+        }
+        context.getSharedPreferences(prefsNameB, Context.MODE_PRIVATE)
+            .edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+
+        val clientB = newClientOn(storeB)
+        try {
+            val movieB = MetaPreview("tt_issue16_signout", "movie", "SignOut Movie")
+            assertEquals(WatchlistToggleResult.QueuedOffline, clientB.watchlist.toggleWatchlist(movieB, add = true))
+            clientB.account.signOutStremio()
+            // Even re-signing in as u1 after explicit sign-out must NOT apply the pre-sign-out deferred toggle.
+            assertEquals("u1", clientB.account.signInStremioWithPassword("u1@example.invalid", "pw").id)
+            val flushB = clientB.account.flushOfflineQueue()
+            assertEquals(0, flushB.succeeded)
+            assertEquals("explicit sign-out must prevent applying prior deferred watchlist toggle", 1, flushB.droppedAsStale)
+            assertEquals(0, stremioPuts.get())
+            assertEquals(0, traktPosts.get())
+            assertTrue(clientB.watchlist.observeWatchlist().first().isEmpty())
+        } finally {
+            clientB.closeActor()
         }
     }
 

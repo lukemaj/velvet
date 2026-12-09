@@ -511,24 +511,28 @@ class AccountSessionTest {
         runCurrent()
 
         assertTrue("the wipe itself worked, each time", stored.wipes >= 1)
-        assertTrue("B may browse", f.real.accountKnown)
-        assertFalse("but B is not on record, so the stores stay shut", f.real.localStoresOpen)
+        assertFalse("B cannot be admitted without persisting who is browsing under WIPE_DUE", f.real.accountKnown)
+        assertFalse("and the stores stay shut", f.real.localStoresOpen)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
 
         // The disk recovers.
         owner.refuses = { false }
         advanceTimeBy(5 * 60_000L)
         runCurrent()
+        assertTrue(f.real.accountKnown)
         assertTrue(f.real.localStoresOpen)
         assertTrue(owner.scope != null && owner.scope != "scope-of-user-a" && owner.scope != AccountOwner.WIPE_DUE)
 
-        // The same on a TV that held nobody's data: its first owner is only its owner once that is written.
+        // The same on a TV that held nobody's data: its first owner is only admitted once persisted.
         val blank = InMemoryAccountOwner().apply { refusesWrites = true }
         val first = Fixture(backgroundScope, dispatcher, owner = blank)
-        assertTrue(first.real.accountKnown)
+        assertFalse(first.real.accountKnown)
         assertFalse(first.real.localStoresOpen)
+        assertEquals(RealData.Gate.FinishingSignOut, first.real.gate.value)
         blank.refusesWrites = false
         advanceTimeBy(5 * 60_000L)
         runCurrent()
+        assertTrue(first.real.accountKnown)
         assertTrue(first.real.localStoresOpen)
     }
 
@@ -1281,5 +1285,116 @@ class AccountSessionTest {
             run2.signOutCalls.any { it.startsWith("disconnectTrakt") },
         )
         assertFalse(run2.real.accountKnown)
+    }
+
+    @Test
+    fun directAccountSwitchWithFailingWipePersistsViewerSoRestartDisconnectsTheirTraktBeforeNextViewer() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = InMemoryAccountOwner()
+        val stored = Stored().apply { fails = true }
+        val first = Fixture(backgroundScope, dispatcher, local = stored, owner = owner)
+
+        // Direct A -> B switch with no prior sign-out while wipe fails: B is admitted under WIPE_DUE
+        // and B's identity MUST be persisted on disk before admission.
+        first.account.value = signedInAs("user-b")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, owner.scope)
+        assertTrue("B is admitted to browse while wipe fails", first.real.accountKnown)
+        assertFalse("stores stay shut until wipe succeeds", first.real.localStoresOpen)
+        assertTrue("B must be persisted as browsingDuringWipe before admission", owner.browsingDuringWipe != null)
+        val persistedB = owner.browsingDuringWipe
+
+        // Process restarts while wipe still fails and credentials are unreadable; C signs in while Trakt is unreachable.
+        val restarted = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, owner.scope)
+        assertEquals(persistedB, owner.browsingDuringWipe)
+        val disconnectsBeforeC = restarted.signOutCalls.count { it.startsWith("disconnectTrakt") }
+
+        restarted.traktCannotBeReached = true
+        restarted.account.value = signedInAs("user-c")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(
+            "restart after direct switch during failing wipe must disconnect B's Trakt before admitting C",
+            restarted.signOutCalls.count { it.startsWith("disconnectTrakt") } > disconnectsBeforeC,
+        )
+        assertFalse("C must not be admitted while B's Trakt disconnect fails", restarted.real.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, restarted.real.gate.value)
+
+        // Trakt recovers while wipe STILL fails: C is admitted and persisted as browsingDuringWipe.
+        restarted.traktCannotBeReached = false
+        restarted.real.retryPending()
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue("C is admitted once B's Trakt disconnects", restarted.real.accountKnown)
+        assertTrue("C must be persisted as browsingDuringWipe too", owner.browsingDuringWipe != null && owner.browsingDuringWipe != persistedB)
+
+        // Another restart while wipe still fails: D signing in must disconnect C's Trakt first.
+        val restartedAgain = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        val disconnectsBeforeD = restartedAgain.signOutCalls.count { it.startsWith("disconnectTrakt") }
+        restartedAgain.traktCannotBeReached = true
+        restartedAgain.account.value = signedInAs("user-d")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(
+            "restart after B -> C under WIPE_DUE must disconnect C's Trakt before admitting D",
+            restartedAgain.signOutCalls.count { it.startsWith("disconnectTrakt") } > disconnectsBeforeD,
+        )
+        assertFalse("D must not be admitted while C's Trakt disconnect fails", restartedAgain.real.accountKnown)
+    }
+
+    @Test
+    fun viewerIsNotAdmittedUnderWipeDueWhenBrowsingViewerCannotBePersisted() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+
+        // 1. Direct switch A -> B where wipe fails and disk refuses persisting B's viewer scope.
+        val owner1 = InMemoryAccountOwner()
+        val stored1 = Stored().apply { fails = true }
+        val f1 = Fixture(backgroundScope, dispatcher, local = stored1, owner = owner1)
+        owner1.refuses = { it != null && it !in setOf(AccountOwner.SIGN_OUT_DUE, AccountOwner.TRAKT_DUE, AccountOwner.WIPE_DUE) }
+        f1.account.value = signedInAs("user-b")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, owner1.scope)
+        assertNull("failed viewer write must not appear persisted", owner1.browsingDuringWipe)
+        assertFalse("B must NOT be admitted when browsingDuringWipe cannot be persisted", f1.real.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, f1.real.gate.value)
+
+        // Disk recovers (even while wipe still fails): retryPending persists B and admits B with stores shut.
+        owner1.refuses = { false }
+        f1.real.retryPending()
+        runCurrent()
+        assertTrue("B is admitted once browsingDuringWipe persists", f1.real.accountKnown)
+        assertFalse("stores stay shut while wipe still fails", f1.real.localStoresOpen)
+        assertTrue("B is now persisted on disk", owner1.browsingDuringWipe != null)
+        assertEquals(RealData.Gate.SignedIn, f1.real.gate.value)
+
+        // 2. Sign-out -> failing wipe -> B arrives while disk refuses persisting B's viewer scope.
+        val owner2 = InMemoryAccountOwner()
+        val stored2 = Stored().apply { fails = true }
+        val f2 = Fixture(backgroundScope, dispatcher, local = stored2, owner = owner2)
+        f2.real.signOut()
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, owner2.scope)
+        owner2.refuses = { it != null && it !in setOf(AccountOwner.SIGN_OUT_DUE, AccountOwner.TRAKT_DUE, AccountOwner.WIPE_DUE) }
+
+        f2.account.value = signedInAs("user-b")
+        runCurrent()
+        assertNull(owner2.browsingDuringWipe)
+        assertFalse("B must NOT be admitted after sign-out wipe failure if browsingDuringWipe write fails", f2.real.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, f2.real.gate.value)
+
+        owner2.refuses = { false }
+        f2.real.retryPending()
+        runCurrent()
+        assertTrue(f2.real.accountKnown)
+        assertTrue(owner2.browsingDuringWipe != null)
+        assertEquals(RealData.Gate.SignedIn, f2.real.gate.value)
     }
 }

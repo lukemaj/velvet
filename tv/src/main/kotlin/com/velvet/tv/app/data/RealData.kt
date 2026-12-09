@@ -204,6 +204,7 @@ class RealData(
         val now = session.value
         val gate = when {
             pending?.keepsEveryoneOut == true -> Gate.FinishingSignOut
+            pending == Pending.Wipe && reported != NO_ACCOUNT && now?.signedIn != true -> Gate.FinishingSignOut
             now == null -> Gate.Starting
             now.signedIn -> Gate.SignedIn
             else -> Gate.SignedOut
@@ -1143,12 +1144,18 @@ class RealData(
             publishGate()
             settleNow()
             if (pending?.keepsEveryoneOut == true) return
-        } else {
-            // Only the wipe is still due. This account is let in to browse, with the stores shut,
-            // and is the one the TV will be recorded for once the wipe is done. Record it on disk
-            // too so a restart during WIPE_DUE remembers who may have connected Trakt.
+        }
+        if (pending == Pending.Wipe) {
+            // Only the wipe is still due. Persist both WIPE_DUE and who is browsing BEFORE any
+            // admission path (direct switch, post-sign-out, or clean-TV write failure) so a
+            // restart cannot forget who may have connected Trakt. Fail closed if persistence fails.
             ownerAfterWipe = now
-            if (owner.browsingDuringWipe != now) owner.recordBrowsingDuringWipe(now)
+            val wipeOnRecord = owner.scope == AccountOwner.WIPE_DUE || owner.record(AccountOwner.WIPE_DUE)
+            val viewerOnRecord = wipeOnRecord && (owner.browsingDuringWipe == now || owner.recordBrowsingDuringWipe(now))
+            if (!viewerOnRecord) {
+                if (session.value == null) session.value = AccountSession(epoch, signedIn = false) else if (current != NO_ACCOUNT) hide()
+                return
+            }
         }
         if (now != current) {
             if (current != NO_ACCOUNT) hide()
