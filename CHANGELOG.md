@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.11] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 6: cue gate needs cues before and after the first seek with exact fixture ids, activity recreate resumes from Room with the saved subtitle choice, subtitle toggle while resolving is kept, PCM retry retires the old player first
+
 ## [0.1.10] - 2026-12-09
 
 ### Changed

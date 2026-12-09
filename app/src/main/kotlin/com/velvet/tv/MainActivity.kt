@@ -73,7 +73,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        handleLaunchIntent(intent)
+        // A recreated activity (configuration change, or restored after process death) still carries
+        // its original launch intent; replaying it would restart at 0 with the launch defaults.
+        // Treat it as a relaunch: resume from Room with the content's saved subtitle choice.
+        val recreated = savedInstanceState != null || intent?.getBooleanExtra(EXTRA_LAUNCH_HANDLED, false) == true
+        if (recreated) relaunchFromSaved(extras = null) else handleLaunchIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -140,12 +144,16 @@ class MainActivity : AppCompatActivity() {
                 request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
                 debugConfigStore.saveLastContentKey(request.contentKey)
                 debugConfigStore.saveSubtitleChoice(request.contentKey, request.subtitlesEnabled, request.preferredSubtitleLanguage)
+                intent.putExtra(EXTRA_LAUNCH_HANDLED, true)
                 launchSequence.startNow { controller.start(request) }
                 return
             }
         }
+        relaunchFromSaved(extras)
+    }
 
-        // Process-death relaunch recovery: if no explicit stream extras were passed, check Room resume.
+    /** Process-death relaunch recovery: resume the last content from Room. [extras] may override bench settings. */
+    private fun relaunchFromSaved(extras: Bundle?) {
         val lastKey = debugConfigStore.getLastContentKey()
         if (lastKey != null) {
             lifecycleScope.launch {
@@ -441,6 +449,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SOURCE_TYPE = "source_type"
         const val EXTRA_STREAM_URL = "stream_url"
+        /** Set in-process on a launch intent once it started playback, so a recreate does not replay it. */
+        const val EXTRA_LAUNCH_HANDLED = "velvet_launch_handled"
         const val EXTRA_INFO_HASH = "info_hash"
         const val EXTRA_FILE_IDX = "file_idx"
         const val EXTRA_SOURCES = "sources"

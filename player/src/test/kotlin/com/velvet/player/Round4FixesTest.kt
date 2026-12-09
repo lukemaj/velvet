@@ -63,7 +63,7 @@ class Round4FixesTest {
         val tracker = EligibleIntervalMetricsTracker()
         tracker.onFrameRendered(1_000 * ms, 1_000L, 1, 0)
         val rebuilds = mutableListOf<Long>()
-        val retry = OneShotPcmRetry({ tracker }, { startup.reset() }, { rebuilds += it })
+        val retry = OneShotPcmRetry({}, { tracker }, { startup.reset() }, { rebuilds += it })
         effects.events.clear()
 
         assertTrue(retry.onAudioSinkFailure(42_000L, 2_000 * ms, 2_000L, 1L to 0L))

@@ -19,6 +19,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 /**
  * Subtitle on/off survives a process-death relaunch (no stream extras, resume from Room).
@@ -36,6 +37,17 @@ class SubtitleRelaunchTest {
             shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(20)
         }
+    }
+
+    private fun prepareLine(): String? =
+        ShadowLog.getLogsForTag("VelvetTelemetry").map { it.msg }.lastOrNull { it.startsWith("PREPARE ") }
+
+    private fun seedResume(positionMs: Long) {
+        val resume = PlaybackResumeStore.create(context)
+        runBlocking {
+            resume.save(PlaybackResumeRecord("fx", StreamSource.DirectHttp("http://127.0.0.1:9/fx.mp4"), positionMs, 60_000L, 1L))
+        }
+        resume.close()
     }
 
     @Test
@@ -60,15 +72,35 @@ class SubtitleRelaunchTest {
             saveLastContentKey("fx")
             saveSubtitleChoice("fx", enabled = true, language = "pl")
         }
-        val resume = PlaybackResumeStore.create(context)
-        runBlocking {
-            resume.save(PlaybackResumeRecord("fx", StreamSource.DirectHttp("http://127.0.0.1:9/fx.mp4"), 20_000L, 60_000L, 1L))
-        }
-        resume.close()
+        seedResume(20_000L)
 
         val activity = Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup().get()
-        waitFor { activity.controller.uiState.value.fixtureId != "idle" }
+        waitFor { prepareLine() != null }
 
         assertTrue("subtitles restored on", activity.controller.uiState.value.subtitlesEnabled)
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("subs=true subLang=pl"))
+    }
+
+    @Test
+    fun aRecreatedActivityResumesWithTheSavedChoiceNotTheLaunchDefaults() {
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/fx.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx")
+            .putExtra(MainActivity.EXTRA_SUBTITLES_ENABLED, true)
+            .putExtra(MainActivity.EXTRA_SUBTITLE_LANG, "pl")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        waitFor { launched.get().controller.uiState.value.subtitlesEnabled }
+        // The viewer turns subtitles off and watches to 20 s; then the activity is recreated.
+        launched.get().onKeyDown(KeyEvent.KEYCODE_DPAD_UP, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
+        seedResume(20_000L)
+        ShadowLog.clear()
+
+        launched.recreate()
+        waitFor { prepareLine() != null }
+
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("subs=false subLang=pl"))
+        assertTrue(prepare, prepare.contains("startPosMs=20000"))
     }
 }

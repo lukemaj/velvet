@@ -197,4 +197,33 @@ class ControllerWiringTest {
         assertEquals(1, controller.cueCounterForTest.inWindow)
         assertEquals(1, controller.cueCounterForTest.inWindowAfterSeek)
     }
+
+    @Test
+    fun aSubtitleToggleWhileResolvingIsAppliedWhenThePlayerIsBuilt() {
+        // Resuming from Room suspends on Room's executor, so the controller is still RESOLVING here.
+        controller.start(request(subtitles = false).copy(resumeFromSaved = true))
+        assertEquals("still resolving", null, controller.playerForTest)
+        controller.setSubtitlesEnabled(true)
+        assertTrue(controller.uiState.value.subtitlesEnabled)
+
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (controller.trackSelectorForTest == null && System.currentTimeMillis() < deadline) {
+            idle()
+            Thread.sleep(10)
+        }
+        val params = controller.trackSelectorForTest!!.parameters
+        assertFalse("text enabled in the built player", params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+    }
+
+    @Test
+    fun aPcmRetryRetiresTheOldPlayerBeforeTheRebuild() {
+        started(request())
+        val before = controller.playerGenerationForTest
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+        // One bump retiring the failing player before the restart, one for the rebuild's release.
+        assertEquals(before + 2, controller.playerGenerationForTest)
+    }
 }

@@ -147,6 +147,8 @@ class VelvetPlayerController(
     private val sessionGuard = PlaybackSessionGuard()
     private val startup = StartupCoordinator(StartupEffects())
     private val pcmRetry = OneShotPcmRetry(
+        // Retire the failing player first, so none of its frames lands in the restarted startup.
+        retirePlayer = { playerGeneration++ },
         tracker = { metricsTracker },
         restartStartup = {
             cancelPendingCooldown()
@@ -304,7 +306,8 @@ class VelvetPlayerController(
                 markStartup("urlResolved")
                 currentResolvedUrl = url
                 buildAndStartExoPlayer(
-                    request = sanitizedRequest,
+                    // currentRequest carries choices made while resolving (subtitle toggle).
+                    request = currentRequest ?: sanitizedRequest,
                     streamUrl = url,
                     startPositionMs = savedRecord?.positionMs ?: 0L,
                     forcePcm = false,
@@ -424,7 +427,7 @@ class VelvetPlayerController(
 
         markStartup("prepare")
         logRedacted(
-            "PREPARE fixture=${request.fixtureId} subs=${request.subtitlesEnabled} " +
+            "PREPARE fixture=${request.fixtureId} subs=${request.subtitlesEnabled} subLang=${request.preferredSubtitleLanguage} " +
                 "forcePcm=$forcePcm startPosMs=$startPositionMs modes=$supportedDisplayModesCount",
         )
         updateUiSnapshot("PREPARING")
@@ -449,7 +452,14 @@ class VelvetPlayerController(
     }
 
     fun setSubtitlesEnabled(enabled: Boolean) {
-        if (trackSelector == null) return
+        if (trackSelector == null) {
+            // Still resolving: keep the choice in the request; the player is built from it.
+            val req = currentRequest ?: return
+            currentRequest = req.copy(subtitlesEnabled = enabled)
+            _uiState.value = _uiState.value.copy(subtitlesEnabled = enabled)
+            if (!enabled) cueDisplay(emptyList())
+            return
+        }
         val counters = readCounters()
         metricsTracker.onSeekOrTrackSwitchStarted(
             nowNs = System.nanoTime(),

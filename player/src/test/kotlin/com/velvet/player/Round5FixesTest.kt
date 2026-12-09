@@ -63,7 +63,7 @@ class Round5FixesTest {
         t.onVideoRevealed(1_200 * ms, 1, 0)
         t.frame(1_242L, 1_354L, 2, 0)
         assertTrue(t.isEligible())
-        val retry = OneShotPcmRetry({ t }, {}, {})
+        val retry = OneShotPcmRetry({}, { t }, {}, {})
         assertTrue(retry.onAudioSinkFailure(42_000L, 2_000 * ms, 2_000L, 2L to 0L))
 
         // The rebuilt player renders covered frames for 3 s (audio not started yet): still excluded,
@@ -76,5 +76,22 @@ class Round5FixesTest {
         // The reveal of the rebuilt startup opens scoring.
         t.onVideoRevealed(5_700 * ms, r, 0)
         assertTrue(t.isEligible())
+    }
+}
+
+/** Regression tests for review round 6 (PR #14). */
+class Round6FixesTest {
+    @Test
+    fun aPcmRetryRetiresTheOldPlayerBeforeAnyRestart() {
+        val events = mutableListOf<String>()
+        val tracker = EligibleIntervalMetricsTracker()
+        val retry = OneShotPcmRetry(
+            retirePlayer = { events += "retire" },
+            tracker = { events += "tracker"; tracker },
+            restartStartup = { events += "restart" },
+            rebuild = { events += "rebuild" },
+        )
+        assertTrue(retry.onAudioSinkFailure(1_000L, 1_000_000L, 1L, 0L to 0L))
+        assertEquals(listOf("retire", "tracker", "restart", "rebuild"), events)
     }
 }
