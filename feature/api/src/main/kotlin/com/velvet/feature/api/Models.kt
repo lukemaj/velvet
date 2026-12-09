@@ -118,10 +118,10 @@ data class SourceOption(
     val bingeGroup: String? = stream?.bingeGroup,
     /** How many peers the addon says hold this torrent in full. Null when it does not say, and for a direct source. */
     val seeders: Int? = null,
-    /** Subtitles bundled alongside this specific stream by its stream addon. */
-    val subtitles: List<ExternalSubtitle> = emptyList(),
     /** Stable non-URL identity hash so refreshing an expired direct URL finds the same source after reordering. */
     val refreshKey: String? = null,
+    /** External subtitle tracks advertised by addons for this stream. */
+    val externalSubtitles: List<ExternalSubtitle> = emptyList(),
 ) {
     /** The size as the source list shows it. Empty when unknown. */
     val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()

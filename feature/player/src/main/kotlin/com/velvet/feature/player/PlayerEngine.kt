@@ -373,6 +373,7 @@ class ControllerEngine(
     private val start: EngineStart = EngineStart.Opening(SavedPosition(0L, 0L)),
     /** Builds the player underneath. The app's is Milestone 1's controller. */
     controllers: (PlaybackResumeStore) -> StreamController = { velvetController(deps, it) },
+    /** External subtitle tracks advertised by addons for this stream. */
     private val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     private val titleTrackMemory: TitleTrackMemory? = null,
@@ -654,6 +655,14 @@ fun interface EngineFactory {
         subtitlesEnabled: Boolean,
         scope: CoroutineScope,
     ): PlayerEngine
+    fun create(
+        titleKey: String,
+        source: com.velvet.feature.api.SourceOption?,
+        item: com.velvet.feature.api.PlaybackItem,
+        from: EngineStart,
+        subtitlesEnabled: Boolean,
+        scope: CoroutineScope,
+    ): PlayerEngine = create(titleKey, source?.stream, item, from, subtitlesEnabled, scope)
 }
 
 /** Real playback for a source with a stream, when the app provided what it needs; otherwise the preview clock. */
@@ -663,30 +672,65 @@ fun engineFactory(
     titleTrackMemory: () -> TitleTrackMemory? = { null },
     selectedSource: () -> SourceOption? = { null },
     controllers: ((PlaybackResumeStore) -> StreamController)? = null,
-): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
-    if (stream != null && deps != null) {
-        val streamSubtitles = selectedSource()?.takeIf { it.stream == stream }?.subtitles
-            ?: item.sources.firstOrNull { it.stream == stream }?.subtitles.orEmpty()
-        ControllerEngine(
-            deps = deps,
-            titleKey = titleKey,
-            stream = stream,
-            fallbackDurationMs = item.durationMs,
-            subtitlesEnabled = subtitlesEnabled,
-            scope = scope,
-            start = from,
-            controllers = controllers ?: { velvetController(deps, it) },
-            externalSubtitles = com.velvet.feature.api.mergeExternalSubtitles(streamSubtitles, item.externalSubtitles),
-            trackPreferences = trackPreferences(),
-            titleTrackMemory = titleTrackMemory(),
-        )
-    } else {
-        PreviewEngine(
-            durationMs = item.durationMs,
-            startPositionMs = from.positionMs,
-            initialTracks = item.previewTracks ?: PlayerTracks(),
-            trackPreferences = trackPreferences(),
-            titleTrackMemory = titleTrackMemory(),
-        )
+): EngineFactory = object : EngineFactory {
+    override fun create(
+        titleKey: String,
+        stream: StreamSource?,
+        item: com.velvet.feature.api.PlaybackItem,
+        from: EngineStart,
+        subtitlesEnabled: Boolean,
+        scope: CoroutineScope,
+    ): PlayerEngine {
+        val streamSubtitles = selectedSource()?.takeIf { it.stream == stream }?.externalSubtitles
+            ?: item.sources.firstOrNull { it.stream == stream }?.externalSubtitles.orEmpty()
+        return build(titleKey, stream, streamSubtitles, item, from, subtitlesEnabled, scope)
     }
+
+    override fun create(
+        titleKey: String,
+        source: com.velvet.feature.api.SourceOption?,
+        item: com.velvet.feature.api.PlaybackItem,
+        from: EngineStart,
+        subtitlesEnabled: Boolean,
+        scope: CoroutineScope,
+    ): PlayerEngine {
+        val stream = source?.stream
+        val streamSubtitles = source?.externalSubtitles
+            ?: selectedSource()?.takeIf { it.stream == stream }?.externalSubtitles
+            ?: item.sources.firstOrNull { it.stream == stream }?.externalSubtitles.orEmpty()
+        return build(titleKey, stream, streamSubtitles, item, from, subtitlesEnabled, scope)
+    }
+
+    private fun build(
+        titleKey: String,
+        stream: StreamSource?,
+        streamSubtitles: List<ExternalSubtitle>,
+        item: com.velvet.feature.api.PlaybackItem,
+        from: EngineStart,
+        subtitlesEnabled: Boolean,
+        scope: CoroutineScope,
+    ): PlayerEngine =
+        if (stream != null && deps != null) {
+            ControllerEngine(
+                deps = deps,
+                titleKey = titleKey,
+                stream = stream,
+                fallbackDurationMs = item.durationMs,
+                subtitlesEnabled = subtitlesEnabled,
+                scope = scope,
+                start = from,
+                controllers = controllers ?: { velvetController(deps, it) },
+                externalSubtitles = com.velvet.feature.api.mergeExternalSubtitles(streamSubtitles, item.externalSubtitles),
+                trackPreferences = trackPreferences(),
+                titleTrackMemory = titleTrackMemory(),
+            )
+        } else {
+            PreviewEngine(
+                durationMs = item.durationMs,
+                startPositionMs = from.positionMs,
+                initialTracks = item.previewTracks ?: PlayerTracks(),
+                trackPreferences = trackPreferences(),
+                titleTrackMemory = titleTrackMemory(),
+            )
+        }
 }
