@@ -87,7 +87,7 @@ fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
         }
         val engine = state.engine ?: return@Box
         KeepScreenOn(engine.playing)
-        LaunchedEffect(engine, engine.tracks, engine.measuredDurationMs) {
+        LaunchedEffect(engine, engine.tracks, engine.measuredDurationMs, engine.chapters) {
             state.syncPlaybackMetadata()
         }
         val video = engine.video

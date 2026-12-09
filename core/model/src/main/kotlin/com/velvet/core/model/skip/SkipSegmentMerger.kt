@@ -23,6 +23,19 @@ package com.velvet.core.model.skip
 object SkipSegmentMerger {
     const val MIN_SEGMENT_MS = 1_000L
 
+    /**
+     * Maximum end-time disagreement allowed between a chapter span whose end came only from the
+     * next chapter's start and an explicitly bounded remote span of the same type before trusting
+     * the remote source instead.
+     */
+    const val INFERRED_CHAPTER_END_TOLERANCE_MS = 5_000L
+
+    private data class ResolvedSegment(
+        val segment: SkipSegment,
+        val hasExplicitEnd: Boolean,
+        val endInferredFromNextChapter: Boolean,
+    )
+
     fun merge(evidence: List<SkipEvidence>, durationMs: Long?): List<SkipSegment> {
         val knownDurationMs = durationMs?.takeIf { it > 0 }
         val otherCut = evidence.any { it is SkipEvidence.OtherCut }
@@ -34,14 +47,43 @@ object SkipSegmentMerger {
             resolve(segment, knownDurationMs)
                 ?.let { keepClearOf(scenes, it) }
                 ?.takeIf { it.endMs == null || it.endMs - it.startMs >= MIN_SEGMENT_MS }
+                ?.let { resolved ->
+                    ResolvedSegment(
+                        segment = resolved,
+                        hasExplicitEnd = segment.endMs != null && !segment.endInferredFromNextChapter,
+                        endInferredFromNextChapter = segment.endInferredFromNextChapter,
+                    )
+                }
         }
         return SkipSegmentType.entries
             .flatMap { type ->
-                val ofType = usable.filter { it.type == type }
-                val source = SkipSource.entries.firstOrNull { s -> ofType.any { it.source == s } }
-                ofType.filter { it.source == source }
+                val ofType = usable.filter { it.segment.type == type }
+                val winningSource = pickWinningSource(ofType)
+                ofType.filter { it.segment.source == winningSource }.map { it.segment }
             }
             .sortedWith(compareBy<SkipSegment> { it.startMs }.thenBy { it.type })
+    }
+
+    private fun pickWinningSource(ofType: List<ResolvedSegment>): SkipSource? {
+        val chapters = ofType.filter { it.segment.source == SkipSource.CHAPTERS }
+        val bestRemote = SkipSource.entries.firstOrNull { s ->
+            s != SkipSource.CHAPTERS && ofType.any { it.segment.source == s }
+        }
+        if (chapters.isEmpty()) return bestRemote
+        if (bestRemote != null) {
+            val remoteExplicitEnds = ofType
+                .filter { it.segment.source == bestRemote && it.hasExplicitEnd && it.segment.endMs != null }
+                .mapNotNull { it.segment.endMs }
+            if (remoteExplicitEnds.isNotEmpty()) {
+                val suspiciousInferred = chapters.any { ch ->
+                    ch.endInferredFromNextChapter &&
+                        ch.segment.endMs != null &&
+                        remoteExplicitEnds.minOf { remEnd -> kotlin.math.abs(ch.segment.endMs - remEnd) } > INFERRED_CHAPTER_END_TOLERANCE_MS
+                }
+                if (suspiciousInferred) return bestRemote
+            }
+        }
+        return SkipSource.CHAPTERS
     }
 
     /** Classifies container chapters by title; untitled or ordinary chapters say nothing. */
@@ -51,17 +93,29 @@ object SkipSegmentMerger {
         return sorted.mapIndexedNotNull { i, chapter ->
             val nextStart = sorted.getOrNull(i + 1)?.startMs
             val explicitEnd = chapter.endMs?.takeIf { it > chapter.startMs }
-            val endMs = when {
+            val boundedEnd = when {
                 explicitEnd != null && nextStart != null -> minOf(explicitEnd, nextStart)
                 explicitEnd != null -> explicitEnd
                 nextStart != null -> nextStart
-                else -> knownDuration
+                else -> null
             }
+            val inferredFromNext = explicitEnd == null && nextStart != null
             when (val kind = classify(chapter.title)) {
                 null -> null
-                ChapterKind.Scene -> SkipEvidence.ProtectedScene(SkipSource.CHAPTERS, chapter.startMs, endMs)
-                is ChapterKind.Skippable ->
-                    SkipEvidence.Segment(SkipSource.CHAPTERS, kind.type, chapter.startMs, endMs)
+                ChapterKind.Scene -> SkipEvidence.ProtectedScene(SkipSource.CHAPTERS, chapter.startMs, boundedEnd ?: knownDuration)
+                is ChapterKind.Skippable -> {
+                    val endMs = when (kind.type) {
+                        SkipSegmentType.INTRO, SkipSegmentType.RECAP -> boundedEnd ?: return@mapIndexedNotNull null
+                        SkipSegmentType.CREDITS, SkipSegmentType.PREVIEW -> boundedEnd ?: knownDuration
+                    }
+                    SkipEvidence.Segment(
+                        source = SkipSource.CHAPTERS,
+                        type = kind.type,
+                        startMs = chapter.startMs,
+                        endMs = endMs,
+                        endInferredFromNextChapter = inferredFromNext,
+                    )
+                }
             }
         }
     }

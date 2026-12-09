@@ -14,8 +14,8 @@ import org.junit.Test
 
 class SkipSegmentMergerTest {
 
-    private fun seg(source: SkipSource, type: SkipSegmentType, start: Long?, end: Long?) =
-        SkipEvidence.Segment(source, type, start, end)
+    private fun seg(source: SkipSource, type: SkipSegmentType, start: Long?, end: Long?, inferred: Boolean = false) =
+        SkipEvidence.Segment(source, type, start, end, endInferredFromNextChapter = inferred)
 
     private fun scene(source: SkipSource, start: Long, end: Long?) = SkipEvidence.ProtectedScene(source, start, end)
 
@@ -187,17 +187,22 @@ class SkipSegmentMergerTest {
             ContainerChapter("Preview", 1_390_000),
         )
         val expected = listOf(
-            seg(CHAPTERS, RECAP, 0, 30_000),
-            seg(CHAPTERS, INTRO, 30_000, 90_000),
-            seg(CHAPTERS, CREDITS, 1_200_000, 1_300_000),
+            seg(CHAPTERS, RECAP, 0, 30_000, inferred = true),
+            seg(CHAPTERS, INTRO, 30_000, 90_000, inferred = true),
+            seg(CHAPTERS, CREDITS, 1_200_000, 1_300_000, inferred = true),
             scene(CHAPTERS, 1_300_000, 1_330_000),
-            seg(CHAPTERS, CREDITS, 1_330_000, 1_390_000),
+            seg(CHAPTERS, CREDITS, 1_330_000, 1_390_000, inferred = true),
             seg(CHAPTERS, PREVIEW, 1_390_000, 1_400_000),
         )
         assertEquals(expected, SkipSegmentMerger.chapterEvidence(chapters.shuffled(java.util.Random(7)), 1_400_000))
+        // Open-ended INTRO/RECAP (no explicit end and no next chapter) is dropped; CREDITS stays open.
         assertEquals(
-            listOf(seg(CHAPTERS, INTRO, 0, null)),
+            emptyList<SkipEvidence>(),
             SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("OP", 0)), null),
+        )
+        assertEquals(
+            listOf(seg(CHAPTERS, CREDITS, 1_300_000, null)),
+            SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("ED", 1_300_000)), null),
         )
     }
 
@@ -277,6 +282,88 @@ class SkipSegmentMergerTest {
         assertEquals(
             listOf(out(INTRO, 30_000, 90_000, CHAPTERS)),
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(malformed, 1_440_000), 1_440_000),
+        )
+    }
+
+    @Test
+    fun openEndedIntroOrRecapChapterIsDroppedAndNeverOutranksBoundedAniSkip() {
+        // 24-min MP4 with a single "Opening" chapter at 0 (no ChapterTimeEnd, no following chapter)
+        // must drop the unbounded INTRO instead of producing 0..1440000 ms, so AniSkip's bounded
+        // 0..90s intro wins. Same for an unbounded "Recap" chapter.
+        val singleOpening = listOf(ContainerChapter("Opening", startMs = 0))
+        val singleRecap = listOf(ContainerChapter("Recap", startMs = 0))
+        assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(singleOpening, 1_440_000))
+        assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(singleRecap, 1_440_000))
+
+        val evidence = SkipSegmentMerger.chapterEvidence(singleOpening, 1_440_000) +
+            seg(ANI_SKIP, INTRO, 5_000, 95_000)
+        assertEquals(
+            listOf(out(INTRO, 5_000, 95_000, ANI_SKIP)),
+            SkipSegmentMerger.merge(evidence, 1_440_000),
+        )
+
+        // Meanwhile an open-ended final CREDITS, PREVIEW, or ProtectedScene still extends to duration.
+        assertEquals(
+            listOf(out(CREDITS, 1_350_000, 1_440_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("End Credits", 1_350_000)), 1_440_000),
+                1_440_000,
+            ),
+        )
+        assertEquals(
+            listOf(out(PREVIEW, 1_400_000, 1_440_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("Preview", 1_400_000)), 1_440_000),
+                1_440_000,
+            ),
+        )
+    }
+
+    @Test
+    fun boundedRemoteSourceBeatsInferredChapterEndWhenEndsDisagreeByMoreThanAFewSeconds() {
+        // MP4 chpl chapters missing an intermediate "Episode" chapter: "Opening" at 0 runs up to
+        // "End Credits" at 21:00 (1_260_000 ms) only because end was inferred from nextStart.
+        // AniSkip provides explicit 0..90s bounds -> AniSkip must win for INTRO while CHAPTERS
+        // still supplies CREDITS.
+        val missingMiddleChapters = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("End Credits", startMs = 1_260_000),
+        )
+        val evidence = SkipSegmentMerger.chapterEvidence(missingMiddleChapters, 1_440_000) +
+            seg(ANI_SKIP, INTRO, 0, 90_000)
+        assertEquals(
+            listOf(
+                out(INTRO, 0, 90_000, ANI_SKIP),
+                out(CREDITS, 1_260_000, 1_440_000, CHAPTERS),
+            ),
+            SkipSegmentMerger.merge(evidence, 1_440_000),
+        )
+
+        // When an inferred chapter end agrees with AniSkip within a few seconds (exact release
+        // timing), CHAPTERS still wins.
+        val accurateChapters = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("Episode", startMs = 92_000),
+        )
+        assertEquals(
+            listOf(out(INTRO, 0, 92_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(accurateChapters, 1_440_000) + seg(ANI_SKIP, INTRO, 0, 90_000),
+                1_440_000,
+            ),
+        )
+
+        // When a chapter carries an explicit endMs (Matroska ChapterTimeEnd), CHAPTERS keeps priority.
+        val explicitMkvChapters = listOf(
+            ContainerChapter("Opening", startMs = 5_000, endMs = 95_000),
+            ContainerChapter("Episode", startMs = 95_000, endMs = 1_440_000),
+        )
+        assertEquals(
+            listOf(out(INTRO, 5_000, 95_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(explicitMkvChapters, 1_440_000) + seg(INTRO_DB, INTRO, 0, 75_000),
+                1_440_000,
+            ),
         )
     }
 }

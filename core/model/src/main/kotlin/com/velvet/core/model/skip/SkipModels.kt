@@ -21,12 +21,17 @@ enum class SkipSource {
 sealed interface SkipEvidence {
     val source: SkipSource
 
-    /** Skippable span; a null [startMs] means from the start, a null [endMs] to the end of the media. */
+    /**
+     * Skippable span; a null [startMs] means from the start, a null [endMs] to the end of the
+     * media. [endInferredFromNextChapter] is true when a chapter's end came only from a following
+     * chapter's start (no explicit container chapter end).
+     */
     data class Segment(
         override val source: SkipSource,
         val type: SkipSegmentType,
         val startMs: Long?,
         val endMs: Long?,
+        val endInferredFromNextChapter: Boolean = false,
     ) : SkipEvidence
 
     /**

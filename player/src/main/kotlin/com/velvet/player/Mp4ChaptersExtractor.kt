@@ -157,7 +157,7 @@ private class Mp4UdtaChplObserver(
         }
         if (type == TYPE_UDTA && containers.lastOrNull()?.type == TYPE_MOOV) {
             val payloadSize = size - headerBytes
-            if (payloadSize in 8L..MAX_UDTA_BYTES.toLong()) {
+            if (payloadSize in 8L..Int.MAX_VALUE.toLong()) {
                 pendingUdtaPayloadPos = headerStartPos + headerBytes
                 pendingUdtaPayloadSize = payloadSize.toInt()
             }
@@ -177,7 +177,6 @@ private class Mp4UdtaChplObserver(
             0x6D657461, // "meta"
             0x61787465, // "axte"
         )
-        const val MAX_UDTA_BYTES = 1024 * 1024
     }
 }
 
@@ -203,7 +202,7 @@ internal fun parseNeroChplFromUdta(data: ByteArray, offset: Int, length: Int): L
             }
             else -> rawSize
         }
-        if (boxSize < headerBytes || pos + boxSize > limit) return emptyList()
+        if (boxSize < headerBytes || boxSize > (limit - pos).toLong()) return emptyList()
         val boxEnd = (pos + boxSize).toInt()
         if (type == TYPE_CHPL) {
             return parseNeroChplPayload(data, pos + headerBytes, boxEnd)

@@ -418,12 +418,15 @@ internal class TrackFlagsMatroskaExtractor(
         var endNs: Long? = null,
         var hidden: Boolean = false,
         var enabled: Boolean = true,
+        var hasExternalSegment: Boolean = false,
         val displays: MutableList<ChapterDisplayDraft> = mutableListOf(),
     )
 
     private data class EditionDraft(
         var isDefault: Boolean = false,
         var hidden: Boolean = false,
+        var ordered: Boolean = false,
+        var referencesExternalSegment: Boolean = false,
         val chapters: MutableList<ContainerChapter> = mutableListOf(),
     )
 
@@ -455,11 +458,11 @@ internal class TrackFlagsMatroskaExtractor(
         in ROLE_BY_ELEMENT -> EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT
         ID_LANGUAGE_BCP47 -> EbmlProcessor.ELEMENT_TYPE_STRING
         ID_CHAPTERS, ID_EDITION_ENTRY, ID_CHAPTER_ATOM, ID_CHAPTER_DISPLAY -> EbmlProcessor.ELEMENT_TYPE_MASTER
-        ID_EDITION_FLAG_HIDDEN, ID_EDITION_FLAG_DEFAULT,
+        ID_EDITION_FLAG_HIDDEN, ID_EDITION_FLAG_DEFAULT, ID_EDITION_FLAG_ORDERED,
         ID_CHAPTER_TIME_START, ID_CHAPTER_TIME_END,
         ID_CHAPTER_FLAG_HIDDEN, ID_CHAPTER_FLAG_ENABLED -> EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT
         ID_CHAP_LANGUAGE, ID_CHAP_LANGUAGE_BCP47 -> EbmlProcessor.ELEMENT_TYPE_STRING
-        ID_CHAP_STRING -> EbmlProcessor.ELEMENT_TYPE_BINARY
+        ID_CHAP_STRING, ID_CHAPTER_SEGMENT_UID -> EbmlProcessor.ELEMENT_TYPE_BINARY
         else -> super.getElementType(id)
     }
 
@@ -503,28 +506,39 @@ internal class TrackFlagsMatroskaExtractor(
     }
 
     override fun binaryElement(id: Int, contentSize: Int, input: ExtractorInput) {
-        if (id != ID_CHAP_STRING) {
-            super.binaryElement(id, contentSize, input)
-            return
+        when (id) {
+            ID_CHAPTER_SEGMENT_UID -> {
+                if (contentSize > 0) input.skipFully(contentSize)
+                if (chapterDepth >= 1) {
+                    currentEdition?.referencesExternalSegment = true
+                    if (chapterDepth == 1) {
+                        currentChapter?.hasExternalSegment = true
+                    }
+                }
+            }
+            ID_CHAP_STRING -> {
+                val display = if (chapterDepth == 1) currentDisplay else null
+                if (display == null || contentSize <= 0 || contentSize > MAX_CHAP_STRING_BYTES) {
+                    if (contentSize > 0) input.skipFully(contentSize)
+                    return
+                }
+                val bytes = ByteArray(contentSize)
+                input.readFully(bytes, 0, contentSize)
+                var end = contentSize
+                while (end > 0 && bytes[end - 1] == 0.toByte()) {
+                    end--
+                }
+                display.text = String(bytes, 0, end, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+            }
+            else -> super.binaryElement(id, contentSize, input)
         }
-        val display = if (chapterDepth == 1) currentDisplay else null
-        if (display == null || contentSize <= 0 || contentSize > MAX_CHAP_STRING_BYTES) {
-            if (contentSize > 0) input.skipFully(contentSize)
-            return
-        }
-        val bytes = ByteArray(contentSize)
-        input.readFully(bytes, 0, contentSize)
-        var end = contentSize
-        while (end > 0 && bytes[end - 1] == 0.toByte()) {
-            end--
-        }
-        display.text = String(bytes, 0, end, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
     }
 
     override fun integerElement(id: Int, value: Long) {
         when (id) {
             ID_EDITION_FLAG_HIDDEN -> if (chapterDepth == 0) currentEdition?.hidden = (value == 1L)
             ID_EDITION_FLAG_DEFAULT -> if (chapterDepth == 0) currentEdition?.isDefault = (value == 1L)
+            ID_EDITION_FLAG_ORDERED -> if (chapterDepth == 0) currentEdition?.ordered = (value == 1L)
             ID_CHAPTER_TIME_START -> if (chapterDepth == 1 && value >= 0L) currentChapter?.startNs = value
             ID_CHAPTER_TIME_END -> if (chapterDepth == 1 && value >= 0L) currentChapter?.endNs = value
             ID_CHAPTER_FLAG_HIDDEN -> if (chapterDepth == 1) currentChapter?.hidden = (value == 1L)
@@ -554,7 +568,7 @@ internal class TrackFlagsMatroskaExtractor(
             ID_CHAPTER_ATOM -> {
                 if (chapterDepth == 1) {
                     val draft = currentChapter
-                    if (draft != null && !draft.hidden && draft.enabled && draft.startNs != null) {
+                    if (draft != null && !draft.hidden && draft.enabled && !draft.hasExternalSegment && draft.startNs != null) {
                         val startMs = draft.startNs!! / 1_000_000L
                         val endMs = draft.endNs?.let { it / 1_000_000L }?.takeIf { it > startMs }
                         currentEdition?.chapters?.add(
@@ -578,8 +592,10 @@ internal class TrackFlagsMatroskaExtractor(
                 chapterDepth = 0
             }
             ID_CHAPTERS -> {
-                val visible = editions.filter { !it.hidden && it.chapters.isNotEmpty() }
-                val chosen = visible.firstOrNull { it.isDefault } ?: visible.firstOrNull()
+                val eligible = editions.filter {
+                    !it.hidden && !(it.ordered && it.referencesExternalSegment) && it.chapters.isNotEmpty()
+                }
+                val chosen = eligible.firstOrNull { it.isDefault } ?: eligible.firstOrNull()
                 val result = chosen?.chapters?.toList().orEmpty()
                 resetChapterDrafts()
                 if (result.isNotEmpty()) {
@@ -623,11 +639,13 @@ internal class TrackFlagsMatroskaExtractor(
         const val ID_EDITION_ENTRY = 0x45B9
         const val ID_EDITION_FLAG_HIDDEN = 0x45BD
         const val ID_EDITION_FLAG_DEFAULT = 0x45DB
+        const val ID_EDITION_FLAG_ORDERED = 0x45DD
         const val ID_CHAPTER_ATOM = 0xB6
         const val ID_CHAPTER_TIME_START = 0x91
         const val ID_CHAPTER_TIME_END = 0x92
         const val ID_CHAPTER_FLAG_HIDDEN = 0x98
         const val ID_CHAPTER_FLAG_ENABLED = 0x4598
+        const val ID_CHAPTER_SEGMENT_UID = 0x6E67
         const val ID_CHAPTER_DISPLAY = 0x80
         const val ID_CHAP_STRING = 0x85
         const val ID_CHAP_LANGUAGE = 0x437C

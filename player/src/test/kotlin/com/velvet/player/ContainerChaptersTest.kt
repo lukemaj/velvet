@@ -367,6 +367,173 @@ class ContainerChaptersTest {
         assertEquals(emptyList<ContainerChapter>(), parseNeroChplFromUdta(byteArrayOf(0, 0, 0, 4), 0, 4))
     }
 
+    @Test
+    fun matroskaIgnoresChapterSegmentUidAtomsAndOrderedEditionsReferencingExternalSegments() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        val externalUid = ByteArray(16) { (it + 1).toByte() }
+
+        // Case 1: Ordered edition referencing an external OP.mkv via ChapterSegmentUID (0x6E67).
+        // Even its local-looking "Episode" chapter belongs to the stitched virtual timeline, so
+        // the whole ordered external edition must be ignored.
+        val orderedExternalEdition = ebmlElement(
+            0x45B9,
+            ebmlUint(0x45DB, 1) + // EditionFlagDefault = 1
+                ebmlUint(0x45DD, 1) + // EditionFlagOrdered = 1
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 0L) +
+                        ebmlUint(0x92, 90_000_000_000L) +
+                        ebmlElement(0x6E67, externalUid) +
+                        ebmlElement(0x80, ebmlString(0x85, "Opening")),
+                ) +
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 0L) +
+                        ebmlUint(0x92, 1_200_000_000_000L) +
+                        ebmlElement(0x80, ebmlString(0x85, "Episode")),
+                ),
+        )
+        val orderedOnlyStream = ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, orderedExternalEdition))
+        assertEquals(emptyList<ContainerChapter>(), extractMkvChaptersFromBytes(orderedOnlyStream))
+
+        // Case 2: Non-ordered edition with one ChapterAtom carrying ChapterSegmentUID (0x6E67)
+        // alongside local chapters -> only the external-segment atom is ignored; local chapters stay.
+        val mixedNonOrderedEdition = ebmlElement(
+            0x45B9,
+            ebmlElement(
+                0xB6,
+                ebmlUint(0x91, 0L) +
+                    ebmlUint(0x92, 90_000_000_000L) +
+                    ebmlElement(0x6E67, externalUid) +
+                    ebmlElement(0x80, ebmlString(0x85, "Opening")),
+            ) +
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 1_200_000_000_000L) +
+                        ebmlUint(0x92, 1_300_000_000_000L) +
+                        ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+                ),
+        )
+        // When paired with the ordered external edition above, the ordered external edition is
+        // ignored so this non-ordered edition wins, minus its external atom.
+        val fallbackStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, orderedExternalEdition + mixedNonOrderedEdition),
+        )
+        assertEquals(
+            listOf(ContainerChapter("End Credits", 1_200_000L, 1_300_000L)),
+            extractMkvChaptersFromBytes(fallbackStream),
+        )
+    }
+
+    @Test
+    fun parseNeroChplRejects64BitBoxSizeOverflowWithoutCrashing() {
+        // Place a decoy chpl box inside a `free` box payload starting at byte 8, followed by a
+        // 64-bit extended box whose size overflows `pos + boxSize` to a negative Long whose low
+        // 32 bits equal 8. Without the overflow-safe `boxSize > limit - pos` check, the parser
+        // wraps backwards to byte 8 and mistakenly parses the decoy chpl inside `free`.
+        val decoyChplPayload = ByteArrayOutputStream().apply {
+            write(0)
+            write(byteArrayOf(0, 0, 0))
+            write(1)
+            write(longToBeBytes(0L))
+            write(5)
+            write("Intro".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        val decoyChpl = mp4Box("chpl", decoyChplPayload)
+        val freeWithDecoy = mp4Box("free", decoyChpl)
+        val pos = freeWithDecoy.size
+        // pos + overflowSize == Long.MIN_VALUE + 8 (negative Long, low 32 bits == 8).
+        val overflowSize = Long.MAX_VALUE - pos + 9L
+        val overflowBox = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 1)) // size == 1 -> 64-bit extended size follows
+            write("free".toByteArray(Charsets.US_ASCII))
+            write(longToBeBytes(overflowSize))
+        }.toByteArray()
+        val udta = freeWithDecoy + overflowBox
+        assertEquals(emptyList<ContainerChapter>(), parseNeroChplFromUdta(udta, 0, udta.size))
+    }
+
+    @Test
+    fun mp4ChaptersExtractorReadsChplInsideUdtaLargerThanOneMegabyte() {
+        // Construct a synthetic moov -> udta (> 1 MB, e.g. large cover art before chpl) and feed
+        // it through Mp4ChaptersExtractor's readFully path.
+        val bigCoverPadding = mp4Box("free", ByteArray(1_100_000))
+        val chplPayload = ByteArrayOutputStream().apply {
+            write(1) // version 1
+            write(byteArrayOf(0, 0, 0)) // flags
+            write(byteArrayOf(0, 0, 0, 0)) // reserved
+            write(2)
+            write(longToBeBytes(0L))
+            write(7)
+            write("Opening".toByteArray(Charsets.UTF_8))
+            write(longToBeBytes(900_000_000L))
+            write(7)
+            write("Episode".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        val udtaBox = mp4Box("udta", bigCoverPadding + mp4Box("chpl", chplPayload))
+        val moovBox = mp4Box("moov", udtaBox)
+
+        // Drive the exact 4-arg header / 3-arg payload read sequence Mp4Extractor uses.
+        var captured: List<ContainerChapter> = emptyList()
+        val fakeMp4Delegate = object : Extractor {
+            override fun sniff(input: androidx.media3.extractor.ExtractorInput) = true
+            override fun init(output: ExtractorOutput) = Unit
+            override fun read(input: androidx.media3.extractor.ExtractorInput, seekPosition: PositionHolder): Int {
+                val hdr = ByteArray(8)
+                // Read moov header (4-arg)
+                if (!input.readFully(hdr, 0, 8, true)) return Extractor.RESULT_END_OF_INPUT
+                // Read udta header (4-arg)
+                if (!input.readFully(hdr, 0, 8, true)) return Extractor.RESULT_END_OF_INPUT
+                // Read udta payload (3-arg)
+                val payload = ByteArray(udtaBox.size - 8)
+                input.readFully(payload, 0, payload.size)
+                return Extractor.RESULT_END_OF_INPUT
+            }
+            override fun seek(position: Long, timeUs: Long) = Unit
+            override fun release() = Unit
+        }
+        val wrapped = Mp4ChaptersExtractor(fakeMp4Delegate) { captured = it }
+        wrapped.init(
+            object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = error("unused")
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) = Unit
+            },
+        )
+        val ds = ByteArrayDataSource(moovBox)
+        ds.open(DataSpec(Uri.parse("memory://big-udta.mp4")))
+        wrapped.read(DefaultExtractorInput(ds, 0L, moovBox.size.toLong()), PositionHolder())
+
+        assertEquals(
+            listOf(ContainerChapter("Opening", 0L), ContainerChapter("Episode", 90_000L)),
+            captured,
+        )
+    }
+
+    private fun extractMkvChaptersFromBytes(stream: ByteArray): List<ContainerChapter> {
+        var captured: List<ContainerChapter> = emptyList()
+        val extractor = TrackFlagsMatroskaExtractor(onChapters = { captured = it })
+        extractor.init(
+            object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = error("unused")
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) = Unit
+            },
+        )
+        val dataSource = ByteArrayDataSource(stream)
+        dataSource.open(DataSpec(Uri.parse("memory://chapters.mkv")))
+        val input = DefaultExtractorInput(dataSource, 0L, stream.size.toLong())
+        val pos = PositionHolder()
+        while (extractor.read(input, pos) != Extractor.RESULT_END_OF_INPUT) {
+            // drain
+        }
+        return captured
+    }
+
     // ---- minimal EBML & MP4 box builders for unit fixtures ----
 
     private fun ebmlElement(id: Int, payload: ByteArray): ByteArray {
