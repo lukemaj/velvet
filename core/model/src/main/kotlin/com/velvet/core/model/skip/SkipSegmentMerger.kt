@@ -1,0 +1,114 @@
+package com.velvet.core.model.skip
+
+/**
+ * Merges skip timestamps from several sources into one list the skip action can trust.
+ *
+ * - Per segment type, the most trusted source that has that type wins whole ([SkipSource] order);
+ *   spans from different sources are not unioned, because a union can only skip more.
+ * - Post-credits protection: every protected scene from every source is kept clear. A segment
+ *   that starts before a scene ends at the scene's start ("Skip Credits" lands on the scene); a
+ *   segment that starts inside a scene starts again after it, or is dropped when the scene's end is
+ *   unknown. Content between two credits spans of one source (TheIntroDB's way of marking a
+ *   mid- or post-credits scene) counts as a protected scene.
+ * - Spans are clamped to the media and dropped when shorter than [MIN_SEGMENT_MS].
+ */
+object SkipSegmentMerger {
+    const val MIN_SEGMENT_MS = 1_000L
+
+    fun merge(evidence: List<SkipEvidence>, durationMs: Long?): List<SkipSegment> {
+        val segments = evidence.filterIsInstance<SkipEvidence.Segment>()
+        val scenes = protectedScenes(evidence, segments)
+
+        val winners = SkipSegmentType.entries.flatMap { type ->
+            val ofType = segments.filter { it.type == type }
+            val source = SkipSource.entries.firstOrNull { s -> ofType.any { it.source == s } }
+            ofType.filter { it.source == source }
+        }
+
+        return winners
+            .mapNotNull { resolve(it, durationMs) }
+            .mapNotNull { keepClearOf(scenes, it) }
+            .filter { it.endMs == null || it.endMs - it.startMs >= MIN_SEGMENT_MS }
+            .sortedWith(compareBy<SkipSegment> { it.startMs }.thenBy { it.type })
+    }
+
+    /** Classifies container chapters by title; untitled or ordinary chapters say nothing. */
+    fun chapterEvidence(chapters: List<ContainerChapter>, durationMs: Long?): List<SkipEvidence> {
+        val sorted = chapters.sortedBy { it.startMs }
+        return sorted.mapIndexedNotNull { i, chapter ->
+            val endMs = sorted.getOrNull(i + 1)?.startMs ?: durationMs
+            when (val kind = classify(chapter.title)) {
+                null -> null
+                ChapterKind.Scene -> SkipEvidence.ProtectedScene(SkipSource.CHAPTERS, chapter.startMs, endMs)
+                is ChapterKind.Skippable ->
+                    SkipEvidence.Segment(SkipSource.CHAPTERS, kind.type, chapter.startMs, endMs)
+            }
+        }
+    }
+
+    private fun protectedScenes(
+        evidence: List<SkipEvidence>,
+        segments: List<SkipEvidence.Segment>,
+    ): List<SkipEvidence.ProtectedScene> {
+        val declared = evidence.filterIsInstance<SkipEvidence.ProtectedScene>()
+        val betweenCredits = segments
+            .filter { it.type == SkipSegmentType.CREDITS }
+            .groupBy { it.source }
+            .flatMap { (source, credits) ->
+                credits.sortedBy { it.startMs ?: 0L }.zipWithNext().mapNotNull { (before, after) ->
+                    val gapStart = before.endMs ?: return@mapNotNull null
+                    val gapEnd = after.startMs ?: return@mapNotNull null
+                    if (gapEnd - gapStart >= MIN_SEGMENT_MS) SkipEvidence.ProtectedScene(source, gapStart, gapEnd) else null
+                }
+            }
+        return (declared + betweenCredits).sortedBy { it.startMs }
+    }
+
+    private fun resolve(segment: SkipEvidence.Segment, durationMs: Long?): SkipSegment? {
+        val start = (segment.startMs ?: 0L).coerceAtLeast(0L)
+        val end = segment.endMs?.let { if (durationMs != null) minOf(it, durationMs) else it } ?: durationMs
+        if (durationMs != null && start >= durationMs) return null
+        if (end != null && end <= start) return null
+        return SkipSegment(segment.type, start, end, segment.source)
+    }
+
+    private fun keepClearOf(scenes: List<SkipEvidence.ProtectedScene>, segment: SkipSegment): SkipSegment? {
+        var start = segment.startMs
+        var end = segment.endMs
+        for (scene in scenes) {
+            if (end != null && end <= start) return null
+            val sceneEnd = scene.endMs
+            when {
+                start < scene.startMs && (end == null || end > scene.startMs) -> end = scene.startMs
+                start >= scene.startMs && (sceneEnd == null || start < sceneEnd) -> start = sceneEnd ?: return null
+            }
+        }
+        if (end != null && end <= start) return null
+        return segment.copy(startMs = start, endMs = end)
+    }
+
+    private sealed interface ChapterKind {
+        data object Scene : ChapterKind
+
+        data class Skippable(val type: SkipSegmentType) : ChapterKind
+    }
+
+    private val scenePattern = Regex("""\b(post|mid|after)[\s-]?credits?\b|\bstinger\b""")
+    private val introPattern = Regex("""\b(intro|opening|op|title sequence|main titles?)\b""")
+    private val recapPattern = Regex("""\b(recap|previously)\b""")
+    private val previewPattern = Regex("""\b(preview|next episode|next time)\b""")
+    private val creditsPattern = Regex("""\b(credits|end titles|ending|ed|outro)\b""")
+
+    private fun classify(title: String?): ChapterKind? {
+        val t = title?.trim()?.lowercase().orEmpty()
+        return when {
+            t.isEmpty() -> null
+            scenePattern.containsMatchIn(t) -> ChapterKind.Scene
+            introPattern.containsMatchIn(t) -> ChapterKind.Skippable(SkipSegmentType.INTRO)
+            recapPattern.containsMatchIn(t) -> ChapterKind.Skippable(SkipSegmentType.RECAP)
+            previewPattern.containsMatchIn(t) -> ChapterKind.Skippable(SkipSegmentType.PREVIEW)
+            creditsPattern.containsMatchIn(t) -> ChapterKind.Skippable(SkipSegmentType.CREDITS)
+            else -> null
+        }
+    }
+}
