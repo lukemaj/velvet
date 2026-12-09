@@ -274,21 +274,22 @@ fun formatRemaining(minutes: Int): String {
 
 /**
  * Merges a stream's own bundled subtitles with subtitle-addon lookup results, keeping the stream's
- * own subtitles first and deduplicating identical URLs.
+ * own subtitles first and always deduplicating identical URLs (keeping the first entry's addon identity).
  */
 fun mergeExternalSubtitles(
     streamSubtitles: List<ExternalSubtitle>,
     addonSubtitles: List<ExternalSubtitle>,
 ): List<ExternalSubtitle> {
-    if (streamSubtitles.isEmpty()) return addonSubtitles
-    if (addonSubtitles.isEmpty()) return streamSubtitles
-    val seenUrls = HashSet<String>(streamSubtitles.size + addonSubtitles.size)
-    val merged = ArrayList<ExternalSubtitle>(streamSubtitles.size + addonSubtitles.size)
-    for (sub in streamSubtitles) {
-        if (seenUrls.add(sub.url.trim())) merged += sub
+    val total = streamSubtitles.size + addonSubtitles.size
+    if (total == 0) return emptyList()
+    val seen = HashSet<String>(total)
+    val merged = ArrayList<ExternalSubtitle>(total)
+    fun add(sub: ExternalSubtitle) {
+        val url = sub.url.trim()
+        val key = if (url.isNotEmpty()) "url|$url" else "id|${sub.addonId.orEmpty()}|${sub.id}|${sub.lang}"
+        if (seen.add(key)) merged += sub
     }
-    for (sub in addonSubtitles) {
-        if (seenUrls.add(sub.url.trim())) merged += sub
-    }
+    for (sub in streamSubtitles) add(sub)
+    for (sub in addonSubtitles) add(sub)
     return merged
 }

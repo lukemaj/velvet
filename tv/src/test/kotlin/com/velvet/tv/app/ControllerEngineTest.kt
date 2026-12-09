@@ -501,4 +501,47 @@ class ControllerEngineTest {
         assertEquals(subs, player.requests.single().externalSubtitles)
         engine.release()
     }
+
+    @Test
+    fun engineFactoryDeduplicatesDuplicateAddonSubtitleUrlsWhenStreamHasNoBundledSubtitles() = runTest(UnconfinedTestDispatcher()) {
+        val fromAddonA = com.velvet.core.model.ExternalSubtitle(
+            id = "addon-a-en",
+            lang = "eng",
+            url = "https://subs.invalid/dup.srt",
+            addonId = "addon.a",
+            format = com.velvet.core.model.SubtitleFormat.SRT,
+        )
+        val fromAddonB = com.velvet.core.model.ExternalSubtitle(
+            id = "addon-b-en",
+            lang = "eng",
+            url = "https://subs.invalid/dup.srt",
+            addonId = "addon.b",
+            format = com.velvet.core.model.SubtitleFormat.SRT,
+        )
+        val sourceNoSubs = com.velvet.feature.api.SourceOption(
+            id = "s0", quality = "1080p", dynamicRange = "", audio = "AAC", sizeBytes = 1000L,
+            addonName = "StreamAddon", stream = stream, externalSubtitles = emptyList(),
+        )
+        val item = com.velvet.feature.api.PlaybackItem(
+            title = com.velvet.feature.api.Title("movie:tt2", "Dup Addon Subs", com.velvet.feature.api.TitleKind.Movie),
+            episode = null,
+            durationMs = 60 * minute,
+            startPositionMs = 0L,
+            sources = listOf(sourceNoSubs),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            externalSubtitles = listOf(fromAddonA, fromAddonB),
+        )
+        val stub = Stub()
+        val factory = com.velvet.feature.player.engineFactory(
+            deps = PlaybackDeps(context, { rows }, { null }, background = backgroundScope),
+            selectedSource = { sourceNoSubs },
+            controllers = { stub },
+        )
+        val created = factory.create("movie:tt2", stream, item, EngineStart.Continuing(0L), false, backgroundScope)
+        runCurrent()
+        assertEquals(listOf(fromAddonA), stub.requests.single().externalSubtitles)
+        created.release()
+    }
 }
