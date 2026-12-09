@@ -1,8 +1,10 @@
 package com.velvet.player
 
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.Parcel
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -18,6 +20,7 @@ import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.extractor.text.CueDecoder
 import com.velvet.core.model.subtitles.ShiftedCueTimeline
@@ -29,8 +32,8 @@ import com.velvet.core.model.subtitles.ShiftedCueTimeline
  * WebVTT and addon subtitle files alike) into [MimeTypes.APPLICATION_MEDIA3_CUES] samples; this
  * renderer reads those, keeps them in a [ShiftedCueTimeline] and at each position outputs the
  * cues active at `position - offset`. Positive offsets show subtitles later, negative earlier.
- * Samples are read as soon as they are buffered, so cues ahead of the playhead are already there
- * when a negative offset needs them. A new offset ([setSubtitleOffsetMs]) re-renders at once,
+ * Samples are read as soon as they are buffered and fit under the cap below, so cues ahead of the
+ * playhead are there when a negative offset needs them. A new offset ([setSubtitleOffsetMs]) re-renders at once,
  * paused or playing, and applies to the cue on screen and every later one, also after seeks.
  *
  * Stremio's web player shifts only addon subtitles (its delay control is disabled for embedded
@@ -38,16 +41,19 @@ import com.velvet.core.model.subtitles.ShiftedCueTimeline
  * one control for every track is simpler on a remote.
  *
  * Samples read are kept encoded as Media3 stored them (PGS bitmaps stay PNG-compressed) per text
- * track of the current media item, and decoded only while on screen: seeks, track switches and
- * offset changes re-derive the screen from what is kept. All tracks together keep at most
- * [cueHistoryBytes] (16 MB by default; the player's gate is 300 MB PSS on a 2 GB TV): other tracks
- * go first, least recently used, then the current track's cues read before a seek back (the source
- * delivers them again), then its cues furthest behind the playhead. Cues
- * on screen and ahead of it (bounded by the buffer) are never dropped. After a seek into a dropped
- * range the source delivers the cues from the seek point again.
+ * track of the current media item, and decoded only for display. All tracks together hold at most
+ * [cueHistoryBytes] (16 MB by default; the player's gate is 300 MB PSS on a 2 GB TV), a hard cap: a
+ * sample is peeked first and taken from the stream only once it fits, after dropping, in order,
+ * other tracks (least recently used), cues read before a seek back (reading on delivers them
+ * again), and the current track's oldest cues behind the shifted playhead. Text tracks keep the last
+ * 60 s behind it unless a cue due within 5 s would not fit otherwise; bitmap tracks may keep less.
+ * Cues on screen are never dropped.
  *
- * Limit: formats Media3 still decodes in the renderer (CEA-608/708 captions) stay with the stock
- * `TextRenderer` without an offset.
+ * Limits, as with Media3's own renderer: after a seek into a range whose cues were dropped, a cue
+ * that started before the container's seek point may stay blank until the next cue. An offset is
+ * honoured for the history held (at least the last 60 s of text cues); a larger offset change into
+ * dropped bitmap history may blank until the next cue. Formats Media3 still decodes in the renderer
+ * (CEA-608/708 captions) stay with the stock `TextRenderer` without an offset.
  */
 @OptIn(UnstableApi::class)
 class ShiftedTextRenderer(
@@ -59,6 +65,7 @@ class ShiftedTextRenderer(
     private val outputHandler: Handler? = outputLooper?.let { Util.createHandler(it, this) }
     private val cueDecoder = CueDecoder()
     private val inputBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
+    private val skipBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DISABLED)
     private val formatHolder = FormatHolder()
 
     /** One read sample, kept encoded; equal bytes mean the same sample delivered again. */
@@ -68,7 +75,7 @@ class ShiftedTextRenderer(
         override fun hashCode() = bytes.contentHashCode() * 31 + timeUs.hashCode()
     }
 
-    private class TrackTimeline(val timeline: ShiftedCueTimeline<EncodedCues>) {
+    private class TrackTimeline(val timeline: ShiftedCueTimeline<EncodedCues>, val bitmap: Boolean) {
         var bytes = 0L
 
         /** Latest sample time read since the last reset; later entries were read before a seek back. */
@@ -122,7 +129,8 @@ class ShiftedTextRenderer(
         } else {
             ShiftedCueTimeline.Mode.REPLACE
         }
-        current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline(mode)) }
+        val bitmap = format.codecs in BITMAP_SUBTITLE_TYPES
+        current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline(mode), bitmap) }
         inputEnded = false
         enforceBudget(startPositionUs)
     }
@@ -138,7 +146,7 @@ class ShiftedTextRenderer(
     }
 
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-        readBufferedSamples()
+        readBufferedSamples(positionUs)
         val timeline = current?.timeline ?: return
         val active = timeline.activeAt(positionUs, offsetUs)
         if (active != lastOutput) output(active, active.maxOfOrNull { it.startUs + offsetUs } ?: positionUs)
@@ -174,25 +182,41 @@ class ShiftedTextRenderer(
         return true
     }
 
-    private fun readBufferedSamples() {
+    /**
+     * Reads the buffered samples while they fit: each is peeked first, room is made under the cap,
+     * and only then is it taken from the stream. A sample that does not fit stays in the stream
+     * until the playhead moves on, so the held bytes never exceed [cueHistoryBytes].
+     */
+    private fun readBufferedSamples(positionUs: Long) {
         val track = current ?: return
         var reads = 0
         while (!inputEnded && reads++ < MAX_READS_PER_RENDER) {
-            when (readSource(formatHolder, inputBuffer, 0)) {
+            when (readSource(formatHolder, inputBuffer, SampleStream.FLAG_PEEK)) {
                 C.RESULT_BUFFER_READ -> {
                     if (inputBuffer.isEndOfStream) {
                         inputEnded = true
-                    } else {
-                        inputBuffer.flip()
-                        val data = inputBuffer.data!!
-                        val bytes = data.array().copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
-                        val timing = cueDecoder.decode(inputBuffer.timeUs, bytes, 0, bytes.size)
-                        val sample = EncodedCues(bytes, inputBuffer.timeUs)
-                        val durationUs = timing.durationUs.takeIf { it != C.TIME_UNSET }
-                        if (track.timeline.add(timing.startTimeUs, durationUs, listOf(sample))) track.bytes += bytes.size
-                        track.readUntilUs = maxOf(track.readUntilUs, timing.startTimeUs)
+                        inputBuffer.clear()
+                        return
                     }
+                    inputBuffer.flip()
+                    val data = inputBuffer.data!!
+                    val size = data.limit().toLong()
+                    // A cue due within seconds must be read even if the text minute has to give.
+                    val due = inputBuffer.timeUs <= positionUs - offsetUs + DUE_SOON_US
+                    if (heldBytes + size > cueHistoryBytes) enforceBudget(positionUs, size, keepTextMinute = !due)
+                    if (heldBytes + size > cueHistoryBytes) {
+                        inputBuffer.clear()
+                        return
+                    }
+                    val bytes = data.array().copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
+                    val timeUs = inputBuffer.timeUs
                     inputBuffer.clear()
+                    // Take the peeked sample from the stream without copying it again.
+                    readSource(formatHolder, skipBuffer, SampleStream.FLAG_OMIT_SAMPLE_DATA)
+                    skipBuffer.clear()
+                    val durationUs = readDurationUs(bytes)
+                    if (track.timeline.add(timeUs, durationUs, listOf(EncodedCues(bytes, timeUs)))) track.bytes += size
+                    track.readUntilUs = maxOf(track.readUntilUs, timeUs)
                 }
                 C.RESULT_FORMAT_READ -> Unit
                 else -> {
@@ -206,29 +230,48 @@ class ShiftedTextRenderer(
     /** Encoded bytes of cue history held for all tracks. */
     internal val heldBytes: Long get() = timelines.values.sumOf { it.bytes }
 
-    private fun enforceBudget(positionUs: Long) {
+    /** Keys of the tracks with history held, least recently used first. */
+    internal val heldTracks: List<String> get() = timelines.keys.toList()
+
+    /** Drops history until [extraBytes] more fit under the cap, in the order the class describes. */
+    private fun enforceBudget(positionUs: Long, extraBytes: Long = 0, keepTextMinute: Boolean = true) {
+        val limit = cueHistoryBytes - extraBytes
         var total = heldBytes
-        if (total <= cueHistoryBytes) return
+        if (total <= limit) return
         val iterator = timelines.values.iterator()
-        while (total > cueHistoryBytes && iterator.hasNext()) {
+        while (total > limit && iterator.hasNext()) {
             val track = iterator.next()
             if (track === current) continue
             total -= track.bytes
             iterator.remove()
         }
         val track = current ?: return
-        // Cues read before a seek back and not yet read again: the source delivers them again.
-        while (total > cueHistoryBytes && track.readUntilUs != C.TIME_UNSET) {
-            val dropped = track.timeline.removeLatestStartingAfter(track.readUntilUs) ?: break
-            val size = dropped.cues.sumOf { it.bytes.size.toLong() }
+        fun drop(entry: ShiftedCueTimeline.Entry<EncodedCues>) {
+            val size = entry.cues.sumOf { it.bytes.size.toLong() }
             track.bytes -= size
             total -= size
         }
-        while (total > cueHistoryBytes) {
-            val dropped = track.timeline.removeEarliestEndedBy(positionUs, offsetUs) ?: break
-            val size = dropped.cues.sumOf { it.bytes.size.toLong() }
-            track.bytes -= size
-            total -= size
+        // Cues read before a seek back and not read again yet: reading on delivers them again.
+        while (total > limit && track.readUntilUs != C.TIME_UNSET) {
+            drop(track.timeline.removeLatestStartingAfter(track.readUntilUs) ?: break)
+        }
+        // Then the oldest behind the (shifted) playhead; text tracks keep at least the last minute.
+        val keepBehindUs = if (track.bitmap || !keepTextMinute) 0L else TEXT_HISTORY_KEPT_US
+        while (total > limit) {
+            drop(track.timeline.removeEarliestEndedBy(positionUs - keepBehindUs, offsetUs) ?: break)
+        }
+    }
+
+    /** The cue duration from an encoded sample, without decoding its cues (and bitmaps). */
+    private fun readDurationUs(bytes: ByteArray): Long? {
+        val parcel = Parcel.obtain()
+        try {
+            parcel.unmarshall(bytes, 0, bytes.size)
+            parcel.setDataPosition(0)
+            val bundle = parcel.readBundle(Bundle::class.java.classLoader) ?: return null
+            return bundle.getLong(CUE_BUNDLE_DURATION_US, C.TIME_UNSET).takeIf { it != C.TIME_UNSET }
+        } finally {
+            parcel.recycle()
         }
     }
 
@@ -260,6 +303,17 @@ class ShiftedTextRenderer(
 
         /** Encoded cue history kept for all text tracks together. */
         const val MAX_CUE_HISTORY_BYTES = 16L * 1024 * 1024
+
+        /** Text cue history always kept behind the shifted playhead, for offset changes. */
+        const val TEXT_HISTORY_KEPT_US = 60_000_000L
+
+        /** A cue starting this soon after the shifted playhead is read before the text minute is kept. */
+        private const val DUE_SOON_US = 5_000_000L
+
+        /** CueEncoder's duration field (`androidx.media3.extractor.text.CueDecoder`, Media3 1.9.0). */
+        private const val CUE_BUNDLE_DURATION_US = "d"
+
+        private val BITMAP_SUBTITLE_TYPES = setOf(MimeTypes.APPLICATION_PGS, MimeTypes.APPLICATION_VOBSUB, MimeTypes.APPLICATION_DVBSUBS)
 
         private const val MAX_READS_PER_RENDER = 64
 

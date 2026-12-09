@@ -71,15 +71,17 @@ class ShiftedTextRendererTest {
                 return C.RESULT_BUFFER_READ
             }
             if (samples[next].startMs * 1000 > bufferedUntilUs) return C.RESULT_NOTHING_READ
-            val sample = samples[next++]
+            // As SampleQueue does: a peek does not advance, omitting the data advances without it.
+            val sample = if (readFlags and SampleStream.FLAG_PEEK != 0) samples[next] else samples[next++]
+            buffer.timeUs = sample.startMs * 1000
+            buffer.setFlags(C.BUFFER_FLAG_KEY_FRAME)
+            if (readFlags and SampleStream.FLAG_OMIT_SAMPLE_DATA != 0) return C.RESULT_BUFFER_READ
             val bytes = encoder.encode(
                 if (sample.text.isEmpty()) emptyList() else listOf(Cue.Builder().setText(sample.text).build()),
                 sample.durationMs?.let { it * 1000 } ?: C.TIME_UNSET,
             )
             buffer.ensureSpaceForWrite(bytes.size)
             buffer.data!!.put(bytes)
-            buffer.timeUs = sample.startMs * 1000
-            buffer.setFlags(C.BUFFER_FLAG_KEY_FRAME)
             return C.RESULT_BUFFER_READ
         }
     }
@@ -190,11 +192,20 @@ class ShiftedTextRendererTest {
 
     private val period = MediaSource.MediaPeriodId(Any())
 
-    private fun cuesFormat(behavior: Int, id: String = "1") = Format.Builder()
+    private fun cuesFormat(behavior: Int, id: String = "1", source: String = MimeTypes.APPLICATION_SUBRIP) = Format.Builder()
         .setId(id)
         .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
+        .setCodecs(source)
         .setCueReplacementBehavior(behavior)
         .build()
+
+    private fun started(format: Format, stream: CuesStream, cap: Long, output: RecordingOutput = RecordingOutput()) =
+        ShiftedTextRenderer(output, outputLooper = null, cueHistoryBytes = cap).apply {
+            init(0, PlayerId.UNSET, Clock.DEFAULT)
+            enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, period)
+            setCurrentStreamFinal()
+            start()
+        }
 
     private fun enabled(behavior: Int, samples: List<Sample>): Triple<ShiftedTextRenderer, CuesStream, RecordingOutput> {
         val output = RecordingOutput()
@@ -294,40 +305,131 @@ class ShiftedTextRendererTest {
     }
 
     @Test
-    fun aLongPgsTrackStaysUnderTheCapAndASeekBackShowsTheRedeliveredCue() {
-        // 20 minutes of 1 s bitmap-sized cues (4 KB each, 4.8 MB in all) against a 64 KB cap.
+    fun aLongPgsTrackBufferedToTheEndNeverExceedsTheCap() {
+        // 20 minutes of 1 s bitmap-sized cues (4 KB each, 4.8 MB in all), all of it buffered at
+        // once, against a 64 KB cap.
         val payload = "x".repeat(4_000)
         val long = (0 until 1_200).map { Sample("S$it $payload", it * 1_000L, 1_000) }
         val output = RecordingOutput()
         val cap = 64L * 1024
-        val renderer = ShiftedTextRenderer(output, outputLooper = null, cueHistoryBytes = cap)
-        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE)
-        val stream = CuesStream(format, long)
-        renderer.init(0, PlayerId.UNSET, Clock.DEFAULT)
-        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, period)
-        renderer.setCurrentStreamFinal()
-        renderer.start()
+        val stream = CuesStream(cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS), long)
+        val renderer = started(cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS), stream, cap, output)
 
         fun shown() = output.onScreen.map { it.substringBefore(' ') }
         var peak = 0L
         for (second in 0 until 1_200) {
-            val positionUs = second * 1_000_000L + 500_000
-            stream.bufferedUntilUs = positionUs + 10_000_000 // ten seconds buffered ahead
-            renderer.render(positionUs, 0)
+            renderer.render(second * 1_000_000L + 500_000, 0)
             peak = maxOf(peak, renderer.heldBytes)
             assertEquals("at $second s", listOf("S$second"), shown())
         }
         assertTrue("peak $peak over the $cap cap", peak <= cap)
 
-        // Seek back into the dropped range: the source delivers from the seek point again.
+        // Seek back into the dropped range: here the stream delivers the cue spanning the seek
+        // point again, so it shows once re-delivered (a container may not; see the class doc).
         stream.seekTo(100_500_000)
-        stream.bufferedUntilUs = 110_500_000
         renderer.resetPosition(100_500_000, false)
         renderer.render(100_500_000, 0)
         assertEquals(listOf("S100"), shown())
         renderer.render(105_500_000, 0)
         assertEquals(listOf("S105"), shown())
         assertTrue("after the seek ${renderer.heldBytes} over the cap", renderer.heldBytes <= cap)
+    }
+
+    @Test
+    fun cuesNeededByTheOffsetSurviveEvictionAndTextKeepsTheLastMinute() {
+        val payload = "x".repeat(200) // about 1.15 KB encoded per cue (bundle overhead, UTF-16)
+        val cues = (0 until 600).map { Sample("S$it $payload", it * 1_000L, 1_000) }
+        fun shown(output: RecordingOutput) = output.onScreen.map { it.substringBefore(' ') }
+
+        // Bitmap track, offset +30 s set before playing: eviction follows the shifted playhead.
+        val bitmapOut = RecordingOutput()
+        val bitmap = started(
+            cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS),
+            CuesStream(cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS), cues),
+            cap = 16L * 1024,
+            output = bitmapOut,
+        )
+        bitmap.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, 30_000L)
+        for (second in 30 until 400) {
+            bitmap.render(second * 1_000_000L + 500_000, 0)
+            assertEquals("bitmap at $second s", listOf("S${second - 30}"), shown(bitmapOut))
+        }
+
+        // Text track, everything buffered, a cap of about 110 cues (1.15 KB each): the minute behind
+        // the playhead stays and the rest of the cap goes to read-ahead, so a paused +55 s change
+        // shows the cue at 245 s.
+        val textOut = RecordingOutput()
+        val text = started(
+            cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE),
+            CuesStream(cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE), cues),
+            cap = 128L * 1024,
+            output = textOut,
+        )
+        for (second in 0..300) {
+            text.render(second * 1_000_000L + 500_000, 0)
+            assertEquals("text at $second s", listOf("S$second"), shown(textOut))
+        }
+        text.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, 55_000L)
+        text.render(300_500_000, 0)
+        assertEquals(listOf("S245"), shown(textOut))
+        assertTrue(text.heldBytes <= 128L * 1024)
+
+        // A cap smaller than a minute of these cues (about 40): the cue due next is still read and
+        // shown, the minute gives way.
+        val tightOut = RecordingOutput()
+        val tight = started(
+            cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE),
+            CuesStream(cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE), cues),
+            cap = 48L * 1024,
+            output = tightOut,
+        )
+        for (second in 0..150) {
+            tight.render(second * 1_000_000L + 500_000, 0)
+            assertEquals("tight cap at $second s", listOf("S$second"), shown(tightOut))
+            assertTrue(tight.heldBytes <= 48L * 1024)
+        }
+    }
+
+    @Test
+    fun otherTracksGoLeastRecentlyUsedAndTheCurrentTrackStays() {
+        val payload = "x".repeat(400) // about 0.9 KB encoded (Parcel strings are UTF-16)
+        fun track(name: String) = (0 until 20).map { Sample("$name$it $payload", it * 1_000L, 1_000) }
+        val formats = listOf("A", "B", "C").associateWith { cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = it) }
+        val perTrack = started(formats.getValue("A"), CuesStream(formats.getValue("A"), track("A")), cap = Long.MAX_VALUE)
+            .apply { render(500_000, 0) }.heldBytes
+        // Room for four tracks; the fourth below is one and a half.
+        val cap = perTrack * 4
+        val renderer = started(formats.getValue("A"), CuesStream(formats.getValue("A"), track("A")), cap = cap)
+
+        fun switchTo(name: String) {
+            renderer.stop()
+            renderer.disable()
+            val format = formats.getValue(name)
+            renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), CuesStream(format, track(name)), 0, false, true, 0, 0, period)
+            renderer.setCurrentStreamFinal()
+            renderer.start()
+            renderer.render(500_000, 0)
+        }
+        renderer.render(500_000, 0)
+        switchTo("B")
+        switchTo("C")
+        switchTo("A") // A was inserted first but is now the most recently used.
+        assertEquals(setOf("A", "B", "C"), renderer.heldTracks.map { it.substringBefore('|') }.toSet())
+
+        // A fourth track that needs room: B (least recently used) goes first; A, inserted first but
+        // used more recently, stays; the current track always stays.
+        val big = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = "D")
+        renderer.stop()
+        renderer.disable()
+        renderer.enable(
+            RendererConfiguration.DEFAULT, arrayOf(big),
+            CuesStream(big, (0 until 30).map { Sample("D$it $payload", it * 1_000L, 1_000) }), 0, false, true, 0, 0, period,
+        )
+        renderer.start()
+        renderer.render(500_000, 0)
+        val held = renderer.heldTracks.map { it.substringBefore('|') }
+        assertEquals("B, least recently used, dropped; A and C kept", listOf("C", "A", "D"), held)
+        assertTrue(renderer.heldBytes <= cap)
     }
 
     @Test
