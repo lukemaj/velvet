@@ -67,10 +67,12 @@ class DetailsScreenRenderTest {
         metacritic = 73,
     )
 
-    private val longSynopsis =
-        "Set in the distant future amidst a feudal interstellar society, noble houses battle for " +
-            "control of the desert planet Arrakis, the sole source of the universe's most valuable " +
-            "substance, while a gifted young heir faces an impossible destiny across the stars."
+    // Explicit line breaks force real multi-line layout under Robolectric (whose glyph advance is ~0.5dp).
+    private val multiLineSynopsis =
+        "Line one of the synopsis sets the world.\n" +
+            "Line two introduces the central conflict.\n" +
+            "Line three raises the stakes for the protagonist.\n" +
+            "Line four ensures maxLines is actually exercised."
 
     @Test
     fun shortTitleWithRatingsStaysAboveBottomRowAt1080p() {
@@ -82,7 +84,7 @@ class DetailsScreenRenderTest {
             genres = listOf("Sci-Fi", "Mystery"),
             ageRating = "TV-MA",
             badges = listOf("4K", "Dolby Vision"),
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = null,
             logoStyle = LogoStyle.Serif,
@@ -94,13 +96,13 @@ class DetailsScreenRenderTest {
     fun longTwoLineTextFallbackTitleWithRatingsStaysAboveBottomRowAt1080p() {
         val longSeries = Title(
             id = "series:long",
-            name = "The Lord of the Rings: The Rings of Power",
+            name = "The Lord of the Rings:\nThe Rings of Power",
             kind = TitleKind.Series,
             year = "2022",
             genres = listOf("Fantasy", "Adventure"),
             ageRating = "TV-14",
             badges = listOf("4K", "HDR"),
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = null,
             logoStyle = LogoStyle.Condensed,
@@ -109,15 +111,33 @@ class DetailsScreenRenderTest {
     }
 
     @Test
+    fun shortTwoLineTextFallbackTitleWithRatingsStaysAboveBottomRowAt1080p() {
+        // <= 16 chars still uses 120f; 2 forced lines + multi-line synopsis + ratings is the tightest case.
+        val shortTwoLine = Title(
+            id = "series:short2",
+            name = "Blade\nRunner",
+            kind = TitleKind.Series,
+            year = "1982",
+            genres = listOf("Sci-Fi", "Noir"),
+            ageRating = "R",
+            synopsis = multiLineSynopsis,
+            ratings = allFiveRatings,
+            logoUrl = null,
+            logoStyle = LogoStyle.Serif,
+        )
+        assertDetailsLayoutNoOverlap(shortTwoLine, "short 2-line serif 120f title")
+    }
+
+    @Test
     fun mediumTwoLineTextFallbackTitleWithRatingsStaysAboveBottomRowAt1080p() {
         val mediumSeries = Title(
             id = "series:medium",
-            name = "The Godfather Part II",
+            name = "The Godfather\nPart II",
             kind = TitleKind.Series,
             year = "1974",
             genres = listOf("Crime", "Drama"),
             ageRating = "R",
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = null,
             logoStyle = LogoStyle.Condensed,

@@ -273,4 +273,58 @@ class HomeStateTest {
         assertEquals("cancelled lookup must retry when revisiting slide", 2, firstAttempts)
         assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
     }
+
+    @Test
+    fun heroRatingsRefreshesAfterTtlExpiresWhenSlideIsRevisited() = runTest {
+        var nowMs = 1_000_000L
+        var providerTrakt = "7.0"
+        var firstCalls = 0
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? =
+                    if (titleId == first.id) {
+                        firstCalls++
+                        com.velvet.feature.api.TitleRatings(trakt = providerTrakt, traktVotes = 1000)
+                    } else {
+                        null
+                    }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(
+            customData,
+            nav,
+            backgroundScope,
+            heroRatingsDebounceMs = 0L,
+            clockMs = { nowMs },
+        )
+        runCurrent()
+        assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
+        assertEquals(1, firstCalls)
+
+        // Move away and revisit BEFORE TTL expires -> cached score reused, no re-request.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        nowMs += HomeState.HERO_RATINGS_TTL_MS - 1_000L
+        providerTrakt = "8.9"
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals(1, firstCalls)
+        assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
+
+        // Move away, advance clock past 24 h TTL, and revisit -> re-requests and displays 8.9.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        nowMs += 2_000L
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals(2, firstCalls)
+        assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
+    }
 }

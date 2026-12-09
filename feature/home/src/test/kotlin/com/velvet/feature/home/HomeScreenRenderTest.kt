@@ -64,9 +64,11 @@ class HomeScreenRenderTest {
         metacritic = 73,
     )
 
-    private val longSynopsis =
-        "A young programmer discovers that reality is an elaborate simulation built by machines, " +
-            "joins a band of rebels fighting to free humanity, and learns to bend the rules of the world."
+    // Explicit line breaks force real multi-line layout under Robolectric (whose glyph advance is ~0.5dp).
+    private val multiLineSynopsis =
+        "Line one of the synopsis describes the premise.\n" +
+            "Line two adds the stakes and turning point.\n" +
+            "Line three should be clamped so the hero never overflows."
 
     @Test
     fun shortTitleWithRatingsStaysBelowTopBarAndAboveFirstRowAt1080p() {
@@ -79,7 +81,7 @@ class HomeScreenRenderTest {
             runtimeMinutes = 155,
             ageRating = "PG-13",
             badges = listOf("4K", "HDR"),
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = "https://example.invalid/logo.png",
             logoStyle = LogoStyle.Serif,
@@ -97,7 +99,7 @@ class HomeScreenRenderTest {
             genres = listOf("Sci-Fi", "Action"),
             runtimeMinutes = 136,
             ageRating = "R",
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = null,
             logoStyle = LogoStyle.Condensed,
@@ -106,39 +108,57 @@ class HomeScreenRenderTest {
     }
 
     @Test
-    fun longTitleWithRatingsStaysBelowTopBarAndAboveFirstRowAt1080p() {
+    fun longTwoLineTitleWithRatingsStaysBelowTopBarAndAboveFirstRowAt1080p() {
         val longTitle = Title(
             id = "movie:long-text",
-            name = "The Lord of the Rings: The Fellowship of the Ring",
+            name = "The Lord of the Rings:\nThe Fellowship of the Ring",
             kind = TitleKind.Movie,
             year = "2001",
             genres = listOf("Fantasy", "Adventure"),
             runtimeMinutes = 178,
             ageRating = "PG-13",
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = null,
             logoStyle = LogoStyle.Serif,
         )
-        assertHeroLayoutNoOverlap(longTitle, "long 2-line text title")
+        assertHeroLayoutNoOverlap(longTitle, "long 2-line serif text title")
     }
 
     @Test
-    fun mediumTwoLineTitleWithRatingsStaysBelowTopBarAt1080p() {
-        val mediumTitle = Title(
-            id = "movie:medium-text",
-            name = "Blade Runner 2049",
+    fun seventeenCharTwoLineCondensedTitleWithRatingsStaysBelowTopBarAt1080p() {
+        val seventeenCharCondensed = Title(
+            id = "movie:medium-17",
+            name = "Blade Runner\n2049",
             kind = TitleKind.Movie,
             year = "2017",
             genres = listOf("Sci-Fi", "Thriller"),
             runtimeMinutes = 164,
             ageRating = "R",
-            synopsis = longSynopsis,
+            synopsis = multiLineSynopsis,
             ratings = allFiveRatings,
             logoUrl = null,
-            logoStyle = LogoStyle.Serif,
+            logoStyle = LogoStyle.Condensed,
         )
-        assertHeroLayoutNoOverlap(mediumTitle, "medium 17-char text title")
+        assertHeroLayoutNoOverlap(seventeenCharCondensed, "17-char 2-line condensed text title")
+    }
+
+    @Test
+    fun twentySixCharTwoLineCondensedTitleWithRatingsStaysBelowTopBarAt1080p() {
+        val twentySixCharCondensed = Title(
+            id = "movie:medium-26",
+            name = "The Fellowship\nof the Ring",
+            kind = TitleKind.Movie,
+            year = "2001",
+            genres = listOf("Fantasy", "Adventure"),
+            runtimeMinutes = 178,
+            ageRating = "PG-13",
+            synopsis = multiLineSynopsis,
+            ratings = allFiveRatings,
+            logoUrl = null,
+            logoStyle = LogoStyle.Condensed,
+        )
+        assertHeroLayoutNoOverlap(twentySixCharCondensed, "26-char 2-line condensed text title")
     }
 
     private fun assertHeroLayoutNoOverlap(heroTitle: Title, label: String) {

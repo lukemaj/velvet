@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.LogoStyle
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
@@ -48,6 +49,9 @@ class HomeState(
     val section: Section = Section.Home,
     /** Dwell delay before querying remote ratings for a focused hero slide, avoiding bursts when scrubbing. */
     private val heroRatingsDebounceMs: Long = HERO_RATINGS_DEBOUNCE_MS,
+    /** How long a fetched hero rating stays fresh before revisiting the slide re-checks the repository. */
+    private val heroRatingsTtlMs: Long = HERO_RATINGS_TTL_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : KeyTarget {
     val tab: Tab = when (section) {
         Section.Home -> Tab.Home
@@ -79,7 +83,7 @@ class HomeState(
 
     // Asynchronously enriched ratings per featured title id (never blocks Home hero load).
     private var heroRatings by mutableStateOf<Map<String, TitleRatings>>(emptyMap())
-    private val requestedRatings = HashSet<String>()
+    private val requestedRatingsAtMs = HashMap<String, Long>()
 
     /** Ratings for [title], merging any asynchronously loaded Trakt/meta ratings over catalog values. */
     fun ratingsFor(title: Title): TitleRatings = title.ratings.mergeWith(heroRatings[title.id])
@@ -113,7 +117,9 @@ class HomeState(
             }
             scope.launch {
                 featuredId.collectLatest { id ->
-                    if (id == null || id in requestedRatings) return@collectLatest
+                    if (id == null) return@collectLatest
+                    val fetchedAt = requestedRatingsAtMs[id]
+                    if (fetchedAt != null && (clockMs() - fetchedAt) < heroRatingsTtlMs) return@collectLatest
                     if (heroRatingsDebounceMs > 0L) delay(heroRatingsDebounceMs)
                     val loaded = try {
                         data.titles.ratings(id)
@@ -122,8 +128,8 @@ class HomeState(
                     } catch (_: Throwable) {
                         null
                     }
-                    requestedRatings.add(id)
-                    if (loaded != null) heroRatings = heroRatings + (id to loaded)
+                    requestedRatingsAtMs[id] = clockMs()
+                    heroRatings = if (loaded != null) heroRatings + (id to loaded) else heroRatings - id
                 }
             }
             scope.launch {
@@ -131,7 +137,7 @@ class HomeState(
                     val hadHero = featured.isNotEmpty()
                     if (it.isEmpty()) {
                         heroRatings = emptyMap()
-                        requestedRatings.clear()
+                        requestedRatingsAtMs.clear()
                     }
                     featured = it
                     featuredIndex = featuredIndex.coerceIn(0, maxOf(0, it.size - 1))
@@ -236,6 +242,9 @@ class HomeState(
     companion object {
         /** Short dwell on a hero slide before firing remote rating lookups. */
         const val HERO_RATINGS_DEBOUNCE_MS = 350L
+
+        /** Matches the 24 h ratings cache TTL so revisiting a slide re-checks freshness. */
+        const val HERO_RATINGS_TTL_MS = 24L * 60L * 60L * 1000L
     }
 }
 
@@ -265,12 +274,20 @@ internal fun rowTops(rows: List<HomeRow>, firstTop: Int): IntArray {
  * The hero wordmark's size by name length, so even a long name fits the hero's
  * width in two left-aligned lines.
  */
-internal fun logoSize(title: Title): Float = when {
-    title.name.length <= 12 -> 128f
-    title.name.length <= 18 -> 78f
-    title.name.length <= 30 -> 72f
-    title.name.length <= 44 -> 64f
-    else -> 56f
+internal fun logoSize(title: Title): Float {
+    val base = when {
+        title.name.length <= 12 -> 128f
+        title.name.length <= 18 -> 74f
+        title.name.length <= 30 -> 70f
+        title.name.length <= 44 -> 64f
+        else -> 56f
+    }
+    // Condensed scales optically by 1.2x, so cap 2-line Condensed titles so they stay below TopBar.
+    return if (title.name.length > 12 && title.logoStyle == LogoStyle.Condensed) {
+        minOf(base, 60f)
+    } else {
+        base
+    }
 }
 
 internal val Title.isSeries: Boolean get() = kind == TitleKind.Series

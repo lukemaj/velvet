@@ -38,8 +38,9 @@ class RatingsFreshnessTest {
         runCurrent()
 
         // Prime details (populates RealData's in-memory `metas` map) and fetch initial ratings.
-        val titleId = "movie:tt1375666"
-        fixture.real.data.titles.details(titleId)
+        val titleId = "movie:tt9000001"
+        val details = fixture.real.data.titles.details(titleId)
+        assertNotNull("fixture must actually populate RealData.metas for $titleId", details)
         val first = fixture.real.data.titles.ratings(titleId)
         assertNotNull(first)
         assertEquals(
