@@ -682,6 +682,19 @@ class RealData(
             return found
         }
 
+        override fun invalidateSources(titleId: String, season: Int?, episode: Int?) {
+            val key = ContentKey.parse(titleId) ?: return
+            val videoId = videoIdOf(metas[key.titleId], key, season, episode)
+            sourceCache.remove("${key.type}|$videoId")
+        }
+
+        override suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+            val key = ContentKey.parse(titleId) ?: return emptyList()
+            val videoId = videoIdOf(meta(key), key, season, episode)
+            sourceCache.remove("${key.type}|$videoId")
+            return sources(titleId, season, episode)
+        }
+
         override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? {
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)

@@ -131,6 +131,3 @@ fun pcmBadge(source: SourceOption): Pair<String, String> {
     val codec = source.audio.substringBefore(' ')
     return (if (layout != null) "PCM $layout" else "PCM") to "$codec decoded on TV"
 }
-
-/** The status the controller sets in `Player.Listener.onRenderedFirstFrame`, and nowhere else. */
-const val FIRST_FRAME_STATUS = "PLAYING"

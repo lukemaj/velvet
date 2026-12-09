@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        resumeStore = PlaybackResumeStore.create(applicationContext)
+        resumeStore = AppStores.resumeStore(applicationContext)
         debugConfigStore = DebugConfigStore(applicationContext)
         controller = VelvetPlayerController(
             context = applicationContext,
@@ -114,7 +114,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         controller.detachViews()
         controller.release()
-        resumeStore.close()
         super.onDestroy()
     }
 
@@ -180,7 +179,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             parsed
         }
-        playingExtras = Bundle(extras)
+        playingExtras = velvetExtras(extras)
         manualInputContainer.visibility = View.GONE
         request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
         debugConfigStore.saveLastContentKey(request.contentKey)
@@ -198,9 +197,13 @@ class MainActivity : AppCompatActivity() {
         if (lastKey != null) {
             lifecycleScope.launch {
                 launchSequence.resumeThenStart(
-                    lookup = { resumeStore.get(lastKey) },
+                    // Through the save queue (an immediate reopen after a source switch sees that switch),
+                    // patient enough for a slow first Room open on a cold relaunch.
+                    lookup = { controller.readResumeRecord(lastKey, RELAUNCH_LOOKUP_DEADLINE_MS) },
                     none = none,
-                    start = { saved ->
+                    start = start@{ saved ->
+                    // A lookup that completes after onStop must not start playback in the background.
+                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return@start
                     val serverCfg = debugConfigStore.getServerConfig()
                     val simulateExpired = extras?.getString(EXTRA_SIMULATE_EXPIRED_URL)
                     val telemetryEnabled = extras?.getBoolean(
@@ -228,6 +231,8 @@ class MainActivity : AppCompatActivity() {
                             resumeFromSaved = true,
                             telemetryEnabled = telemetryEnabled,
                         ),
+                        // One record: this row's source and its position together (no second Room read).
+                        saved,
                     )
                     },
                 )
@@ -352,9 +357,18 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
+        // The video plane keeps the stream's aspect ratio (set by the controller) and is letterboxed
+        // or pillarboxed on the black root, never stretched to the screen.
         surfaceView = SurfaceView(this)
+        val videoFrame = androidx.media3.ui.AspectRatioFrameLayout(this).apply {
+            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+            addView(
+                surfaceView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+            )
+        }
         root.addView(
-            surfaceView,
+            videoFrame,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -480,7 +494,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val STATE_PLAYING_EXTRAS = "velvet_playing_extras"
+        internal const val STATE_PLAYING_EXTRAS = "velvet_playing_extras"
+        /** A cold relaunch may wait this long for a slow first Room open before giving up on resume. */
+        internal const val RELAUNCH_LOOKUP_DEADLINE_MS = 10_000L
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SOURCE_TYPE = "source_type"
         const val EXTRA_STREAM_URL = "stream_url"
@@ -504,6 +520,31 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_RESUME_FROM_SAVED = "resume_from_saved"
         const val EXTRA_TELEMETRY_ENABLED = "telemetry_enabled"
         const val EXTRA_TARGET_BUFFER_MB = "target_buffer_mb"
+        /** Velvet's own launch extras: the only keys kept in saved state (never foreign extras). */
+        private val VELVET_EXTRAS by lazy {
+            listOf(
+                EXTRA_SERVER_URL, EXTRA_SOURCE_TYPE, EXTRA_STREAM_URL, EXTRA_INFO_HASH, EXTRA_FILE_IDX, EXTRA_SOURCES,
+                EXTRA_SEASON, EXTRA_EPISODE, EXTRA_FIXTURE_ID, EXTRA_CONTENT_KEY, EXTRA_SUBTITLES_ENABLED,
+                EXTRA_SUBTITLE_LANG, EXTRA_PREFERRED_AUDIO_MIME, EXTRA_WINDOW_SEC, EXTRA_TAIL_SEC,
+                EXTRA_SEEK_SCHEDULE_SEC, EXTRA_SEEK_TARGETS_SEC, EXTRA_WINDOW_AFTER_LAST_SEEK,
+                EXTRA_SELF_CHECK_INJECT_GAP_MS, EXTRA_SIMULATE_EXPIRED_URL, EXTRA_RESUME_FROM_SAVED,
+                EXTRA_TELEMETRY_ENABLED, EXTRA_TARGET_BUFFER_MB, EXTRA_SHOW_HUD,
+            )
+        }
+
+        /** Copies only Velvet's own keys (String, Int or Boolean values) out of launch [extras]. */
+        @Suppress("DEPRECATION")
+        internal fun velvetExtras(extras: Bundle): Bundle = Bundle().apply {
+            for (key in VELVET_EXTRAS) {
+                if (!extras.containsKey(key)) continue
+                when (val value = extras.get(key)) {
+                    is String -> putString(key, value)
+                    is Int -> putInt(key, value)
+                    is Boolean -> putBoolean(key, value)
+                }
+            }
+        }
+
         const val EXTRA_SHOW_HUD = "show_hud"
     }
 }

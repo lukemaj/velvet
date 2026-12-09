@@ -168,7 +168,7 @@ private fun LetterKey(state: SearchState, index: Int, first: Int, last: Int) {
                 val top = (size.height - h) / 2f
                 val r = 20.px.toPx()
                 val ring = 6.px.toPx()
-                softShadow(r, p)
+                softShadow(r, p, Offset(left, top), Size(w, h))
                 drawRoundRect(
                     Color.White.copy(alpha = 0.28f * p), Offset(left - ring, top - ring),
                     Size(w + ring * 2, h + ring * 2), CornerRadius(r + ring),
@@ -248,5 +248,5 @@ private fun Results(state: SearchState) {
 
 @Composable
 private fun Heading(text: String) {
-    VText(text, 30, Modifier.padding(start = 80.px).height(36.px), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+    VText(text, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
 }

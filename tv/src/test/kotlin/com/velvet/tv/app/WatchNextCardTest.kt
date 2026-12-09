@@ -69,4 +69,21 @@ class WatchNextCardTest {
         assertEquals(90_000L, card.positionMs)
         assertEquals(0L, card.durationMs)
     }
+
+    @Test
+    fun exactSavedPositionAndDurationTakePrecedenceOverRoundedMinutes() {
+        val card = watchNextCard(
+            ContinueItem(
+                title(TitleKind.Movie, "x"),
+                WatchProgress(
+                    fraction = 0.34f,
+                    remainingMinutes = 40,
+                    positionMs = 1_234_567L,
+                    durationMs = 3_600_000L,
+                ),
+            ),
+        )
+        assertEquals(1_234_567L, card.positionMs)
+        assertEquals(3_600_000L, card.durationMs)
+    }
 }
