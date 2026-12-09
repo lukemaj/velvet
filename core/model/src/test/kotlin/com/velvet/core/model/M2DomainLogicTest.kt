@@ -222,6 +222,16 @@ class M2DomainLogicTest {
         // Even if anchor (tt500:1:3) IS present, omitting tt500:1:1 when its bit is set must also return null!
         assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(wire, listOf("tt500:1:2", "tt500:1:3")))
         assertNotNull(StremioWatchedBitfield.tryConstructAndResize(ep1OnlyWire, originalEpisodes))
+
+        // Round 8 Fix #3: Shrinking pre-anchor prefix (offset > 0) shifts episode identities and must return null
+        // even when all set bits fall in-bounds of the shrunk list (episodes 2 & 4 watched -> [1, 3, 4] shrinks prefix).
+        val fourEps = listOf("tt500:1:1", "tt500:1:2", "tt500:1:3", "tt500:1:4")
+        val ep2And4Wire = StremioWatchedBitfield.constructEmpty(fourEps).apply {
+            setVideo("tt500:1:2", true)
+            setVideo("tt500:1:4", true)
+        }.serialize()!!
+        assertEquals(null, StremioWatchedBitfield.tryConstructAndResize(ep2And4Wire, listOf("tt500:1:1", "tt500:1:3", "tt500:1:4")))
+        assertNotNull(StremioWatchedBitfield.tryConstructAndResize(ep2And4Wire, fourEps))
     }
 
     @Test
