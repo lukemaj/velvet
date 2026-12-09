@@ -353,7 +353,7 @@ class FakeVelvetDataClient(
         override fun observeWatchlist(): Flow<List<WatchlistItem>> = fakeWatchlist
 
         override fun observeIsOnWatchlist(id: String): Flow<Boolean> =
-            fakeWatchlist.map { list -> list.any { it.id == id } }
+            fakeWatchlist.map { list -> list.any { it.matchesContentId(id) } }
 
         override fun observePersonalLists(): Flow<List<PersonalList>> = fakePersonalLists
 
@@ -374,7 +374,7 @@ class FakeVelvetDataClient(
                 return WatchlistToggleResult.UnmappedForTrakt(item.id)
             }
             val current = fakeWatchlist.value.toMutableList()
-            current.removeAll { it.id == item.id }
+            current.removeAll { it.matchesContentId(item.id) || (ids.hasAnyTraktMappableId() && it.ids.matches(ids)) }
             if (add) {
                 current.add(
                     0,

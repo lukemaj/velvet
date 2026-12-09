@@ -36,9 +36,19 @@ data class LibrarySyncOutcome(
 /**
  * Explicit outcome of an online-only Stremio library write so Milestone 3 UI can surface
  * "Not saved, no connection" without mutating local library state on offline failures.
+ *
+ * - [Saved]: remote and local state committed completely.
+ * - [SavedWithoutEpisodeBitfield]: playback progress/completion (`timeOffset`, `flaggedWatched`,
+ *   `timesWatched`) was saved, but the series `watchedBitfield` could not be updated on episode
+ *   completion (e.g. `"meta_unreachable"`, `"episode_order_unavailable"`, or `"episode_order_changed"`).
+ * - [Throttled]: progress tick accumulated in memory within the push interval.
+ * - [Offline]: network/remote failure; local Room state unchanged.
+ * - [SessionChanged]: active Stremio account session changed before or during the write.
+ * - [NotSaved]: write refused without mutating local state.
  */
 sealed interface LibraryWriteResult {
     data object Saved : LibraryWriteResult
+    data class SavedWithoutEpisodeBitfield(val reason: String) : LibraryWriteResult
     data object Throttled : LibraryWriteResult
     data object Offline : LibraryWriteResult
     data object SessionChanged : LibraryWriteResult

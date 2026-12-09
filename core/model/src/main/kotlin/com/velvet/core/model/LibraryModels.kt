@@ -296,6 +296,7 @@ object LibraryProgressCalculator {
         sessionTimeWatchedTargetMs: Long? = null,
         sessionOverallTimeWatchedTargetMs: Long? = null,
         alreadyCompletedInSession: Boolean = false,
+        hasPendingSeek: Boolean = false,
     ): LibraryItemState {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -337,7 +338,7 @@ object LibraryProgressCalculator {
             }
         }
 
-        val effectiveOffset = if (resetPlay) clampedPos else maxOf(prevState.timeOffsetMs, clampedPos)
+        val effectiveOffset = if (resetPlay || hasPendingSeek) clampedPos else maxOf(prevState.timeOffsetMs, clampedPos)
         val pastCredits = clampedDur > 0L &&
             effectiveOffset.toDouble() > clampedDur.toDouble() * CREDITS_THRESHOLD_COEF
         val shouldClearContinueWatching = explicitlyMarkedWatchedInPlay || pastCredits
@@ -367,6 +368,8 @@ object LibraryProgressCalculator {
         watched: Boolean,
         nowEpochMs: Long,
     ): LibraryItemState {
+        val resolvedVideoId = prevState.videoId ?: videoId
+        val matchesResolvedVideo = resolvedVideoId == videoId
         val bf = if (orderedVideoIds.contains(videoId)) {
             StremioWatchedBitfield.tryConstructAndResize(prevState.watchedBitfield, orderedVideoIds)
         } else {
@@ -376,9 +379,9 @@ object LibraryProgressCalculator {
             return prevState.copy(
                 lastWatchedEpochMs = if (watched) nowEpochMs else prevState.lastWatchedEpochMs,
                 timesWatched = if (watched) maxOf(1, prevState.timesWatched) else prevState.timesWatched,
-                flaggedWatched = if (watched && prevState.videoId == videoId) 1 else if (!watched && prevState.videoId == videoId) 0 else prevState.flaggedWatched,
-                timeOffsetMs = if (watched && prevState.videoId == videoId) 0L else prevState.timeOffsetMs,
-                videoId = prevState.videoId ?: videoId,
+                flaggedWatched = if (matchesResolvedVideo) (if (watched) 1 else 0) else prevState.flaggedWatched,
+                timeOffsetMs = if (watched && matchesResolvedVideo) 0L else prevState.timeOffsetMs,
+                videoId = resolvedVideoId,
                 watchedBitfield = prevState.watchedBitfield,
             )
         }
@@ -396,9 +399,9 @@ object LibraryProgressCalculator {
         return prevState.copy(
             lastWatchedEpochMs = if (watched) nowEpochMs else prevState.lastWatchedEpochMs,
             timesWatched = nextTimesWatched,
-            flaggedWatched = if (watched && prevState.videoId == videoId) 1 else if (!watched && prevState.videoId == videoId) 0 else prevState.flaggedWatched,
-            timeOffsetMs = if (watched && prevState.videoId == videoId) 0L else prevState.timeOffsetMs,
-            videoId = prevState.videoId ?: videoId,
+            flaggedWatched = if (matchesResolvedVideo) (if (watched) 1 else 0) else prevState.flaggedWatched,
+            timeOffsetMs = if (watched && matchesResolvedVideo) 0L else prevState.timeOffsetMs,
+            videoId = resolvedVideoId,
             watchedBitfield = serialized,
         )
     }
