@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.4] - 2026-12-09
+
+### Changed
+
+- Fix accessibility button nodes (#13), account/settings/addon/server followups (#15), offline Trakt owner and fake client parity (#16), and PCM-retry GET separation (#17)
+
 ## [0.4.3] - 2026-12-09
 
 ### Changed

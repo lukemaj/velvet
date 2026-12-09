@@ -32,12 +32,10 @@ import androidx.compose.ui.node.ObserverModifierNode
 import androidx.compose.ui.node.SemanticsModifierNode
 import androidx.compose.ui.node.invalidateSemantics
 import androidx.compose.ui.node.observeReads
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.focused
 import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
@@ -63,8 +61,7 @@ fun Modifier.zoneItem(
     index: Int,
     label: String,
     state: String? = null,
-    progress: Float? = null,
-): Modifier = this then ZoneItemElement(focus, zone, index, label, state, progress)
+): Modifier = this then ZoneItemElement(focus, zone, index, label, state)
 
 private data class ZoneItemElement(
     val focus: ZoneFocus,
@@ -72,9 +69,8 @@ private data class ZoneItemElement(
     val index: Int,
     val label: String,
     val state: String?,
-    val progress: Float?,
 ) : ModifierNodeElement<ZoneItemNode>() {
-    override fun create() = ZoneItemNode(focus, zone, index, label, state, progress)
+    override fun create() = ZoneItemNode(focus, zone, index, label, state)
 
     override fun update(node: ZoneItemNode) {
         node.focus = focus
@@ -82,7 +78,6 @@ private data class ZoneItemElement(
         node.index = index
         node.label = label
         node.state = state
-        node.progress = progress
         node.watchFocus()
         node.invalidateSemantics()
     }
@@ -105,7 +100,6 @@ private class ZoneItemNode(
     var index: Int,
     var label: String,
     var state: String?,
-    var progress: Float?,
 ) : Modifier.Node(), SemanticsModifierNode, ObserverModifierNode {
     private var isFocused = false
 
@@ -129,7 +123,6 @@ private class ZoneItemNode(
         focused = isFocused
         selected = isFocused
         state?.let { stateDescription = it }
-        progress?.let { progressBarRangeInfo = ProgressBarRangeInfo(it.coerceIn(0f, 1f), 0f..1f) }
         onClick {
             focus.focus(zone, index)
             focus.act()

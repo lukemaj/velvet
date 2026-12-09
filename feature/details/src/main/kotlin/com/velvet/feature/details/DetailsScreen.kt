@@ -207,7 +207,6 @@ private fun BottomRow(state: DetailsState) {
                 state.episodes, focus, EPISODES, state.rowState, itemWidth = 316, key = { "${it.season}:${it.number}" },
                 label = { "Episode ${it.number}, ${it.name}" },
                 modifier = Modifier.padding(top = 22.px),
-                progress = { ep -> state.episodeProgress(ep.number)?.takeIf { it.remainingMinutes != null }?.fraction },
             ) { ep, _, focused, _ ->
                 val progress = state.episodeProgress(ep.number)
                 WideCard(
