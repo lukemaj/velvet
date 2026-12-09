@@ -17,6 +17,7 @@ import com.velvet.feature.api.autoplaySource
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.matchRefreshedSourceIndex
 import com.velvet.feature.api.pick
+import com.velvet.feature.api.stableIdentityOccurrence
 import com.velvet.feature.api.catalogRuntimeMs
 import com.velvet.feature.api.rankedSourceIndices
 import com.velvet.feature.api.firstEpisodeOf
@@ -92,6 +93,12 @@ class PlayerState(
     val continuesBinge: Boolean = false,
     /** Asks the streaming server how a torrent is coming along. Null when it cannot say. */
     private val torrentProgress: suspend (StreamSource.RemoteTorrent) -> TorrentProgress? = deps?.torrentProgress ?: { null },
+    /** The source selected on Details, matched by stable identity against freshly fetched sources instead of a stale row index. */
+    private val initialSource: SourceOption? = null,
+    /** 0-based position of [initialSource] among entries sharing its stable identity. */
+    private val initialSourceOccurrence: Int = 0,
+    /** False when the navigator is stopped: the lookup may finish, but playback waits for [onStart]. */
+    initiallyStarted: Boolean = true,
 ) : KeyTarget {
     private var season: Int? = season
     private var episode: Int? = episode
@@ -230,7 +237,7 @@ class PlayerState(
     }
 
     /** False between the app leaving the screen and coming back. Nothing starts playing then. */
-    private var started = true
+    private var started = initiallyStarted
     private var startWhenVisible: SavedPosition? = null
 
     /**
@@ -326,9 +333,14 @@ class PlayerState(
                 return@launch nav.close(this@PlayerState)
             }
             item = loaded
-            // No source handed in: the viewer's remembered choice for this title, else the best one.
-            sourceIndex = (initialSourceIndex ?: chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), catalogRuntimeMs(loaded.title, loaded.episode)))
-                .coerceIn(0, maxOf(0, loaded.sources.size - 1))
+            // Resolve the handed-in source by stable identity against freshly fetched sources
+            // (or fall back to normal ranking), never a stale row index from Details.
+            val runtimeMs = catalogRuntimeMs(loaded.title, loaded.episode)
+            sourceIndex = when {
+                initialSource != null -> matchRefreshedSourceIndex(initialSource, loaded.sources, runtimeMs, initialSourceOccurrence)
+                initialSourceIndex != null -> initialSourceIndex
+                else -> chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), runtimeMs)
+            }.coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
             if (problem != null) return@launch
             if (continuesBinge) bingeGroup = loaded.sources.getOrNull(sourceIndex)?.bingeGroup
@@ -376,6 +388,7 @@ class PlayerState(
 
     private data class PendingRefresh(
         val wanted: SourceOption,
+        val preferredOccurrence: Int,
         val failedUrl: String?,
         val fromAutoFallback: Boolean,
         val from: SavedPosition,
@@ -456,6 +469,7 @@ class PlayerState(
                 refreshFailedDirectSource(
                     loaded = loaded,
                     wanted = wanted,
+                    preferredOccurrence = stableIdentityOccurrence(loaded.sources, sourceIndex),
                     failedUrl = failedDirectUrl,
                     fromAutoFallback = true,
                     from = carried(),
@@ -502,12 +516,13 @@ class PlayerState(
     private fun refreshFailedDirectSource(
         loaded: PlaybackItem,
         wanted: SourceOption,
+        preferredOccurrence: Int,
         failedUrl: String?,
         fromAutoFallback: Boolean,
         from: SavedPosition,
         paused: Boolean,
     ) {
-        val pending = PendingRefresh(wanted, failedUrl, fromAutoFallback, from, paused)
+        val pending = PendingRefresh(wanted, preferredOccurrence, failedUrl, fromAutoFallback, from, paused)
         pendingRefresh = pending
         refreshJob?.cancel()
         if (!started) return
@@ -522,12 +537,12 @@ class PlayerState(
                 if (fromAutoFallback) {
                     giveUpOnSources(updated)
                 } else {
-                    val fallbackIdx = matchRefreshedSourceIndex(wanted, updated.sources, catalogRuntimeMs(updated.title, updated.episode))
+                    val fallbackIdx = matchRefreshedSourceIndex(wanted, updated.sources, catalogRuntimeMs(updated.title, updated.episode), preferredOccurrence)
                     if (fallbackIdx >= 0) startPickedSource(updated, fallbackIdx, from, paused = false) else giveUpOnSources(updated)
                 }
                 return@launch
             }
-            val chosenIndex = matchRefreshedSourceIndex(wanted, fresh, catalogRuntimeMs(updated.title, updated.episode))
+            val chosenIndex = matchRefreshedSourceIndex(wanted, fresh, catalogRuntimeMs(updated.title, updated.episode), preferredOccurrence)
             val freshUrl = (fresh.getOrNull(chosenIndex)?.stream as? StreamSource.DirectHttp)?.url
             val stillFailedUrl = freshUrl != null && (freshUrl == failedUrl || freshUrl in failedDirectUrls)
             if (stillFailedUrl) {
@@ -772,6 +787,7 @@ class PlayerState(
             refreshFailedDirectSource(
                 loaded = loaded,
                 wanted = picked,
+                preferredOccurrence = stableIdentityOccurrence(loaded.sources, i),
                 failedUrl = pickedDirect.url,
                 fromAutoFallback = false,
                 from = carried(),
@@ -879,6 +895,7 @@ class PlayerState(
             refreshFailedDirectSource(
                 loaded = loaded,
                 wanted = pending.wanted,
+                preferredOccurrence = pending.preferredOccurrence,
                 failedUrl = pending.failedUrl,
                 fromAutoFallback = pending.fromAutoFallback,
                 from = pending.from,

@@ -4,7 +4,19 @@
 
 ### Added
 
-- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (5bcf58d, v0.3.4)
+- Milestone 4 core logic: smart track selection, subtitle timing offset, skip segments, and forward-merge of feat/m3-real-data (660b5c2, v0.3.6)
+
+## [0.3.6] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 5: match refreshed source by exact stream first, then stable identity occurrence, then ranking
+
+## [0.3.5] - 2026-12-09
+
+### Changed
+
+- Milestone 3 pre-merge fixes: carry stopped state and cancel Watch Next episode lookup in AppNavigator.onStop, and pass selected SourceOption by stable identity from Details to PlayerState
 
 ## [0.3.4] - 2026-12-09
 
