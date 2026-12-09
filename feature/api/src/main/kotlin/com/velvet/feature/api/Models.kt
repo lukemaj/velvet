@@ -8,17 +8,30 @@ enum class TitleKind(val label: String) { Movie("Movie"), Series("Series") }
 
 /** Public review scores shown as quiet chips on the Home hero and Details screen. */
 data class TitleRatings(
-    /** Formatted 1-decimal IMDb score (e.g. `"9.3"`), or null when missing. */
-    val imdb: String? = null,
     /** Formatted 1-decimal Trakt score (e.g. `"8.7"`), or null when missing or unconfigured. */
     val trakt: String? = null,
     /** Trakt community vote count when [trakt] is present; null when unavailable. */
     val traktVotes: Int? = null,
+    /** Rotten Tomatoes critics Tomatometer percentage (1..100), or null when missing. */
+    val rtCritics: Int? = null,
+    /** Rotten Tomatoes audience Popcornmeter percentage (1..100), or null when missing. */
+    val rtAudience: Int? = null,
+    /** Formatted 1-decimal IMDb score (e.g. `"9.3"`), or null when missing. */
+    val imdb: String? = null,
+    /** Metacritic Metascore (1..100), or null when missing. */
+    val metacritic: Int? = null,
 ) {
-    /** Quiet chip labels in display order (`"IMDb 9.3"`, `"Trakt 8.7"`). Empty when missing. */
+    /**
+     * Quiet chip labels in user-preferred order:
+     * Trakt, RT Tomatometer, RT Popcornmeter, IMDb, Metacritic.
+     * Missing or unconfigured sources are omitted.
+     */
     fun chips(): List<String> = buildList {
-        imdb?.let { add("IMDb $it") }
         trakt?.let { add("Trakt $it") }
+        rtCritics?.let { add("Tomatometer $it%") }
+        rtAudience?.let { add("Popcornmeter $it%") }
+        imdb?.let { add("IMDb $it") }
+        metacritic?.let { add("Metacritic $it") }
     }
 
     /** Merges non-null fields from [other] over this instance. */
@@ -26,9 +39,12 @@ data class TitleRatings(
         this
     } else {
         TitleRatings(
-            imdb = other.imdb ?: imdb,
             trakt = other.trakt ?: trakt,
             traktVotes = other.traktVotes ?: traktVotes,
+            rtCritics = other.rtCritics ?: rtCritics,
+            rtAudience = other.rtAudience ?: rtAudience,
+            imdb = other.imdb ?: imdb,
+            metacritic = other.metacritic ?: metacritic,
         )
     }
 }
@@ -42,6 +58,9 @@ fun formatImdbRating(raw: String?): String? {
     return formatTenPointRating(value)
 }
 
+/** Formats a numeric 10-point IMDb rating (`8.4` -> `"8.4"`), or null when out of range. */
+fun formatImdbRating(value: Double?): String? = value?.let(::formatTenPointRating)
+
 /**
  * Formats a Trakt 10-point score (`8.74` -> `"8.7"`).
  * Returns null when missing, out of range, or backed by zero votes.
@@ -51,6 +70,9 @@ fun formatTraktRating(rating: Double?, votes: Int? = null): String? {
     if (votes != null && votes <= 0) return null
     return formatTenPointRating(rating)
 }
+
+/** Validates a 1..100 percentage/Metascore rating, returning null when missing or out of range. */
+fun formatHundredPointRating(value: Int?): Int? = value?.takeIf { it in 1..100 }
 
 private fun formatTenPointRating(value: Double): String? {
     if (!value.isFinite() || value <= 0.0 || value > 10.0) return null

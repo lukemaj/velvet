@@ -97,9 +97,18 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
                 title.metaLine(title.year), 26,
                 Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1,
             )
-            title.ratings.chips().forEach { RatingChip(it) }
             title.badges.forEach { Chip(it) }
             title.ageRating?.let { Chip(it) }
+        }
+        val ratingChips = title.ratings.chips()
+        if (ratingChips.isNotEmpty()) {
+            Row(
+                Modifier.padding(top = 12.px).wrapContentWidth(Alignment.Start, unbounded = true),
+                horizontalArrangement = Arrangement.spacedBy(10.px),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ratingChips.forEach { RatingChip(it) }
+            }
         }
         VText(
             title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 900.px),

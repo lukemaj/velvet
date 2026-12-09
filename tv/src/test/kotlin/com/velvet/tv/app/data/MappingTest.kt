@@ -386,30 +386,44 @@ class MappingTest {
     }
 
     @Test
-    fun ratingsMapFromMetaAndHideWhenMissingOrInvalid() {
-        val withBoth = MetaItem(
+    fun ratingsMapInPreferredOrderWithCinemetaFallbackAndHideMissingOrInvalid() {
+        val allFive = MetaItem(
             id = "tt1234567",
             type = "movie",
             name = "Fixture",
             imdbRating = "9.3",
             traktRating = 8.742,
             traktVotes = 14200,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(
+                rtCritics = 94,
+                rtAudience = 91,
+                imdb = 9.2,
+                metacritic = 84,
+            ),
         ).toTitle()
-        assertEquals(listOf("IMDb 9.3", "Trakt 8.7"), withBoth.ratings.chips())
-        assertEquals(14200, withBoth.ratings.traktVotes)
+        assertEquals(
+            "chip order: Trakt, RT Tomatometer, RT Popcornmeter, IMDb, Metacritic",
+            listOf("Trakt 8.7", "Tomatometer 94%", "Popcornmeter 91%", "IMDb 9.2", "Metacritic 84"),
+            allFive.ratings.chips(),
+        )
+        assertEquals(14200, allFive.ratings.traktVotes)
 
-        val imdbInteger = MetaPreview(
+        // Without MDBList configured, IMDb falls back to Cinemeta's imdbRating and other chips stay hidden.
+        val cinemetaFallback = MetaPreview(
             id = "tt1234568",
             type = "series",
             name = "Fixture",
             imdbRating = "9",
         ).toTitle()
-        assertEquals(listOf("IMDb 9.0"), imdbInteger.ratings.chips())
+        assertEquals(listOf("IMDb 9.0"), cinemetaFallback.ratings.chips())
 
         val missingAndInvalid = listOf(
             MetaPreview(id = "tt1", type = "movie", name = "A", imdbRating = null, traktRating = null, traktVotes = null),
             MetaPreview(id = "tt2", type = "movie", name = "B", imdbRating = "N/A", traktRating = 8.5, traktVotes = 0),
-            MetaPreview(id = "tt3", type = "movie", name = "C", imdbRating = "0.0", traktRating = 0.0, traktVotes = 100),
+            MetaPreview(
+                id = "tt3", type = "movie", name = "C", imdbRating = "0.0", traktRating = 0.0, traktVotes = 100,
+                mdbListRatings = com.velvet.core.model.MdbListRatings(rtCritics = 0, rtAudience = 105, imdb = 0.0, metacritic = -5),
+            ),
             MetaPreview(id = "tt4", type = "movie", name = "D", imdbRating = "11.5", traktRating = 12.0, traktVotes = 50),
         )
         missingAndInvalid.forEach { preview ->

@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -141,7 +142,7 @@ class HomeStateTest {
     }
 
     @Test
-    fun heroRatingsLoadAsynchronouslyWithoutBlockingHeroAndHideWhenMissing() = runTest {
+    fun heroRatingsLoadAsynchronouslyInPreferredOrderAndHideWhenMissing() = runTest {
         val gate = CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
         val ratedHero = first.copy(ratings = com.velvet.feature.api.TitleRatings(imdb = "9.3"))
         val unratedHero = second.copy(ratings = com.velvet.feature.api.TitleRatings())
@@ -158,21 +159,72 @@ class HomeStateTest {
             search = data.search,
         )
 
-        val state = HomeState(customData, nav, backgroundScope)
+        val state = HomeState(customData, nav, backgroundScope, heroRatingsDebounceMs = 0L)
         runCurrent()
 
-        // Hero is available immediately with IMDb chip while Trakt rating is still pending.
+        // Hero is available immediately with IMDb chip while remote ratings are still pending.
         assertEquals(ratedHero, state.currentFeatured)
         assertEquals(listOf("IMDb 9.3"), state.ratingsFor(ratedHero).chips())
 
-        gate.complete(com.velvet.feature.api.TitleRatings(imdb = "9.3", trakt = "8.7", traktVotes = 9200))
+        gate.complete(
+            com.velvet.feature.api.TitleRatings(
+                trakt = "8.7",
+                traktVotes = 9200,
+                rtCritics = 96,
+                rtAudience = 90,
+                imdb = "9.3",
+                metacritic = 85,
+            ),
+        )
         runCurrent()
-        assertEquals(listOf("IMDb 9.3", "Trakt 8.7"), state.ratingsFor(ratedHero).chips())
+        assertEquals(
+            listOf("Trakt 8.7", "Tomatometer 96%", "Popcornmeter 90%", "IMDb 9.3", "Metacritic 85"),
+            state.ratingsFor(ratedHero).chips(),
+        )
 
-        // Second hero has no IMDb or Trakt rating -> chips stay hidden.
+        // Second hero has no IMDb or remote ratings -> chips stay hidden.
         repeat(4) { state.onRemoteKey(RemoteKey.Right) }
         runCurrent()
         assertEquals(unratedHero, state.currentFeatured)
         assertEquals(emptyList<String>(), state.ratingsFor(unratedHero).chips())
+    }
+
+    @Test
+    fun rapidlyScrubbingHomeHeroDebouncesRatingsToOnlyTheFocusedSlide() = runTest {
+        val third = Title("movie:third", "Third", TitleKind.Movie)
+        val asked = mutableListOf<String>()
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second, third))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+                    asked += titleId
+                    return com.velvet.feature.api.TitleRatings(trakt = "8.5", traktVotes = 100)
+                }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(customData, nav, backgroundScope, heroRatingsDebounceMs = HomeState.HERO_RATINGS_DEBOUNCE_MS)
+        runCurrent()
+        assertEquals("no rating call before debounce dwell", emptyList<String>(), asked)
+
+        // Scrub quickly from slide 0 -> slide 1 -> slide 2 within 100 ms each.
+        advanceTimeBy(100L)
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) } // moves to second
+        runCurrent()
+        advanceTimeBy(100L)
+        state.onRemoteKey(RemoteKey.Right) // edge right moves to third
+        runCurrent()
+        assertEquals("intermediate slides skipped during fast scrub", emptyList<String>(), asked)
+
+        // Dwell on slide 2 past debounce -> only slide 2 is queried.
+        advanceTimeBy(HomeState.HERO_RATINGS_DEBOUNCE_MS + 10L)
+        runCurrent()
+        assertEquals(listOf(third.id), asked)
+        assertEquals(listOf("Trakt 8.5"), state.ratingsFor(third).chips())
     }
 }

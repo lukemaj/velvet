@@ -11,6 +11,7 @@ import com.velvet.core.storage.data.InstalledAddonEntity
 import com.velvet.core.storage.data.SecretCipher
 import com.velvet.core.storage.data.SecureCredentialsStore
 import com.velvet.core.storage.data.VelvetDataDatabase
+import com.velvet.core.stremio.MdbListClient
 import com.velvet.core.stremio.StremioAccountClient
 import com.velvet.core.stremio.StremioAddonClient
 import com.velvet.core.stremio.TraktClient
@@ -32,9 +33,9 @@ import org.robolectric.RobolectricTestRunner
 class RatingsCacheTest {
     private lateinit var addonServer: MockWebServer
     private lateinit var traktServer: MockWebServer
+    private lateinit var mdbServer: MockWebServer
     private lateinit var db: VelvetDataDatabase
     private lateinit var creds: SecureCredentialsStore
-    private lateinit var client: DefaultVelvetDataClient
     private val clock = AtomicLong(1_760_000_000_000L)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -46,26 +47,37 @@ class RatingsCacheTest {
             String(Base64.decode(ciphertext, Base64.NO_WRAP), Charsets.UTF_8)
     }
 
+    private fun buildClient(
+        defaultTraktClientId: String = "",
+        mdbListApiKey: String = "",
+    ): DefaultVelvetDataClient = DefaultVelvetDataClient.createForTesting(
+        database = db,
+        credentialsStore = creds,
+        addonClient = StremioAddonClient(),
+        accountClient = StremioAccountClient(),
+        traktClient = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ),
+        mdbListClient = MdbListClient(
+            apiBaseUrl = mdbServer.url("/").toString().trimEnd('/'),
+            minRequestIntervalMs = 0L,
+        ),
+        defaultTraktClientId = defaultTraktClientId,
+        mdbListApiKey = mdbListApiKey,
+        clockMs = { clock.get() },
+    )
+
     @Before
     fun setUp() {
         addonServer = MockWebServer().apply { start() }
         traktServer = MockWebServer().apply { start() }
+        mdbServer = MockWebServer().apply { start() }
         val context = ApplicationProvider.getApplicationContext<Context>()
         db = VelvetDataDatabase.createInMemory(context)
         val prefsName = "ratings_cache_test_${System.nanoTime()}"
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().clear().commit()
         creds = SecureCredentialsStore(context, cipher = testCipher, prefsName = prefsName)
-        client = DefaultVelvetDataClient.createForTesting(
-            database = db,
-            credentialsStore = creds,
-            addonClient = StremioAddonClient(),
-            accountClient = StremioAccountClient(),
-            traktClient = TraktClient(
-                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-            ),
-            clockMs = { clock.get() },
-        )
     }
 
     @After
@@ -73,6 +85,7 @@ class RatingsCacheTest {
         db.close()
         addonServer.shutdown()
         traktServer.shutdown()
+        mdbServer.shutdown()
     }
 
     private suspend fun installMetaAddon() {
@@ -100,8 +113,9 @@ class RatingsCacheTest {
     }
 
     @Test
-    fun traktRatingMakesZeroRequestsWhenClientIdIsNotConfigured() = runTest {
+    fun traktAndMdbListMakeZeroRequestsWhenKeysAreNotConfigured() = runTest {
         installMetaAddon()
+        val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
         addonServer.enqueue(
             MockResponse().setBody(
                 """{"meta":{"id":"tt1234567","type":"movie","name":"Orbit","imdbRating":"9.3"}}""",
@@ -111,16 +125,18 @@ class RatingsCacheTest {
         val meta = client.meta.getMeta("movie", "tt1234567")
         assertEquals("9.3", meta?.imdbRating)
         assertNull(meta?.traktRating)
+        assertNull(meta?.mdbListRatings)
 
-        val rating = client.meta.getTraktRating("movie", "tt1234567")
-        assertNull("Trakt rating stays hidden when client id is unconfigured", rating)
-        assertEquals("no Trakt HTTP request when client id is not configured", 0, traktServer.requestCount)
+        assertNull(client.meta.getTraktRating("movie", "tt1234567"))
+        assertNull(client.meta.getMdbListRatings("movie", "tt1234567"))
+        assertEquals("no Trakt HTTP request when unconfigured", 0, traktServer.requestCount)
+        assertEquals("no MDBList HTTP request when unconfigured", 0, mdbServer.requestCount)
     }
 
     @Test
-    fun traktRatingFetchesOnceWhenConfiguredAndCachesWithMetaInRoom() = runTest {
+    fun buildTimeKeysFetchOnceCache24HoursInRoomAndSurvive6HourMetaRefresh() = runTest {
         installMetaAddon()
-        client.account.configureTraktCredentials(TraktClientCredentials(clientId = "trakt-id", clientSecret = "trakt-secret"))
+        val client = buildClient(defaultTraktClientId = "build-trakt-id", mdbListApiKey = "build-mdb-key")
 
         addonServer.enqueue(
             MockResponse().setBody(
@@ -128,36 +144,66 @@ class RatingsCacheTest {
             ),
         )
         traktServer.enqueue(MockResponse().setBody("""{"rating":8.74,"votes":12345}"""))
+        mdbServer.enqueue(
+            MockResponse().setBody(
+                """{"ratings":[{"source":"tomatoes","value":94,"votes":210},{"source":"tomatoesaudience","value":91,"votes":50000},{"source":"imdb","value":9.2,"votes":300000},{"source":"metacritic","value":84,"votes":45}]}""",
+            ),
+        )
 
         val initialMeta = client.meta.getMeta("movie", "tt1234567")
         assertEquals("9.3", initialMeta?.imdbRating)
-        assertNull(initialMeta?.traktRating)
 
-        val firstFetch = client.meta.getTraktRating("movie", "tt1234567")
-        assertNotNull(firstFetch)
-        assertEquals(8.74, firstFetch!!.rating, 0.0001)
-        assertEquals(12345, firstFetch.votes)
+        val trakt = client.meta.getTraktRating("movie", "tt1234567")
+        val mdb = client.meta.getMdbListRatings("movie", "tt1234567")
+        assertNotNull(trakt)
+        assertNotNull(mdb)
+        assertEquals(8.74, trakt!!.rating, 0.0001)
+        assertEquals(94, mdb!!.rtCritics)
+        assertEquals(91, mdb.rtAudience)
+        assertEquals(9.2, mdb.imdb!!, 0.001)
+        assertEquals(84, mdb.metacritic)
         assertEquals(1, traktServer.requestCount)
+        assertEquals(1, mdbServer.requestCount)
 
-        // Cached in Room on the MetaCacheEntity row: a fresh client reading the same DB makes zero Trakt calls.
-        val secondClient = DefaultVelvetDataClient.createForTesting(
-            database = db,
-            credentialsStore = creds,
-            addonClient = StremioAddonClient(),
-            accountClient = StremioAccountClient(),
-            traktClient = TraktClient(
-                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        // Advance 12 hours (past 6h meta TTL, still inside 24h ratings TTL) on a fresh client reading the same DB.
+        clock.addAndGet(12L * 60L * 60L * 1000L)
+        addonServer.enqueue(
+            MockResponse().setBody(
+                """{"meta":{"id":"tt1234567","type":"movie","name":"Orbit","imdbRating":"9.3"}}""",
             ),
-            clockMs = { clock.get() },
         )
-        val cachedMeta = secondClient.meta.getMeta("movie", "tt1234567")
-        assertEquals("9.3", cachedMeta?.imdbRating)
-        assertEquals(8.74, cachedMeta?.traktRating ?: 0.0, 0.0001)
-        assertEquals(12345, cachedMeta?.traktVotes)
+        val secondClient = buildClient(defaultTraktClientId = "build-trakt-id", mdbListApiKey = "build-mdb-key")
+        val refreshedMeta = secondClient.meta.getMeta("movie", "tt1234567")
+        assertEquals("refreshed meta preserves cached Trakt rating", 8.74, refreshedMeta?.traktRating ?: 0.0, 0.0001)
+        assertEquals("refreshed meta preserves cached MDBList ratings", 94, refreshedMeta?.mdbListRatings?.rtCritics)
 
-        val cachedRating = secondClient.meta.getTraktRating("movie", "tt1234567")
-        assertEquals(firstFetch, cachedRating)
-        assertEquals("Room meta cache serves Trakt rating without another HTTP call", 1, traktServer.requestCount)
+        assertEquals(trakt, secondClient.meta.getTraktRating("movie", "tt1234567"))
+        assertEquals(mdb, secondClient.meta.getMdbListRatings("movie", "tt1234567"))
+        assertEquals("no Trakt refetch inside 24h cache window", 1, traktServer.requestCount)
+        assertEquals("no MDBList refetch inside 24h cache window", 1, mdbServer.requestCount)
+
+        // Advance another 13 hours (25h total, past 24h ratings TTL) -> fetches fresh ratings.
+        clock.addAndGet(13L * 60L * 60L * 1000L)
+        traktServer.enqueue(MockResponse().setBody("""{"rating":8.81,"votes":13000}"""))
+        mdbServer.enqueue(MockResponse().setBody("""{"ratings":[{"source":"tomatoes","value":95,"votes":220}]}"""))
+
+        val updatedTrakt = secondClient.meta.getTraktRating("movie", "tt1234567")
+        val updatedMdb = secondClient.meta.getMdbListRatings("movie", "tt1234567")
+        assertEquals(8.81, updatedTrakt!!.rating, 0.0001)
+        assertEquals(95, updatedMdb!!.rtCritics)
+        assertEquals(2, traktServer.requestCount)
+        assertEquals(2, mdbServer.requestCount)
+    }
+
+    @Test
+    fun userConfiguredTraktCredentialsWorkEvenWithoutBuildTimeClientId() = runTest {
+        installMetaAddon()
+        val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        client.account.configureTraktCredentials(TraktClientCredentials(clientId = "user-trakt-id", clientSecret = "user-secret"))
+        traktServer.enqueue(MockResponse().setBody("""{"rating":8.5,"votes":500}"""))
+
+        val rating = client.meta.getTraktRating("movie", "tt1234567")
+        assertEquals(8.5, rating!!.rating, 0.0001)
+        assertEquals("user-trakt-id", traktServer.takeRequest().getHeader("trakt-api-key"))
     }
 }

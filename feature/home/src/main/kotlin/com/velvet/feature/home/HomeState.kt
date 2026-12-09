@@ -20,7 +20,9 @@ import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -44,6 +46,8 @@ class HomeState(
     private val scope: CoroutineScope,
     /** Home has the hero; the other sections are rows only. */
     val section: Section = Section.Home,
+    /** Dwell delay before querying remote ratings for a focused hero slide, avoiding bursts when scrubbing. */
+    private val heroRatingsDebounceMs: Long = HERO_RATINGS_DEBOUNCE_MS,
 ) : KeyTarget {
     val tab: Tab = when (section) {
         Section.Home -> Tab.Home
@@ -108,12 +112,12 @@ class HomeState(
                 featuredId.flatMapLatest { id -> if (id == null) flowOf(null) else data.titles.watch(id).map { id to it.watched } }.collect { heroWatch = it }
             }
             scope.launch {
-                featuredId.collect { id ->
-                    if (id == null || !requestedRatings.add(id)) return@collect
-                    launch {
-                        val loaded = runCatching { data.titles.ratings(id) }.getOrNull() ?: return@launch
-                        heroRatings = heroRatings + (id to loaded)
-                    }
+                featuredId.collectLatest { id ->
+                    if (id == null || id in requestedRatings) return@collectLatest
+                    if (heroRatingsDebounceMs > 0L) delay(heroRatingsDebounceMs)
+                    if (!requestedRatings.add(id)) return@collectLatest
+                    val loaded = runCatching { data.titles.ratings(id) }.getOrNull() ?: return@collectLatest
+                    heroRatings = heroRatings + (id to loaded)
                 }
             }
             scope.launch {
@@ -221,6 +225,11 @@ class HomeState(
             return true
         }
         return focus.handle(key)
+    }
+
+    companion object {
+        /** Short dwell on a hero slide before firing remote rating lookups. */
+        const val HERO_RATINGS_DEBOUNCE_MS = 350L
     }
 }
 

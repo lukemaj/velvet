@@ -37,7 +37,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Title
-import com.velvet.feature.api.TitleRatings
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.formatRuntime
 import com.velvet.ui.ActionButton
@@ -150,9 +149,18 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
                 MetaLine(
                     title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year),
                     title,
-                    state.ratingsFor(title),
                     Modifier.padding(top = 26.px),
                 )
+                val ratingChips = state.ratingsFor(title).chips()
+                if (ratingChips.isNotEmpty()) {
+                    Row(
+                        Modifier.padding(top = 12.px).wrapContentWidth(Alignment.Start, unbounded = true),
+                        horizontalArrangement = Arrangement.spacedBy(10.px),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ratingChips.forEach { RatingChip(it) }
+                    }
+                }
                 VText(
                     title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 760.px),
                     color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 2,
@@ -185,7 +193,6 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
 internal fun MetaLine(
     text: String,
     title: Title,
-    ratings: TitleRatings = title.ratings,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -194,7 +201,6 @@ internal fun MetaLine(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         VText(text, 26, Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1)
-        ratings.chips().forEach { RatingChip(it) }
         title.badges.forEach { Chip(it) }
         title.ageRating?.let { Chip(it) }
     }

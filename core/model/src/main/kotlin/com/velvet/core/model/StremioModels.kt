@@ -105,6 +105,21 @@ data class TraktRating(
 )
 
 @Serializable
+data class MdbListRatings(
+    /** Rotten Tomatoes critics Tomatometer percentage (1..100). */
+    val rtCritics: Int? = null,
+    /** Rotten Tomatoes audience Popcornmeter percentage (1..100). */
+    val rtAudience: Int? = null,
+    /** IMDb score out of 10 (e.g. 8.4). */
+    val imdb: Double? = null,
+    /** Metacritic Metascore (1..100). */
+    val metacritic: Int? = null,
+) {
+    val isEmpty: Boolean
+        get() = rtCritics == null && rtAudience == null && imdb == null && metacritic == null
+}
+
+@Serializable
 data class MetaPreview(
     val id: String,
     val type: String,
@@ -118,6 +133,7 @@ data class MetaPreview(
     val imdbRating: String? = null,
     val traktRating: Double? = null,
     val traktVotes: Int? = null,
+    val mdbListRatings: MdbListRatings? = null,
     val genres: List<String> = emptyList(),
 ) {
     override fun toString(): String =
@@ -160,6 +176,9 @@ data class MetaItem(
     val imdbRating: String? = null,
     val traktRating: Double? = null,
     val traktVotes: Int? = null,
+    val traktRatingFetchedAtMs: Long? = null,
+    val mdbListRatings: MdbListRatings? = null,
+    val mdbListFetchedAtMs: Long? = null,
     val genres: List<String> = emptyList(),
     val cast: List<String> = emptyList(),
     val directors: List<String> = emptyList(),
@@ -180,6 +199,7 @@ data class MetaItem(
         imdbRating = imdbRating,
         traktRating = traktRating,
         traktVotes = traktVotes,
+        mdbListRatings = mdbListRatings,
         genres = genres,
     )
 

@@ -273,9 +273,21 @@ class DetailsStateTest {
         // Details renders immediately with IMDb chip while Trakt lookup is still pending.
         assertEquals(listOf("IMDb 9.3"), state.details?.title?.ratings?.chips())
 
-        gate.complete(com.velvet.feature.api.TitleRatings(imdb = "9.3", trakt = "8.7", traktVotes = 5400))
+        gate.complete(
+            com.velvet.feature.api.TitleRatings(
+                trakt = "8.7",
+                traktVotes = 5400,
+                rtCritics = 94,
+                rtAudience = 91,
+                imdb = "9.3",
+                metacritic = 84,
+            ),
+        )
         runCurrent()
-        assertEquals(listOf("IMDb 9.3", "Trakt 8.7"), state.details?.title?.ratings?.chips())
+        assertEquals(
+            listOf("Trakt 8.7", "Tomatometer 94%", "Popcornmeter 91%", "IMDb 9.3", "Metacritic 84"),
+            state.details?.title?.ratings?.chips(),
+        )
 
         // Missing ratings keep chips hidden.
         filmRatings = com.velvet.feature.api.TitleRatings()

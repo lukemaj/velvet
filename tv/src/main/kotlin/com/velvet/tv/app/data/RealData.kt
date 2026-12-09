@@ -666,30 +666,62 @@ class RealData(
             val cachedPreview = previews[key.titleId]
             val resolvedMeta = cachedMeta
                 ?: if (com.velvet.feature.api.formatImdbRating(cachedPreview?.imdbRating) == null) meta(key) else null
-            val imdb = com.velvet.feature.api.formatImdbRating(resolvedMeta?.imdbRating ?: cachedPreview?.imdbRating)
+            val cinemetaImdb = com.velvet.feature.api.formatImdbRating(resolvedMeta?.imdbRating ?: cachedPreview?.imdbRating)
             val cachedTraktScore = resolvedMeta?.traktRating ?: cachedPreview?.traktRating
             val cachedTraktVotes = resolvedMeta?.traktVotes ?: cachedPreview?.traktVotes
-            val traktRating = if (com.velvet.feature.api.formatTraktRating(cachedTraktScore, cachedTraktVotes) != null) {
-                com.velvet.core.model.TraktRating(cachedTraktScore!!, cachedTraktVotes!!)
-            } else {
-                withContext(io) {
-                    runCatching { client.meta.getTraktRating(addonType(key), key.id) }.getOrNull()
+            val cachedMdb = resolvedMeta?.mdbListRatings ?: cachedPreview?.mdbListRatings
+
+            val (traktRating, mdbRatings) = kotlinx.coroutines.coroutineScope {
+                val traktJob = async(io) {
+                    if (com.velvet.feature.api.formatTraktRating(cachedTraktScore, cachedTraktVotes) != null) {
+                        com.velvet.core.model.TraktRating(cachedTraktScore!!, cachedTraktVotes!!)
+                    } else {
+                        runCatching { client.meta.getTraktRating(addonType(key), key.id) }.getOrNull()
+                    }
                 }
+                val mdbJob = async(io) {
+                    if (cachedMdb != null && !cachedMdb.isEmpty) {
+                        cachedMdb
+                    } else {
+                        runCatching { client.meta.getMdbListRatings(addonType(key), key.id) }.getOrNull()
+                    }
+                }
+                traktJob.await() to mdbJob.await()
             }
-            if (traktRating != null) {
+            if (traktRating != null || mdbRatings != null) {
                 commit(startedIn) {
                     metas[key.titleId]?.let { m ->
-                        metas[key.titleId] = m.copy(traktRating = traktRating.rating, traktVotes = traktRating.votes)
+                        metas[key.titleId] = m.copy(
+                            traktRating = traktRating?.rating ?: m.traktRating,
+                            traktVotes = traktRating?.votes ?: m.traktVotes,
+                            mdbListRatings = mdbRatings ?: m.mdbListRatings,
+                        )
                     }
                     previews[key.titleId]?.let { p ->
-                        previews[key.titleId] = p.copy(traktRating = traktRating.rating, traktVotes = traktRating.votes)
+                        previews[key.titleId] = p.copy(
+                            traktRating = traktRating?.rating ?: p.traktRating,
+                            traktVotes = traktRating?.votes ?: p.traktVotes,
+                            mdbListRatings = mdbRatings ?: p.mdbListRatings,
+                        )
                     }
                 }
             }
             val trakt = com.velvet.feature.api.formatTraktRating(traktRating?.rating, traktRating?.votes)
             val votes = if (trakt != null) traktRating?.votes else null
-            if (imdb == null && trakt == null) return null
-            return com.velvet.feature.api.TitleRatings(imdb = imdb, trakt = trakt, traktVotes = votes)
+            val rtCritics = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.rtCritics)
+            val rtAudience = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.rtAudience)
+            // MDBList IMDb when configured/present, else fall back to Cinemeta's imdbRating.
+            val imdb = com.velvet.feature.api.formatImdbRating(mdbRatings?.imdb) ?: cinemetaImdb
+            val metacritic = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.metacritic)
+            val result = com.velvet.feature.api.TitleRatings(
+                trakt = trakt,
+                traktVotes = votes,
+                rtCritics = rtCritics,
+                rtAudience = rtAudience,
+                imdb = imdb,
+                metacritic = metacritic,
+            )
+            return result.takeIf { it.chips().isNotEmpty() }
         }
 
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {

@@ -26,6 +26,7 @@ import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.formatBytes
+import com.velvet.feature.api.formatHundredPointRating
 import com.velvet.feature.api.formatImdbRating
 import com.velvet.feature.api.formatTraktRating
 import com.velvet.feature.api.parseSizeBytes
@@ -77,6 +78,7 @@ internal fun artFallback(kind: String, id: String): String? =
 internal fun MetaPreview.toTitle(): Title {
     val wide = background ?: artFallback("background", id)
     val traktFormatted = formatTraktRating(traktRating, traktVotes)
+    val imdbFormatted = formatImdbRating(mdbListRatings?.imdb) ?: formatImdbRating(imdbRating)
     return Title(
         id = ContentKey.of(type, id).titleId,
         name = name,
@@ -85,9 +87,12 @@ internal fun MetaPreview.toTitle(): Title {
         genres = genres.take(2),
         synopsis = description.orEmpty(),
         ratings = TitleRatings(
-            imdb = formatImdbRating(imdbRating),
             trakt = traktFormatted,
             traktVotes = if (traktFormatted != null) traktVotes else null,
+            rtCritics = formatHundredPointRating(mdbListRatings?.rtCritics),
+            rtAudience = formatHundredPointRating(mdbListRatings?.rtAudience),
+            imdb = imdbFormatted,
+            metacritic = formatHundredPointRating(mdbListRatings?.metacritic),
         ),
         poster = poster ?: artFallback("poster", id),
         posterShowsName = true,
