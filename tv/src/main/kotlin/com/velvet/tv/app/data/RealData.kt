@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
@@ -639,7 +640,17 @@ class RealData(
 
     // ---- playback reporting ----
 
-    private class Session(val id: String, var lastLibraryWritePositionMs: Long, var wroteLibrary: Boolean = false)
+    /** One play as this class follows it, from its Started report to its Stopped or Finished one. */
+    private class Session(val id: String, val startedAtMs: Long) {
+        var lastLibraryWritePositionMs = startedAtMs
+        var wroteLibrary = false
+
+        // The play as the data layer knows it. Opened once, with the first write that gets that far.
+        var handle: PlaySessionHandle? = null
+
+        // The data layer says this play is over: it was finished, or another play of the title took its place.
+        var over = false
+    }
     private val sessions = ConcurrentHashMap<String, Session>()
 
     /** A report and the account epoch it was made under. */
@@ -666,17 +677,26 @@ class RealData(
         if (ending) sessions.remove(sessionKey)
         if (r.durationMs <= 0L) return
 
-        // One library write. The first of a play opens it there, under this episode's own id.
-        // The bookkeeping moves only when the write was saved, so a failed one is tried again.
-        suspend fun record(): LibraryWriteResult? {
+        // Opens the play with the data layer, once. It is a new play when it starts at the very
+        // beginning, a first watch or a rewatch, and a resumed one otherwise, so the time
+        // already watched is kept. A play that could not be opened is opened by the next write.
+        suspend fun play(): PlaySessionHandle? {
+            session.handle?.let { return it }
             if (stale()) return null
-            val result = client.library.recordPlaybackProgress(
-                preview, r.positionMs, r.durationMs, videoId,
-                // A new play is announced once, by the report that starts it. A write that has to
-                // be tried again is an ordinary one: the data layer opens the play itself, and
-                // told "new" a second time it would throw away the time watched in between.
-                isSeek = r.seeked, isNewPlaySession = r.moment == PlaybackMoment.Started,
-            )
+            return runCatching { client.library.openPlaySession(preview, videoId, isNewPlay = session.startedAtMs <= 0L) }
+                .getOrNull()?.also { session.handle = it }
+        }
+
+        // One library write. The bookkeeping moves only when the write was kept, so a failed
+        // one is tried again. A play the data layer has closed gets no more writes.
+        suspend fun record(): LibraryWriteResult? {
+            if (session.over || stale()) return null
+            val handle = play() ?: return null
+            val result = client.library.recordPlaybackProgress(handle, r.positionMs, r.durationMs, isSeek = r.seeked)
+            if (result.playIsOver) {
+                session.over = true
+                sessions.remove(sessionKey)
+            }
             if (result.kept) {
                 session.wroteLibrary = true
                 session.lastLibraryWritePositionMs = r.positionMs
@@ -699,12 +719,16 @@ class RealData(
                 if (!session.wroteLibrary) record()
                 if (stale()) return
                 // The end of this play: the data layer settles the title (watched, next
-                // episode, or off Continue Watching) from the final position.
-                val result = client.library.finishPlaybackSession(preview, r.positionMs, r.durationMs, videoId)
-                // Progress is otherwise saved without a word. A stop that was lost is worth one.
-                if (!stale()) {
-                    if (result == LibraryWriteResult.Offline) messages.tryEmit(PROGRESS_NOT_SAVED)
-                    if (result is LibraryWriteResult.NotSaved) messages.tryEmit(PROGRESS_REFUSED)
+                // episode, or off Continue Watching) from the final position. A play that
+                // another one has taken the place of is not settled a second time.
+                val handle = if (session.over) null else play()
+                if (handle != null) {
+                    val result = client.library.finishPlaybackSession(handle, r.positionMs, r.durationMs)
+                    // Progress is otherwise saved without a word. A stop that was lost is worth one.
+                    if (!stale()) {
+                        if (result == LibraryWriteResult.Offline) messages.tryEmit(PROGRESS_NOT_SAVED)
+                        if (result is LibraryWriteResult.NotSaved && !result.playIsOver) messages.tryEmit(PROGRESS_REFUSED)
+                    }
                 }
             }
             PlaybackMoment.Resumed -> Unit

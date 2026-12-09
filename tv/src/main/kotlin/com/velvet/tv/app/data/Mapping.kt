@@ -123,6 +123,13 @@ fun episodeOfVideo(videos: List<VideoEpisode>, videoId: String): EpisodeRef? =
  */
 val LibraryWriteResult.kept: Boolean get() = this == LibraryWriteResult.Saved || this is LibraryWriteResult.SavedWithoutEpisodeBitfield
 
+/**
+ * The data layer has closed the play this write was for: it was finished, or
+ * another play of the same title took its place. Nothing is wrong and nothing
+ * is to be tried again; the play simply gets no more writes.
+ */
+val LibraryWriteResult.playIsOver: Boolean get() = this is LibraryWriteResult.NotSaved && reason == "play_session_closed"
+
 /** How the data layer answered a change to the library, as the screens put it. */
 fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
     LibraryWriteResult.Saved, is LibraryWriteResult.SavedWithoutEpisodeBitfield -> WriteOutcome.Saved

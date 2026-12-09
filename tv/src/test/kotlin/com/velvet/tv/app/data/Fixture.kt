@@ -2,10 +2,12 @@ package com.velvet.tv.app.data
 
 import com.velvet.core.data.AccountRepository
 import com.velvet.core.data.CatalogRepository
+import com.velvet.core.data.CredentialsNotPersistedException
 import com.velvet.core.data.LibraryRepository
 import com.velvet.core.data.LibrarySyncOutcome
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.MetaRepository
+import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.model.MetaItem
 import com.velvet.core.data.StreamRepository
 import com.velvet.core.data.VelvetDataClient
@@ -65,18 +67,30 @@ internal class RecordingLibrary(private val real: LibraryRepository) : LibraryRe
     override suspend fun markWatched(item: MetaPreview, watched: Boolean, videoId: String?): LibraryWriteResult =
         markAnswer ?: real.markWatched(item, watched, videoId)
 
-    override suspend fun recordPlaybackProgress(
-        item: MetaPreview, positionMs: Long, durationMs: Long, videoId: String?, isSeek: Boolean, isNewPlaySession: Boolean,
-    ): LibraryWriteResult {
+    /** Every play opened with the data layer: whether as a new one, and for which video. */
+    val opens = mutableListOf<String>()
+
+    /** How many of the next attempts to open a play fail. */
+    var opensThatFail = 0
+
+    override suspend fun openPlaySession(item: MetaPreview, videoId: String?, isNewPlay: Boolean): PlaySessionHandle {
+        if (opensThatFail > 0) {
+            opensThatFail--
+            throw java.io.IOException("open")
+        }
+        return real.openPlaySession(item, videoId, isNewPlay).also { opens += "new=${it.isNewPlay} video=${it.videoId}" }
+    }
+
+    override suspend fun recordPlaybackProgress(handle: PlaySessionHandle, positionMs: Long, durationMs: Long, isSeek: Boolean): LibraryWriteResult {
         delay(recordTakesMs)
         val answer = answers.removeFirstOrNull() ?: LibraryWriteResult.Saved
-        calls += "record pos=$positionMs seek=$isSeek new=$isNewPlaySession video=$videoId" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
+        calls += "record pos=$positionMs seek=$isSeek" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
         return answer
     }
 
-    override suspend fun finishPlaybackSession(item: MetaPreview, positionMs: Long, durationMs: Long, videoId: String?): LibraryWriteResult {
+    override suspend fun finishPlaybackSession(handle: PlaySessionHandle, positionMs: Long, durationMs: Long): LibraryWriteResult {
         val answer = answers.removeFirstOrNull() ?: LibraryWriteResult.Saved
-        calls += "finish pos=$positionMs video=$videoId" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
+        calls += "finish pos=$positionMs" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
         return answer
     }
 }
@@ -113,6 +127,9 @@ internal class Fixture(
     /** What a sign-out asked of the data layer, in order, and what the TV had on record when it logged out. */
     val signOutCalls = mutableListOf<String>()
 
+    /** The data layer cannot write the removal of credentials to disk, and says so. */
+    var credentialsCannotBeWritten = false
+
     /** Trakt does not answer: disconnecting it fails. */
     var traktCannotBeReached = false
 
@@ -143,12 +160,14 @@ internal class Fixture(
             override suspend fun disconnectTrakt() {
                 signOutCalls += "disconnectTrakt with ${owner.scope} on record"
                 if (traktCannotBeReached) throw java.io.IOException("trakt")
+                if (credentialsCannotBeWritten) throw CredentialsNotPersistedException("trakt_disconnect")
                 fake.account.disconnectTrakt()
             }
 
             override suspend fun signOutStremio() {
                 signOutCalls += "signOutStremio with ${owner.scope} on record"
                 if (logoutFails) throw java.io.IOException("logout")
+                if (credentialsCannotBeWritten) throw CredentialsNotPersistedException("stremio_sign_out")
                 fake.account.signOutStremio()
                 // As the data layer does: after the logout it reports no user.
                 this@Fixture.account.value = noUser

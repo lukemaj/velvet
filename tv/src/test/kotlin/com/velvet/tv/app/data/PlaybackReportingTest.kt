@@ -41,12 +41,14 @@ class PlaybackReportingTest {
 
         assertEquals(
             listOf(
-                "record pos=0 seek=false new=true video=null",
-                "record pos=40000 seek=false new=false video=null",
-                "finish pos=$film video=null",
+                "record pos=0 seek=false",
+                "record pos=40000 seek=false",
+                "finish pos=$film",
             ),
             f.library.calls,
         )
+        // One play, opened once, as a new one: it began at the very start.
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
     }
 
     @Test
@@ -59,9 +61,10 @@ class PlaybackReportingTest {
 
         // The data layer hears which episode this is before it is asked to settle it.
         assertEquals(
-            listOf("record pos=0 seek=false new=true video=tt0000002:2:4", "finish pos=12000 video=tt0000002:2:4"),
+            listOf("record pos=0 seek=false", "finish pos=12000"),
             f.library.calls,
         )
+        assertEquals(listOf("new=true video=tt0000002:2:4"), f.library.opens)
     }
 
     @Test
@@ -76,13 +79,15 @@ class PlaybackReportingTest {
 
         assertEquals(
             listOf(
-                "record pos=3000000 seek=false new=true video=null",
-                "record pos=2990000 seek=true new=false video=null",
-                "record pos=0 seek=true new=false video=null",
-                "finish pos=0 video=null",
+                "record pos=3000000 seek=false",
+                "record pos=2990000 seek=true",
+                "record pos=0 seek=true",
+                "finish pos=0",
             ),
             f.library.calls,
         )
+        // It began in the middle: a resumed play, whose time already watched is kept.
+        assertEquals(listOf("new=false video=tt0000001"), f.library.opens)
     }
 
     @Test
@@ -96,13 +101,15 @@ class PlaybackReportingTest {
 
         assertEquals(
             listOf(
-                "record pos=0 seek=false new=true video=null",
-                "finish pos=$film video=null",
-                "record pos=0 seek=false new=true video=null",
-                "record pos=60000 seek=false new=false video=null",
+                "record pos=0 seek=false",
+                "finish pos=$film",
+                "record pos=0 seek=false",
+                "record pos=60000 seek=false",
             ),
             f.library.calls,
         )
+        // Each play has its own handle.
+        assertEquals(listOf("new=true video=tt0000001", "new=true video=tt0000001"), f.library.opens)
     }
 
     // ---- order ----
@@ -123,15 +130,15 @@ class PlaybackReportingTest {
         assertEquals("nothing may overtake the first write", emptyList<String>(), f.library.calls)
         advanceTimeBy(1_000L)
         runCurrent()
-        assertEquals(listOf("record pos=0 seek=false new=true video=null"), f.library.calls)
+        assertEquals(listOf("record pos=0 seek=false"), f.library.calls)
         // The adapter works in the background scope, which only moves when time is moved for it.
         advanceTimeBy(60_000L)
         runCurrent()
         assertEquals(
             listOf(
-                "record pos=0 seek=false new=true video=null",
-                "record pos=20000 seek=false new=false video=null",
-                "finish pos=20000 video=null",
+                "record pos=0 seek=false",
+                "record pos=20000 seek=false",
+                "finish pos=20000",
             ),
             f.library.calls,
         )
@@ -150,10 +157,12 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Progress, 20_000L))
 
         assertEquals(
-            // Only the report that starts the play says "new". The retry is an ordinary write.
-            listOf("record pos=0 seek=false new=true video=null -> Offline", "record pos=10000 seek=false new=false video=null"),
+            listOf("record pos=0 seek=false -> Offline", "record pos=10000 seek=false"),
             f.library.calls,
         )
+        // The write is tried again on the play that is already open: it is not opened, and so
+        // not called new, a second time.
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
     }
 
     @Test
@@ -201,7 +210,7 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Stopped, 50_000L))
         advanceTimeBy(60_000L)
         runCurrent()
-        assertEquals(listOf("record pos=0 seek=false new=true video=null", "finish pos=50000 video=null"), f.library.calls)
+        assertEquals(listOf("record pos=0 seek=false", "finish pos=50000"), f.library.calls)
     }
 
     @Test
@@ -212,7 +221,7 @@ class PlaybackReportingTest {
         f.real.signOut()
         send.report(report(PlaybackMoment.Stopped, 50_000L))
 
-        assertEquals(listOf("record pos=0 seek=false new=true video=null"), f.library.calls)
+        assertEquals(listOf("record pos=0 seek=false"), f.library.calls)
     }
 
     @Test
@@ -230,7 +239,7 @@ class PlaybackReportingTest {
         f.account.value = Fixture.signedInAs("user-a")
         send.report(report(PlaybackMoment.Started, 0L))
         send.report(report(PlaybackMoment.Stopped, 60_000L))
-        assertEquals(listOf("record pos=0 seek=false new=true video=null", "finish pos=60000 video=null"), f.library.calls)
+        assertEquals(listOf("record pos=0 seek=false", "finish pos=60000"), f.library.calls)
     }
 
     @Test
@@ -243,5 +252,62 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Progress, 10_000L, season = 1, episode = 2))
 
         assertEquals(1, f.library.calls.size)
+    }
+
+    @Test
+    fun aPlayThatCouldNotBeOpenedIsOpenedByTheNextWrite() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.library.opensThatFail = 1
+        val send = f.real.data.playback
+        send.report(report(PlaybackMoment.Started, 0L))
+        assertEquals(emptyList<String>(), f.library.calls)
+        send.report(report(PlaybackMoment.Progress, 10_000L))
+        send.report(report(PlaybackMoment.Stopped, 15_000L))
+
+        // Still a new play, as it began: the failed attempt changes nothing about that.
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
+        assertEquals(listOf("record pos=10000 seek=false", "finish pos=15000"), f.library.calls)
+    }
+
+    @Test
+    fun aPlayTheDataLayerHasClosedGetsNoMoreWritesAndNoComplaint() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = adapter(backgroundScope, dispatcher)
+        val said = mutableListOf<String>()
+        backgroundScope.launch(dispatcher) { f.real.messages.collect { said += it } }
+        val send = f.real.data.playback
+        send.report(report(PlaybackMoment.Started, 0L))
+        // Another play of the same title took this one's place, on this TV or by a second player.
+        f.library.answers += LibraryWriteResult.NotSaved("play_session_closed")
+        send.report(report(PlaybackMoment.Progress, 40_000L))
+        send.report(report(PlaybackMoment.Progress, 80_000L))
+        send.report(report(PlaybackMoment.Paused, 90_000L))
+        send.report(report(PlaybackMoment.Stopped, 90_000L))
+
+        assertEquals(
+            listOf("record pos=0 seek=false", "record pos=40000 seek=false -> NotSaved(reason=play_session_closed)"),
+            f.library.calls,
+        )
+        assertEquals("it is not an error, and the viewer is not told of one", emptyList<String>(), said)
+
+        // The same when it is the stop itself that finds the play closed.
+        send.report(report(PlaybackMoment.Started, 0L))
+        f.library.answers += LibraryWriteResult.NotSaved("play_session_closed")
+        send.report(report(PlaybackMoment.Stopped, 30_000L))
+        assertEquals("finish pos=30000 -> NotSaved(reason=play_session_closed)", f.library.calls.last())
+        assertEquals(emptyList<String>(), said)
+    }
+
+    @Test
+    fun aStopTheDataLayerRefusedForAnotherReasonIsMentioned() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = adapter(backgroundScope, dispatcher)
+        val said = mutableListOf<String>()
+        backgroundScope.launch(dispatcher) { f.real.messages.collect { said += it } }
+        val send = f.real.data.playback
+        f.library.answers += listOf(LibraryWriteResult.Saved, LibraryWriteResult.NotSaved("meta_unreachable"))
+        send.report(report(PlaybackMoment.Started, 0L))
+        send.report(report(PlaybackMoment.Stopped, 60_000L))
+        assertEquals(listOf("Progress not saved"), said)
     }
 }

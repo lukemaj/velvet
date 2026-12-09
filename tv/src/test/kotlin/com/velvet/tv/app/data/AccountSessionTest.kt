@@ -383,6 +383,30 @@ class AccountSessionTest {
     }
 
     @Test
+    fun credentialsThatCannotBeRemovedFromDiskKeepTheSignOutUnfinished() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored()
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        // The data layer cannot write the sign-out to disk and says so: nothing changed, the account is still signed in.
+        f.credentialsCannotBeWritten = true
+
+        f.real.signOut()
+
+        assertEquals(3, f.signOutCalls.count { it.startsWith("signOutStremio") })
+        assertEquals(AccountOwner.SIGN_OUT_DUE, f.owner.scope)
+        assertEquals("the app stays on the finishing screen", RealData.Gate.FinishingSignOut, f.real.gate.value)
+        assertFalse("and the account, though still signed in underneath, is not shown again", f.real.accountKnown)
+        assertEquals(0, stored.wipes)
+
+        // The disk takes it at the next try.
+        f.credentialsCannotBeWritten = false
+        f.real.retryPending()
+        assertEquals(1, stored.wipes)
+        assertNull(f.owner.scope)
+        assertEquals(RealData.Gate.SignedOut, f.real.gate.value)
+    }
+
+    @Test
     fun anotherUserInPlaceOfTheLastWaitsForThatOnesTraktToo() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val stored = Stored()
