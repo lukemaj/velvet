@@ -45,6 +45,7 @@ interface DetailsNavigator {
         episode: Int?,
         selectedSource: SourceOption?,
         sourceChosen: Boolean = false,
+        previousSources: List<SourceOption> = emptyList(),
     )
 
     /** Removes that screen from the stack, wherever it sits by now. */
@@ -120,6 +121,7 @@ class DetailsState(
                             current?.second,
                             sources.getOrNull(sourceIndex).takeIf { sourcesLoaded },
                             sourceChosen = sourcesLoaded && pickedHere,
+                            previousSources = if (sourcesLoaded) sources else emptyList(),
                         )
                         1 -> openSheet()
                         // The buttons show what the data layer holds, so a change that was not

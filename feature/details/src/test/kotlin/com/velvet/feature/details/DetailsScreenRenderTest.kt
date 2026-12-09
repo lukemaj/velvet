@@ -203,6 +203,7 @@ class DetailsScreenRenderTest {
                 episode: Int?,
                 selectedSource: com.velvet.feature.api.SourceOption?,
                 sourceChosen: Boolean,
+                previousSources: List<com.velvet.feature.api.SourceOption>,
             ) = Unit
             override fun message(text: String) = Unit
         }

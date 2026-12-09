@@ -462,4 +462,44 @@ class AppNavigatorTest {
             player2.source?.externalSubtitles?.map { it.url },
         )
     }
+
+    @Test
+    fun rotatedSecondMirrorWithUnchangedFirstMirrorPlaysRotatedSecondMirrorFromDetails() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val mirror1 = com.velvet.feature.api.SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
+            bingeGroup = "harbor-1080",
+            refreshKey = "harbor-key",
+        )
+        val mirror2V1 = mirror1.copy(id = "s1", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"))
+        val mirror2V2 = mirror1.copy(id = "s1", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
+
+        val base = f.real.data
+        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(mirror1, mirror2V1)
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
+                base.titles.playback(titleId, season, episode)?.copy(sources = listOf(mirror1, mirror2V2))
+        }
+        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
+
+        nav.openDetails("movie:tt9000001")
+        runCurrent()
+        // Select the second mirror in the Source sheet and press Play.
+        nav.onKey(RemoteKey.Right) // Source button
+        nav.onKey(RemoteKey.Enter) // open sheet
+        nav.onKey(RemoteKey.Down)  // mirror2
+        nav.onKey(RemoteKey.Enter) // pick mirror2
+        nav.onKey(RemoteKey.Left)  // Play
+        nav.onKey(RemoteKey.Enter) // Play
+        runCurrent()
+
+        val player = nav.top!!.state as PlayerState
+        assertEquals(
+            "Player resolves rotated second mirror instead of unchanged first mirror",
+            "https://cdn.invalid/mirror2.mp4?token=v2",
+            (player.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
+    }
 }
