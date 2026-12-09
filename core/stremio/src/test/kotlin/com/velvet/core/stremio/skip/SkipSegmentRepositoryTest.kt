@@ -173,10 +173,10 @@ class SkipSegmentRepositoryTest {
     @Test
     fun containerChaptersMergeWithHighestPriorityAndWorkWithoutRemoteIds() = runBlocking {
         val chapters = listOf(
-            ContainerChapter("Opening", 0, 90_000),
-            ContainerChapter("Episode", 90_000, 1_200_000),
-            ContainerChapter("End Credits", 1_200_000, 1_300_000),
-            ContainerChapter("Post-Credits Scene", 1_300_000, 1_340_000),
+            ContainerChapter.fromMs("Opening", 0, 90_000),
+            ContainerChapter.fromMs("Episode", 90_000, 1_200_000),
+            ContainerChapter.fromMs("End Credits", 1_200_000, 1_300_000),
+            ContainerChapter.fromMs("Post-Credits Scene", 1_300_000, 1_340_000),
         )
         // Without any remote IDs, chapters alone still produce skip segments with zero HTTP requests.
         val chaptersOnly = repository().load(
@@ -203,9 +203,9 @@ class SkipSegmentRepositoryTest {
                 episode = SkipQuery.Episode(1, 1),
                 durationMs = 1_400_000,
                 chapters = listOf(
-                    ContainerChapter("Opening", 5_000, 85_000),
-                    ContainerChapter("Episode", 85_000, 1_360_000),
-                    ContainerChapter("Post-Credits Scene", 1_360_000, 1_390_000),
+                    ContainerChapter.fromMs("Opening", 5_000, 85_000),
+                    ContainerChapter.fromMs("Episode", 85_000, 1_360_000),
+                    ContainerChapter.fromMs("Post-Credits Scene", 1_360_000, 1_390_000),
                 ),
             ),
         )

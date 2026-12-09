@@ -484,11 +484,11 @@ class PlayerM4WiringTest {
     @Test
     fun containerChaptersLoadWithoutRemoteIdsStopBeforePostCreditsAndNeverSeekBackward() = runTest {
         val chapters = listOf(
-            ContainerChapter("Opening", 0L, 4_000L),
-            ContainerChapter("Episode", 4_000L, 12_000L),
-            ContainerChapter("End Credits", 12_000L, 16_000L),
-            ContainerChapter("Post-Credits Scene", 16_000L, 18_000L),
-            ContainerChapter("Credits", 18_000L, 20_000L),
+            ContainerChapter.fromMs("Opening", 0L, 4_000L),
+            ContainerChapter.fromMs("Episode", 4_000L, 12_000L),
+            ContainerChapter.fromMs("End Credits", 12_000L, 16_000L),
+            ContainerChapter.fromMs("Post-Credits Scene", 16_000L, 18_000L),
+            ContainerChapter.fromMs("Credits", 18_000L, 20_000L),
         )
         val localItem = sampleItem(imdbId = null).copy(imdbId = null, malId = null, kitsuId = null, kitsuEpisode = null)
         val engine = FakeEngine(measuredDurationMs = 20_000L, initialTracks = sampleTracks, posMs = 1_000L).apply {
@@ -578,7 +578,7 @@ class PlayerM4WiringTest {
         runCurrent()
         assertTrue("no remote ids and no chapters yet -> skip loader not called", queries.isEmpty())
 
-        engine.chapters = listOf(ContainerChapter("Opening", 0L, 4_000L), ContainerChapter("Episode", 4_000L, 20_000L))
+        engine.chapters = listOf(ContainerChapter.fromMs("Opening", 0L, 4_000L), ContainerChapter.fromMs("Episode", 4_000L, 20_000L))
         state.syncPlaybackMetadata()
         runCurrent()
         assertEquals(1, queries.size)
@@ -1869,8 +1869,8 @@ class PlayerM4WiringTest {
 
         // Container chapters arrive saying Opening ends at 1:30 (90s), while remote said 2:00 (120s).
         engine.chapters = listOf(
-            ContainerChapter("Opening", startMs = 0L),
-            ContainerChapter("Episode", startMs = 90_000L),
+            ContainerChapter.fromMs("Opening", startMs = 0L),
+            ContainerChapter.fromMs("Episode", startMs = 90_000L),
         )
         state.syncPlaybackMetadata()
         runCurrent()
@@ -1902,8 +1902,8 @@ class PlayerM4WiringTest {
         state2.hiddenPoll()
         assertTrue(state2.skipPromptVisible)
         engine2.chapters = listOf(
-            ContainerChapter("Opening", startMs = 0L),
-            ContainerChapter("Episode", startMs = 90_000L),
+            ContainerChapter.fromMs("Opening", startMs = 0L),
+            ContainerChapter.fromMs("Episode", startMs = 90_000L),
         )
         state2.onRemoteKey(RemoteKey.Up)
         state2.onRemoteKey(RemoteKey.Enter)

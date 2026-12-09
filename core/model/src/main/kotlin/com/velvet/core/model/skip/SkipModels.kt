@@ -53,15 +53,35 @@ data class SkipSegment(
 )
 
 /**
- * A chapter from the container: its title, where it starts, its explicit end when the container
- * provides one (for example Matroska `ChapterTimeEnd`), and any nested sub-chapters.
+ * A chapter from the container: its title, where it starts in nanoseconds, its explicit end in
+ * nanoseconds when the container provides one (for example Matroska `ChapterTimeEnd`), and any
+ * nested sub-chapters.
  */
 data class ContainerChapter(
     val title: String?,
-    val startMs: Long,
-    val endMs: Long? = null,
+    val startNs: Long,
+    val endNs: Long? = null,
     val children: List<ContainerChapter> = emptyList(),
-)
+) {
+    val startMs: Long get() = startNs / NS_PER_MS
+    val endMs: Long? get() = endNs?.let { it / NS_PER_MS }
+
+    companion object {
+        const val NS_PER_MS = 1_000_000L
+
+        fun fromMs(
+            title: String?,
+            startMs: Long,
+            endMs: Long? = null,
+            children: List<ContainerChapter> = emptyList(),
+        ): ContainerChapter = ContainerChapter(
+            title = title,
+            startNs = startMs * NS_PER_MS,
+            endNs = endMs?.let { it * NS_PER_MS },
+            children = children,
+        )
+    }
+}
 
 /** Cached Kitsu-to-MyAnimeList mapping; a null [malId] records a confirmed missing mapping. */
 data class KitsuMalCacheEntry(

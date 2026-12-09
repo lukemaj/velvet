@@ -356,8 +356,8 @@ class ScreenRegressionTest {
                 assertTrue("no skip query before chapters arrive", loadedQueries.isEmpty())
 
                 engine.chapters = listOf(
-                    com.velvet.core.model.skip.ContainerChapter("Opening", 0L, 4_000L),
-                    com.velvet.core.model.skip.ContainerChapter("Episode", 4_000L, 20_000L),
+                    com.velvet.core.model.skip.ContainerChapter.fromMs("Opening", 0L, 4_000L),
+                    com.velvet.core.model.skip.ContainerChapter.fromMs("Episode", 4_000L, 20_000L),
                 )
                 compose.waitForIdle()
 

@@ -231,14 +231,14 @@ private fun parseNeroChplPayload(data: ByteArray, start: Int, end: Int): List<Co
         pos += 8
         if (pos >= end) {
             if (ts100ns >= 0L) {
-                chapters += ContainerChapter(title = null, startMs = ts100ns / 10_000L)
+                chapters += ContainerChapter(title = null, startNs = chplTimestampToNs(ts100ns))
             }
             return chapters
         }
         val titleLen = data[pos++].toInt() and 0xFF
         if (pos + titleLen > end) {
             if (ts100ns >= 0L) {
-                chapters += ContainerChapter(title = null, startMs = ts100ns / 10_000L)
+                chapters += ContainerChapter(title = null, startNs = chplTimestampToNs(ts100ns))
             }
             return chapters
         }
@@ -249,11 +249,14 @@ private fun parseNeroChplPayload(data: ByteArray, start: Int, end: Int): List<Co
         val title = decodeUtf8OrNull(data, pos, trimmedEnd - pos)
         pos += titleLen
         if (ts100ns >= 0L) {
-            chapters += ContainerChapter(title = title, startMs = ts100ns / 10_000L)
+            chapters += ContainerChapter(title = title, startNs = chplTimestampToNs(ts100ns))
         }
     }
     return chapters
 }
+
+private fun chplTimestampToNs(ts100ns: Long): Long =
+    if (ts100ns > Long.MAX_VALUE / 100L) Long.MAX_VALUE else ts100ns * 100L
 
 private fun decodeUtf8OrNull(data: ByteArray, offset: Int, length: Int): String? {
     if (length <= 0) return null

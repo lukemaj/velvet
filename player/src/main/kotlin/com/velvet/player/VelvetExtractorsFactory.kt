@@ -561,23 +561,10 @@ internal class TrackFlagsMatroskaExtractor(
                 val draft = chapterStack.removeLastOrNull() ?: return
                 val valid = !draft.hidden && draft.enabled && !draft.hasExternalSegment && draft.startNs != null
                 if (!valid) return
-                val startNs = draft.startNs!!
-                val startMs = startNs / 1_000_000L
-                // Preserve inverted ends (strictly < startMs, even when within the same millisecond)
-                // so the chapter-table validator rejects malformed tables instead of falling back to
-                // duration, and compute non-inverted endMs from nanosecond duration so a 999.2 ms
-                // interval never inflates to 1_000 ms under independent floor truncation.
-                val endMs = draft.endNs?.let { endNs ->
-                    if (endNs < startNs) {
-                        minOf(endNs / 1_000_000L, startMs - 1L)
-                    } else {
-                        startMs + (endNs - startNs) / 1_000_000L
-                    }
-                }
                 val chapter = ContainerChapter(
                     title = selectChapterTitle(draft.displays),
-                    startMs = startMs,
-                    endMs = endMs,
+                    startNs = draft.startNs!!,
+                    endNs = draft.endNs,
                     children = draft.children.toList(),
                 )
                 if (chapterStack.isEmpty()) {

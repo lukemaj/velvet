@@ -115,11 +115,11 @@ class ContainerChaptersTest {
         val chapters = extractChaptersViaExoPlayer("chapters-16x16-20s.mkv")
         assertEquals(
             listOf(
-                ContainerChapter("Opening", 0L, 4_000L),
-                ContainerChapter("Episode", 4_000L, 12_000L),
-                ContainerChapter("End Credits", 12_000L, 16_000L),
-                ContainerChapter("Post-Credits Scene", 16_000L, 18_000L),
-                ContainerChapter("Credits", 18_000L, 20_000L),
+                ContainerChapter.fromMs("Opening", 0L, 4_000L),
+                ContainerChapter.fromMs("Episode", 4_000L, 12_000L),
+                ContainerChapter.fromMs("End Credits", 12_000L, 16_000L),
+                ContainerChapter.fromMs("Post-Credits Scene", 16_000L, 18_000L),
+                ContainerChapter.fromMs("Credits", 18_000L, 20_000L),
             ),
             chapters,
         )
@@ -141,11 +141,11 @@ class ContainerChaptersTest {
         val chapters = extractChaptersViaExoPlayer("chapters-16x16-20s.mp4")
         assertEquals(
             listOf(
-                ContainerChapter("Opening", 0L),
-                ContainerChapter("Episode", 4_000L),
-                ContainerChapter("End Credits", 12_000L),
-                ContainerChapter("Post-Credits Scene", 16_000L),
-                ContainerChapter("Credits", 18_000L),
+                ContainerChapter.fromMs("Opening", 0L),
+                ContainerChapter.fromMs("Episode", 4_000L),
+                ContainerChapter.fromMs("End Credits", 12_000L),
+                ContainerChapter.fromMs("Post-Credits Scene", 16_000L),
+                ContainerChapter.fromMs("Credits", 18_000L),
             ),
             chapters,
         )
@@ -333,13 +333,13 @@ class ContainerChaptersTest {
         }
         assertEquals(
             listOf(
-                ContainerChapter(
+                ContainerChapter.fromMs(
                     "Opening",
                     0L,
                     40_000L,
-                    children = listOf(ContainerChapter("Nested Sub", 5_000L, null)),
+                    children = listOf(ContainerChapter.fromMs("Nested Sub", 5_000L, null)),
                 ),
-                ContainerChapter(null, 40_000L, 120_000L),
+                ContainerChapter.fromMs(null, 40_000L, 120_000L),
             ),
             captured,
         )
@@ -364,7 +364,7 @@ class ContainerChaptersTest {
         val chplBox = mp4Box("chpl", chplPayload)
         val parsed = parseNeroChplFromUdta(chplBox, 0, chplBox.size)
         assertEquals(
-            listOf(ContainerChapter("Intro", 0L), ContainerChapter("Story", 30_000L)),
+            listOf(ContainerChapter.fromMs("Intro", 0L), ContainerChapter.fromMs("Story", 30_000L)),
             parsed,
         )
 
@@ -429,7 +429,7 @@ class ContainerChaptersTest {
             ebmlElement(0x1043A770, orderedExternalEdition + mixedNonOrderedEdition),
         )
         assertEquals(
-            listOf(ContainerChapter("End Credits", 1_200_000L, 1_300_000L)),
+            listOf(ContainerChapter.fromMs("End Credits", 1_200_000L, 1_300_000L)),
             extractMkvChaptersFromBytes(fallbackStream),
         )
     }
@@ -514,7 +514,7 @@ class ContainerChaptersTest {
         wrapped.read(DefaultExtractorInput(ds, 0L, moovBox.size.toLong()), PositionHolder())
 
         assertEquals(
-            listOf(ContainerChapter("Opening", 0L), ContainerChapter("Episode", 90_000L)),
+            listOf(ContainerChapter.fromMs("Opening", 0L), ContainerChapter.fromMs("Episode", 90_000L)),
             captured,
         )
     }
@@ -571,11 +571,11 @@ class ContainerChaptersTest {
         val chapters = extractMkvChaptersFromBytes(stream)
         assertEquals(
             listOf(
-                ContainerChapter(
+                ContainerChapter.fromMs(
                     "End Credits",
                     1_200_000L,
                     1_440_000L,
-                    children = listOf(ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L)),
+                    children = listOf(ContainerChapter.fromMs("Mid-credits scene", 1_250_000L, 1_290_000L)),
                 ),
             ),
             chapters,
@@ -615,11 +615,11 @@ class ContainerChaptersTest {
         val chapters = extractMkvChaptersFromBytes(stream)
         assertEquals(
             listOf(
-                ContainerChapter(
+                ContainerChapter.fromMs(
                     "Chapter 12",
                     1_080_000L,
                     1_440_000L,
-                    children = listOf(ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L)),
+                    children = listOf(ContainerChapter.fromMs("Mid-credits scene", 1_250_000L, 1_290_000L)),
                 ),
             ),
             chapters,
@@ -1220,6 +1220,112 @@ class ContainerChaptersTest {
     }
 
     @Test
+    fun sameMillisecondAndSameTimestampNextChapterBoundsOpenEndedCredits() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+
+        // 1. Round-10 fixture: in a 24-minute episode, open-ended End Credits at 21:00.0003
+        //    followed by Episode at 21:00.0008 (0.5 ms apart, same millisecond) must be bounded
+        //    by Episode and dropped under the < 1 s rule rather than falling back to 24:00.
+        val creditsAt21000003 = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_300_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val episodeAt21000008 = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_800_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Episode")),
+        )
+        val sameMsStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, creditsAt21000003 + episodeAt21000008)),
+        )
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(extractMkvChaptersFromBytes(sameMsStream), 1_440_000L),
+                1_440_000L,
+            ),
+        )
+
+        // 2. Exact same nanosecond start: open-ended End Credits at 21:00.0000 followed by Episode
+        //    at 21:00.0000 must also be bounded (>=, not >) and yield no credits skip.
+        val creditsAtExact2100 = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val episodeAtExact2100 = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Episode")),
+        )
+        val sameNsStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, creditsAtExact2100 + episodeAtExact2100)),
+        )
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(extractMkvChaptersFromBytes(sameNsStream), 1_440_000L),
+                1_440_000L,
+            ),
+        )
+
+        // 3. Parent and child sharing an exact sub-ms nanosecond end (24:00.0005) stay well-formed
+        //    and produce the expected credits skip instead of disagreeing on rounded end ms.
+        val sharedSubMsEndParent = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_100_000L) +
+                ebmlUint(0x92, 1_440_000_500_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Closing")) +
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 1_260_000_900_000L) +
+                        ebmlUint(0x92, 1_440_000_500_000L) +
+                        ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+                ),
+        )
+        val sharedSubMsEndStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, sharedSubMsEndParent)),
+        )
+        assertEquals(
+            listOf(SkipSegment(CREDITS, 1_260_001L, 1_440_000L, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(extractMkvChaptersFromBytes(sharedSubMsEndStream), 1_440_000L),
+                1_440_000L,
+            ),
+        )
+
+        // 4. MP4 Nero chpl same-millisecond boundary (100-ns precision): End Credits at 21:00.0003
+        //    followed by Episode at 21:00.0008 must also yield no credits skip.
+        val chplPayload = ByteArrayOutputStream().apply {
+            write(0)
+            write(byteArrayOf(0, 0, 0))
+            write(2)
+            write(longToBeBytes(12_600_003_000L)) // 21:00.0003 in 100-ns units
+            write(11)
+            write("End Credits".toByteArray(Charsets.UTF_8))
+            write(longToBeBytes(12_600_008_000L)) // 21:00.0008 in 100-ns units
+            write(7)
+            write("Episode".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        val chplBox = mp4Box("chpl", chplPayload)
+        val chplChapters = parseNeroChplFromUdta(chplBox, 0, chplBox.size)
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(chplChapters, 1_440_000L),
+                1_440_000L,
+            ),
+        )
+    }
+
+    @Test
     fun mp4ChplTruncatedAndUnreadableTitlesStillActAsBoundaries() {
         // Case 1: Entry 2 has a valid timestamp at 20:50 (1_250_000ms), but its title bytes are truncated.
         // It must still emit an unclassified boundary at 20:50 so End Credits ends at 20:50, not 24:00.
@@ -1238,8 +1344,8 @@ class ContainerChaptersTest {
         val truncatedChapters = parseNeroChplFromUdta(truncatedBox, 0, truncatedBox.size)
         assertEquals(
             listOf(
-                ContainerChapter("End Credits", 1_200_000L),
-                ContainerChapter(null, 1_250_000L),
+                ContainerChapter.fromMs("End Credits", 1_200_000L),
+                ContainerChapter.fromMs(null, 1_250_000L),
             ),
             truncatedChapters,
         )
@@ -1267,8 +1373,8 @@ class ContainerChaptersTest {
         val unreadableChapters = parseNeroChplFromUdta(unreadableBox, 0, unreadableBox.size)
         assertEquals(
             listOf(
-                ContainerChapter("Opening", 0L),
-                ContainerChapter(null, 90_000L),
+                ContainerChapter.fromMs("Opening", 0L),
+                ContainerChapter.fromMs(null, 90_000L),
             ),
             unreadableChapters,
         )

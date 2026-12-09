@@ -176,15 +176,15 @@ class SkipSegmentMergerTest {
     @Test
     fun chapterTitlesAreClassified() {
         val chapters = listOf(
-            ContainerChapter("Previously on", 0),
-            ContainerChapter("Opening Credits", 30_000),
-            ContainerChapter("Chapter 3", 90_000),
-            ContainerChapter("Prologue", 95_000),
-            ContainerChapter(null, 100_000),
-            ContainerChapter("End Credits", 1_200_000),
-            ContainerChapter("Post-Credits Scene", 1_300_000),
-            ContainerChapter("ED", 1_330_000),
-            ContainerChapter("Preview", 1_390_000),
+            ContainerChapter.fromMs("Previously on", 0),
+            ContainerChapter.fromMs("Opening Credits", 30_000),
+            ContainerChapter.fromMs("Chapter 3", 90_000),
+            ContainerChapter.fromMs("Prologue", 95_000),
+            ContainerChapter.fromMs(null, 100_000),
+            ContainerChapter.fromMs("End Credits", 1_200_000),
+            ContainerChapter.fromMs("Post-Credits Scene", 1_300_000),
+            ContainerChapter.fromMs("ED", 1_330_000),
+            ContainerChapter.fromMs("Preview", 1_390_000),
         )
         val expected = listOf(
             seg(CHAPTERS, RECAP, 0, 30_000),
@@ -198,24 +198,24 @@ class SkipSegmentMergerTest {
         // Open-ended INTRO/RECAP (no explicit end and no next chapter) is dropped; CREDITS stays open.
         assertEquals(
             emptyList<SkipEvidence>(),
-            SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("OP", 0)), null),
+            SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter.fromMs("OP", 0)), null),
         )
         assertEquals(
             listOf(seg(CHAPTERS, CREDITS, 1_300_000, null)),
-            SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("ED", 1_300_000)), null),
+            SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter.fromMs("ED", 1_300_000)), null),
         )
     }
 
     @Test
     fun storyChaptersThatMerelyContainASkipWordSayNothing() {
         val chapters = listOf(
-            ContainerChapter("Chapter 1", 0),
-            ContainerChapter("Alternate Ending", 80_000),
-            ContainerChapter("A Happy Ending", 85_000),
-            ContainerChapter("Next Time, Gadget", 88_000),
-            ContainerChapter("Previously Unseen Footage", 90_000),
-            ContainerChapter("The Opening Night", 93_000),
-            ContainerChapter("End Credits.", 98_000),
+            ContainerChapter.fromMs("Chapter 1", 0),
+            ContainerChapter.fromMs("Alternate Ending", 80_000),
+            ContainerChapter.fromMs("A Happy Ending", 85_000),
+            ContainerChapter.fromMs("Next Time, Gadget", 88_000),
+            ContainerChapter.fromMs("Previously Unseen Footage", 90_000),
+            ContainerChapter.fromMs("The Opening Night", 93_000),
+            ContainerChapter.fromMs("End Credits.", 98_000),
         )
         assertEquals(
             listOf(seg(CHAPTERS, CREDITS, 98_000, 100_000)),
@@ -227,7 +227,7 @@ class SkipSegmentMergerTest {
     fun creditsChaptersAroundTheFilmDoNotMakeItAProtectedScene() {
         // Two "Credits" chapters with the film between them: chapters name their scenes, so the
         // gap rule (for database sources) does not turn the film into a scene.
-        val chapters = listOf(ContainerChapter("Credits", 0), ContainerChapter("Story", 60_000), ContainerChapter("Credits", 5_000_000))
+        val chapters = listOf(ContainerChapter.fromMs("Credits", 0), ContainerChapter.fromMs("Story", 60_000), ContainerChapter.fromMs("Credits", 5_000_000))
         val evidence = SkipSegmentMerger.chapterEvidence(chapters, 5_400_000) + seg(INTRO_DB, RECAP, 70_000, 100_000)
         assertEquals(
             listOf(out(CREDITS, 0, 60_000, CHAPTERS), out(RECAP, 70_000, 100_000, INTRO_DB), out(CREDITS, 5_000_000, 5_400_000, CHAPTERS)),
@@ -238,10 +238,10 @@ class SkipSegmentMergerTest {
     @Test
     fun chaptersFeedTheMergerAndTheirSceneProtectsCredits() {
         val chapters = listOf(
-            ContainerChapter("Episode", 0),
-            ContainerChapter("Credits", 1_200_000),
-            ContainerChapter("Mid-credits scene", 1_250_000),
-            ContainerChapter("Credits", 1_280_000),
+            ContainerChapter.fromMs("Episode", 0),
+            ContainerChapter.fromMs("Credits", 1_200_000),
+            ContainerChapter.fromMs("Mid-credits scene", 1_250_000),
+            ContainerChapter.fromMs("Credits", 1_280_000),
         )
         val evidence = SkipSegmentMerger.chapterEvidence(chapters, 1_300_000) +
             seg(INTRO_DB, CREDITS, 1_190_000, 1_300_000)
@@ -256,7 +256,7 @@ class SkipSegmentMergerTest {
         // Sparse MKV chapter list: only Opening (0..90s) is marked, with explicit ChapterTimeEnd,
         // and no following chapter for the rest of the 24-minute episode. It must stop at 90s,
         // never jump to the end of the episode.
-        val sparse = listOf(ContainerChapter("Opening", startMs = 0, endMs = 90_000))
+        val sparse = listOf(ContainerChapter.fromMs("Opening", startMs = 0, endMs = 90_000))
         assertEquals(
             listOf(out(INTRO, 0, 90_000, CHAPTERS)),
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(sparse, 1_440_000), 1_440_000),
@@ -265,8 +265,8 @@ class SkipSegmentMergerTest {
         // Malformed ChapterTimeEnd extending past the next chapter's start is clamped to nextStart
         // so it never skips into the episode.
         val overlapping = listOf(
-            ContainerChapter("Opening", startMs = 0, endMs = 300_000),
-            ContainerChapter("Episode", startMs = 90_000, endMs = 1_300_000),
+            ContainerChapter.fromMs("Opening", startMs = 0, endMs = 300_000),
+            ContainerChapter.fromMs("Episode", startMs = 90_000, endMs = 1_300_000),
         )
         assertEquals(
             listOf(out(INTRO, 0, 90_000, CHAPTERS)),
@@ -275,9 +275,9 @@ class SkipSegmentMergerTest {
 
         // Malformed chapter tables (negative start time or inverted explicit end) produce no chapter skips.
         val malformed = listOf(
-            ContainerChapter("Recap", startMs = -5_000, endMs = 10_000),
-            ContainerChapter("Opening", startMs = 30_000, endMs = 10_000),
-            ContainerChapter("Episode", startMs = 90_000),
+            ContainerChapter.fromMs("Recap", startMs = -5_000, endMs = 10_000),
+            ContainerChapter.fromMs("Opening", startMs = 30_000, endMs = 10_000),
+            ContainerChapter.fromMs("Episode", startMs = 90_000),
         )
         assertEquals(
             emptyList<SkipSegment>(),
@@ -290,8 +290,8 @@ class SkipSegmentMergerTest {
         // 24-min MP4 with a single "Opening" chapter at 0 (no ChapterTimeEnd, no following chapter)
         // must drop the unbounded INTRO instead of producing 0..1440000 ms, so AniSkip's bounded
         // 0..90s intro wins. Same for an unbounded "Recap" chapter.
-        val singleOpening = listOf(ContainerChapter("Opening", startMs = 0))
-        val singleRecap = listOf(ContainerChapter("Recap", startMs = 0))
+        val singleOpening = listOf(ContainerChapter.fromMs("Opening", startMs = 0))
+        val singleRecap = listOf(ContainerChapter.fromMs("Recap", startMs = 0))
         assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(singleOpening, 1_440_000))
         assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(singleRecap, 1_440_000))
 
@@ -306,14 +306,14 @@ class SkipSegmentMergerTest {
         assertEquals(
             listOf(out(CREDITS, 1_350_000, 1_440_000, CHAPTERS)),
             SkipSegmentMerger.merge(
-                SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("End Credits", 1_350_000)), 1_440_000),
+                SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter.fromMs("End Credits", 1_350_000)), 1_440_000),
                 1_440_000,
             ),
         )
         assertEquals(
             listOf(out(PREVIEW, 1_400_000, 1_440_000, CHAPTERS)),
             SkipSegmentMerger.merge(
-                SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("Preview", 1_400_000)), 1_440_000),
+                SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter.fromMs("Preview", 1_400_000)), 1_440_000),
                 1_440_000,
             ),
         )
@@ -324,8 +324,8 @@ class SkipSegmentMergerTest {
         // Overlapping INTRO: chapters Opening 0..90s + Episode 90s vs remote INTRO 10..100s ->
         // conservative intersection starts at max(0, 10s) and ends at min(90s, 100s) = 90s, never 100s.
         val introChapters = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("Episode", startMs = 90_000),
+            ContainerChapter.fromMs("Opening", startMs = 0),
+            ContainerChapter.fromMs("Episode", startMs = 90_000),
         )
         assertEquals(
             listOf(out(INTRO, 10_000, 90_000, CHAPTERS)),
@@ -338,9 +338,9 @@ class SkipSegmentMergerTest {
         // Overlapping CREDITS: End Credits 21:00..22:30 -> Preview 22:30 vs remote 21:10..22:40 ->
         // ends at 22:30 (never skips 10 s into Preview), starts at 21:10.
         val creditsChapters = listOf(
-            ContainerChapter("Episode", startMs = 0),
-            ContainerChapter("End Credits", startMs = 1_260_000),
-            ContainerChapter("Preview", startMs = 1_350_000),
+            ContainerChapter.fromMs("Episode", startMs = 0),
+            ContainerChapter.fromMs("End Credits", startMs = 1_260_000),
+            ContainerChapter.fromMs("Preview", startMs = 1_350_000),
         )
         assertEquals(
             listOf(
@@ -356,8 +356,8 @@ class SkipSegmentMergerTest {
         // When chapter end is later than remote end (e.g. chapter Opening 0..120s vs AniSkip 0..90s),
         // conservative intersection still picks the earlier end (90s).
         val wideIntroChapters = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("Episode", startMs = 120_000),
+            ContainerChapter.fromMs("Opening", startMs = 0),
+            ContainerChapter.fromMs("Episode", startMs = 120_000),
         )
         assertEquals(
             listOf(out(INTRO, 0, 90_000, CHAPTERS)),
@@ -391,8 +391,8 @@ class SkipSegmentMergerTest {
         // Opening at 0:00 followed directly by End Credits at 21:00 with no remote source ->
         // Opening must be dropped instead of skipping 21 minutes into the episode.
         val openingThenCredits = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("End Credits", startMs = 1_260_000),
+            ContainerChapter.fromMs("Opening", startMs = 0),
+            ContainerChapter.fromMs("End Credits", startMs = 1_260_000),
         )
         assertEquals(
             listOf(out(CREDITS, 1_260_000, 1_440_000, CHAPTERS)),
@@ -401,16 +401,16 @@ class SkipSegmentMergerTest {
 
         // Even under 3 minutes, an inferred INTRO/RECAP whose next chapter is CREDITS or PREVIEW is dropped.
         val shortOpeningThenCredits = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("Credits", startMs = 90_000),
+            ContainerChapter.fromMs("Opening", startMs = 0),
+            ContainerChapter.fromMs("Credits", startMs = 90_000),
         )
         assertEquals(
             listOf(out(CREDITS, 90_000, 120_000, CHAPTERS)),
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(shortOpeningThenCredits, 120_000), 120_000),
         )
         val shortRecapThenPreview = listOf(
-            ContainerChapter("Recap", startMs = 0),
-            ContainerChapter("Preview", startMs = 60_000),
+            ContainerChapter.fromMs("Recap", startMs = 0),
+            ContainerChapter.fromMs("Preview", startMs = 60_000),
         )
         assertEquals(
             listOf(out(PREVIEW, 60_000, 120_000, CHAPTERS)),
@@ -419,16 +419,16 @@ class SkipSegmentMergerTest {
 
         // Any inferred INTRO/RECAP longer than 3 minutes (180_000 ms) is dropped; <= 3 minutes stays.
         val tooLongInferredIntro = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("Episode", startMs = 180_001),
+            ContainerChapter.fromMs("Opening", startMs = 0),
+            ContainerChapter.fromMs("Episode", startMs = 180_001),
         )
         assertEquals(
             emptyList<SkipSegment>(),
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(tooLongInferredIntro, 1_440_000), 1_440_000),
         )
         val exactlyThreeMinInferredIntro = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("Episode", startMs = 180_000),
+            ContainerChapter.fromMs("Opening", startMs = 0),
+            ContainerChapter.fromMs("Episode", startMs = 180_000),
         )
         assertEquals(
             listOf(out(INTRO, 0, 180_000, CHAPTERS)),
@@ -449,8 +449,8 @@ class SkipSegmentMergerTest {
     fun deduplicatesIdenticalAndContainedSameTypeSegments() {
         // Parent End Credits and nested Ending with identical bounds collapse into one segment.
         val identicalChapters = listOf(
-            ContainerChapter("End Credits", startMs = 1_200_000, endMs = 1_290_000),
-            ContainerChapter("Ending", startMs = 1_200_000, endMs = 1_290_000),
+            ContainerChapter.fromMs("End Credits", startMs = 1_200_000, endMs = 1_290_000),
+            ContainerChapter.fromMs("Ending", startMs = 1_200_000, endMs = 1_290_000),
         )
         assertEquals(
             listOf(out(CREDITS, 1_200_000, 1_290_000, CHAPTERS)),
@@ -491,14 +491,14 @@ class SkipSegmentMergerTest {
         // A malformed child of "Act 1" starting at 1230s is outside Act 1's sibling bound (60s), so
         // boundary collection must discard it just like walkLevel instead of shortening End Credits.
         val chapters = listOf(
-            ContainerChapter(
+            ContainerChapter.fromMs(
                 "Act 1",
                 startMs = 0L,
                 endMs = null,
-                children = listOf(ContainerChapter("Out of range", startMs = 1_230_000L)),
+                children = listOf(ContainerChapter.fromMs("Out of range", startMs = 1_230_000L)),
             ),
-            ContainerChapter("Act 2", startMs = 60_000L),
-            ContainerChapter("End Credits", startMs = 1_200_000L, endMs = 1_440_000L),
+            ContainerChapter.fromMs("Act 2", startMs = 60_000L),
+            ContainerChapter.fromMs("End Credits", startMs = 1_200_000L, endMs = 1_440_000L),
         )
         assertEquals(
             listOf(out(CREDITS, 1_200_000, 1_440_000, CHAPTERS)),
@@ -570,14 +570,14 @@ class SkipSegmentMergerTest {
     @Test
     fun chapterTreeValidatorRejectsMalformedTablesAndAcceptsWellFormedOnes() {
         val wellFormed = listOf(
-            ContainerChapter("Opening", 0, 90_000),
-            ContainerChapter(
+            ContainerChapter.fromMs("Opening", 0, 90_000),
+            ContainerChapter.fromMs(
                 "Closing",
                 1_260_000,
                 1_440_000,
                 children = listOf(
-                    ContainerChapter("End Credits", 1_260_000, 1_320_000),
-                    ContainerChapter("Post-Credits Scene", 1_320_000, 1_380_000),
+                    ContainerChapter.fromMs("End Credits", 1_260_000, 1_320_000),
+                    ContainerChapter.fromMs("Post-Credits Scene", 1_320_000, 1_380_000),
                 ),
             ),
         )
@@ -589,8 +589,8 @@ class SkipSegmentMergerTest {
 
         // 1. Inverted end < start.
         val invertedEnd = listOf(
-            ContainerChapter("End Credits", 1_260_000, 1_259_999),
-            ContainerChapter("Post-Credits Scene", 1_320_000, 1_380_000),
+            ContainerChapter.fromMs("End Credits", 1_260_000, 1_259_999),
+            ContainerChapter.fromMs("Post-Credits Scene", 1_320_000, 1_380_000),
         )
         assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(invertedEnd))
         assertEquals(
@@ -600,13 +600,13 @@ class SkipSegmentMergerTest {
 
         // 2. Child starting before parent.
         val childBeforeParent = listOf(
-            ContainerChapter(
+            ContainerChapter.fromMs(
                 "Closing",
                 1_260_000,
                 1_440_000,
                 children = listOf(
-                    ContainerChapter("End Credits", 1_230_000, 1_245_000),
-                    ContainerChapter("Post-Credits Scene", 1_320_000, 1_380_000),
+                    ContainerChapter.fromMs("End Credits", 1_230_000, 1_245_000),
+                    ContainerChapter.fromMs("Post-Credits Scene", 1_320_000, 1_380_000),
                 ),
             ),
         )
@@ -618,11 +618,11 @@ class SkipSegmentMergerTest {
 
         // 3. Child exceeding parent's explicit end.
         val childPastParentEnd = listOf(
-            ContainerChapter(
+            ContainerChapter.fromMs(
                 "Closing",
                 1_260_000,
                 1_320_000,
-                children = listOf(ContainerChapter("End Credits", 1_260_000, 1_380_000)),
+                children = listOf(ContainerChapter.fromMs("End Credits", 1_260_000, 1_380_000)),
             ),
         )
         assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(childPastParentEnd))
@@ -630,24 +630,78 @@ class SkipSegmentMergerTest {
 
         // 4. Out-of-order siblings (top-level and nested).
         val unorderedTopLevel = listOf(
-            ContainerChapter("End Credits", 1_260_000, 1_440_000),
-            ContainerChapter("Opening", 0, 90_000),
+            ContainerChapter.fromMs("End Credits", 1_260_000, 1_440_000),
+            ContainerChapter.fromMs("Opening", 0, 90_000),
         )
         assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(unorderedTopLevel))
         assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(unorderedTopLevel, 1_440_000))
 
         val unorderedChildren = listOf(
-            ContainerChapter(
+            ContainerChapter.fromMs(
                 "Closing",
                 1_200_000,
                 1_440_000,
                 children = listOf(
-                    ContainerChapter("End Credits", 1_260_000, 1_320_000),
-                    ContainerChapter("Part 1", 1_230_000, 1_260_000),
+                    ContainerChapter.fromMs("End Credits", 1_260_000, 1_320_000),
+                    ContainerChapter.fromMs("Part 1", 1_230_000, 1_260_000),
                 ),
             ),
         )
         assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(unorderedChildren))
         assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(unorderedChildren, 1_440_000))
+    }
+
+    @Test
+    fun subMillisecondBoundariesAndSameTimestampSiblingsAreHandledInNanoseconds() {
+        // Same-millisecond 0.5 ms boundary: End Credits at 21:00.0003 followed by Episode at 21:00.0008.
+        val sameMsBoundary = listOf(
+            ContainerChapter("End Credits", startNs = 1_260_000_300_000L),
+            ContainerChapter("Episode", startNs = 1_260_000_800_000L),
+        )
+        assertEquals(true, SkipSegmentMerger.isWellFormedChapterTree(sameMsBoundary))
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(sameMsBoundary, 1_440_000), 1_440_000),
+        )
+
+        // Identical nanosecond timestamp (>= boundary, not >): End Credits at 21:00 followed by Episode at 21:00.
+        val exactSameNsBoundary = listOf(
+            ContainerChapter("End Credits", startNs = 1_260_000_000_000L),
+            ContainerChapter("Episode", startNs = 1_260_000_000_000L),
+        )
+        assertEquals(true, SkipSegmentMerger.isWellFormedChapterTree(exactSameNsBoundary))
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(exactSameNsBoundary, 1_440_000), 1_440_000),
+        )
+
+        // Sub-millisecond out-of-order siblings and inverted end are rejected in nanosecond precision.
+        val subMsOutOfOrder = listOf(
+            ContainerChapter("Episode", startNs = 1_260_000_800_000L),
+            ContainerChapter("End Credits", startNs = 1_260_000_300_000L),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(subMsOutOfOrder))
+
+        val subMsInvertedEnd = listOf(
+            ContainerChapter("End Credits", startNs = 1_260_000_800_000L, endNs = 1_260_000_300_000L),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(subMsInvertedEnd))
+
+        // Parent and child sharing an exact sub-ms end stay well-formed and emit the valid credits span.
+        val sharedSubMsEnd = listOf(
+            ContainerChapter(
+                title = "Closing",
+                startNs = 1_260_000_100_000L,
+                endNs = 1_440_000_500_000L,
+                children = listOf(
+                    ContainerChapter("End Credits", startNs = 1_260_000_900_000L, endNs = 1_440_000_500_000L),
+                ),
+            ),
+        )
+        assertEquals(true, SkipSegmentMerger.isWellFormedChapterTree(sharedSubMsEnd))
+        assertEquals(
+            listOf(out(CREDITS, 1_260_001, 1_440_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(sharedSubMsEnd, 1_440_000), 1_440_000),
+        )
     }
 }

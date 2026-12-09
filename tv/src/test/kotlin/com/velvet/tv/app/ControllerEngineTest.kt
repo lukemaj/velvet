@@ -487,8 +487,8 @@ class ControllerEngineTest {
         assertEquals(emptyList<com.velvet.core.model.skip.ContainerChapter>(), engine.chapters)
 
         val expected = listOf(
-            com.velvet.core.model.skip.ContainerChapter("Opening", 0L, 4_000L),
-            com.velvet.core.model.skip.ContainerChapter("Episode", 4_000L, 20_000L),
+            com.velvet.core.model.skip.ContainerChapter.fromMs("Opening", 0L, 4_000L),
+            com.velvet.core.model.skip.ContainerChapter.fromMs("Episode", 4_000L, 20_000L),
         )
         player.uiState.value = PlayerUiState(
             status = "READY",
