@@ -137,6 +137,30 @@ class SkipSegmentMergerTest {
             Long.MIN_VALUE + 1,
             listOf(out(CREDITS, 1_332_115, null, THE_INTRO_DB)),
         ),
+        Case(
+            "a scene gap shorter than a second still blocks a skip across it",
+            listOf(seg(THE_INTRO_DB, CREDITS, 100_000, 120_000), seg(THE_INTRO_DB, CREDITS, 120_500, 140_000), seg(INTRO_DB, RECAP, 110_000, 130_000)),
+            200_000,
+            listOf(out(CREDITS, 100_000, 120_000, THE_INTRO_DB), out(RECAP, 110_000, 120_000, INTRO_DB), out(CREDITS, 120_500, 140_000, THE_INTRO_DB)),
+        ),
+        Case(
+            "scenes are applied in time order whatever order the sources gave them",
+            listOf(seg(INTRO_DB, CREDITS, 150_000, 300_000), scene(THE_INTRO_DB, 155_000, 170_000), scene(INTRO_DB, 150_000, 160_000)),
+            300_000,
+            listOf(out(CREDITS, 170_000, 300_000, INTRO_DB)),
+        ),
+        Case(
+            "another cut reported: IntroDB credits are ignored, its intro and scenes kept",
+            listOf(
+                SkipEvidence.OtherCut(THE_INTRO_DB),
+                seg(INTRO_DB, INTRO, 10_000, 70_000),
+                seg(INTRO_DB, CREDITS, 7_000_000, 7_500_000),
+                scene(INTRO_DB, 7_400_000, null),
+                seg(ANI_SKIP, CREDITS, 7_100_000, 7_500_000),
+            ),
+            7_560_000,
+            listOf(out(INTRO, 10_000, 70_000, INTRO_DB), out(CREDITS, 7_100_000, 7_400_000, ANI_SKIP)),
+        ),
         Case("no evidence", emptyList(), 100_000, emptyList()),
     )
 

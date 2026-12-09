@@ -29,6 +29,13 @@ sealed interface SkipEvidence {
         val endMs: Long?,
     ) : SkipEvidence
 
+    /**
+     * The source answered for another cut of this title than the file playing (TheIntroDB's
+     * `group_duration_ms` too far from the file's length). Its spans are dropped by the source, and
+     * IntroDB's credits, which carry no cut at all, are ignored too.
+     */
+    data class OtherCut(override val source: SkipSource) : SkipEvidence
+
     /** A scene in or after the credits that no skip may jump over; a null [endMs] means unknown. */
     data class ProtectedScene(
         override val source: SkipSource,
@@ -48,16 +55,20 @@ data class SkipSegment(
 /** A chapter from the container: its title and where it starts. */
 data class ContainerChapter(val title: String?, val startMs: Long)
 
-/** What to look up: a movie or series episode by IMDb id, an anime episode by MyAnimeList id, or both. */
+/**
+ * What to look up: a movie or series episode by IMDb id, an anime episode by MyAnimeList id, or
+ * both. Skips are loaded only once the player knows the length of this release ([durationMs] > 0):
+ * it picks the matching cut and resolves "to the end".
+ */
 data class SkipQuery(
     val imdbId: String?,
     val episode: Episode? = null,
     val anime: AnimeEpisode? = null,
-    /** Length of this release, used to pick the matching cut and to resolve "to the end". */
-    val durationMs: Long? = null,
+    val durationMs: Long,
 ) {
-    /** [durationMs] when positive; Media3 reports `C.TIME_UNSET` (negative) before it knows. */
-    val knownDurationMs: Long? get() = durationMs?.takeIf { it > 0 }
+    init {
+        require(durationMs > 0) { "load skips once the duration is known (got $durationMs)" }
+    }
 
     data class Episode(val season: Int, val episode: Int)
 

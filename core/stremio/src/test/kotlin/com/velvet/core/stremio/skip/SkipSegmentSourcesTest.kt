@@ -4,6 +4,7 @@ import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegmentType.CREDITS
 import com.velvet.core.model.skip.SkipSegmentType.INTRO
+import com.velvet.core.model.skip.SkipSegmentType.PREVIEW
 import com.velvet.core.model.skip.SkipSegmentType.RECAP
 import com.velvet.core.model.skip.SkipSource.ANI_SKIP
 import com.velvet.core.model.skip.SkipSource.INTRO_DB
@@ -49,7 +50,7 @@ class SkipSegmentSourcesTest {
     @Test
     fun introDbEpisode() = runBlocking {
         respond(200, "introdb-episode.json")
-        val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000001", SkipQuery.Episode(1, 1)))
+        val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000001", SkipQuery.Episode(1, 1), durationMs = 3_600_000))
         assertEquals("/segments?imdb_id=tt0000001&season=1&episode=1", server.takeRequest().path)
         assertEquals(listOf(SkipEvidence.Segment(INTRO_DB, CREDITS, 3_431_000, 3_500_000)), evidence)
     }
@@ -57,7 +58,7 @@ class SkipSegmentSourcesTest {
     @Test
     fun introDbMovieWithPostCreditsScene() = runBlocking {
         respond(200, "introdb-movie-post-credits.json")
-        val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000002"))
+        val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000002", durationMs = 7_600_000))
         assertEquals("/segments?imdb_id=tt0000002&is_movie=true", server.takeRequest().path)
         assertEquals(
             listOf(
@@ -73,20 +74,20 @@ class SkipSegmentSourcesTest {
     fun introDbUntimedEpisodeAndQueriesItCannotServe() = runBlocking {
         respond(200, "introdb-untimed.json")
         val source = IntroDbSource(http, base())
-        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("tt0000003", SkipQuery.Episode(1, 1))))
+        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("tt0000003", SkipQuery.Episode(1, 1), durationMs = 1_400_000)))
         // Specials (season 0), non-IMDb ids and anime-only queries never reach the network.
-        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("tt0000003", SkipQuery.Episode(0, 1))))
-        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("kitsu:1", SkipQuery.Episode(1, 1))))
-        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1))))
+        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("tt0000003", SkipQuery.Episode(0, 1), durationMs = 1_400_000)))
+        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("kitsu:1", SkipQuery.Episode(1, 1), durationMs = 1_400_000)))
+        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1), durationMs = 1_400_000)))
         assertEquals(1, server.requestCount)
     }
 
     @Test
     fun introDbErrorsFail() {
         respond(500)
-        assertFails { IntroDbSource(http, base()).fetch(SkipQuery("tt0000001")) }
+        assertFails { IntroDbSource(http, base()).fetch(SkipQuery("tt0000001", durationMs = 1_400_000)) }
         server.enqueue(MockResponse().setBody("<html>busy</html>"))
-        assertFails { IntroDbSource(http, base()).fetch(SkipQuery("tt0000001")) }
+        assertFails { IntroDbSource(http, base()).fetch(SkipQuery("tt0000001", durationMs = 1_400_000)) }
     }
 
     @Test
@@ -107,8 +108,8 @@ class SkipSegmentSourcesTest {
     @Test
     fun theIntroDbMovieSplitCredits() = runBlocking {
         respond(200, "theintrodb-movie-post-credits.json")
-        val evidence = TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000002"))
-        assertEquals("/v4/media?imdb_id=tt0000002&details=true", server.takeRequest().path)
+        val evidence = TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000002", durationMs = 7_600_000))
+        assertEquals("/v4/media?imdb_id=tt0000002&duration_ms=7600000&details=true", server.takeRequest().path)
         assertEquals(
             listOf(
                 SkipEvidence.Segment(THE_INTRO_DB, CREDITS, 7_039_000, 7_512_000),
@@ -121,9 +122,9 @@ class SkipSegmentSourcesTest {
     @Test
     fun theIntroDbNotFoundIsEmptyAndRateLimitFails() = runBlocking {
         respond(404, "theintrodb-not-found.json")
-        assertEquals(emptyList<SkipEvidence>(), TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000003")))
+        assertEquals(emptyList<SkipEvidence>(), TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000003", durationMs = 1_400_000)))
         respond(429)
-        assertFails { TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000003")) }
+        assertFails { TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000003", durationMs = 1_400_000)) }
     }
 
     @Test
@@ -145,9 +146,9 @@ class SkipSegmentSourcesTest {
     fun aniSkipNotFoundAndNonAnimeQueries() = runBlocking {
         respond(404, "aniskip-not-found.json")
         val source = AniSkipSource(http, base("v2"))
-        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 9999))))
-        assertTrue(server.takeRequest().path!!.endsWith("episodeLength=0"))
-        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("tt0000001", SkipQuery.Episode(1, 1))))
+        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 9999), durationMs = 1_400_000)))
+        assertTrue(server.takeRequest().path!!.endsWith("episodeLength=1400"))
+        assertEquals(emptyList<SkipEvidence>(), source.fetch(SkipQuery("tt0000001", SkipQuery.Episode(1, 1), durationMs = 1_400_000)))
         assertEquals(1, server.requestCount)
     }
 
@@ -173,7 +174,7 @@ class SkipSegmentSourcesTest {
         val body = """{"tvdb_id":2,"type":"movie","group_duration_ms":7200000,"credits":[{"start_ms":7039000,"end_ms":null,"confidence":0.9,"submission_count":4}]}"""
         server.enqueue(MockResponse().setBody(body))
         // The extended cut is 6 minutes longer: the service fell back to its most submitted cut.
-        assertEquals(emptyList<SkipEvidence>(), TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000002", durationMs = 7_560_000)))
+        assertEquals(listOf(SkipEvidence.OtherCut(THE_INTRO_DB)), TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000002", durationMs = 7_560_000)))
         server.enqueue(MockResponse().setBody(body))
         assertEquals(
             listOf(SkipEvidence.Segment(THE_INTRO_DB, CREDITS, 7_039_000, null)),
@@ -182,13 +183,43 @@ class SkipSegmentSourcesTest {
     }
 
     @Test
-    fun unknownDurationIsNotSent() = runBlocking {
-        respond(200, "theintrodb-episode.json")
-        TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000001", SkipQuery.Episode(1, 1), durationMs = Long.MIN_VALUE + 1))
-        assertEquals("/v4/media?imdb_id=tt0000001&season=1&episode=1&details=true", server.takeRequest().path)
-        respond(404, "aniskip-not-found.json")
-        AniSkipSource(http, base("v2")).fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1), durationMs = -1))
-        assertTrue(server.takeRequest().path!!.endsWith("episodeLength=0"))
+    fun skipsAreLoadedOnlyOnceTheDurationIsKnown() {
+        for (unknown in listOf(0L, -1L, Long.MIN_VALUE + 1)) {
+            try {
+                SkipQuery("tt0000001", SkipQuery.Episode(1, 1), durationMs = unknown)
+                fail("a query with duration $unknown must be refused")
+            } catch (expected: IllegalArgumentException) {
+            }
+        }
+    }
+
+    @Test
+    fun malformedSpansAreDroppedAtTheSource() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"tvdb_id":1,"type":"tv",
+                "intro":[{"start_ms":-5000,"end_ms":20000},{"start_ms":30000,"end_ms":25000}],
+                "recap":[{"start_ms":0,"end_ms":15000}],
+                "credits":[{"start_ms":1500000,"end_ms":null}],
+                "preview":[{"start_ms":1300000,"end_ms":1390000}]}""",
+            ),
+        )
+        val tidb = TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000006", SkipQuery.Episode(1, 1), durationMs = 1_400_000))
+        // Negative start, end before start and a start beyond the 1400 s media are dropped.
+        assertEquals(
+            listOf(SkipEvidence.Segment(THE_INTRO_DB, RECAP, null, 15_000), SkipEvidence.Segment(THE_INTRO_DB, PREVIEW, 1_300_000, 1_390_000)),
+            tidb,
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """{"imdb_id":"tt0000006","intro":{"start_ms":-1,"end_ms":50000},"recap":{"start_ms":9000,"end_ms":9000},
+                "outro":{"start_ms":1500000,"end_ms":1600000},"post_credits":{"start_ms":1380000,"end_ms":1000}}""",
+            ),
+        )
+        val introDb = IntroDbSource(http, base()).fetch(SkipQuery("tt0000006", SkipQuery.Episode(1, 1), durationMs = 1_400_000))
+        assertEquals(listOf(SkipEvidence.ProtectedScene(INTRO_DB, 1_380_000, null)), introDb)
+        server.enqueue(MockResponse().setBody("""{"found":true,"results":[{"interval":{"startTime":-3,"endTime":80},"skipType":"op"},{"interval":{"startTime":1500,"endTime":1600},"skipType":"ed"}]}"""))
+        assertEquals(emptyList<SkipEvidence>(), AniSkipSource(http, base("v2")).fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1), durationMs = 1_400_000)))
     }
 
     @Test
@@ -202,7 +233,7 @@ class SkipSegmentSourcesTest {
                 {"interval":{"startTime":1357.923,"endTime":1480},"skipType":"ed"}]}""",
             ),
         )
-        val evidence = AniSkipSource(http, base("v2")).fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1)))
+        val evidence = AniSkipSource(http, base("v2")).fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1), durationMs = 1_400_000))
         assertEquals(listOf(SkipEvidence.Segment(ANI_SKIP, CREDITS, 1_357_923, 1_480_000)), evidence)
     }
 
@@ -214,7 +245,7 @@ class SkipSegmentSourcesTest {
                 "outro":{"start_ms":3431000,"end_ms":3500000},"post_credits":{"start_ms":null,"end_ms":null}}""",
             ),
         )
-        val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000005", SkipQuery.Episode(1, 1)))
+        val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000005", SkipQuery.Episode(1, 1), durationMs = 3_600_000))
         assertEquals(listOf(SkipEvidence.Segment(INTRO_DB, CREDITS, 3_431_000, 3_500_000)), evidence)
     }
 }

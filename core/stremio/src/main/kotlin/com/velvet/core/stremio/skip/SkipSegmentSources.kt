@@ -74,10 +74,14 @@ class IntroDbSource(
                 val span = root.objectOrNull(key) ?: return@mapNotNull null
                 val start = span.long("start_ms") ?: return@mapNotNull null
                 val end = span.long("end_ms") ?: return@mapNotNull null
+                if (!wellFormed(start, end, query.durationMs)) return@mapNotNull null
                 SkipEvidence.Segment(source, type, start, end)
             }
         val scene = root.objectOrNull("post_credits")?.let { obj ->
-            obj.long("start_ms")?.let { SkipEvidence.ProtectedScene(source, it, obj.long("end_ms")) }
+            // A scene only protects, so a malformed end is dropped rather than the scene.
+            obj.long("start_ms")?.takeIf { it >= 0 }?.let { start ->
+                SkipEvidence.ProtectedScene(source, start, obj.long("end_ms")?.takeIf { it > start })
+            }
         }
         return segments + listOfNotNull(scene)
     }
@@ -115,7 +119,7 @@ class TheIntroDbSource(
                     addQueryParameter("season", episode.season.toString())
                     addQueryParameter("episode", episode.episode.toString())
                 }
-                query.knownDurationMs?.let { addQueryParameter("duration_ms", it.toString()) }
+                addQueryParameter("duration_ms", query.durationMs.toString())
                 addQueryParameter("details", "true")
             }.build()
         val (code, body) = http.getText(url)
@@ -123,8 +127,9 @@ class TheIntroDbSource(
         if (code != 200) throw SkipSourceException("theintrodb http_$code")
         val root = body.parseObject()
         val cutMs = root.long("group_duration_ms")?.takeIf { it > 0 }
-        val fileMs = query.knownDurationMs
-        if (cutMs != null && fileMs != null && kotlin.math.abs(cutMs - fileMs) > CUT_TOLERANCE_MS) return emptyList()
+        if (cutMs != null && kotlin.math.abs(cutMs - query.durationMs) > CUT_TOLERANCE_MS) {
+            return listOf(SkipEvidence.OtherCut(source))
+        }
         return listOf(
             "intro" to SkipSegmentType.INTRO,
             "recap" to SkipSegmentType.RECAP,
@@ -132,16 +137,20 @@ class TheIntroDbSource(
             "preview" to SkipSegmentType.PREVIEW,
         ).flatMap { (key, type) ->
             (root[key] as? JsonArray).orEmpty().mapNotNull { element ->
-                (element as? JsonObject)?.let { span(type, it.long("start_ms"), it.long("end_ms")) }
+                (element as? JsonObject)?.let { span(type, it.long("start_ms"), it.long("end_ms"), query.durationMs) }
             }
         }
     }
 
-    private fun span(type: SkipSegmentType, start: Long?, end: Long?): SkipEvidence.Segment? = when (type) {
-        SkipSegmentType.INTRO, SkipSegmentType.RECAP ->
-            if (end == null || end == 0L) null else SkipEvidence.Segment(source, type, start?.takeIf { it > 0 }, end)
-        SkipSegmentType.CREDITS, SkipSegmentType.PREVIEW ->
-            if (start == null || start == 0L || end == 0L) null else SkipEvidence.Segment(source, type, start, end)
+    private fun span(type: SkipSegmentType, start: Long?, end: Long?, durationMs: Long): SkipEvidence.Segment? {
+        if ((start ?: 0L) < 0 || (end ?: 0L) < 0) return null
+        val segment = when (type) {
+            SkipSegmentType.INTRO, SkipSegmentType.RECAP ->
+                if (end == null || end == 0L) null else SkipEvidence.Segment(source, type, start?.takeIf { it > 0 }, end)
+            SkipSegmentType.CREDITS, SkipSegmentType.PREVIEW ->
+                if (start == null || start == 0L || end == 0L) null else SkipEvidence.Segment(source, type, start, end)
+        } ?: return null
+        return segment.takeIf { wellFormed(it.startMs ?: 0L, it.endMs, durationMs) }
     }
 
     companion object {
@@ -170,7 +179,7 @@ class AniSkipSource(
             .addQueryParameter("types", "op")
             .addQueryParameter("types", "ed")
             .addQueryParameter("types", "recap")
-            .addQueryParameter("episodeLength", ((query.knownDurationMs ?: 0L) / 1000).toString())
+            .addQueryParameter("episodeLength", (query.durationMs / 1000).toString())
             .build()
         val (code, body) = http.getText(url)
         if (code == 404) return emptyList()
@@ -189,11 +198,15 @@ class AniSkipSource(
             // Both ends are required by the schema; a malformed result is dropped, not the lookup.
             val start = interval.seconds("startTime") ?: return@mapNotNull null
             val end = interval.seconds("endTime") ?: return@mapNotNull null
-            if (start < 0 || end <= start) return@mapNotNull null
+            if (!wellFormed(start, end, query.durationMs)) return@mapNotNull null
             SkipEvidence.Segment(source, type, start, end)
         }
     }
 }
+
+/** A span starts at 0 or later, ends after it (or runs to the end when [end] is null) and starts within the media. */
+private fun wellFormed(start: Long, end: Long?, durationMs: Long): Boolean =
+    start >= 0 && start < durationMs && (end == null || end > start)
 
 private fun String.parseObject(): JsonObject =
     try {

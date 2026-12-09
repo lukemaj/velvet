@@ -11,18 +11,23 @@ package com.velvet.core.model.skip
  *   that starts before a scene ends at the scene's start ("Skip Credits" lands on the scene); a
  *   segment that starts inside a scene starts again after it, or is dropped when the scene's end is
  *   unknown. Content between two credits spans of one database source (TheIntroDB's way of marking
- *   a mid- or post-credits scene) counts as a protected scene; chapters name their scenes instead.
+ *   a mid- or post-credits scene) counts as a protected scene, however short; chapters name their
+ *   scenes instead.
  * - Spans are clamped to the media and dropped when shorter than [MIN_SEGMENT_MS].
  * - Chapters count only when the whole title is a known name ("End Credits", "Opening", "OP");
  *   a story chapter such as "Alternate Ending" says nothing.
  * - A duration of zero or less (Media3's `C.TIME_UNSET` before the player knows it) is unknown.
+ * - When a source reports [SkipEvidence.OtherCut], IntroDB's credits are ignored: IntroDB has no
+ *   cut matching, so its credits likely belong to the other cut too.
  */
 object SkipSegmentMerger {
     const val MIN_SEGMENT_MS = 1_000L
 
     fun merge(evidence: List<SkipEvidence>, durationMs: Long?): List<SkipSegment> {
         val knownDurationMs = durationMs?.takeIf { it > 0 }
+        val otherCut = evidence.any { it is SkipEvidence.OtherCut }
         val segments = evidence.filterIsInstance<SkipEvidence.Segment>()
+            .filterNot { otherCut && it.source == SkipSource.INTRO_DB && it.type == SkipSegmentType.CREDITS }
         val scenes = protectedScenes(evidence, segments)
 
         val usable = segments.mapNotNull { segment ->
@@ -65,7 +70,8 @@ object SkipSegmentMerger {
                 credits.sortedBy { it.startMs ?: 0L }.zipWithNext().mapNotNull { (before, after) ->
                     val gapStart = before.endMs ?: return@mapNotNull null
                     val gapEnd = after.startMs ?: return@mapNotNull null
-                    if (gapEnd - gapStart >= MIN_SEGMENT_MS) SkipEvidence.ProtectedScene(source, gapStart, gapEnd) else null
+                    // Any gap protects, however short: the minimum length applies to skips only.
+                    if (gapEnd > gapStart) SkipEvidence.ProtectedScene(source, gapStart, gapEnd) else null
                 }
             }
         return (declared + betweenCredits).sortedBy { it.startMs }
