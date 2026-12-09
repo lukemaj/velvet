@@ -672,6 +672,7 @@ class VelvetPlayerController(
                 paramBuilder
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                currentRawCues = emptyList()
                 cueDisplay(emptyList())
             }
             is TextChoice.Track -> {
@@ -731,6 +732,7 @@ class VelvetPlayerController(
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
         if (ref == null) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            currentRawCues = emptyList()
             cueDisplay(emptyList())
         } else {
             val group = tracks?.groups?.getOrNull(ref.groupIndex)
