@@ -690,4 +690,46 @@ class MappingTest {
             rotated[1].externalSubtitles.map { it.url },
         )
     }
+
+    @Test
+    fun duplicateStreamRowsUnionAudioLanguagesAndOutrankUnmarkedHigherResolutionForOriginalLanguage() {
+        val shared1080 = StreamSource.RemoteTorrent("f".repeat(40), 0)
+        val unmarked4k = AddonStream(
+            addonId = "addon-4k",
+            addonName = "Addon4K",
+            name = "4K HDR10",
+            description = "Anime.S01E01.2160p.WEB-DL",
+            source = StreamSource.RemoteTorrent("a".repeat(40), 0),
+            behaviorHints = StreamBehaviorHints(videoSize = 8_000_000_000L),
+        )
+        // Row 1 lists the 1080p stream without audio language tags (subtitle-only tag must not count as audio).
+        val row1Unmarked = AddonStream(
+            addonId = "addon-plain",
+            addonName = "PlainAddon",
+            name = "1080p",
+            description = "Anime.S01E01\nSubs: EN",
+            source = shared1080,
+            behaviorHints = StreamBehaviorHints(videoSize = 2_000_000_000L),
+        )
+        // Row 2 lists the exact same 1080p stream and explicitly marks Japanese audio.
+        val row2Japanese = AddonStream(
+            addonId = "addon-lang",
+            addonName = "LangAddon",
+            name = "1080p",
+            description = "Anime.S01E01\nAudio: JPN",
+            source = shared1080,
+            behaviorHints = StreamBehaviorHints(videoSize = 2_000_000_000L),
+        )
+
+        val options = listOf(unmarked4k, row1Unmarked, row2Japanese).toSourceOptions()
+        assertEquals("duplicate 1080p rows merge into one option alongside unmarked 4K", 2, options.size)
+        assertEquals(emptySet<String>(), options[0].languages)
+        assertEquals("merged 1080p keeps Japanese audio evidence from second row", setOf("ja"), options[1].languages)
+
+        assertEquals(
+            "for a Japanese title, merged 1080p with Japanese audio must beat unmarked 4K",
+            1,
+            com.velvet.feature.api.defaultSourceIndex(options, runtimeMs = 0L, originalLanguage = "ja"),
+        )
+    }
 }
