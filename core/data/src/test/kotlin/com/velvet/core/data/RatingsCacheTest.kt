@@ -146,7 +146,7 @@ class RatingsCacheTest {
         traktServer.enqueue(MockResponse().setBody("""{"rating":8.74,"votes":12345}"""))
         mdbServer.enqueue(
             MockResponse().setBody(
-                """{"ratings":[{"source":"tomatoes","value":94,"votes":210},{"source":"tomatoesaudience","value":91,"votes":50000},{"source":"imdb","value":9.2,"votes":300000},{"source":"metacritic","value":84,"votes":45}]}""",
+                """{"ratings":[{"source":"trakt","value":85,"votes":40000},{"source":"tomatoes","value":94,"votes":210},{"source":"tomatoesaudience","value":91,"votes":50000},{"source":"imdb","value":9.2,"votes":300000},{"source":"metacritic","value":84,"votes":45}]}""",
             ),
         )
 
@@ -158,7 +158,9 @@ class RatingsCacheTest {
         assertNotNull(trakt)
         assertNotNull(mdb)
         assertEquals(8.74, trakt!!.rating, 0.0001)
-        assertEquals(94, mdb!!.rtCritics)
+        assertEquals(8.5, mdb!!.trakt!!, 0.001)
+        assertEquals(40000, mdb.traktVotes)
+        assertEquals(94, mdb.rtCritics)
         assertEquals(91, mdb.rtAudience)
         assertEquals(9.2, mdb.imdb!!, 0.001)
         assertEquals(84, mdb.metacritic)

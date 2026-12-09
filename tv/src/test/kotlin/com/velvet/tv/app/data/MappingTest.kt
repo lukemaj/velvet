@@ -395,6 +395,8 @@ class MappingTest {
             traktRating = 8.742,
             traktVotes = 14200,
             mdbListRatings = com.velvet.core.model.MdbListRatings(
+                trakt = 8.1,
+                traktVotes = 9000,
                 rtCritics = 94,
                 rtAudience = 91,
                 imdb = 9.2,
@@ -402,11 +404,32 @@ class MappingTest {
             ),
         ).toTitle()
         assertEquals(
-            "chip order: Trakt, RT Tomatometer, RT Popcornmeter, IMDb, Metacritic",
+            "direct Trakt API beats MDBList trakt; chip order: Trakt, Tomatometer, Popcornmeter, IMDb, Metacritic",
             listOf("Trakt 8.7", "Tomatometer 94%", "Popcornmeter 91%", "IMDb 9.2", "Metacritic 84"),
             allFive.ratings.chips(),
         )
         assertEquals(14200, allFive.ratings.traktVotes)
+
+        // When no direct Trakt client ID is configured, Trakt score falls back to MDBList "trakt".
+        val mdbTraktFallback = MetaPreview(
+            id = "tt0133093",
+            type = "movie",
+            name = "MDBList Trakt Fallback",
+            imdbRating = "8.7",
+            mdbListRatings = com.velvet.core.model.MdbListRatings(
+                trakt = 8.7,
+                traktVotes = 63034,
+                rtCritics = 83,
+                rtAudience = 85,
+                imdb = 8.7,
+                metacritic = 73,
+            ),
+        ).toTitle()
+        assertEquals(
+            listOf("Trakt 8.7", "Tomatometer 83%", "Popcornmeter 85%", "IMDb 8.7", "Metacritic 73"),
+            mdbTraktFallback.ratings.chips(),
+        )
+        assertEquals(63034, mdbTraktFallback.ratings.traktVotes)
 
         // Without MDBList configured, IMDb falls back to Cinemeta's imdbRating and other chips stay hidden.
         val cinemetaFallback = MetaPreview(

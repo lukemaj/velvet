@@ -106,6 +106,10 @@ data class TraktRating(
 
 @Serializable
 data class MdbListRatings(
+    /** Trakt community score out of 10 (e.g. 8.7), used when no direct Trakt client ID is configured. */
+    val trakt: Double? = null,
+    /** Trakt community vote count reported by MDBList, if present. */
+    val traktVotes: Int? = null,
     /** Rotten Tomatoes critics Tomatometer percentage (1..100). */
     val rtCritics: Int? = null,
     /** Rotten Tomatoes audience Popcornmeter percentage (1..100). */
@@ -116,7 +120,7 @@ data class MdbListRatings(
     val metacritic: Int? = null,
 ) {
     val isEmpty: Boolean
-        get() = rtCritics == null && rtAudience == null && imdb == null && metacritic == null
+        get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null
 }
 
 @Serializable

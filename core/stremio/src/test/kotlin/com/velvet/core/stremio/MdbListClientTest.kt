@@ -36,6 +36,7 @@ class MdbListClientTest {
                 {
                   "title": "Movie Fixture",
                   "ratings": [
+                    { "source": "trakt", "value": 87, "score": 87, "votes": 63034 },
                     { "source": "imdb", "value": 8.4, "score": 84.0, "votes": 120000 },
                     { "source": "tomatoes", "value": 94, "score": 94, "votes": 210 },
                     { "source": "tomatoesaudience", "value": 91, "score": 91, "votes": 50000 },
@@ -66,7 +67,9 @@ class MdbListClientTest {
 
         val movie = client.fetchRatings("mdb-key-1", "movie", "tt1234567")
         assertNotNull(movie)
-        assertEquals(94, movie!!.rtCritics)
+        assertEquals(8.7, movie!!.trakt!!, 0.001)
+        assertEquals(63034, movie.traktVotes)
+        assertEquals(94, movie.rtCritics)
         assertEquals(91, movie.rtAudience)
         assertEquals(8.4, movie.imdb!!, 0.001)
         assertEquals(82, movie.metacritic)

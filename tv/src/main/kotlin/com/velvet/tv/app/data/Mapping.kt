@@ -77,7 +77,15 @@ internal fun artFallback(kind: String, id: String): String? =
 
 internal fun MetaPreview.toTitle(): Title {
     val wide = background ?: artFallback("background", id)
-    val traktFormatted = formatTraktRating(traktRating, traktVotes)
+    // Direct Trakt API score wins when configured/present; otherwise fall back to MDBList "trakt".
+    val directTrakt = formatTraktRating(traktRating, traktVotes)
+    val mdbTrakt = formatTraktRating(mdbListRatings?.trakt, mdbListRatings?.traktVotes)
+    val traktFormatted = directTrakt ?: mdbTrakt
+    val resolvedTraktVotes = when {
+        directTrakt != null -> traktVotes
+        mdbTrakt != null -> mdbListRatings?.traktVotes
+        else -> null
+    }
     val imdbFormatted = formatImdbRating(mdbListRatings?.imdb) ?: formatImdbRating(imdbRating)
     return Title(
         id = ContentKey.of(type, id).titleId,
@@ -88,7 +96,7 @@ internal fun MetaPreview.toTitle(): Title {
         synopsis = description.orEmpty(),
         ratings = TitleRatings(
             trakt = traktFormatted,
-            traktVotes = if (traktFormatted != null) traktVotes else null,
+            traktVotes = resolvedTraktVotes,
             rtCritics = formatHundredPointRating(mdbListRatings?.rtCritics),
             rtAudience = formatHundredPointRating(mdbListRatings?.rtAudience),
             imdb = imdbFormatted,

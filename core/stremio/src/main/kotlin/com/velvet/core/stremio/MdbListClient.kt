@@ -150,6 +150,8 @@ class MdbListClient(
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
         val ratings = root["ratings"] as? JsonArray ?: return null
 
+        var trakt: Double? = null
+        var traktVotes: Int? = null
         var rtCritics: Int? = null
         var rtAudience: Int? = null
         var imdb: Double? = null
@@ -164,6 +166,20 @@ class MdbListClient(
             val score = obj.double("score")
 
             when (source) {
+                "trakt" -> {
+                    // MDBList reports Trakt on a 0..100 scale (e.g. 87 -> 8.7); accept 0..10 too.
+                    val raw = value ?: score
+                    val tenPoint = when {
+                        raw == null || !raw.isFinite() || raw <= 0.0 -> null
+                        raw <= 10.0 -> raw
+                        raw <= 100.0 -> raw / 10.0
+                        else -> null
+                    }
+                    if (tenPoint != null) {
+                        trakt = tenPoint
+                        traktVotes = votes?.takeIf { it > 0 }
+                    }
+                }
                 "tomatoes" -> {
                     val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 }
                     if (pct != null) rtCritics = pct
@@ -184,6 +200,8 @@ class MdbListClient(
         }
 
         val parsed = MdbListRatings(
+            trakt = trakt,
+            traktVotes = traktVotes,
             rtCritics = rtCritics,
             rtAudience = rtAudience,
             imdb = imdb,

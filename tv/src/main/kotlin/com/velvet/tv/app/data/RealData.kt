@@ -706,8 +706,15 @@ class RealData(
                     }
                 }
             }
-            val trakt = com.velvet.feature.api.formatTraktRating(traktRating?.rating, traktRating?.votes)
-            val votes = if (trakt != null) traktRating?.votes else null
+            // Direct Trakt API stays first when configured; fall back to MDBList "trakt" otherwise.
+            val directTrakt = com.velvet.feature.api.formatTraktRating(traktRating?.rating, traktRating?.votes)
+            val mdbTrakt = com.velvet.feature.api.formatTraktRating(mdbRatings?.trakt, mdbRatings?.traktVotes)
+            val trakt = directTrakt ?: mdbTrakt
+            val votes = when {
+                directTrakt != null -> traktRating?.votes
+                mdbTrakt != null -> mdbRatings?.traktVotes
+                else -> null
+            }
             val rtCritics = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.rtCritics)
             val rtAudience = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.rtAudience)
             // MDBList IMDb when configured/present, else fall back to Cinemeta's imdbRating.
