@@ -84,6 +84,15 @@ class ShiftedCueTimelineTest {
     }
 
     @Test
+    fun aSampleDeliveredAgainIsIgnored() {
+        val t = timeline(MERGE, overlapping)
+        assertFalse(t.add(1_000_000, 2_000_000, listOf("A")))
+        assertTrue(t.add(1_000_000, 1_000_000, listOf("A")))
+        assertTrue(t.add(1_000_000, 2_000_000, listOf("A2")))
+        assertEquals(listOf("A", "A2", "B"), t.activeAt(2_200_000, 0).flatMap { it.cues })
+    }
+
+    @Test
     fun discardKeepsWhatAnOffsetChangeCanBringBack() {
         val spread = listOf(Sample("A", 0, 1_000), Sample("B", 10_000, 1_000), Sample("C", 20_000, 1_000))
         timeline(MERGE, spread).apply {

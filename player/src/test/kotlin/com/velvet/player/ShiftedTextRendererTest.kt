@@ -1,0 +1,246 @@
+package com.velvet.player
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Timeline
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.Clock
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.RendererConfiguration
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleStream
+import androidx.media3.exoplayer.source.TrackGroupArray
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.extractor.text.CueEncoder
+import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+/**
+ * Drives [ShiftedTextRenderer] the way the player does (enable, render at positions, renderer
+ * messages, position resets) with parsed-cue samples like Media3's extractors produce for SRT and
+ * ASS (merging cues) and tx3g or PGS (replacing cues), and checks what reaches the subtitle view.
+ */
+@RunWith(RobolectricTestRunner::class)
+class ShiftedTextRendererTest {
+
+    private class Sample(val text: String, val startMs: Long, val durationMs: Long?)
+
+    /** A text track whose samples are all buffered; a seek restarts at the first cue not yet ended. */
+    private class CuesStream(private val format: Format, private val samples: List<Sample>) : SampleStream {
+        private val encoder = CueEncoder()
+        private var formatSent = false
+        private var next = 0
+
+        fun seekTo(positionUs: Long) {
+            next = samples.indexOfFirst { s -> s.durationMs == null || (s.startMs + s.durationMs) * 1000 > positionUs }
+                .let { if (it < 0) samples.size else it }
+        }
+
+        override fun isReady() = true
+        override fun maybeThrowError() = Unit
+        override fun skipData(positionUs: Long) = 0
+
+        override fun readData(formatHolder: FormatHolder, buffer: DecoderInputBuffer, readFlags: Int): Int {
+            if (!formatSent || readFlags and SampleStream.FLAG_REQUIRE_FORMAT != 0) {
+                formatHolder.format = format
+                formatSent = true
+                return C.RESULT_FORMAT_READ
+            }
+            if (next >= samples.size) {
+                buffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
+                return C.RESULT_BUFFER_READ
+            }
+            val sample = samples[next++]
+            val bytes = encoder.encode(
+                listOf(Cue.Builder().setText(sample.text).build()),
+                sample.durationMs?.let { it * 1000 } ?: C.TIME_UNSET,
+            )
+            buffer.ensureSpaceForWrite(bytes.size)
+            buffer.data!!.put(bytes)
+            buffer.timeUs = sample.startMs * 1000
+            buffer.setFlags(C.BUFFER_FLAG_KEY_FRAME)
+            return C.RESULT_BUFFER_READ
+        }
+    }
+
+    private sealed interface Step {
+        val expected: List<String>
+    }
+
+    private data class At(val positionMs: Long, override val expected: List<String>) : Step
+    private data class Offset(val offsetMs: Long, val positionMs: Long, override val expected: List<String>) : Step
+    private data class Seek(val positionMs: Long, override val expected: List<String>) : Step
+
+    private data class Scenario(
+        val name: String,
+        val behavior: Int,
+        val samples: List<Sample>,
+        val steps: List<Step>,
+    )
+
+    private val srt = listOf(Sample("A", 1_000, 2_000), Sample("B", 2_000, 2_000), Sample("C", 10_000, 2_000))
+    private val tx3g = listOf(Sample("A", 1_000, null), Sample("B", 3_000, null), Sample("C", 5_000, 1_000))
+
+    private val scenarios = listOf(
+        Scenario(
+            "merging cues (SRT, ASS): offset changes apply to the cue on screen at once and survive a seek",
+            Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
+            srt,
+            listOf(
+                At(0, emptyList()),
+                At(1_500, listOf("A")),
+                Offset(1_000, 1_500, emptyList()),
+                At(2_500, listOf("A")),
+                At(3_500, listOf("A", "B")),
+                Offset(-500, 3_500, emptyList()),
+                Offset(-250, 3_500, listOf("B")),
+                Seek(9_000, emptyList()),
+                At(9_800, listOf("C")),
+                At(11_800, emptyList()),
+            ),
+        ),
+        Scenario(
+            "replacing cues (tx3g, PGS): later and earlier",
+            Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE,
+            tx3g,
+            listOf(
+                Offset(500, 1_200, emptyList()),
+                At(1_600, listOf("A")),
+                At(3_400, listOf("A")),
+                At(3_600, listOf("B")),
+                At(5_600, listOf("C")),
+                At(6_600, emptyList()),
+                Offset(-1_500, 4_000, listOf("C")),
+                Offset(0, 4_000, listOf("B")),
+            ),
+        ),
+        Scenario(
+            "a positive offset keeps a cue read before a seek on screen after it, without duplicates",
+            Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
+            srt,
+            listOf(
+                Offset(1_000, 1_500, emptyList()),
+                Seek(3_500, listOf("A", "B")),
+                Seek(2_000, listOf("A")),
+                At(3_100, listOf("A", "B")),
+            ),
+        ),
+        Scenario(
+            "no offset matches the cue times",
+            Format.CUE_REPLACEMENT_BEHAVIOR_MERGE,
+            srt,
+            listOf(At(999, emptyList()), At(1_000, listOf("A")), At(2_999, listOf("A", "B")), At(3_000, listOf("B")), At(4_000, emptyList())),
+        ),
+    )
+
+    private class RecordingOutput : TextOutput {
+        var onScreen: List<String> = emptyList()
+        val groups = mutableListOf<CueGroup>()
+        override fun onCues(cueGroup: CueGroup) {
+            groups += cueGroup
+            onScreen = cueGroup.cues.map { it.text.toString() }
+        }
+    }
+
+    private fun enabled(behavior: Int, samples: List<Sample>): Triple<ShiftedTextRenderer, CuesStream, RecordingOutput> {
+        val output = RecordingOutput()
+        val renderer = ShiftedTextRenderer(output, outputLooper = null)
+        val format = Format.Builder()
+            .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES)
+            .setCueReplacementBehavior(behavior)
+            .build()
+        val stream = CuesStream(format, samples)
+        renderer.init(0, PlayerId.UNSET, Clock.DEFAULT)
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, MediaSource.MediaPeriodId(Any()))
+        // A single item: its only period is the final stream, so end of stream is final.
+        renderer.setCurrentStreamFinal()
+        renderer.start()
+        return Triple(renderer, stream, output)
+    }
+
+    @Test
+    fun scenarios() {
+        val failures = mutableListOf<String>()
+        for (scenario in scenarios) {
+            val (renderer, stream, output) = enabled(scenario.behavior, scenario.samples)
+            scenario.steps.forEachIndexed { i, step ->
+                when (step) {
+                    is At -> renderer.render(step.positionMs * 1000, 0)
+                    is Offset -> {
+                        renderer.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, step.offsetMs)
+                        renderer.render(step.positionMs * 1000, 0)
+                    }
+                    is Seek -> {
+                        stream.seekTo(step.positionMs * 1000)
+                        renderer.resetPosition(step.positionMs * 1000, false)
+                        renderer.render(step.positionMs * 1000, 0)
+                    }
+                }
+                if (output.onScreen != step.expected) {
+                    failures += "${scenario.name}, step ${i + 1} $step: on screen ${output.onScreen}"
+                }
+            }
+        }
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
+    }
+
+    @Test
+    fun outputsOnlyWhenTheCuesOnScreenChange() {
+        val (renderer, _, output) = enabled(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, srt)
+        listOf(1_100L, 1_200L, 1_300L, 1_400L).forEach { renderer.render(it * 1000, 0) }
+        assertEquals(listOf(emptyList(), listOf("A")), output.groups.map { g -> g.cues.map { it.text.toString() } })
+        assertEquals(1_000_000L, output.groups.last().presentationTimeUs)
+    }
+
+    @Test
+    fun endsAfterTheLastShiftedCue() {
+        val (renderer, _, _) = enabled(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, srt)
+        renderer.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, 1_000L)
+        renderer.render(12_500_000, 0)
+        assertFalse(renderer.isEnded)
+        renderer.render(13_000_000, 0)
+        assertTrue(renderer.isEnded)
+    }
+
+    @Test
+    fun velvetFactoryPutsTheShiftedRendererFirstAndTheSelectorGivesItParsedSubtitles() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val factory = VelvetRenderersFactory(context, ObservingMediaCodecAdapterFactory(context, { _, _ -> }))
+        val renderers = factory.createRenderers(Handler(Looper.getMainLooper()), object : androidx.media3.exoplayer.video.VideoRendererEventListener {}, object : androidx.media3.exoplayer.audio.AudioRendererEventListener {}, { _: CueGroup -> }, { })
+        val textRenderers = renderers.filter { it.trackType == C.TRACK_TYPE_TEXT }
+        assertTrue(textRenderers[0] is ShiftedTextRenderer)
+        assertTrue(textRenderers[1] is TextRenderer)
+
+        val parsed = TrackGroup("srt", Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES).setLanguage("en").setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build())
+        val captions = TrackGroup("cea608", Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_CEA608).setLanguage("en").setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build())
+        val selector = DefaultTrackSelector(context).also { it.init({}, DefaultBandwidthMeter.getSingletonInstance(context)) }
+        val capabilities = renderers.map { it.capabilities }.toTypedArray()
+        val shiftedIndex = renderers.indexOf(textRenderers[0])
+        val stockIndex = renderers.indexOf(textRenderers[1])
+
+        val parsedResult = selector.selectTracks(capabilities, TrackGroupArray(parsed), MediaSource.MediaPeriodId(Any()), Timeline.EMPTY)
+        assertEquals(MimeTypes.APPLICATION_MEDIA3_CUES, parsedResult.selections[shiftedIndex]?.getFormat(0)?.sampleMimeType)
+        assertEquals(null, parsedResult.selections[stockIndex])
+
+        val captionResult = selector.selectTracks(capabilities, TrackGroupArray(captions), MediaSource.MediaPeriodId(Any()), Timeline.EMPTY)
+        assertEquals(null, captionResult.selections[shiftedIndex])
+        assertEquals(MimeTypes.APPLICATION_CEA608, captionResult.selections[stockIndex]?.getFormat(0)?.sampleMimeType)
+    }
+}

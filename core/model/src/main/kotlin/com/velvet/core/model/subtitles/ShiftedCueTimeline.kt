@@ -31,12 +31,18 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
 
     val size: Int get() = entries.size
 
-    fun add(startUs: Long, durationUs: Long?, cues: List<T>) {
+    /**
+     * Adds one sample. A sample already held (same span and cues, as a source delivers again after a
+     * seek) is ignored, so the timeline can be kept across seeks. Returns whether it was added.
+     */
+    fun add(startUs: Long, durationUs: Long?, cues: List<T>): Boolean {
         val entry = Entry(startUs, durationUs?.let { startUs + it }, cues)
+        if (entries.any { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }) return false
         // Samples arrive in start order; keep that order if one arrives late.
         var index = entries.size
         while (index > 0 && entries[index - 1].startUs > startUs) index--
         entries.add(index, entry)
+        return true
     }
 
     /** Entries on screen at [positionUs] with [offsetUs] applied, in start order. */

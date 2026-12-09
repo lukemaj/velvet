@@ -5,6 +5,7 @@ import android.media.AudioAttributes as PlatformAudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -12,6 +13,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Clock
 import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioOutputProvider
@@ -32,6 +35,19 @@ class VelvetRenderersFactory(
     }
 
     override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory = codecAdapterFactory
+
+    // Velvet's renderer comes first so it takes every parsed text track and applies the subtitle
+    // timing adjustment; the stock one after it keeps CEA-608/708 captions, which it alone decodes.
+    override fun buildTextRenderers(
+        context: Context,
+        output: TextOutput,
+        outputLooper: Looper,
+        extensionRendererMode: Int,
+        out: ArrayList<Renderer>,
+    ) {
+        out.add(ShiftedTextRenderer(output, outputLooper))
+        super.buildTextRenderers(context, output, outputLooper, extensionRendererMode, out)
+    }
 
     override fun buildAudioSink(
         context: Context,
