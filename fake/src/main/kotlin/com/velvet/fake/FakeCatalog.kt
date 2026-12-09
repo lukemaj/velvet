@@ -1,6 +1,14 @@
 package com.velvet.fake
 
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.tracks.AudioOutput
+import com.velvet.core.model.tracks.AudioTrackCandidate
+import com.velvet.core.model.tracks.LiveAudioTrack
+import com.velvet.core.model.tracks.LiveTextTrack
+import com.velvet.core.model.tracks.PlayerTracks
+import com.velvet.core.model.tracks.TextTrackCandidate
+import com.velvet.core.model.tracks.TrackRef
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.LogoStyle
@@ -187,7 +195,87 @@ object FakeCatalog {
         TrackOption("Off"), TrackOption("English"), TrackOption("English", "For the deaf and hard of hearing"),
         TrackOption("Spanish"), TrackOption("German"),
     )
-    val introSegment = SkipSegment(50_000L, 181_000L, "Skip Intro")
+    val introSegment = SkipSegment(50_000L, 181_000L, "Skip intro")
+
+    /** Synthetic live tracks for demo mode (adjustable SRT, addon SRT, and non-adjustable PGS). */
+    fun previewTracks(): PlayerTracks = PlayerTracks(
+        audio = listOf(
+            LiveAudioTrack(
+                ref = TrackRef(0, 0),
+                candidate = AudioTrackCandidate(
+                    ref = TrackRef(0, 0), language = "en", label = "DDP 5.1 Atmos",
+                    isDefault = true, output = AudioOutput.PASSTHROUGH, isAtmos = true, channelCount = 6,
+                    codec = "audio/eac3-joc",
+                ),
+                selected = false,
+            ),
+            LiveAudioTrack(
+                ref = TrackRef(1, 0),
+                candidate = AudioTrackCandidate(
+                    ref = TrackRef(1, 0), language = "en", label = "TrueHD 7.1 Atmos",
+                    output = AudioOutput.DECODED, isAtmos = true, channelCount = 8,
+                    codec = "audio/true-hd",
+                ),
+                selected = false,
+            ),
+            LiveAudioTrack(
+                ref = TrackRef(2, 0),
+                candidate = AudioTrackCandidate(
+                    ref = TrackRef(2, 0), language = "pl", label = "Polish 5.1",
+                    output = AudioOutput.PASSTHROUGH, channelCount = 6, codec = "audio/ac3",
+                ),
+                selected = false,
+            ),
+            LiveAudioTrack(
+                ref = TrackRef(3, 0),
+                candidate = AudioTrackCandidate(
+                    ref = TrackRef(3, 0), language = "en", label = "Director Commentary",
+                    flaggedCommentary = true, output = AudioOutput.DECODED, channelCount = 2,
+                    codec = "audio/mp4a-latm",
+                ),
+                selected = false,
+            ),
+        ),
+        text = listOf(
+            LiveTextTrack(
+                ref = TrackRef(4, 0),
+                candidate = TextTrackCandidate(ref = TrackRef(4, 0), language = "en", label = "English"),
+                selected = false,
+                offsetAdjustable = true,
+                offsetTrackKey = SubtitleOffsetKey.embeddedTrack("demo-en-srt"),
+                mimeType = "application/x-subrip",
+            ),
+            LiveTextTrack(
+                ref = TrackRef(5, 0),
+                candidate = TextTrackCandidate(
+                    ref = TrackRef(5, 0), language = "en", label = "English SDH",
+                    flaggedHearingImpaired = true, external = true,
+                ),
+                selected = false,
+                offsetAdjustable = true,
+                offsetTrackKey = SubtitleOffsetKey.addonTrack("demo-en-sdh"),
+                mimeType = "application/x-subrip",
+            ),
+            LiveTextTrack(
+                ref = TrackRef(6, 0),
+                candidate = TextTrackCandidate(
+                    ref = TrackRef(6, 0), language = "pl", label = "Polish", external = true,
+                ),
+                selected = false,
+                offsetAdjustable = true,
+                offsetTrackKey = SubtitleOffsetKey.addonTrack("demo-pl-srt"),
+                mimeType = "application/x-subrip",
+            ),
+            LiveTextTrack(
+                ref = TrackRef(7, 0),
+                candidate = TextTrackCandidate(ref = TrackRef(7, 0), language = "en", label = "English PGS"),
+                selected = false,
+                offsetAdjustable = false,
+                offsetTrackKey = SubtitleOffsetKey.embeddedTrack("demo-en-pgs"),
+                mimeType = "application/pgs",
+            ),
+        ),
+    )
 
     fun details(titleId: String): TitleDetails? {
         val t = byId[titleId] ?: return null
@@ -205,11 +293,14 @@ object FakeCatalog {
         val durationMs = catalogRuntimeMs(t, ep)
         val p = progress[titleId]?.takeIf { it.season == season && it.episode == episode }
         val all = sources(demoStreamUrl)
+        val videoId = if (ep != null) "${t.id}:${ep.season}:${ep.number}" else t.id
         return PlaybackItem(
             title = t, episode = ep, durationMs = durationMs,
             startPositionMs = p?.let { (durationMs * it.fraction).toLong() } ?: 0L,
             sources = all, audioTracks = audioTracks(all.first()), subtitleTracks = subtitleTracks,
             skipSegments = listOf(introSegment),
+            videoId = videoId,
+            previewTracks = previewTracks(),
         )
     }
 

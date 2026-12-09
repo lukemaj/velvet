@@ -80,16 +80,19 @@ class VelvetRenderersFactory(
         }
     }
 
-    private fun isRoutedStrictlyToBuiltinSpeaker(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
-        val audioManager = context.getSystemService(AudioManager::class.java) ?: return false
-        val attrs = PlatformAudioAttributes.Builder()
-            .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
-            .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MOVIE)
-            .build()
-        val devices = runCatching { audioManager.getAudioDevicesForAttributes(attrs) }.getOrNull()
-        return !devices.isNullOrEmpty() && devices.all { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-    }
+    private fun isRoutedStrictlyToBuiltinSpeaker(context: Context): Boolean =
+        com.velvet.player.isRoutedStrictlyToBuiltinSpeaker(context)
+}
+
+internal fun isRoutedStrictlyToBuiltinSpeaker(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+    val audioManager = context.getSystemService(AudioManager::class.java) ?: return false
+    val attrs = PlatformAudioAttributes.Builder()
+        .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+        .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MOVIE)
+        .build()
+    val devices = runCatching { audioManager.getAudioDevicesForAttributes(attrs) }.getOrNull()
+    return !devices.isNullOrEmpty() && devices.all { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
 }
 
 /**

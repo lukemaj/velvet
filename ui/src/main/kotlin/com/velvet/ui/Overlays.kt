@@ -43,7 +43,7 @@ import kotlinx.coroutines.launch
 const val MENU_ZONE = "menu"
 private const val MENU_VISIBLE = 7
 
-class MenuItem(val label: String, val detail: String? = null, val tag: String? = null)
+class MenuItem(val label: String, val detail: String? = null, val tag: String? = null, val enabled: Boolean = true)
 
 /** An open pop-up list. The owner keeps one in state while the menu shows. */
 /**
@@ -64,9 +64,12 @@ class MenuHost(private val focus: () -> ZoneFocus) {
     private var previousTrap: Set<String>? = null
 
     val zone = Zone(MENU_ZONE, count = { menu?.items?.size ?: 0 }, columns = 1, onAct = { i ->
-        val pick = menu?.onPick
+        val current = menu
+        val item = current?.items?.getOrNull(i)
+        if (item == null || !item.enabled) return@Zone
+        val pick = current.onPick
         close()
-        pick?.invoke(i)
+        pick.invoke(i)
     })
 
     val isOpen: Boolean get() = menu != null
@@ -129,11 +132,12 @@ fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier =
                         focus, MENU_ZONE, i, listOfNotNull(item.label, item.detail).joinToString(", "), if (i == model.selected) "Selected" else null,
                     ),
                 ) { ink, dim, p ->
+                    val labelColor = if (item.enabled) ink else dim
                     Box(Modifier.width(30.px)) {
-                        if (i == model.selected) VelvetIcon(VIcon.Check, 28, stroke = 3f, tint = ink)
+                        if (i == model.selected) VelvetIcon(VIcon.Check, 28, stroke = 3f, tint = labelColor)
                     }
                     Column(Modifier.weight(1f).padding(start = 16.px)) {
-                        VText(item.label, 26, weight = 700, color = ink, maxLines = 1)
+                        VText(item.label, 26, weight = 700, color = labelColor, maxLines = 1)
                         if (item.detail != null) VText(item.detail, 21, Modifier.padding(top = 2.px), color = dim, maxLines = 1)
                     }
                     if (item.tag != null) AmberTag(item.tag, 20, p)

@@ -14,6 +14,7 @@ import com.velvet.feature.account.SettingsState
 import com.velvet.feature.account.SignInState
 import com.velvet.feature.account.TextEntrySpec
 import com.velvet.feature.account.TextEntryState
+import com.velvet.feature.account.TrackSettingsState
 import com.velvet.feature.account.TraktConnectState
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.SourceOption
@@ -159,10 +160,10 @@ class AppNavigator(
         return true
     }
 
-    fun onKey(key: RemoteKey): Boolean {
+    fun onKey(key: RemoteKey, repeatCount: Int = 0, heldForMs: Long = 0L): Boolean {
         if (key == RemoteKey.Back) cancelPendingLink()
         val entry = top ?: return false
-        if (entry.state.onRemoteKey(key)) return true
+        if (entry.state.onRemoteKey(key, repeatCount, heldForMs)) return true
         return key == RemoteKey.Back && pop()
     }
 
@@ -233,7 +234,7 @@ class AppNavigator(
     /** Tabs are top-level: each one replaces whatever sits above Home. */
     override fun openTab(tab: Tab) {
         val accountRepo = account
-        if (accountRepo == null && (tab == Tab.Addons || tab == Tab.Settings)) return notAvailable("${tab.label ?: "Settings"} in demo mode")
+        if (accountRepo == null && tab == Tab.Addons) return notAvailable("${tab.label ?: "Addons"} in demo mode")
         popToRoot()
         when (tab) {
             Tab.Home -> Unit
@@ -242,7 +243,7 @@ class AppNavigator(
             Tab.Series -> push { HomeState(data, this, it, Section.Series) }
             Tab.Library -> push { HomeState(data, this, it, Section.Library) }
             Tab.Addons -> push { AddonsState(accountRepo!!, this, it) }
-            Tab.Settings -> push { SettingsState(accountRepo!!, this, it) }
+            Tab.Settings -> push { SettingsState(accountRepo, this, it, data.trackPreferences) }
         }
     }
 
@@ -252,6 +253,7 @@ class AppNavigator(
     override fun openTraktConnect() = push { TraktConnectState(account!!, this, it) }
     override fun openAddons() = openTab(Tab.Addons)
     override fun openAbout() = push { AboutState(version) }
+    override fun openTrackSettings() = push { TrackSettingsState(data.trackPreferences, it) }
 
     override fun signedIn() {
         // A sign-in screen saying it is done only asks for the root the gate allows. If the

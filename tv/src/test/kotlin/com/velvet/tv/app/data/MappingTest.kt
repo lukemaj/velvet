@@ -322,6 +322,71 @@ class MappingTest {
     }
 
     @Test
+    fun skipIdsAndMergedSegmentsTranslateForThePlayer() {
+        assertEquals("tt1234567", imdbIdOf("tt1234567"))
+        assertEquals("tt123456789", imdbIdOf("tt123456789:1:2"))
+        assertNull(imdbIdOf("kitsu:55:12"))
+        assertEquals(42L, malIdOf("mal:42:3"))
+        assertNull(malIdOf("tt1234567"))
+
+        val intro = com.velvet.core.model.skip.SkipSegment(
+            com.velvet.core.model.skip.SkipSegmentType.INTRO, 10_000L, 90_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+        ).toUiSkipSegment(3_600_000L)
+        assertEquals("Skip intro", intro?.label)
+        assertEquals(10_000L, intro?.startMs)
+        assertEquals(90_000L, intro?.endMs)
+
+        val recap = com.velvet.core.model.skip.SkipSegment(
+            com.velvet.core.model.skip.SkipSegmentType.RECAP, 0L, 30_000L, com.velvet.core.model.skip.SkipSource.INTRO_DB,
+        ).toUiSkipSegment(3_600_000L)
+        assertEquals("Skip recap", recap?.label)
+
+        val credits = com.velvet.core.model.skip.SkipSegment(
+            com.velvet.core.model.skip.SkipSegmentType.CREDITS, 3_300_000L, null, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+        ).toUiSkipSegment(3_600_000L)
+        assertEquals("Skip credits", credits?.label)
+        assertEquals(3_600_000L, credits?.endMs)
+    }
+
+    @Test
+    fun streamSubtitlesAreCarriedOnSourceOptionAndMergedWithAddonSubtitles() {
+        val streamSub = com.velvet.core.model.ExternalSubtitle(
+            id = "s1",
+            lang = "en",
+            url = "https://stream.invalid/en.srt",
+            label = "Stream EN",
+        )
+        val duplicateUrlSub = com.velvet.core.model.ExternalSubtitle(
+            id = "addon-dup",
+            lang = "en",
+            url = "https://stream.invalid/en.srt",
+            addonId = "subs.addon",
+        )
+        val addonSub = com.velvet.core.model.ExternalSubtitle(
+            id = "s1",
+            lang = "pl",
+            url = "https://addon.invalid/pl.srt",
+            addonId = "subs.addon",
+        )
+        val stream = AddonStream(
+            addonId = "stream.addon",
+            addonName = "StreamAddon",
+            name = "1080p",
+            source = StreamSource.DirectHttp(url = "https://stream.invalid/video.mkv"),
+            subtitles = listOf(streamSub),
+        )
+
+        val option = stream.toSourceOption(0)
+        assertEquals(1, option.externalSubtitles.size)
+        assertEquals("stream.addon", option.externalSubtitles.single().addonId)
+
+        val merged = com.velvet.feature.api.mergeExternalSubtitles(option.externalSubtitles, listOf(duplicateUrlSub, addonSub))
+        assertEquals(listOf("https://stream.invalid/en.srt", "https://addon.invalid/pl.srt"), merged.map { it.url })
+        assertEquals("stream subtitle keeps priority over duplicate URL", "stream.addon", merged[0].addonId)
+        assertEquals("same id from another URL is preserved", "subs.addon", merged[1].addonId)
+    }
+
+    @Test
     fun duplicateSeasonEpisodeVideosAreDeduplicatedConsistentlyWithVideoIdOf() {
         val videos = listOf(
             VideoEpisode(id = "tt9:0:0:a", title = "Special A", season = 0, episode = 0),

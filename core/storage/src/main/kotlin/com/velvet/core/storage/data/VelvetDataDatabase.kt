@@ -37,7 +37,7 @@ import androidx.room.migration.Migration
         TitleTrackMemoryEntity::class,
         SubtitleOffsetEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class VelvetDataDatabase : RoomDatabase() {
@@ -56,7 +56,7 @@ abstract class VelvetDataDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "velvet_data.db"
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_2_3)
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_2_3, MIGRATION_3_4)
 
         fun create(context: Context): VelvetDataDatabase =
             Room.databaseBuilder(

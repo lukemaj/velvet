@@ -56,6 +56,7 @@ object TrackSelectionEngine {
                 external = track.external,
                 commentary = track.isCommentary(),
                 ordinal = tracks.indexOf(track),
+                externalIdentity = track.externalIdentity,
             )
         }
 
@@ -83,7 +84,7 @@ object TrackSelectionEngine {
         val eligible = tracks.filter { it.isStandard() }.ifEmpty { tracks }
         val languages = listOfNotNull(memory?.audio?.language) + preferences.audioLanguages
         for (language in languages) {
-            val pool = eligible.filter { LanguageCodes.same(it.language, language) }
+            val pool = matchingLanguage(eligible, language) { it.language }
             if (pool.isNotEmpty()) return bestAudio(pool)
         }
         val anchor = eligible.firstOrNull { it.isDefault } ?: eligible.first()
@@ -173,17 +174,25 @@ object TrackSelectionEngine {
         val spokenAudio = LanguageCodes.normalize(audioLanguage) == null ||
             preferences.spoken.any { LanguageCodes.same(it, audioLanguage) }
         val chosen = if (spokenAudio) {
-            tracks.filter { it.isForced() && !it.isCommentary() && LanguageCodes.same(it.language, audioLanguage) }
+            matchingLanguage(tracks.filter { it.isForced() && !it.isCommentary() }, audioLanguage) { it.language }
                 .preferEmbedded { true }
         } else {
             val forAudio = preferences.subtitleLanguageByAudio.entries
-                .firstOrNull { (audio, _) -> LanguageCodes.same(audio, audioLanguage) }?.value
+                .mapNotNull { (audio, sub) ->
+                    val rank = LanguageCodes.overrideSpecificity(audio, audioLanguage)
+                    if (rank >= 0) rank to sub else null
+                }
+                .maxByOrNull { it.first }
+                ?.second
             fullSubtitles(tracks, listOf(forAudio ?: preferences.subtitleLanguage) + preferences.spoken)
         }
         return chosen?.let { TextChoice.Track(it.ref) } ?: TextChoice.Off
     }
 
     private fun rememberedText(tracks: List<TextTrackCandidate>, memory: SubtitleMemory.Track): TextTrackCandidate? {
+        if (memory.external && !memory.externalIdentity.isNullOrBlank()) {
+            tracks.firstOrNull { it.external && it.externalIdentity == memory.externalIdentity }?.let { return it }
+        }
         val label = memory.label.normalizedLabel()
         val sameLabel: (TextTrackCandidate) -> Boolean = { label.isNotEmpty() && it.label.normalizedLabel() == label }
         return restore(
@@ -204,7 +213,7 @@ object TrackSelectionEngine {
     private fun fullSubtitles(tracks: List<TextTrackCandidate>, languages: List<String>): TextTrackCandidate? {
         val eligible = tracks.filter { !it.isForced() && !it.isCommentary() }
         for (language in languages) {
-            val pool = eligible.filter { LanguageCodes.same(it.language, language) }
+            val pool = matchingLanguage(eligible, language) { it.language }
             if (pool.isNotEmpty()) {
                 return pool.minWith(
                     compareBy<TextTrackCandidate> { it.isHearingImpaired() }
@@ -215,6 +224,17 @@ object TrackSelectionEngine {
             }
         }
         return null
+    }
+
+    private fun <C> matchingLanguage(
+        candidates: List<C>,
+        preferred: String?,
+        language: (C) -> String?,
+    ): List<C> {
+        val compatible = candidates.filter { LanguageCodes.same(language(it), preferred) }
+        if (compatible.isEmpty()) return emptyList()
+        val exact = compatible.filter { LanguageCodes.satisfies(preferred, language(it)) }
+        return exact.ifEmpty { compatible }
     }
 
     private fun List<TextTrackCandidate>.preferEmbedded(predicate: (TextTrackCandidate) -> Boolean): TextTrackCandidate? {

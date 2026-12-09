@@ -3,6 +3,7 @@ package com.velvet.player
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -11,7 +12,9 @@ import android.view.SurfaceView
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -24,6 +27,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -31,14 +35,28 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.SubtitleView
 import com.velvet.core.model.AudioPlaybackMode
 import com.velvet.core.model.AudioPlaybackState
+import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.PlaybackTelemetryReport
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.TelemetryRedactor
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.tracks.AudioChoice
+import com.velvet.core.model.tracks.LiveAudioTrack
+import com.velvet.core.model.tracks.LiveTextTrack
+import com.velvet.core.model.tracks.PlayerTracks
+import com.velvet.core.model.tracks.TextChoice
+import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.TrackPreferences
+import com.velvet.core.model.tracks.TrackRef
+import com.velvet.core.model.tracks.TrackSelection
+import com.velvet.core.model.tracks.TrackSelectionEngine
 import com.velvet.core.stremio.RemoteStreamingServerClient
 import com.velvet.core.storage.PlaybackResumeStore
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,6 +90,14 @@ data class PlaybackRequest(
     val resumeFromSaved: Boolean = true,
     val telemetryEnabled: Boolean = true,
     val loadControlConfig: LoadControlConfig = LoadControlConfig(),
+    /** Addon subtitles attached alongside the stream as Media3 SubtitleConfigurations. */
+    val externalSubtitles: List<ExternalSubtitle> = emptyList(),
+    /** When set, [TrackSelectionEngine] chooses audio and subtitles automatically on track announcement. */
+    val trackPreferences: TrackPreferences? = null,
+    /** Remembered manual track choices for this title (series or movie). */
+    val titleTrackMemory: TitleTrackMemory? = null,
+    /** Initial subtitle timing offset in milliseconds (positive = later). */
+    val initialSubtitleOffsetMs: Long = 0L,
 )
 
 /** Viewer input a rebuilt player inherits from the one it replaces. */
@@ -100,6 +126,7 @@ data class PlayerUiState(
     val videoVisible: Boolean = false,
     val reportFilePath: String? = null,
     val lastError: String? = null,
+    val tracks: PlayerTracks = PlayerTracks(),
 )
 
 @OptIn(UnstableApi::class)
@@ -126,6 +153,9 @@ class VelvetPlayerController(
     private var trackSelector: DefaultTrackSelector? = null
     private var codecAdapterFactory: ObservingMediaCodecAdapterFactory? = null
     private var callFactory: AbortableCallFactory? = null
+    private var subtitleCallFactory: AbortableCallFactory? = null
+    private var dataSourceFactory: androidx.media3.datasource.DataSource.Factory? = null
+    private var subtitleParserFactory: androidx.media3.extractor.text.SubtitleParser.Factory? = null
     private var transferListener: RedactedTransferListener? = null
     private var metricsTracker = EligibleIntervalMetricsTracker()
 
@@ -206,7 +236,18 @@ class VelvetPlayerController(
     private var videoVisible: Boolean = false
     private var lastSubtitleTrackAutoSelected: Boolean = false
     private var lastAudioTrackAutoSelected: Boolean = false
+    private var smartTrackSelectionApplied: Boolean = false
+    private var lastAnnouncedTracks: Tracks? = null
+    private var currentTracks: PlayerTracks = PlayerTracks()
+    private var currentSubtitleOffsetMs: Long = 0L
+    private var addonOffsetKeysByFormatId: Map<String, String> = emptyMap()
+    private var addonUriByFormatId: Map<String, String> = emptyMap()
+    @Volatile private var addonSubtitleUris: Set<String> = emptySet()
+    private val subtitleContentTypes = ConcurrentHashMap<String, String>()
     private val playerErrors = mutableListOf<String>()
+
+    /** Checks whether [format] can pass through bit-exact on this device; replaceable in tests. */
+    internal var passthroughCheck: (Format) -> Boolean = ::defaultPassthroughCheck
 
     private var resumeSaverJob: Job? = null
     private var scheduleJob: Job? = null
@@ -417,6 +458,8 @@ class VelvetPlayerController(
 
         val xfer = transferListener?.also { if (forcePcm) it.onPlayerRebuilt() }
             ?: RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() }).also { transferListener = it }
+        val subAbortable = AbortableCallFactory(requestHeaders = emptyMap())
+        subtitleCallFactory = subAbortable
 
         val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
         val abortable = AbortableCallFactory(
@@ -425,9 +468,28 @@ class VelvetPlayerController(
         )
         callFactory = abortable
 
-        val httpFactory = OkHttpDataSource.Factory(abortable)
+        val videoHttpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = createVelvetMediaSourceFactory(httpFactory)
+        val subtitleHttpFactory = OkHttpDataSource.Factory(subAbortable)
+        val isolatedDataSourceFactory = HeaderIsolatingDataSourceFactory(
+            videoFactory = videoHttpFactory,
+            subtitleFactory = subtitleHttpFactory,
+            isSubtitleUri = { uri -> uri.toString() in addonSubtitleUris },
+            subtitleContentTypes = subtitleContentTypes,
+        )
+        dataSourceFactory = isolatedDataSourceFactory
+        val subtitleParserFactory = SniffingSubtitleParserFactory(
+            contentTypeForFormatId = { formatId ->
+                val canonical = extractAddonFormatId(formatId) ?: formatId
+                canonical?.let { addonUriByFormatId[it] }?.let { subtitleContentTypes[it] }
+            },
+        )
+        this.subtitleParserFactory = subtitleParserFactory
+        val mediaSourceFactory = createVelvetMediaSourceFactoryWithSubtitles(
+            videoDataSourceFactory = videoHttpFactory,
+            subtitleDataSourceFactory = isolatedDataSourceFactory,
+            subtitleParserFactory = subtitleParserFactory,
+        )
 
         val observingCodecFactory = ObservingMediaCodecAdapterFactory(
             context = appContext,
@@ -452,8 +514,10 @@ class VelvetPlayerController(
         val selector = DefaultTrackSelector(appContext).apply {
             val builder = buildUponParameters()
                 .setTunnelingEnabled(false)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !request.subtitlesEnabled)
-            if (request.subtitlesEnabled && !request.preferredSubtitleLanguage.isNullOrBlank()) {
+                // When smart track selection owns the choice, start with text disabled until
+                // onTracksChanged lets TrackSelectionEngine pick a forced/full track or Off.
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, if (request.trackPreferences != null) true else !request.subtitlesEnabled)
+            if (request.trackPreferences == null && request.subtitlesEnabled && !request.preferredSubtitleLanguage.isNullOrBlank()) {
                 builder.setPreferredTextLanguage(request.preferredSubtitleLanguage)
             }
             // Text choices carried from a replaced player (on/off and an explicit track). Audio
@@ -467,10 +531,7 @@ class VelvetPlayerController(
         trackSelector = selector
 
         val loadControl = BoundedLoadControlFactory.create(request.loadControlConfig)
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
+        val audioAttributes = MEDIA_AUDIO_ATTRIBUTES
 
         val exo = ExoPlayer.Builder(appContext, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
@@ -490,11 +551,14 @@ class VelvetPlayerController(
         exo.addAnalyticsListener(analyticsListener)
 
         player = exo
+        ShiftedTextRenderer.setSubtitleOffsetMs(exo, currentSubtitleOffsetMs)
         prepareStartMonoMs = SystemClock.elapsedRealtime()
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
+        smartTrackSelectionApplied = false
+        lastAnnouncedTracks = null
 
-        val mediaItem = MediaItem.fromUri(streamUrl)
+        val mediaItem = buildMediaItem(streamUrl, request)
         exo.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
         exo.playWhenReady = viewer.playWhenReady
         exo.prepare()
@@ -568,6 +632,138 @@ class VelvetPlayerController(
             cueDisplay(emptyList())
         }
         updateUiSnapshot(_uiState.value.status)
+    }
+
+    /** Manually selects an audio track from the player's current tracks through [DefaultTrackSelector]. */
+    fun selectAudioTrack(ref: TrackRef) {
+        val selector = trackSelector ?: return
+        val tracks = lastAnnouncedTracks ?: player?.currentTracks ?: return
+        val group = tracks.groups.getOrNull(ref.groupIndex) ?: return
+        if (group.type != C.TRACK_TYPE_AUDIO || ref.trackIndex !in 0 until group.length) return
+        val counters = readCounters()
+        metricsTracker.onSeekOrTrackSwitchStarted(
+            nowNs = System.nanoTime(),
+            nowMonoMs = SystemClock.elapsedRealtime(),
+            countersRendered = counters.first,
+            countersDropped = counters.second,
+            recordSeekLatency = false,
+        )
+        cancelPendingCooldown()
+        transferListener?.onSeekOrSwitchStarted()
+        smartTrackSelectionApplied = true
+        lastAudioTrackAutoSelected = true
+        val picked = currentTracks.audio.firstOrNull { it.ref == ref }
+        val req = currentRequest
+        val rerunTextChoice: TextChoice? = if (picked != null && req?.trackPreferences != null) {
+            TrackSelectionEngine.select(
+                audio = listOf(picked.candidate),
+                text = currentTracks.text.map { it.candidate },
+                preferences = req.trackPreferences,
+                memory = req.titleTrackMemory?.subtitle?.let { TitleTrackMemory(subtitle = it) },
+            ).text
+        } else {
+            null
+        }
+        val paramBuilder = selector.buildUponParameters()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, ref.trackIndex))
+        when (rerunTextChoice) {
+            TextChoice.Off -> {
+                paramBuilder
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                currentRawCues = emptyList()
+                cueDisplay(emptyList())
+            }
+            is TextChoice.Track -> {
+                val textGroup = tracks.groups.getOrNull(rerunTextChoice.ref.groupIndex)
+                if (textGroup != null && textGroup.type == C.TRACK_TYPE_TEXT && rerunTextChoice.ref.trackIndex in 0 until textGroup.length) {
+                    paramBuilder
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .setOverrideForType(TrackSelectionOverride(textGroup.mediaTrackGroup, rerunTextChoice.ref.trackIndex))
+                }
+            }
+            null -> Unit
+        }
+        selector.setParameters(paramBuilder.build())
+        currentTracks = currentTracks.copy(
+            audio = currentTracks.audio.map { it.copy(selected = it.ref == ref) },
+            text = when (rerunTextChoice) {
+                TextChoice.Off -> currentTracks.text.map { it.copy(selected = false) }
+                is TextChoice.Track -> currentTracks.text.map { it.copy(selected = it.ref == rerunTextChoice.ref) }
+                null -> currentTracks.text
+            },
+        )
+        picked?.let { chosen ->
+            val audioMem = TrackSelectionEngine.rememberAudio(currentTracks.audio.map { it.candidate }, chosen.candidate)
+            currentRequest = currentRequest?.let { cur ->
+                cur.copy(
+                    subtitlesEnabled = when (rerunTextChoice) {
+                        TextChoice.Off -> false
+                        is TextChoice.Track -> true
+                        null -> cur.subtitlesEnabled
+                    },
+                    titleTrackMemory = (cur.titleTrackMemory ?: TitleTrackMemory()).copy(audio = audioMem),
+                )
+            }
+            logRedacted("AUDIO_SELECTED fixture=${currentRequest?.fixtureId} language=${chosen.candidate.language} codec=${chosen.candidate.codec}")
+        }
+        updateUiSnapshot(_uiState.value.status)
+    }
+
+    /** Manually selects a subtitle track ([ref]) or turns subtitles off (`null`) through [DefaultTrackSelector]. */
+    fun selectSubtitleTrack(ref: TrackRef?) {
+        val selector = trackSelector ?: return
+        val tracks = lastAnnouncedTracks ?: player?.currentTracks
+        val counters = readCounters()
+        metricsTracker.onSeekOrTrackSwitchStarted(
+            nowNs = System.nanoTime(),
+            nowMonoMs = SystemClock.elapsedRealtime(),
+            countersRendered = counters.first,
+            countersDropped = counters.second,
+            recordSeekLatency = false,
+        )
+        cancelPendingCooldown()
+        transferListener?.onSeekOrSwitchStarted()
+        smartTrackSelectionApplied = true
+        lastSubtitleTrackAutoSelected = true
+        val builder = selector.buildUponParameters()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (ref == null) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            currentRawCues = emptyList()
+            cueDisplay(emptyList())
+        } else {
+            val group = tracks?.groups?.getOrNull(ref.groupIndex)
+            if (group == null || group.type != C.TRACK_TYPE_TEXT || ref.trackIndex !in 0 until group.length) return
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, ref.trackIndex))
+        }
+        selector.parameters = builder.build()
+        if (player?.playbackState == Player.STATE_READY) {
+            metricsTracker.onPlayerReady(System.nanoTime())
+        }
+        currentTracks = currentTracks.copy(
+            text = currentTracks.text.map { it.copy(selected = it.ref == ref) },
+        )
+        val pickedCandidate = ref?.let { r -> currentTracks.text.firstOrNull { it.ref == r }?.candidate }
+        val subMem = TrackSelectionEngine.rememberSubtitle(currentTracks.text.map { it.candidate }, pickedCandidate)
+        currentRequest = currentRequest?.let { req ->
+            req.copy(
+                subtitlesEnabled = ref != null,
+                titleTrackMemory = (req.titleTrackMemory ?: TitleTrackMemory()).copy(subtitle = subMem),
+            )
+        }
+        logRedacted("SUBTITLE_SELECTED fixture=${currentRequest?.fixtureId} language=${pickedCandidate?.language ?: "off"}")
+        updateUiSnapshot(_uiState.value.status)
+    }
+
+    /** Sets the live subtitle timing offset on [ShiftedTextRenderer] (ms; positive = later). */
+    fun setSubtitleOffsetMs(offsetMs: Long) {
+        currentSubtitleOffsetMs = offsetMs
+        currentRequest = currentRequest?.copy(initialSubtitleOffsetMs = offsetMs)
+        player?.let { ShiftedTextRenderer.setSubtitleOffsetMs(it, offsetMs) }
     }
 
     fun togglePlayPause() {
@@ -896,6 +1092,10 @@ class VelvetPlayerController(
         val code = httpError.responseCode
         if (code != 404 && code != 410) return false
         if (req.source !is StreamSource.RemoteTorrent) return false
+        val failedUri = httpError.dataSpec.uri
+        if (failedUri.toString() in addonSubtitleUris) return false
+        val videoUri = currentResolvedUrl?.let(Uri::parse)
+        if (videoUri != null && !sameOrigin(failedUri, videoUri)) return false
         if (expiredUrlRecoveries >= 2) return false
 
         expiredUrlRecoveries++
@@ -924,7 +1124,8 @@ class VelvetPlayerController(
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
                     // A seek made while the fresh URL was resolving wins over the position at the 404/410.
                     val startPos = viewerPosition(existingPlayer) ?: resumePos.coerceAtLeast(0L)
-                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
+                    existingPlayer.setMediaItem(buildMediaItem(freshUrl, now), startPos)
+                    ShiftedTextRenderer.setSubtitleOffsetMs(existingPlayer, currentSubtitleOffsetMs)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
                     logRedacted(
@@ -986,6 +1187,136 @@ class VelvetPlayerController(
             nowMonoMs = SystemClock.elapsedRealtime(),
             counters = readCounters(),
         )
+    }
+
+    private fun buildMediaItem(streamUrl: String, request: PlaybackRequest): MediaItem {
+        val keyMap = LinkedHashMap<String, String>()
+        val uriMap = LinkedHashMap<String, String>()
+        val subUris = LinkedHashSet<String>()
+        val configs = request.externalSubtitles.mapIndexedNotNull { index, sub ->
+            val mimeType = when (sub.format) {
+                SubtitleFormat.SRT -> MimeTypes.APPLICATION_SUBRIP
+                SubtitleFormat.WEBVTT -> MimeTypes.TEXT_VTT
+                SubtitleFormat.SSA_ASS -> MimeTypes.TEXT_SSA
+                SubtitleFormat.UNSUPPORTED -> SniffingSubtitleParserFactory.AUTO_SUBTITLE_MIME
+                SubtitleFormat.PGS, SubtitleFormat.TX3G -> return@mapIndexedNotNull null
+            }
+            val offsetKey = SubtitleOffsetKey.addonTrack(addonSubtitleIdentity(sub))
+            // Distinct id per addon SubtitleConfiguration so two same-language addon tracks never
+            // share cue history in ShiftedTextRenderer (PR #18 follow-up).
+            val formatId = "$ADDON_TRACK_PREFIX$index:${offsetKey.removePrefix("addon:")}"
+            keyMap[formatId] = offsetKey
+            val uri = Uri.parse(sub.url)
+            val uriString = uri.toString()
+            uriMap[formatId] = uriString
+            subUris += uriString
+            MediaItem.SubtitleConfiguration.Builder(uri)
+                .setId(formatId)
+                .setMimeType(mimeType)
+                .setLanguage(sub.lang.takeIf { it.isNotBlank() })
+                .setLabel(sub.label?.takeIf { it.isNotBlank() })
+                .build()
+        }
+        addonOffsetKeysByFormatId = keyMap
+        addonUriByFormatId = uriMap
+        addonSubtitleUris = subUris
+        return MediaItem.Builder()
+            .setUri(streamUrl)
+            .setSubtitleConfigurations(configs)
+            .build()
+    }
+
+    private fun isAddonSubtitleFormat(format: Format): Boolean =
+        extractAddonFormatId(format.id) != null
+
+    private fun addonOffsetKeyForFormat(format: Format): String? {
+        val canonical = extractAddonFormatId(format.id) ?: return null
+        addonOffsetKeysByFormatId[canonical]?.let { return it }
+        val withoutPrefix = canonical.removePrefix(ADDON_TRACK_PREFIX)
+        val colon = withoutPrefix.indexOf(':')
+        return if (colon > 0 && withoutPrefix.substring(0, colon).all(Char::isDigit)) {
+            "$ADDON_TRACK_PREFIX${withoutPrefix.substring(colon + 1)}"
+        } else {
+            SubtitleOffsetKey.addonTrack(withoutPrefix)
+        }
+    }
+
+    private fun isAudioPassthrough(format: Format): Boolean {
+        if (pcmFallbackActive) return false
+        return passthroughCheck(format)
+    }
+
+    private fun defaultPassthroughCheck(format: Format): Boolean {
+        val mime = format.sampleMimeType
+        if ((mime == MimeTypes.AUDIO_DTS_HD || mime == MimeTypes.AUDIO_DTS_X) && isRoutedStrictlyToBuiltinSpeaker(appContext)) {
+            return false
+        }
+        return runCatching {
+            AudioCapabilities.getCapabilities(appContext, MEDIA_AUDIO_ATTRIBUTES, null)
+                .isPassthroughPlaybackSupported(format, MEDIA_AUDIO_ATTRIBUTES)
+        }.getOrDefault(false)
+    }
+
+    private fun applySmartTrackSelectionIfNeeded(tracks: Tracks): TrackSelection? {
+        val req = currentRequest ?: return null
+        val prefs = req.trackPreferences ?: return null
+        if (smartTrackSelectionApplied || tracks.isEmpty) return null
+        val selector = trackSelector ?: return null
+        smartTrackSelectionApplied = true
+        val candidates = Media3TrackSelection.candidates(
+            tracks = tracks,
+            isPassthrough = ::isAudioPassthrough,
+            isExternal = ::isAddonSubtitleFormat,
+            externalIdentity = ::addonOffsetKeyForFormat,
+        )
+        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, prefs, req.titleTrackMemory)
+        selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
+        currentRequest = req.copy(subtitlesEnabled = selection.text is TextChoice.Track)
+        logRedacted(
+            "SMART_TRACKS fixture=${req.fixtureId} audio=${selection.audio} text=${selection.text}",
+        )
+        return selection
+    }
+
+    private fun buildPlayerTracks(tracks: Tracks, applied: TrackSelection? = null): PlayerTracks {
+        val candidates = Media3TrackSelection.candidates(
+            tracks = tracks,
+            isPassthrough = ::isAudioPassthrough,
+            isExternal = ::isAddonSubtitleFormat,
+            externalIdentity = ::addonOffsetKeyForFormat,
+        )
+        val audio = candidates.audio.map { candidate ->
+            val selected = when (val choice = applied?.audio) {
+                is AudioChoice.Track -> candidate.ref == choice.ref
+                AudioChoice.PlayerDefault, null -> tracks.groups[candidate.ref.groupIndex].isTrackSelected(candidate.ref.trackIndex)
+            }
+            LiveAudioTrack(candidate.ref, candidate, selected)
+        }
+        val text = candidates.text.map { candidate ->
+            val group = tracks.groups[candidate.ref.groupIndex]
+            val format = group.getTrackFormat(candidate.ref.trackIndex)
+            val selected = when (val choice = applied?.text) {
+                TextChoice.Off -> false
+                is TextChoice.Track -> candidate.ref == choice.ref
+                null -> group.isTrackSelected(candidate.ref.trackIndex)
+            }
+            val offsetKey = addonOffsetKeyForFormat(format)
+                ?: if (candidate.external) {
+                    SubtitleOffsetKey.addonTrack(format.id ?: "${candidate.ref.groupIndex}:${candidate.ref.trackIndex}")
+                } else {
+                    SubtitleOffsetKey.embeddedTrack(format.id ?: "${candidate.ref.groupIndex}:${candidate.ref.trackIndex}")
+                }
+            val mime = format.codecs?.takeIf { format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES } ?: format.sampleMimeType
+            LiveTextTrack(
+                ref = candidate.ref,
+                candidate = candidate,
+                selected = selected,
+                offsetAdjustable = ShiftedTextRenderer.isOffsetAdjustable(format),
+                offsetTrackKey = offsetKey,
+                mimeType = mime,
+            )
+        }
+        return PlayerTracks(audio = audio, text = text)
     }
 
     private fun ensureSubtitleTrackSelectedIfEnabled(tracks: Tracks) {
@@ -1113,6 +1444,7 @@ class VelvetPlayerController(
             tailCompleted = tailCompleted,
             videoVisible = videoVisible,
             lastError = error ?: _uiState.value.lastError,
+            tracks = currentTracks,
         )
     }
 
@@ -1148,6 +1480,14 @@ class VelvetPlayerController(
         videoVisible = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
+        smartTrackSelectionApplied = false
+        lastAnnouncedTracks = null
+        currentTracks = PlayerTracks()
+        currentSubtitleOffsetMs = request.initialSubtitleOffsetMs
+        addonOffsetKeysByFormatId = emptyMap()
+        addonUriByFormatId = emptyMap()
+        addonSubtitleUris = emptySet()
+        subtitleContentTypes.clear()
         playerErrors.clear()
         cancelPendingCooldown()
         pcmRetry.reset()
@@ -1184,6 +1524,10 @@ class VelvetPlayerController(
         videoDecoderCounters = null
         callFactory?.abortAll()
         callFactory = null
+        subtitleCallFactory?.abortAll()
+        subtitleCallFactory = null
+        dataSourceFactory = null
+        subtitleParserFactory = null
         player?.let { exo ->
             exo.removeListener(playerListener)
             exo.removeAnalyticsListener(analyticsListener)
@@ -1218,6 +1562,8 @@ class VelvetPlayerController(
     internal val analyticsListenerForTest: AnalyticsListener get() = analyticsListener
     internal val playerForTest: ExoPlayer? get() = player
     internal val trackSelectorForTest: DefaultTrackSelector? get() = trackSelector
+    internal val dataSourceFactoryForTest: androidx.media3.datasource.DataSource.Factory? get() = dataSourceFactory
+    internal val subtitleParserFactoryForTest: androidx.media3.extractor.text.SubtitleParser.Factory? get() = subtitleParserFactory
     internal val playerGenerationForTest: Int get() = playerGeneration
     internal val firstRenderNsForTest: Long get() = firstRenderNs
     internal val startupRevealedForTest: Boolean get() = startup.revealed
@@ -1314,8 +1660,16 @@ class VelvetPlayerController(
 
         override fun onTracksChanged(tracks: Tracks) {
             if (!tracks.isEmpty) markStartup("tracks")
-            ensureSubtitleTrackSelectedIfEnabled(tracks)
-            ensurePreferredAudioTrackSelected(tracks)
+            lastAnnouncedTracks = tracks
+            val applied = if (currentRequest?.trackPreferences != null) {
+                applySmartTrackSelectionIfNeeded(tracks)
+            } else {
+                ensureSubtitleTrackSelectedIfEnabled(tracks)
+                ensurePreferredAudioTrackSelected(tracks)
+                null
+            }
+            currentTracks = buildPlayerTracks(tracks, applied)
+            updateUiSnapshot(_uiState.value.status)
             if (!tracks.isEmpty) {
                 startup.onAudioTrackSelected(tracks.isTypeSelected(C.TRACK_TYPE_AUDIO), System.nanoTime())
             }
@@ -1440,6 +1794,38 @@ class VelvetPlayerController(
         internal const val RESUME_LOOKUP_DEADLINE_MS = 2_000L
         private const val RESUME_LOOKUP_FALLBACK_MS = 500L
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
+        private const val ADDON_TRACK_PREFIX = "addon:"
+
+        /**
+         * Strips Media3's `MergingMediaPeriod` child-period prefix (`"<periodIndex>:"`) if present
+         * and returns the canonical addon format ID (`"addon:..."`), or null for embedded tracks.
+         */
+        internal fun extractAddonFormatId(formatId: String?): String? {
+            if (formatId.isNullOrEmpty()) return null
+            if (formatId.startsWith(ADDON_TRACK_PREFIX)) return formatId
+            val colon = formatId.indexOf(':')
+            if (colon > 0 && formatId.substring(0, colon).all(Char::isDigit)) {
+                val tail = formatId.substring(colon + 1)
+                if (tail.startsWith(ADDON_TRACK_PREFIX)) return tail
+            }
+            return null
+        }
+
+        /**
+         * Stable identity for an addon subtitle combining addon id, subtitle id, and URL so two
+         * addons returning the same subtitle id never share timing offsets.
+         */
+        internal fun addonSubtitleIdentity(sub: ExternalSubtitle): String =
+            "${sub.addonId.orEmpty()}|${sub.id}|${sub.url.trim()}"
+
+        private fun sameOrigin(a: Uri, b: Uri): Boolean =
+            a.scheme.equals(b.scheme, ignoreCase = true) &&
+                a.host.equals(b.host, ignoreCase = true) &&
+                a.port == b.port
+        private val MEDIA_AUDIO_ATTRIBUTES = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
 
         init {
             // Media3 and OkHttp put stream URLs and server addresses into exception messages

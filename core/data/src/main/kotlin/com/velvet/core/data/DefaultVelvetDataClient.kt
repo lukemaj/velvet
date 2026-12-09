@@ -53,7 +53,9 @@ import com.velvet.core.storage.data.PersonalListEntity
 import com.velvet.core.storage.data.PersonalListItemEntity
 import com.velvet.core.storage.data.SecretReadResult
 import com.velvet.core.storage.data.SecureCredentialsStore
+import com.velvet.core.storage.data.SubtitleOffsetStore
 import com.velvet.core.storage.data.SyncMetadataEntity
+import com.velvet.core.storage.data.TitleTrackMemoryStore
 import com.velvet.core.storage.data.VelvetDataDatabase
 import com.velvet.core.storage.data.WatchlistItemEntity
 import com.velvet.core.stremio.AddonFanOutResult
@@ -214,6 +216,16 @@ class DefaultVelvetDataClient private constructor(
     private var inFlightTraktRefresh: Pair<TraktSessionKey, CompletableDeferred<TraktRefreshOutcome>>? = null
 
     private val accountRevision = MutableStateFlow(0L)
+
+    /** Per-title manual audio/subtitle memory backed by the shared [VelvetDataDatabase]. */
+    val titleTrackMemoryStore: TitleTrackMemoryStore by lazy {
+        TitleTrackMemoryStore(database.titleTrackMemoryDao(), clockMs)
+    }
+
+    /** Per-stream, per-track subtitle timing offsets backed by the shared [VelvetDataDatabase]. */
+    val subtitleOffsetStore: SubtitleOffsetStore by lazy {
+        SubtitleOffsetStore(database.subtitleOffsetDao(), clockMs)
+    }
 
     init {
         actorScope.launch {
@@ -654,6 +666,8 @@ class DefaultVelvetDataClient private constructor(
             database.catalogCacheDao().deleteAll()
             database.metaCacheDao().deleteAll()
             database.libraryItemDao().deleteAll()
+            database.titleTrackMemoryDao().deleteAll()
+            database.subtitleOffsetDao().deleteAll()
             database.syncMetadataDao().deleteByKey(KEY_LAST_SYNC_MS)
             database.syncMetadataDao().deleteByKey(KEY_STREMIO_DATA_OWNER)
         }
@@ -3254,6 +3268,31 @@ class DefaultVelvetDataClient private constructor(
                 !live.isUnreadable && live.key == startSession.key
             }
             return if (stillValid) result else AddonFanOutResult(emptyList())
+        }
+
+        override fun observeSubtitles(
+            type: String,
+            id: String,
+            extra: Map<String, String>,
+            perAddonTimeoutMs: Long?,
+        ): Flow<List<ExternalSubtitle>> = kotlinx.coroutines.flow.flow {
+            val (startSession, addons) = runActor {
+                val s = readStremioSessionInActor()
+                if (s.isUnreadable) s to emptyList() else s to getInstalledAddonsInActor()
+            }
+            if (startSession.isUnreadable) return@flow
+            val upstream = if (perAddonTimeoutMs != null) {
+                addonClient.fetchSubtitlesIncremental(addons, type, id, extra, perAddonTimeoutMs)
+            } else {
+                addonClient.fetchSubtitlesIncremental(addons, type, id, extra)
+            }
+            upstream.collect { batch ->
+                val stillValid = runActor {
+                    val live = readStremioSessionInActor()
+                    !live.isUnreadable && live.key == startSession.key
+                }
+                if (stillValid && batch.isNotEmpty()) emit(batch)
+            }
         }
 
         override suspend fun loadExternalSubtitle(subtitle: ExternalSubtitle): SubtitleParseResult =

@@ -250,6 +250,20 @@ interface SubtitleRepository {
         extra: Map<String, String> = emptyMap(),
     ): AddonFanOutResult<ExternalSubtitle>
 
+    /**
+     * Queries subtitle addons concurrently and emits each addon's subtitles as they arrive so a
+     * slow or failing addon never discards a faster addon's tracks.
+     */
+    fun observeSubtitles(
+        type: String,
+        id: String,
+        extra: Map<String, String> = emptyMap(),
+        perAddonTimeoutMs: Long? = null,
+    ): Flow<List<ExternalSubtitle>> = kotlinx.coroutines.flow.flow {
+        val items = getSubtitles(type, id, extra).items
+        if (items.isNotEmpty()) emit(items)
+    }
+
     suspend fun loadExternalSubtitle(subtitle: ExternalSubtitle): SubtitleParseResult
 
     fun selectSubtitleTrack(

@@ -135,7 +135,7 @@ class VelvetDataStorageTest {
                 assertTrue(upgraded.libraryItemDao().getAll().isEmpty())
                 assertTrue(upgraded.offlineMutationDao().getAllPending().isEmpty())
             }
-            assertEquals(3, upgraded.openHelper.readableDatabase.version)
+            assertEquals(4, upgraded.openHelper.readableDatabase.version)
         } finally {
             upgraded.close()
             context.deleteDatabase(VelvetDataDatabase.DB_NAME)

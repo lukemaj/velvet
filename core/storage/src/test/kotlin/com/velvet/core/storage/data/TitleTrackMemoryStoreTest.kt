@@ -127,7 +127,65 @@ class TitleTrackMemoryStoreTest {
                 offsets.set(offsetKey, -750)
                 assertEquals(-750L, offsets.get(offsetKey))
             }
-            assertEquals(3, migrated.openHelper.readableDatabase.version)
+            assertEquals(4, migrated.openHelper.readableDatabase.version)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun version3DatabaseMigratesToVersion4AndPersistsAddonSubtitleIdentity() = runBlocking {
+        val name = "velvet_data_migration_3_4_test.db"
+        context.deleteDatabase(name)
+        val identity = SubtitleOffsetKey.addonTrack("opensubs|sub-42|https://subs.invalid/42.srt")
+        Room.databaseBuilder(context, VelvetDataDatabase::class.java, name).build().apply {
+            withContext(Dispatchers.IO) { openHelper.writableDatabase }
+            close()
+        }
+        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).apply {
+            execSQL("DROP TABLE title_track_memory")
+            execSQL(
+                "CREATE TABLE `title_track_memory` (" +
+                    "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `audioCodec` TEXT, `audioChannels` INTEGER, " +
+                    "`audioLabel` TEXT, `audioRole` TEXT, `audioOrdinal` INTEGER, `subtitleState` TEXT, " +
+                    "`subtitleLanguage` TEXT, `subtitleForced` INTEGER NOT NULL, " +
+                    "`subtitleHearingImpaired` INTEGER NOT NULL, `subtitleLabel` TEXT, " +
+                    "`subtitleExternal` INTEGER NOT NULL, `subtitleCommentary` INTEGER NOT NULL, " +
+                    "`subtitleOrdinal` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`titleId`))",
+            )
+            execSQL(
+                "INSERT INTO title_track_memory VALUES " +
+                    "('tt_v3_row', 'en', NULL, 6, NULL, 'STANDARD', 0, 'track', 'pl', 0, 0, 'Polish', 0, 0, 1, 1000)",
+            )
+            version = 3
+            close()
+        }
+
+        val migrated = Room.databaseBuilder(context, VelvetDataDatabase::class.java, name)
+            .addMigrations(*VelvetDataDatabase.MIGRATIONS)
+            .build()
+        try {
+            withContext(Dispatchers.IO) {
+                val store = TitleTrackMemoryStore(migrated.titleTrackMemoryDao())
+                val preserved = store.get("tt_v3_row")
+                assertEquals("pl", (preserved?.subtitle as? SubtitleMemory.Track)?.language)
+                assertNull((preserved?.subtitle as? SubtitleMemory.Track)?.externalIdentity)
+
+                val addonPick = SubtitleMemory.Track(
+                    language = "en",
+                    forced = false,
+                    hearingImpaired = false,
+                    label = "English",
+                    external = true,
+                    commentary = false,
+                    ordinal = 2,
+                    externalIdentity = identity,
+                )
+                store.rememberSubtitle("tt_v4_addon", addonPick)
+                assertEquals(addonPick, store.get("tt_v4_addon")?.subtitle)
+            }
+            assertEquals(4, migrated.openHelper.readableDatabase.version)
         } finally {
             migrated.close()
             context.deleteDatabase(name)

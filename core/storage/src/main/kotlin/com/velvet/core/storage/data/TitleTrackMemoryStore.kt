@@ -33,6 +33,7 @@ data class TitleTrackMemoryEntity(
     val subtitleExternal: Boolean,
     val subtitleCommentary: Boolean,
     val subtitleOrdinal: Int,
+    val subtitleExternalIdentity: String? = null,
     val updatedAtMs: Long,
 ) {
     companion object {
@@ -73,7 +74,7 @@ abstract class TitleTrackMemoryDao {
         "UPDATE title_track_memory SET subtitleState = :state, subtitleLanguage = :language, " +
             "subtitleForced = :forced, subtitleHearingImpaired = :hearingImpaired, subtitleLabel = :label, " +
             "subtitleExternal = :external, subtitleCommentary = :commentary, subtitleOrdinal = :ordinal, " +
-            "updatedAtMs = :nowMs WHERE titleId = :titleId",
+            "subtitleExternalIdentity = :externalIdentity, updatedAtMs = :nowMs WHERE titleId = :titleId",
     )
     protected abstract suspend fun updateSubtitle(
         titleId: String,
@@ -85,6 +86,7 @@ abstract class TitleTrackMemoryDao {
         external: Boolean,
         commentary: Boolean,
         ordinal: Int,
+        externalIdentity: String?,
         nowMs: Long,
     )
 
@@ -108,14 +110,20 @@ abstract class TitleTrackMemoryDao {
         external: Boolean,
         commentary: Boolean,
         ordinal: Int,
+        externalIdentity: String?,
         nowMs: Long,
     ) {
         ensureRow(titleId, nowMs)
-        updateSubtitle(titleId, state, language, forced, hearingImpaired, label, external, commentary, ordinal, nowMs)
+        updateSubtitle(
+            titleId, state, language, forced, hearingImpaired, label, external, commentary, ordinal, externalIdentity, nowMs,
+        )
     }
 
     @Query("DELETE FROM title_track_memory WHERE titleId = :titleId")
     abstract suspend fun delete(titleId: String)
+
+    @Query("DELETE FROM title_track_memory")
+    abstract suspend fun deleteAll()
 }
 
 /** Reads and writes [TitleTrackMemory]; audio and subtitle choices are remembered independently. */
@@ -130,7 +138,7 @@ class TitleTrackMemoryStore(
     suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
         when (memory) {
             SubtitleMemory.Off ->
-                dao.setSubtitle(titleId, TitleTrackMemoryEntity.SUBTITLE_OFF, null, false, false, null, false, false, -1, nowMs())
+                dao.setSubtitle(titleId, TitleTrackMemoryEntity.SUBTITLE_OFF, null, false, false, null, false, false, -1, null, nowMs())
             is SubtitleMemory.Track -> dao.setSubtitle(
                 titleId,
                 TitleTrackMemoryEntity.SUBTITLE_TRACK,
@@ -141,12 +149,15 @@ class TitleTrackMemoryStore(
                 memory.external,
                 memory.commentary,
                 memory.ordinal,
+                memory.externalIdentity,
                 nowMs(),
             )
         }
     }
 
     suspend fun forget(titleId: String) = dao.delete(titleId)
+
+    suspend fun clear() = dao.deleteAll()
 
     private fun TitleTrackMemoryEntity.toModel() = TitleTrackMemory(
         audio = audioOrdinal?.let { ordinal ->
@@ -160,7 +171,7 @@ class TitleTrackMemoryStore(
             TitleTrackMemoryEntity.SUBTITLE_TRACK ->
                 SubtitleMemory.Track(
                     subtitleLanguage, subtitleForced, subtitleHearingImpaired, subtitleLabel, subtitleExternal,
-                    subtitleCommentary, subtitleOrdinal,
+                    subtitleCommentary, subtitleOrdinal, subtitleExternalIdentity,
                 )
             else -> null
         },

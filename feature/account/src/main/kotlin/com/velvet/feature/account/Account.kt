@@ -25,6 +25,7 @@ interface AccountNavigator {
     fun openAddons()
     fun openAbout()
     fun openTraktLists()
+    fun openTrackSettings()
 
     /** Something about the account changed (Trakt connected): pull its data again. */
     fun accountChanged()

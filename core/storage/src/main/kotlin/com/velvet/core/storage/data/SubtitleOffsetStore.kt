@@ -31,6 +31,9 @@ interface SubtitleOffsetDao {
             "AND trackKey = :trackKey",
     )
     suspend fun delete(titleId: String, videoId: String, sourceKey: String, trackKey: String)
+
+    @Query("DELETE FROM subtitle_offset")
+    suspend fun deleteAll()
 }
 
 /** Reads and writes subtitle offsets; zero means no adjustment and is stored as no row. */
@@ -47,4 +50,6 @@ class SubtitleOffsetStore(
             dao.upsert(SubtitleOffsetEntity(key.titleId, key.videoId, key.sourceKey, key.trackKey, offsetMs, nowMs()))
         }
     }
+
+    suspend fun clear() = dao.deleteAll()
 }

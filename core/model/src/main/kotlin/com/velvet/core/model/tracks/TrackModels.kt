@@ -41,6 +41,8 @@ data class TextTrackCandidate(
     val flaggedHearingImpaired: Boolean = false,
     val flaggedCommentary: Boolean = false,
     val external: Boolean = false,
+    /** Stable hashed identity (`addon:<sha256(addonId|id|url)>`) for addon subtitles; null for embedded tracks. */
+    val externalIdentity: String? = null,
 )
 
 /** The viewer's language settings (Issue #7, user decision 2026-12-09). */
@@ -87,7 +89,7 @@ sealed interface SubtitleMemory {
     /** The viewer turned subtitles off for this title. */
     data object Off : SubtitleMemory
 
-    /** A hand-picked subtitle track, remembered by what it is: flags first, then label and source. */
+    /** A hand-picked subtitle track, remembered by what it is: addon identity or flags, then label and source. */
     data class Track(
         val language: String?,
         val forced: Boolean,
@@ -97,6 +99,8 @@ sealed interface SubtitleMemory {
         val commentary: Boolean = false,
         /** Position among the subtitle tracks, to tell identical tracks apart; -1 when unknown. */
         val ordinal: Int = -1,
+        /** Stable hashed addon identity (`addon:<sha256(addonId|id|url)>`) so addon picks do not depend on list order. */
+        val externalIdentity: String? = null,
     ) : SubtitleMemory
 }
 
@@ -114,3 +118,33 @@ sealed interface TextChoice {
 }
 
 data class TrackSelection(val audio: AudioChoice, val text: TextChoice)
+
+/** One playable audio track announced by the player, with its current selection state. */
+data class LiveAudioTrack(
+    val ref: TrackRef,
+    val candidate: AudioTrackCandidate,
+    val selected: Boolean,
+)
+
+/**
+ * One playable subtitle track announced by the player. [offsetAdjustable] is true only for
+ * merge-mode text tracks (SRT, WebVTT, SSA/ASS) handled by Velvet's shifted renderer (Issue #7 D-e).
+ */
+data class LiveTextTrack(
+    val ref: TrackRef,
+    val candidate: TextTrackCandidate,
+    val selected: Boolean,
+    val offsetAdjustable: Boolean,
+    val offsetTrackKey: String,
+    val mimeType: String? = null,
+)
+
+/** Live audio and subtitle tracks currently offered by the player. */
+data class PlayerTracks(
+    val audio: List<LiveAudioTrack> = emptyList(),
+    val text: List<LiveTextTrack> = emptyList(),
+) {
+    val selectedAudioIndex: Int get() = audio.indexOfFirst { it.selected }
+    val selectedAudioTrack: LiveAudioTrack? get() = audio.firstOrNull { it.selected }
+    val selectedTextTrack: LiveTextTrack? get() = text.firstOrNull { it.selected }
+}

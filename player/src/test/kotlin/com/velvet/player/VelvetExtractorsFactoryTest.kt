@@ -179,4 +179,321 @@ class VelvetExtractorsFactoryTest {
 
         assertEquals(MimeTypes.AUDIO_E_AC3_JOC, recorder.formats.last().sampleMimeType)
     }
+
+    @Test
+    fun velvetMediaSourceFactoryWithSubtitlesKeepsProgressiveWithoutSubsAndMergesWithSubs() {
+        val dsFactory = androidx.media3.datasource.DataSource.Factory { ByteArrayDataSource(ByteArray(0)) }
+        val factory = createVelvetMediaSourceFactoryWithSubtitles(
+            videoDataSourceFactory = dsFactory,
+            subtitleDataSourceFactory = dsFactory,
+            subtitleParserFactory = SniffingSubtitleParserFactory(contentTypeForFormatId = { null }),
+        )
+
+        val videoOnly = androidx.media3.common.MediaItem.fromUri("https://media.invalid/film.mkv")
+        val videoSource = factory.createMediaSource(videoOnly)
+        assertEquals(
+            androidx.media3.exoplayer.source.ProgressiveMediaSource::class.java,
+            videoSource.javaClass,
+        )
+
+        val subConfig = androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse("https://subs.invalid/en.srt"))
+            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("en")
+            .setId("addon:en")
+            .build()
+        val withSubs = videoOnly.buildUpon().setSubtitleConfigurations(listOf(subConfig)).build()
+        val merged = factory.createMediaSource(withSubs)
+        assertEquals(
+            androidx.media3.exoplayer.source.MergingMediaSource::class.java,
+            merged.javaClass,
+        )
+        assertEquals(
+            listOf("addon:en"),
+            merged.mediaItem.localConfiguration?.subtitleConfigurations?.map { it.id },
+        )
+    }
+
+    @Test
+    fun externalSubtitlesPrepareLazilyWithZeroOpensAndSelected404KeepsVideoPlaying() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val mkvBytes = requireNotNull(javaClass.getResourceAsStream("/media/av-16x16-120s.mkv")).readBytes()
+        val videoUri = "https://media.invalid/film.mkv"
+        val missingUri = "https://subs.invalid/missing.srt"
+        val enUri = "https://subs.invalid/en.srt"
+        val frUri = "https://subs.invalid/fr.srt"
+        val esUri = "https://subs.invalid/es.srt"
+        val subUris = setOf(missingUri, enUri, frUri, esUri)
+
+        val enSrt = "1\n00:00:00,500 --> 00:00:05,000\nHello English\n\n".toByteArray(Charsets.UTF_8)
+        val frSrt = "1\n00:00:00,500 --> 00:00:05,000\nBonjour\n\n".toByteArray(Charsets.UTF_8)
+        val esSrt = "1\n00:00:00,500 --> 00:00:05,000\nHola\n\n".toByteArray(Charsets.UTF_8)
+
+        val openedSubtitleUris = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val subtitleContentTypes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+        val videoFactory = androidx.media3.datasource.DataSource.Factory { ByteArrayDataSource(mkvBytes) }
+        val rawSubFactory = androidx.media3.datasource.DataSource.Factory {
+            object : androidx.media3.datasource.DataSource {
+                private var delegate: ByteArrayDataSource? = null
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) = Unit
+                override fun open(dataSpec: DataSpec): Long {
+                    val uri = dataSpec.uri.toString()
+                    openedSubtitleUris += uri
+                    if (uri == missingUri) {
+                        throw androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+                            404,
+                            "Not Found",
+                            null,
+                            emptyMap(),
+                            dataSpec,
+                            ByteArray(0),
+                        )
+                    }
+                    val bytes = when (uri) {
+                        enUri -> enSrt
+                        frUri -> frSrt
+                        esUri -> esSrt
+                        else -> ByteArray(0)
+                    }
+                    return ByteArrayDataSource(bytes).also { delegate = it }.open(dataSpec)
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    delegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+                override fun getUri(): Uri? = delegate?.uri
+                override fun close() {
+                    delegate?.close()
+                    delegate = null
+                }
+            }
+        }
+        val isolatedSubFactory = HeaderIsolatingDataSourceFactory(
+            videoFactory = videoFactory,
+            subtitleFactory = rawSubFactory,
+            isSubtitleUri = { uri -> uri.toString() in subUris },
+            subtitleContentTypes = subtitleContentTypes,
+        )
+        val mediaSourceFactory = createVelvetMediaSourceFactoryWithSubtitles(
+            videoDataSourceFactory = videoFactory,
+            subtitleDataSourceFactory = isolatedSubFactory,
+            subtitleParserFactory = SniffingSubtitleParserFactory(contentTypeForFormatId = { null }),
+        )
+
+        val selector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+        }
+        val player = androidx.media3.exoplayer.ExoPlayer.Builder(
+            context,
+            VelvetRenderersFactory(context, ObservingMediaCodecAdapterFactory(context, { _, _ -> })),
+        )
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setTrackSelector(selector)
+            .build()
+
+        var lastCues: List<String> = emptyList()
+        player.addListener(
+            object : androidx.media3.common.Player.Listener {
+                override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                    lastCues = cueGroup.cues.map { it.text.toString() }
+                }
+            },
+        )
+
+        fun idleAndWait(what: String, condition: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (!condition()) {
+                check(System.currentTimeMillis() < deadline) {
+                    "timed out waiting for $what (state=${player.playbackState}, error=${player.playerError}, opened=$openedSubtitleUris, cues=$lastCues)"
+                }
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    .idleFor(java.time.Duration.ofMillis(10))
+                Thread.sleep(10)
+            }
+        }
+
+        try {
+            val subConfigs = listOf(
+                androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(missingUri))
+                    .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                    .setLanguage("de")
+                    .setId("addon:missing")
+                    .build(),
+                androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(enUri))
+                    .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                    .setLanguage("en")
+                    .setId("addon:en")
+                    .build(),
+                androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(frUri))
+                    .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                    .setLanguage("fr")
+                    .setId("addon:fr")
+                    .build(),
+                androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(esUri))
+                    .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                    .setLanguage("es")
+                    .setId("addon:es")
+                    .build(),
+            )
+            val mediaItem = androidx.media3.common.MediaItem.Builder()
+                .setUri(videoUri)
+                .setSubtitleConfigurations(subConfigs)
+                .build()
+
+            player.setMediaItem(mediaItem)
+            player.playWhenReady = true
+            player.prepare()
+            idleAndWait("initial STATE_READY") { player.playbackState == androidx.media3.common.Player.STATE_READY }
+
+            assertEquals("no playback error during prepare with 404 unselected subtitle", null, player.playerError)
+            assertEquals("zero external subtitle opens at prepare", emptyList<String>(), openedSubtitleUris.toList())
+            val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+            assertEquals("all 4 external subtitle tracks announced lazily", 4, textGroups.size)
+            assertEquals(
+                listOf(
+                    MimeTypes.APPLICATION_MEDIA3_CUES,
+                    MimeTypes.APPLICATION_MEDIA3_CUES,
+                    MimeTypes.APPLICATION_MEDIA3_CUES,
+                    MimeTypes.APPLICATION_MEDIA3_CUES,
+                ),
+                textGroups.map { it.getTrackFormat(0).sampleMimeType },
+            )
+
+            // Select the 404 subtitle: only missing.srt opens, and the video keeps playing with empty cues.
+            val missingGroup = textGroups.single { it.getTrackFormat(0).id?.endsWith("addon:missing") == true }
+            selector.parameters = selector.buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setOverrideForType(androidx.media3.common.TrackSelectionOverride(missingGroup.mediaTrackGroup, 0))
+                .build()
+            idleAndWait("404 subtitle opened") { missingUri in openedSubtitleUris }
+            repeat(20) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    .idleFor(java.time.Duration.ofMillis(10))
+                Thread.sleep(10)
+            }
+            assertEquals("only the selected 404 subtitle was opened", setOf(missingUri), openedSubtitleUris.toSet())
+            assertEquals("selecting a 404 subtitle must not fail playback", null, player.playerError)
+            assertEquals("video stays READY after 404 subtitle", androidx.media3.common.Player.STATE_READY, player.playbackState)
+            assertEquals("404 subtitle produces an empty text track", emptyList<String>(), lastCues)
+
+            // Switch to a healthy subtitle and verify cues render while unselected subtitles stay unopened.
+            val enGroup = textGroups.single { it.getTrackFormat(0).id?.endsWith("addon:en") == true }
+            selector.parameters = selector.buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setOverrideForType(androidx.media3.common.TrackSelectionOverride(enGroup.mediaTrackGroup, 0))
+                .build()
+            player.seekTo(1_000L)
+            idleAndWait("English cue delivered") { lastCues == listOf("Hello English") }
+            assertEquals(
+                "unselected healthy subtitles (fr, es) still have zero opens",
+                setOf(missingUri, enUri),
+                openedSubtitleUris.toSet(),
+            )
+            assertEquals(null, player.playerError)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun setLoadErrorHandlingPolicyOnSubtitleWrapperAppliesToSubtitleSources() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val mkvBytes = requireNotNull(javaClass.getResourceAsStream("/media/av-16x16-120s.mkv")).readBytes()
+        val videoUri = "https://media.invalid/film.mkv"
+        val failingSubUri = "https://subs.invalid/fail.srt"
+        val policySeenUris = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        val videoFactory = androidx.media3.datasource.DataSource.Factory { ByteArrayDataSource(mkvBytes) }
+        val failingSubFactory = androidx.media3.datasource.DataSource.Factory {
+            object : androidx.media3.datasource.DataSource {
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) = Unit
+                override fun open(dataSpec: DataSpec): Long {
+                    throw androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+                        503,
+                        "Service Unavailable",
+                        null,
+                        emptyMap(),
+                        dataSpec,
+                        ByteArray(0),
+                    )
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = C.RESULT_END_OF_INPUT
+                override fun getUri(): Uri? = null
+                override fun close() = Unit
+            }
+        }
+        val customPolicy = object : androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(
+                loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo,
+            ): Long {
+                policySeenUris += loadErrorInfo.loadEventInfo.dataSpec.uri.toString()
+                return C.TIME_UNSET
+            }
+        }
+        val mediaSourceFactory = createVelvetMediaSourceFactoryWithSubtitles(
+            videoDataSourceFactory = videoFactory,
+            subtitleDataSourceFactory = failingSubFactory,
+            subtitleParserFactory = SniffingSubtitleParserFactory(contentTypeForFormatId = { null }),
+        ).setLoadErrorHandlingPolicy(customPolicy)
+
+        val selector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+        }
+        val player = androidx.media3.exoplayer.ExoPlayer.Builder(
+            context,
+            VelvetRenderersFactory(context, ObservingMediaCodecAdapterFactory(context, { _, _ -> })),
+        )
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setTrackSelector(selector)
+            .build()
+
+        fun idleAndWait(what: String, condition: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (!condition()) {
+                check(System.currentTimeMillis() < deadline) { "timed out waiting for $what (seen=$policySeenUris)" }
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    .idleFor(java.time.Duration.ofMillis(10))
+                Thread.sleep(10)
+            }
+        }
+
+        try {
+            val subConfig = androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse(failingSubUri))
+                .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                .setLanguage("en")
+                .setId("addon:fail")
+                .build()
+            player.setMediaItem(
+                androidx.media3.common.MediaItem.Builder()
+                    .setUri(videoUri)
+                    .setSubtitleConfigurations(listOf(subConfig))
+                    .build(),
+            )
+            player.playWhenReady = true
+            player.prepare()
+            idleAndWait("STATE_READY") { player.playbackState == androidx.media3.common.Player.STATE_READY }
+            assertEquals("unselected failing subtitle never invokes policy", emptyList<String>(), policySeenUris.toList())
+
+            val textGroup = player.currentTracks.groups.single { it.type == C.TRACK_TYPE_TEXT }
+            selector.parameters = selector.buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(androidx.media3.common.TrackSelectionOverride(textGroup.mediaTrackGroup, 0))
+                .build()
+            idleAndWait("explicit policy consulted for selected failing subtitle") { failingSubUri in policySeenUris }
+            assertEquals(listOf(failingSubUri), policySeenUris.toList())
+        } finally {
+            player.release()
+        }
+    }
 }

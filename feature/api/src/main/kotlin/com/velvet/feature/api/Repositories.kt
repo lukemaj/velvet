@@ -1,7 +1,16 @@
 package com.velvet.feature.api
 
+import com.velvet.core.model.skip.SkipQuery
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.tracks.AudioMemory
+import com.velvet.core.model.tracks.SubtitleMemory
+import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.TrackPreferences
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * What the browsing and player screens need from the data layer. Screens only
@@ -133,6 +142,78 @@ fun interface PlaybackReporter {
     fun report(report: PlaybackReport)
 }
 
+/** The viewer's audio/subtitle language preferences (ordered audio, spoken, subtitle overrides). */
+interface TrackPreferencesRepository {
+    val preferences: StateFlow<TrackPreferences>
+    fun update(transform: (TrackPreferences) -> TrackPreferences): TrackPreferences
+}
+
+/** In-memory [TrackPreferencesRepository] for tests and demo mode. */
+class InMemoryTrackPreferencesRepository(
+    initial: TrackPreferences = TrackPreferences(),
+) : TrackPreferencesRepository {
+    private val state = MutableStateFlow(initial)
+    override val preferences: StateFlow<TrackPreferences> = state.asStateFlow()
+
+    @Synchronized
+    override fun update(transform: (TrackPreferences) -> TrackPreferences): TrackPreferences {
+        val next = transform(state.value)
+        state.value = next
+        return next
+    }
+}
+
+/** Per-title (series or movie) remembered manual audio/subtitle picks. */
+interface TrackMemoryRepository {
+    suspend fun get(titleId: String): TitleTrackMemory?
+    suspend fun rememberAudio(titleId: String, memory: AudioMemory)
+    suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory)
+
+    /**
+     * Returns a handle bound to the account session active right now. Pending writes made through
+     * the handle are dropped once an account boundary passes.
+     */
+    fun scoped(): TrackMemoryRepository = this
+}
+
+/** In-memory [TrackMemoryRepository] for tests and demo mode. */
+class InMemoryTrackMemoryRepository : TrackMemoryRepository {
+    private val map = ConcurrentHashMap<String, TitleTrackMemory>()
+    override suspend fun get(titleId: String): TitleTrackMemory? = map[titleId]
+    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) {
+        map.compute(titleId) { _, cur -> (cur ?: TitleTrackMemory()).copy(audio = memory) }
+    }
+    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
+        map.compute(titleId) { _, cur -> (cur ?: TitleTrackMemory()).copy(subtitle = memory) }
+    }
+}
+
+/** Per-(title, video, source, subtitle track) timing offset store (ms; positive = later). */
+interface SubtitleOffsetRepository {
+    suspend fun get(key: SubtitleOffsetKey): Long
+    suspend fun set(key: SubtitleOffsetKey, offsetMs: Long)
+
+    /**
+     * Returns a handle bound to the account session active right now. Pending writes made through
+     * the handle are dropped once an account boundary passes.
+     */
+    fun scoped(): SubtitleOffsetRepository = this
+}
+
+/** In-memory [SubtitleOffsetRepository] for tests and demo mode. */
+class InMemorySubtitleOffsetRepository : SubtitleOffsetRepository {
+    private val map = ConcurrentHashMap<SubtitleOffsetKey, Long>()
+    override suspend fun get(key: SubtitleOffsetKey): Long = map[key] ?: 0L
+    override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) {
+        if (offsetMs == 0L) map.remove(key) else map[key] = offsetMs
+    }
+}
+
+/** Loads merged skip segments once the stream's real duration is known. */
+fun interface SkipSegmentLoader {
+    suspend fun load(query: SkipQuery): List<SkipSegment>
+}
+
 /** The set a feature screen is handed. */
 class VelvetData(
     val home: HomeRepository,
@@ -141,4 +222,8 @@ class VelvetData(
     val search: SearchRepository,
     val playback: PlaybackReporter = PlaybackReporter { },
     val sourcePicks: SourcePicks = InMemorySourcePicks(),
+    val trackPreferences: TrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
+    val trackMemory: TrackMemoryRepository = InMemoryTrackMemoryRepository(),
+    val subtitleOffsets: SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
+    val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
 )

@@ -12,6 +12,9 @@ enum class RemoteKey { Left, Right, Up, Down, Enter, Back, PlayPause, Play, Paus
 interface KeyTarget {
     fun onRemoteKey(key: RemoteKey): Boolean
 
+    /** Called for a key press or held repeat. [heldForMs] is 0 on the initial press. */
+    fun onRemoteKey(key: RemoteKey, repeatCount: Int, heldForMs: Long): Boolean = onRemoteKey(key)
+
     /** True while holding OK should repeat, as on a keyboard's backspace. Elsewhere a held OK acts once. */
     val okRepeats: Boolean get() = false
 }

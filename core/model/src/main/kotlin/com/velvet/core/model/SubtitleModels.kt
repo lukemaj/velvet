@@ -19,13 +19,29 @@ enum class SubtitleFormat(
 
     companion object {
         fun fromMimeType(mimeType: String?): SubtitleFormat {
-            val normalized = mimeType?.trim()?.lowercase() ?: return UNSUPPORTED
+            val normalized = mimeType?.substringBefore(';')?.trim()?.lowercase() ?: return UNSUPPORTED
             return when {
-                normalized == "application/x-subrip" || normalized == "text/srt" -> SRT
+                normalized == "application/x-subrip" || normalized == "text/srt" || normalized == "application/x-srt" -> SRT
                 normalized == "text/vtt" || normalized == "application/vtt" -> WEBVTT
-                normalized == "text/x-ssa" || normalized == "text/x-ass" -> SSA_ASS
+                normalized == "text/x-ssa" || normalized == "text/x-ass" || normalized == "application/x-ssa" || normalized == "application/x-ass" -> SSA_ASS
                 normalized == "application/pgs" || normalized == "application/x-pgs" -> PGS
                 normalized == "application/x-quicktime-tx3g" -> TX3G
+                else -> UNSUPPORTED
+            }
+        }
+
+        /** Parses either a MIME type or a short addon format name (`vtt`, `webvtt`, `srt`, `ass`, `ssa`). */
+        fun fromDeclaredFormat(declared: String?): SubtitleFormat {
+            val normalized = declared?.substringBefore(';')?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: return UNSUPPORTED
+            val byMime = fromMimeType(normalized)
+            if (byMime != UNSUPPORTED) return byMime
+            return when (normalized) {
+                "srt", "subrip" -> SRT
+                "vtt", "webvtt" -> WEBVTT
+                "ass", "ssa" -> SSA_ASS
+                "pgs", "sup" -> PGS
+                "tx3g" -> TX3G
                 else -> UNSUPPORTED
             }
         }

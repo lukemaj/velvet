@@ -6,6 +6,13 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.SkipQuery
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.subtitles.SubtitleOffsetSteps
+import com.velvet.core.model.tracks.LiveAudioTrack
+import com.velvet.core.model.tracks.LiveTextTrack
+import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.TrackSelectionEngine
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.PlaybackMoment
@@ -34,6 +41,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 interface PlayerNavigator {
     /** Removes that player from the stack, wherever it sits by now. */
@@ -48,7 +56,9 @@ interface PlayerNavigator {
 internal const val SKIP = "skip"
 internal const val OPTIONS = "opts"
 internal const val TIMELINE = "time"
+internal const val TIMING = "timing"
 const val HUD_HIDE_MS = 4_000L
+const val SKIP_HIDE_MS = 6_000L
 const val PROGRESS_REPORT_MS = 10_000L
 
 /** How long a torrent source the player chose itself may go without a picture before the next one is tried. */
@@ -80,7 +90,7 @@ class PlayerState(
      * leaving the screen cancels the lookup.
      */
     private val resumeSeries: Boolean = false,
-    private val engines: EngineFactory = engineFactory(deps),
+    private val engines: EngineFactory? = null,
     /** True when sources that play through the streaming server cannot, because none is set. */
     private val serverMissing: () -> Boolean = { deps != null && deps.serverConfig() == null },
     /** The source handed in was picked by the viewer just now, on the title screen. It is theirs: nothing is tried in its place. */
@@ -109,9 +119,9 @@ class PlayerState(
         private set
     var sourceIndex by mutableIntStateOf(initialSourceIndex ?: 0)
         private set
-    var audioIndex by mutableIntStateOf(0)
+    var subtitleOffsetMs by mutableLongStateOf(0L)
         private set
-    var subtitleIndex by mutableIntStateOf(0)
+    var timingOpen by mutableStateOf(false)
         private set
 
     /** False once the HUD has faded: nothing of it is composed until a key brings it back. */
@@ -121,7 +131,15 @@ class PlayerState(
     /** Position as the HUD shows it. Only written while the HUD is visible. */
     var shownPositionMs by mutableLongStateOf(0L)
         private set
+    var skipSegments by mutableStateOf<List<SkipSegment>>(emptyList())
+        private set
     var segment by mutableStateOf<SkipSegment?>(null)
+        private set
+
+    /** Standalone Skip button shown near bottom-right when HUD is hidden during a segment. */
+    var skipPromptVisible by mutableStateOf(false)
+        private set
+    var skipPromptFocused by mutableStateOf(false)
         private set
 
     /** Why playback cannot start, in words for the viewer. Null while it can. */
@@ -131,11 +149,28 @@ class PlayerState(
     val source: SourceOption? get() = item?.sources?.getOrNull(sourceIndex)
     val menu: MenuHost = MenuHost { focus }
 
+    private var currentTrackMemory: TitleTrackMemory? = null
+    private val persistScope: CoroutineScope get() = deps?.background ?: scope
+    // Bound to the account session that opened this player so pending track-memory and offset
+    // writes never land in the next account's store across a sign-out or account switch.
+    private val trackMemory = data.trackMemory.scoped()
+    private val subtitleOffsets = data.subtitleOffsets.scoped()
+    private val activeEngines: EngineFactory = engines ?: engineFactory(
+        deps = deps,
+        trackPreferences = { data.trackPreferences.preferences.value },
+        titleTrackMemory = { currentTrackMemory },
+        selectedSource = { source },
+    )
+
     val focus: ZoneFocus = ZoneFocus(
         listOf(
             menu.zone,
             Zone(
-                SKIP, count = { if (segment != null && !menu.isOpen) 1 else 0 },
+                TIMING, count = { if (timingOpen) 2 else 0 }, columns = 1,
+                onAct = { i -> if (i == 1) resetSubtitleOffset() },
+            ),
+            Zone(
+                SKIP, count = { if (segment != null && !menu.isOpen && !timingOpen) 1 else 0 },
                 neighbors = { if (it == RemoteKey.Down) listOf(OPTIONS) else emptyList() },
                 onAct = { skipSegment() },
             ),
@@ -161,7 +196,18 @@ class PlayerState(
     )
 
     private var hideJob: Job? = null
-    private var wasInSegment = false
+    private var skipHideJob: Job? = null
+    private var skipLoadJob: Job? = null
+    private var offsetLoadJob: Job? = null
+    private var lastPromptedSegment: SkipSegment? = null
+    private var loadedSkipEngine: PlayerEngine? = null
+    private var loadedSkipDurationMs: Long = 0L
+    private var lastSyncedOffsetKey: SubtitleOffsetKey? = null
+    private var lastSyncedOffsetEngine: PlayerEngine? = null
+    private var pendingSubtitlePick: Pair<PlayerEngine, com.velvet.core.model.tracks.TrackRef?>? = null
+    private var offsetEditedForKey: Boolean = false
+    private val latestOffsetByKey = java.util.concurrent.ConcurrentHashMap<SubtitleOffsetKey, Long>()
+    private val offsetWriteMutex = kotlinx.coroutines.sync.Mutex()
     private var advancing = false
     private var lastProgressReportMs = 0L
 
@@ -338,6 +384,9 @@ class PlayerState(
                 return@launch nav.close(this@PlayerState)
             }
             item = loaded
+            skipSegments = loaded.skipSegments
+            currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
+            if (released || !isActive) return@launch
             // Resolve the handed-in source by stable identity against freshly fetched sources
             // (or fall back to normal ranking), never a stale row index from Details.
             val runtimeMs = catalogRuntimeMs(loaded.title, loaded.episode)
@@ -491,7 +540,6 @@ class PlayerState(
         // itself, having failed or run out of time, is not a viewer who paused.
         val paused = viewerPaused
         sourceIndex = next
-        audioIndex = 0
         startEngine(loaded, from)
         if (problem != null) return
         if (paused && engine?.playing == true) engine?.togglePlay()
@@ -560,7 +608,6 @@ class PlayerState(
             if (fromAutoFallback) {
                 triedByItself.clear()
                 sourceIndex = chosenIndex
-                audioIndex = 0
                 startEngine(updated, from)
                 if (problem != null) return@launch
                 if (paused && engine?.playing == true) engine?.togglePlay()
@@ -577,7 +624,6 @@ class PlayerState(
         viewerPaused = paused
         sourceIndex = i
         loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
-        audioIndex = 0
         startEngine(loaded, from)
         if (problem == null) engine?.let(::announce)
         refresh()
@@ -609,27 +655,178 @@ class PlayerState(
         }
         engine?.release()
         problem = null
+        closePanelsAndRestoreFocus()
+        subtitleOffsetMs = 0L
+        lastSyncedOffsetKey = null
+        lastSyncedOffsetEngine = null
+        pendingSubtitlePick = null
+        offsetEditedForKey = false
+        offsetLoadJob?.cancel()
+        skipLoadJob?.cancel()
+        loadedSkipEngine = null
+        loadedSkipDurationMs = 0L
+        lastPromptedSegment = null
+        dismissSkipPrompt()
+        skipSegments = loaded.skipSegments
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         // A jump the viewer made is where they asked to be. It is not a record to be weighed
         // against this TV's, nor a resume point to be dropped for being a few seconds in.
         opensPlay = !everShown && !from.byViewer
         val start = if (opensPlay) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
-        engine = engines.create(key, stream, loaded, start, subtitleIndex > 0, scope)
+        engine = activeEngines.create(key, stream, loaded, start, false, scope)
+        syncPlaybackMetadata()
     }
 
     private fun restZone(): String = if (segment != null) SKIP else TIMELINE
 
+    private fun closePanelsAndRestoreFocus() {
+        if (menu.isOpen) menu.close()
+        if (timingOpen) closeTiming(restoreFocus = false)
+        ensureVisibleFocus()
+    }
+
+    private fun ensureVisibleFocus() {
+        if (menu.isOpen || timingOpen) return
+        val zone = focus.zoneId
+        if (zone !in VISIBLE_HUD_ZONES || (zone == SKIP && segment == null)) {
+            focus.focus(restZone())
+        }
+    }
+
+    /** Synchronizes duration-gated skip loading and per-track subtitle offsets with the active engine. */
+    fun syncPlaybackMetadata() {
+        maybeLoadSkipSegments()
+        syncSubtitleOffsetIfNeeded()
+    }
+
+    private fun maybeLoadSkipSegments() {
+        val e = engine ?: return
+        val loaded = item ?: return
+        val dur = e.measuredDurationMs
+        if (dur <= 0L) return
+        if (e === loadedSkipEngine && dur == loadedSkipDurationMs) return
+        val ep = if (season != null && episode != null) SkipQuery.Episode(season!!, episode!!) else null
+        val anime = loaded.malId?.let { SkipQuery.AnimeEpisode(it, episode ?: 1) }
+        if (loaded.imdbId == null && anime == null) {
+            loadedSkipEngine = e
+            loadedSkipDurationMs = dur
+            return
+        }
+        loadedSkipEngine = e
+        loadedSkipDurationMs = dur
+        skipLoadJob?.cancel()
+        val query = SkipQuery(imdbId = loaded.imdbId, episode = ep, anime = anime, durationMs = dur)
+        skipLoadJob = scope.launch {
+            val fetched = runCatching { data.skipSegments.load(query) }.getOrNull() ?: return@launch
+            if (engine !== e) return@launch
+            if (fetched.isNotEmpty() || loaded.skipSegments.isEmpty()) {
+                skipSegments = fetched
+                updateActiveSegment(positionMs)
+            }
+        }
+    }
+
+    private fun offsetKeyFor(track: LiveTextTrack): SubtitleOffsetKey? {
+        val loaded = item ?: return null
+        val stream = source?.stream ?: StreamSource.DirectHttp("https://preview.invalid/${source?.id ?: "default"}")
+        return SubtitleOffsetKey.of(loaded.title.id, loaded.videoId, stream, track.offsetTrackKey)
+    }
+
+    private fun syncSubtitleOffsetIfNeeded(force: Boolean = false) {
+        val e = engine ?: return
+        val live = e.tracks.selectedTextTrack
+        val pending = pendingSubtitlePick
+        if (!force && pending != null && pending.first === e) {
+            if (live?.ref != pending.second) return
+            pendingSubtitlePick = null
+        }
+        syncSubtitleOffsetFor(e, live, force = force)
+    }
+
+    private fun syncSubtitleOffsetFor(e: PlayerEngine, active: LiveTextTrack?, force: Boolean) {
+        if (active == null || !active.offsetAdjustable) {
+            if (force || lastSyncedOffsetKey != null || lastSyncedOffsetEngine !== e || subtitleOffsetMs != 0L) {
+                offsetLoadJob?.cancel()
+                lastSyncedOffsetKey = null
+                lastSyncedOffsetEngine = e
+                offsetEditedForKey = false
+                subtitleOffsetMs = 0L
+                e.setSubtitleOffsetMs(0L)
+            }
+            if (timingOpen) closeTiming()
+            return
+        }
+        val key = offsetKeyFor(active) ?: return
+        if (!force && key == lastSyncedOffsetKey && e === lastSyncedOffsetEngine) return
+        lastSyncedOffsetKey = key
+        lastSyncedOffsetEngine = e
+        offsetEditedForKey = false
+        offsetLoadJob?.cancel()
+        val pending = latestOffsetByKey[key]
+        if (pending != null) {
+            subtitleOffsetMs = pending
+            e.setSubtitleOffsetMs(pending)
+            return
+        }
+        // Immediately reset to 0 before the async lookup returns so a prior track/stream offset never leaks.
+        subtitleOffsetMs = 0L
+        e.setSubtitleOffsetMs(0L)
+        offsetLoadJob = scope.launch {
+            val saved = offsetWriteMutex.withLock {
+                latestOffsetByKey[key] ?: runCatching { subtitleOffsets.get(key) }.getOrDefault(0L)
+            }
+            if (engine === e && lastSyncedOffsetKey == key && !offsetEditedForKey) {
+                val resolved = latestOffsetByKey[key] ?: saved
+                subtitleOffsetMs = resolved
+                e.setSubtitleOffsetMs(resolved)
+            }
+        }
+    }
+
+    private fun updateActiveSegment(pos: Long) {
+        val now = activeSegment(pos, skipSegments)
+        if (now != segment) {
+            segment = now
+            if (now == null) {
+                lastPromptedSegment = null
+                dismissSkipPrompt()
+                if (focus.zoneId == SKIP) focus.focus(TIMELINE)
+            }
+        }
+        if (now != null && !hudVisible && now != lastPromptedSegment) {
+            showSkipPrompt(now)
+        }
+    }
+
+    private fun showSkipPrompt(active: SkipSegment) {
+        lastPromptedSegment = active
+        skipPromptVisible = true
+        skipPromptFocused = false
+        armSkipPromptHide()
+    }
+
+    private fun armSkipPromptHide() {
+        skipHideJob?.cancel()
+        skipHideJob = scope.launch {
+            delay(SKIP_HIDE_MS)
+            if (!skipPromptFocused) skipPromptVisible = false
+        }
+    }
+
+    private fun dismissSkipPrompt() {
+        skipHideJob?.cancel()
+        skipHideJob = null
+        skipPromptVisible = false
+        skipPromptFocused = false
+    }
+
     /** Reads the engine into what the HUD draws. Called once a second while it shows. */
     fun refresh() {
         val e = engine ?: return
+        syncPlaybackMetadata()
         val pos = positionMs
         shownPositionMs = pos
-        val now = activeSegment(pos, item?.skipSegments.orEmpty())
-        if (now != segment) {
-            segment = now
-            if (now == null && focus.zoneId == SKIP) focus.focus(TIMELINE)
-        }
-        wasInSegment = now != null
+        updateActiveSegment(pos)
         if (e.ended) onEnded() else if (e.playing) reportProgressIfDue(pos)
     }
 
@@ -639,16 +836,15 @@ class PlayerState(
      */
     fun hiddenPoll(): Long {
         val e = engine ?: return HIDDEN_POLL_MS
+        syncPlaybackMetadata()
         val pos = positionMs
-        val segments = item?.skipSegments.orEmpty()
+        val segments = skipSegments
         if (e.ended) {
             onEnded()
             return HIDDEN_POLL_MS
         }
         reportProgressIfDue(pos)
-        val inSegment = activeSegment(pos, segments) != null
-        if (inSegment && !wasInSegment) wake()
-        wasInSegment = inSegment
+        updateActiveSegment(pos)
         return hiddenPollDelayMs(pos, segments)
     }
 
@@ -695,19 +891,29 @@ class PlayerState(
         hideJob = scope.launch {
             while (true) {
                 delay(HUD_HIDE_MS)
-                // Paused playback, an open menu, and a stream that is still loading keep the
-                // HUD up: a hidden HUD over a picture that has not started is a blank screen.
-                // Ready is not a picture either: the controls go only once a frame is on screen.
-                if (engine?.playing == true && engine?.buffering != true && engine?.hasPlayed == true && !menu.isOpen) break
+                // Paused playback, an open menu, timing adjustment, focused skip button, and a
+                // stream that is still loading keep the HUD up: a hidden HUD over a picture that
+                // has not started is a blank screen.
+                if (
+                    engine?.playing == true &&
+                    engine?.buffering != true &&
+                    engine?.hasPlayed == true &&
+                    !menu.isOpen &&
+                    !timingOpen &&
+                    focus.zoneId != SKIP
+                ) {
+                    break
+                }
             }
             hudVisible = false
         }
     }
 
-    private fun wake() {
-        refresh()
+    private fun wake(zone: String? = null) {
+        dismissSkipPrompt()
         hudVisible = true
-        focus.focus(restZone())
+        refresh()
+        focus.focus(zone ?: restZone())
         armHide()
     }
 
@@ -737,27 +943,136 @@ class PlayerState(
     }
 
     private fun skipSegment() {
-        val s = segment ?: return
-        engine?.seekTo(s.endMs)
-        engine?.let { jumped(it, s.endMs) }
+        val pos = positionMs
+        val active = activeSegment(pos, skipSegments)
+        if (active == null || active.endMs <= pos) {
+            dismissSkipPrompt()
+            segment = active
+            if (active == null) lastPromptedSegment = null
+            if (focus.zoneId == SKIP) focus.focus(TIMELINE)
+            return
+        }
+        dismissSkipPrompt()
+        segment = active
+        engine?.seekTo(active.endMs)
+        engine?.let { jumped(it, active.endMs) }
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
         focus.focus(TIMELINE)
+        if (hudVisible) armHide()
     }
 
     private fun openOption(i: Int) {
-        val loaded = item ?: return
         when (i) {
-            0 -> if (loaded.audioTracks.isEmpty()) nav.notAvailable("Choosing an audio track") else menu.open(MenuModel("Audio", loaded.audioTracks.mapIndexed { n, t ->
-                // The first track is the source's own; only it can need decoding on the TV.
-                MenuItem(t.label, if (n == 0) source?.audio ?: t.detail else t.detail, if (n == 0 && source?.decodesToPcm == true) pcmBadge(source!!).first else null)
-            }, audioIndex) { audioIndex = it })
-            1 -> menu.open(MenuModel("Subtitles", loaded.subtitleTracks.map { MenuItem(it.label, it.detail) }, subtitleIndex) {
-                subtitleIndex = it
-                engine?.setSubtitlesEnabled(it > 0)
-            })
+            0 -> openAudioMenu()
+            1 -> openSubtitlesMenu()
             2 -> openSourceList(sourceIndex)
             else -> nav.notAvailable("Cast")
+        }
+    }
+
+    private fun openAudioMenu() {
+        val audioTracks = engine?.tracks?.audio.orEmpty()
+        if (audioTracks.isEmpty()) return nav.notAvailable("Choosing an audio track")
+        val selected = audioTracks.indexOfFirst { it.selected }.coerceAtLeast(0)
+        menu.open(
+            MenuModel("Audio", audioTracks.map(::audioTrackMenuItem), selected = selected) { index ->
+                pickAudioTrack(audioTracks, index)
+            },
+        )
+    }
+
+    private fun pickAudioTrack(audioTracks: List<LiveAudioTrack>, index: Int) {
+        val picked = audioTracks.getOrNull(index) ?: return
+        pendingSubtitlePick = null
+        engine?.selectAudioTrack(picked.ref)
+        val memory = TrackSelectionEngine.rememberAudio(audioTracks.map { it.candidate }, picked.candidate)
+        currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(audio = memory)
+        persistScope.launch { runCatching { trackMemory.rememberAudio(titleId, memory) } }
+        syncSubtitleOffsetIfNeeded(force = true)
+    }
+
+    private fun openSubtitlesMenu() {
+        val textTracks = engine?.tracks?.text.orEmpty()
+        val active = textTracks.firstOrNull { it.selected }
+        val timingItem = if (active != null && active.offsetAdjustable) {
+            MenuItem("Timing", formatSubtitleOffset(subtitleOffsetMs), enabled = true)
+        } else {
+            MenuItem("Timing", timingDisabledReason(active), enabled = false)
+        }
+        val items = buildList {
+            add(timingItem)
+            add(MenuItem("Off"))
+            textTracks.forEach { add(subtitleTrackMenuItem(it)) }
+        }
+        val selected = if (active == null) 1 else textTracks.indexOf(active) + 2
+        menu.open(
+            MenuModel("Subtitles", items, selected = selected, focused = selected) { menuIndex ->
+                when (menuIndex) {
+                    0 -> openTiming()
+                    1 -> pickSubtitleTrack(textTracks, null)
+                    else -> pickSubtitleTrack(textTracks, textTracks.getOrNull(menuIndex - 2))
+                }
+            },
+        )
+    }
+
+    private fun pickSubtitleTrack(textTracks: List<LiveTextTrack>, picked: LiveTextTrack?) {
+        val e = engine
+        e?.selectSubtitleTrack(picked?.ref)
+        val memory = TrackSelectionEngine.rememberSubtitle(textTracks.map { it.candidate }, picked?.candidate)
+        currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(subtitle = memory)
+        persistScope.launch { runCatching { trackMemory.rememberSubtitle(titleId, memory) } }
+        if (e != null) {
+            pendingSubtitlePick = e to picked?.ref
+            syncSubtitleOffsetFor(e, picked, force = true)
+        }
+    }
+
+    private fun openTiming() {
+        val active = engine?.tracks?.selectedTextTrack ?: return
+        if (!active.offsetAdjustable) return
+        timingOpen = true
+        focus.trap = setOf(TIMING)
+        focus.focus(TIMING, 0)
+    }
+
+    private fun closeTiming(restoreFocus: Boolean = true) {
+        if (!timingOpen) return
+        timingOpen = false
+        focus.trap = null
+        focus.forget(TIMING)
+        if (restoreFocus) {
+            focus.focus(OPTIONS, 1)
+            armHide()
+        }
+    }
+
+    private fun adjustSubtitleOffset(direction: Int, repeatCount: Int, heldForMs: Long) {
+        val next = if (repeatCount > 0) {
+            SubtitleOffsetSteps.repeat(subtitleOffsetMs, direction, heldForMs)
+        } else {
+            SubtitleOffsetSteps.press(subtitleOffsetMs, direction)
+        }
+        applySubtitleOffset(next)
+    }
+
+    private fun resetSubtitleOffset() {
+        applySubtitleOffset(0L)
+    }
+
+    private fun applySubtitleOffset(newMs: Long) {
+        offsetEditedForKey = true
+        offsetLoadJob?.cancel()
+        subtitleOffsetMs = newMs
+        engine?.setSubtitleOffsetMs(newMs)
+        val key = engine?.tracks?.selectedTextTrack?.takeIf { it.offsetAdjustable }?.let(::offsetKeyFor) ?: return
+        latestOffsetByKey[key] = newMs
+        persistScope.launch {
+            offsetWriteMutex.withLock {
+                val value = latestOffsetByKey[key] ?: return@withLock
+                runCatching { subtitleOffsets.set(key, value) }
+            }
         }
     }
 
@@ -802,7 +1117,9 @@ class PlayerState(
         startPickedSource(loaded, i, from, paused = false)
     }
 
-    override fun onRemoteKey(key: RemoteKey): Boolean {
+    override fun onRemoteKey(key: RemoteKey): Boolean = onRemoteKey(key, repeatCount = 0, heldForMs = 0L)
+
+    override fun onRemoteKey(key: RemoteKey, repeatCount: Int, heldForMs: Long): Boolean {
         if (failure != null || item == null) {
             // Nothing is playing. The only things on screen are the message and, when there
             // are other sources, the button that lists them: OK opens that list, Back leaves.
@@ -835,10 +1152,42 @@ class PlayerState(
             return true
         }
         if (!hudVisible) {
+            if (skipPromptVisible) {
+                if (!skipPromptFocused) {
+                    if (key == RemoteKey.Back) {
+                        dismissSkipPrompt()
+                        return true
+                    }
+                    // One press focuses the standalone Skip button and cancels auto-hide.
+                    skipPromptFocused = true
+                    skipHideJob?.cancel()
+                    return true
+                }
+                return when (key) {
+                    RemoteKey.Enter -> { skipSegment(); true }
+                    RemoteKey.Back -> { dismissSkipPrompt(); true }
+                    RemoteKey.Down -> { wake(OPTIONS); true }
+                    else -> true
+                }
+            }
             // Back leaves the player; any other key only brings the HUD back.
             if (key == RemoteKey.Back) return false
             wake()
             return true
+        }
+        if (timingOpen) {
+            if (key == RemoteKey.Back) {
+                closeTiming()
+                return true
+            }
+            if (focus.zoneId == TIMING && focus.index == 0) {
+                when (key) {
+                    RemoteKey.Left -> { adjustSubtitleOffset(-1, repeatCount, heldForMs); return true }
+                    RemoteKey.Right -> { adjustSubtitleOffset(+1, repeatCount, heldForMs); return true }
+                    else -> Unit
+                }
+            }
+            return focus.handle(key)
         }
         armHide()
         if (key == RemoteKey.Back) {
@@ -859,6 +1208,7 @@ class PlayerState(
 
     fun onStop() {
         started = false
+        closePanelsAndRestoreFocus()
         pictureJob?.cancel()
         val wasRefreshing = refreshJob?.isActive == true
         refreshJob?.cancel()
@@ -921,6 +1271,7 @@ class PlayerState(
             watchForPicture()
         }
         refresh()
+        ensureVisibleFocus()
         // The HUD came back up while the app was away; let it fade again.
         armHide()
     }
@@ -930,6 +1281,9 @@ class PlayerState(
         loadJob?.cancel()
         loadJob = null
         hideJob?.cancel()
+        skipHideJob?.cancel()
+        skipLoadJob?.cancel()
+        offsetLoadJob?.cancel()
         announceJob?.cancel()
         pictureJob?.cancel()
         refreshJob?.cancel()
@@ -943,6 +1297,9 @@ class PlayerState(
         if (sessionOpen) report(PlaybackMoment.Stopped)
         engine?.release()
         engine = null
+    }
+    private companion object {
+        val VISIBLE_HUD_ZONES = setOf(TIMELINE, OPTIONS, SKIP)
     }
 }
 

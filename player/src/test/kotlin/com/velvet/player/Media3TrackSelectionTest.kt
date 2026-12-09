@@ -91,7 +91,7 @@ class Media3TrackSelectionTest {
 
     @Test
     fun candidatesDescribeFlagsLabelsAndOutput() {
-        val candidates = Media3TrackSelection.candidates(tracks, ::passthrough) { it.id == "t-full" }
+        val candidates = Media3TrackSelection.candidates(tracks, ::passthrough, isExternal = { it.id == "t-full" })
         assertEquals(listOf(TrackRef(0, 0), TrackRef(1, 0), TrackRef(2, 0)), candidates.audio.map { it.ref })
         val (hd, atmos, comm) = candidates.audio
         assertEquals(AudioOutput.DECODED, hd.output)

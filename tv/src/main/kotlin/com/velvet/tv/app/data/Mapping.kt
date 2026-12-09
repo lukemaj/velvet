@@ -11,11 +11,14 @@ import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistKey
+import com.velvet.core.model.skip.SkipSegment as CoreSkipSegment
+import com.velvet.core.model.skip.SkipSegmentType
 import com.velvet.feature.api.ContinueItem
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.SkipSegment as UiSkipSegment
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
@@ -341,11 +344,12 @@ internal fun List<AddonStream>.toSourceOptions(): List<SourceOption> {
     val byFingerprint = LinkedHashMap<String, Pair<AddonStream, MutableList<ExternalSubtitle>>>()
     for (stream in this) {
         val fp = com.velvet.feature.api.sourceFingerprint(stream.source)
+        val taggedSubs = stream.subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = stream.addonId) else it }
         val existing = byFingerprint[fp]
         if (existing == null) {
-            byFingerprint[fp] = stream to stream.subtitles.toMutableList()
+            byFingerprint[fp] = stream to taggedSubs.toMutableList()
         } else {
-            existing.second += stream.subtitles
+            existing.second += taggedSubs
         }
     }
     return byFingerprint.values.mapIndexed { index, (primary, subs) ->
@@ -353,7 +357,12 @@ internal fun List<AddonStream>.toSourceOptions(): List<SourceOption> {
     }
 }
 
-internal fun AddonStream.toSourceOption(index: Int, mergedSubtitles: List<ExternalSubtitle> = mergeSubtitles(subtitles)): SourceOption {
+internal fun AddonStream.toSourceOption(
+    index: Int,
+    mergedSubtitles: List<ExternalSubtitle> = mergeSubtitles(
+        subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = addonId) else it },
+    ),
+): SourceOption {
     val text = listOfNotNull(name, description, behaviorHints.filename).joinToString(" ")
     val labels = streamLabels(text, behaviorHints.videoSize)
     // Nothing recognisable: show the addon's own first line so sources stay tellable apart.
@@ -391,3 +400,25 @@ private val SEEDERS = Regex("(?:\\uD83D\\uDC64|\\bseed(?:er)?s?\\b:?)\\s*(\\d+)"
 
 /** The seeder count a torrent addon writes into a stream's text: after a person sign, or the word itself. Null when absent. */
 fun seedersIn(text: String): Int? = SEEDERS.find(text)?.groupValues?.get(1)?.toIntOrNull()
+
+private val IMDB_ID_PREFIX = Regex("^(tt[0-9]{7,})(?::|$)")
+private val MAL_ID_PREFIX = Regex("^mal:([0-9]+)(?::|$)", RegexOption.IGNORE_CASE)
+
+/** Extracts an IMDb id (`tt...`) from a Stremio content or video id. Null when absent. */
+fun imdbIdOf(id: String?): String? = id?.trim()?.let { IMDB_ID_PREFIX.find(it)?.groupValues?.get(1) }
+
+/** Extracts a MyAnimeList numeric id (`mal:<id>`) from a Stremio content or video id. Null when absent. */
+fun malIdOf(id: String?): Long? = id?.trim()?.let { MAL_ID_PREFIX.find(it)?.groupValues?.get(1)?.toLongOrNull() }
+
+/** Translates a merged core skip segment into what the player button and timeline draw. */
+fun CoreSkipSegment.toUiSkipSegment(durationMs: Long): UiSkipSegment? {
+    val end = endMs ?: durationMs
+    if (end <= startMs) return null
+    val label = when (type) {
+        SkipSegmentType.INTRO -> "Skip intro"
+        SkipSegmentType.RECAP -> "Skip recap"
+        SkipSegmentType.CREDITS -> "Skip credits"
+        SkipSegmentType.PREVIEW -> "Skip preview"
+    }
+    return UiSkipSegment(startMs = startMs, endMs = end, label = label)
+}

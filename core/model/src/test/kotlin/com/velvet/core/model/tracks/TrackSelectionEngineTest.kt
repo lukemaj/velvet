@@ -623,4 +623,129 @@ class TrackSelectionEngineTest {
         assertEquals("pt-br", TrackSelectionEngine.rememberAudio(listOf(audio(0, "pt-BR")), audio(0, "pt-BR")).language)
         assertEquals("zh-hant", (TrackSelectionEngine.rememberSubtitle(listOf(sub(0, "zh-Hant")), sub(0, "zh-Hant")) as SubtitleMemory.Track).language)
     }
+
+    @Test
+    fun perAudioSubtitleOverrideMatchesMostSpecificLanguageTagFirst() {
+        val subs = listOf(sub(0, "en"), sub(1, "es"), sub(2, "fr"), sub(3, "de"))
+        val prefs = TrackPreferences(
+            audioLanguages = listOf("en"),
+            subtitleLanguage = "en",
+            // Broader "pt" appears BEFORE more specific "pt-br" in the map.
+            subtitleLanguageByAudio = linkedMapOf(
+                "pt" to "fr",
+                "pt-br" to "es",
+                "zh" to "en",
+                "zh-hant" to "fr",
+                "zh-hant-tw" to "de",
+            ),
+        )
+
+        // pt-BR audio must pick the pt-br override ("es"), not the earlier bare "pt" override ("fr").
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(listOf(audio(0, "pt-BR")), subs, prefs).text,
+        )
+        // pt-PT audio has no exact override; bare "pt" ("fr") must win over conflicting "pt-br" ("es").
+        val reversedPrefs = prefs.copy(
+            subtitleLanguageByAudio = linkedMapOf("pt-br" to "es", "pt" to "fr"),
+        )
+        assertEquals(
+            subPick(2),
+            TrackSelectionEngine.select(listOf(audio(0, "pt-PT")), subs, reversedPrefs).text,
+        )
+        // Bare pt audio picks bare "pt" ("fr").
+        assertEquals(
+            subPick(2),
+            TrackSelectionEngine.select(listOf(audio(0, "pt")), subs, reversedPrefs).text,
+        )
+        // zh-TW (zh-hant-tw) picks exact "zh-hant-tw" ("de"); zh-HK picks "zh-hant" ("fr").
+        assertEquals(
+            subPick(3),
+            TrackSelectionEngine.select(listOf(audio(0, "zh-TW")), subs, prefs).text,
+        )
+        assertEquals(
+            subPick(2),
+            TrackSelectionEngine.select(listOf(audio(0, "zh-HK")), subs, prefs).text,
+        )
+    }
+
+    @Test
+    fun rememberedAddonSubtitleMatchesByAddonIdentityHashRegardlessOfListOrder() {
+        val subA = TextTrackCandidate(
+            ref = TrackRef(1, 0),
+            language = "en",
+            label = "English",
+            external = true,
+            externalIdentity = com.velvet.core.model.subtitles.SubtitleOffsetKey.addonTrack("addonA|id1|https://a.invalid/1.srt"),
+        )
+        val subB = TextTrackCandidate(
+            ref = TrackRef(2, 0),
+            language = "en",
+            label = "English",
+            external = true,
+            externalIdentity = com.velvet.core.model.subtitles.SubtitleOffsetKey.addonTrack("addonB|id1|https://b.invalid/1.srt"),
+        )
+        val memory = TitleTrackMemory(
+            subtitle = TrackSelectionEngine.rememberSubtitle(listOf(subA, subB), subB),
+        )
+
+        // Next play: addons arrive in reversed order (subB first, subA second), with shifted TrackRefs.
+        val subBFirst = subB.copy(ref = TrackRef(1, 0))
+        val subASecond = subA.copy(ref = TrackRef(2, 0))
+        val selection = TrackSelectionEngine.select(
+            audio = listOf(audio(0, "ja")),
+            text = listOf(subBFirst, subASecond),
+            preferences = TrackPreferences(),
+            memory = memory,
+        )
+        assertEquals(
+            "remembered addon subtitle must follow its addonId|id|url identity hash, not ordinal 1",
+            TextChoice.Track(subBFirst.ref),
+            selection.text,
+        )
+    }
+
+    @Test
+    fun savedRegionalPreferencePrefersExactRegionBeforeBroaderFallback() {
+        val jaAudio = listOf(audio(0, "ja"))
+        val ptPtFirst = listOf(sub(0, "pt-PT"), sub(1, "pt-BR"))
+        val ptBrPrefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "pt-br")
+
+        // Default subtitle language is pt-br: pt-BR wins even when pt-PT is listed first.
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, ptPtFirst, ptBrPrefs).text,
+        )
+        // Without pt-BR, falls back to broader Portuguese (pt-PT).
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, listOf(sub(0, "en"), sub(1, "pt-PT")), ptBrPrefs).text,
+        )
+        // Per-audio override saving pt-br also prefers exact pt-BR over earlier pt-PT.
+        val overridePrefs = TrackPreferences(
+            audioLanguages = listOf("en"),
+            subtitleLanguage = "en",
+            subtitleLanguageByAudio = mapOf("ja" to "pt-br"),
+        )
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, ptPtFirst, overridePrefs).text,
+        )
+        // Audio language preference saving pt-br prefers exact pt-BR audio over earlier pt-PT, then falls back.
+        val audioPtBr = TrackPreferences(audioLanguages = listOf("pt-br"), subtitleLanguage = "en")
+        assertEquals(
+            AudioChoice.Track(TrackRef(1, 0)),
+            TrackSelectionEngine.select(listOf(audio(0, "pt-PT"), audio(1, "pt-BR")), emptyList(), audioPtBr).audio,
+        )
+        assertEquals(
+            AudioChoice.Track(TrackRef(1, 0)),
+            TrackSelectionEngine.select(listOf(audio(0, "en"), audio(1, "pt-PT")), emptyList(), audioPtBr).audio,
+        )
+        // Script preference zh-hans prefers explicit zh-CN (zh-hans-cn) over untagged zh.
+        val zhHansPrefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "zh-hans")
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, listOf(sub(0, "zh"), sub(1, "zh-CN")), zhHansPrefs).text,
+        )
+    }
 }

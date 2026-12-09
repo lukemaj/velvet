@@ -7,8 +7,15 @@ import androidx.tvprovider.media.tv.TvContractCompat
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.tracks.AudioMemory
+import com.velvet.core.model.tracks.AudioRole
+import com.velvet.core.model.tracks.SubtitleMemory
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.core.storage.VelvetDatabase
+import com.velvet.core.storage.data.SubtitleOffsetStore
+import com.velvet.core.storage.data.TitleTrackMemoryStore
+import com.velvet.core.storage.data.VelvetDataDatabase
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.SourcePick
 import com.velvet.feature.api.Title
@@ -21,17 +28,22 @@ import com.velvet.tv.app.data.Fixture.Companion.signedInAs
 import com.velvet.core.storage.PlaybackResumeEntity
 import com.velvet.tv.app.data.ResumeStorage
 import com.velvet.tv.app.data.ResumeTables
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -295,5 +307,151 @@ class AccountStorageTest {
         assertEquals(AccountOwner.SIGN_OUT_DUE, StoredAccountOwner(context).scope)
         assertTrue(owner.record(null))
         assertNull(StoredAccountOwner(context).scope)
+    }
+
+    @Test
+    fun pendingSubtitleOffsetWritesAreDroppedAcrossAccountBoundary() = runTest {
+        val dataDb = VelvetDataDatabase.createInMemory(context)
+        try {
+            val store = SubtitleOffsetStore(dataDb.subtitleOffsetDao())
+            val ioDispatcher = StandardTestDispatcher(testScheduler)
+            var localStoresOpen = true
+            var session = 1
+            val guarded = GuardedSubtitleOffsetRepository(
+                stored = store,
+                open = { localStoresOpen },
+                session = { session },
+                io = ioDispatcher,
+            )
+            val keyExisting = SubtitleOffsetKey.of(
+                titleId = "movie:tt1111111",
+                videoId = "tt1111111",
+                source = StreamSource.DirectHttp("https://cdn.invalid/movie.mkv"),
+                trackKey = "embedded:0",
+            )
+            val keyA = keyExisting.copy(trackKey = "embedded:1")
+            val keyB = keyExisting.copy(trackKey = "embedded:2")
+
+            // 0. Sanity check: a normal direct write in session 1 persists (not unconditionally discarded).
+            val liveWrite = launch { guarded.set(keyExisting, 250L) }
+            runCurrent()
+            liveWrite.join()
+            assertEquals("direct write in active session must persist", 250L, store.get(keyExisting))
+
+            // 1. Account A opens a player (scoped handle) and starts a direct write in session 1,
+            //    capturing session 1 eagerly via UNDISPATCHED and pausing before IO touches Room.
+            val accountAHandle = guarded.scoped()
+            val pendingDirectWrite = launch(start = CoroutineStart.UNDISPATCHED) { guarded.set(keyA, 500L) }
+
+            // 2. Account A signs out, storage is wiped, and Account B is active BEFORE pendingDirectWrite resumes.
+            localStoresOpen = false
+            session = 2
+            store.clear()
+            localStoresOpen = true
+            runCurrent()
+            pendingDirectWrite.join()
+
+            // 3. Stale scoped handle from Account A also attempts a delayed write after Account B is active.
+            accountAHandle.set(keyB, -400L)
+            runCurrent()
+
+            assertEquals("pending direct write from Account A must not land in Account B", 0L, store.get(keyA))
+            assertEquals("stale scoped handle write from Account A must not land in Account B", 0L, store.get(keyB))
+
+            // 4. wipe() holds the mutex so a concurrent session-2 write waits until wipe completes.
+            val wipeEntered = CompletableDeferred<Unit>()
+            val releaseWipe = CompletableDeferred<Unit>()
+            val wipeJob = launch {
+                guarded.wipe {
+                    wipeEntered.complete(Unit)
+                    releaseWipe.await()
+                    store.clear()
+                }
+            }
+            val accountBHandle = guarded.scoped()
+            val bWrite = launch { accountBHandle.set(keyA, 300L) }
+            runCurrent()
+            assertTrue("wipe must hold the mutex before B's write runs", wipeEntered.isCompleted)
+            assertEquals("B's write must wait for wipe mutex", 0L, store.get(keyA))
+            releaseWipe.complete(Unit)
+            runCurrent()
+            wipeJob.join()
+            bWrite.join()
+            assertEquals(300L, store.get(keyA))
+        } finally {
+            dataDb.close()
+        }
+    }
+
+    @Test
+    fun pendingTrackMemoryWritesAreDroppedAcrossAccountBoundary() = runTest {
+        val dataDb = VelvetDataDatabase.createInMemory(context)
+        try {
+            val store = TitleTrackMemoryStore(dataDb.titleTrackMemoryDao())
+            val ioDispatcher = StandardTestDispatcher(testScheduler)
+            var localStoresOpen = true
+            var session = 1
+            val guarded = GuardedTrackMemoryRepository(
+                stored = store,
+                open = { localStoresOpen },
+                session = { session },
+                io = ioDispatcher,
+            )
+            val audioA = AudioMemory(language = "ja", codec = "audio/eac3", channelCount = 6, label = "Japanese", role = AudioRole.STANDARD, ordinal = 0)
+            val subA = SubtitleMemory.Track(language = "pl", forced = false, hearingImpaired = false, label = "Polish", ordinal = 1)
+            val audioB = AudioMemory(language = "en", codec = "audio/true-hd", channelCount = 8, label = "English", role = AudioRole.STANDARD, ordinal = 0)
+
+            // 0. Sanity check: a normal direct write in session 1 persists.
+            val liveWrite = launch { guarded.rememberAudio("movie:existing", audioA) }
+            runCurrent()
+            liveWrite.join()
+            assertEquals("direct write in active session must persist", audioA, store.get("movie:existing")?.audio)
+
+            // 1. Account A opens a player (scoped handle) and starts direct writes in session 1,
+            //    pausing before IO touches Room.
+            val accountAHandle = guarded.scoped()
+            val pendingAudioWrite = launch(start = CoroutineStart.UNDISPATCHED) { guarded.rememberAudio("movie:a", audioA) }
+            val pendingSubWrite = launch(start = CoroutineStart.UNDISPATCHED) { guarded.rememberSubtitle("movie:a", subA) }
+
+            // 2. Account A signs out, storage is wiped, and Account B is active BEFORE pending writes resume.
+            localStoresOpen = false
+            session = 2
+            store.clear()
+            localStoresOpen = true
+            runCurrent()
+            pendingAudioWrite.join()
+            pendingSubWrite.join()
+
+            // 3. Stale scoped handle from Account A attempts delayed writes after Account B is active.
+            accountAHandle.rememberAudio("movie:b", audioA)
+            accountAHandle.rememberSubtitle("movie:b", subA)
+            runCurrent()
+
+            assertNull("pending direct track memory from Account A must not land in Account B", store.get("movie:a"))
+            assertNull("stale scoped handle track memory from Account A must not land in Account B", store.get("movie:b"))
+
+            // 4. wipe() holds the mutex so a concurrent session-2 write waits until wipe completes.
+            val wipeEntered = CompletableDeferred<Unit>()
+            val releaseWipe = CompletableDeferred<Unit>()
+            val wipeJob = launch {
+                guarded.wipe {
+                    wipeEntered.complete(Unit)
+                    releaseWipe.await()
+                    store.clear()
+                }
+            }
+            val accountBHandle = guarded.scoped()
+            val bWrite = launch { accountBHandle.rememberAudio("movie:b", audioB) }
+            runCurrent()
+            assertTrue("wipe must hold the mutex before B's write runs", wipeEntered.isCompleted)
+            assertNull("B's write must wait for wipe mutex", store.get("movie:b"))
+            releaseWipe.complete(Unit)
+            runCurrent()
+            wipeJob.join()
+            bWrite.join()
+            assertEquals(audioB, store.get("movie:b")?.audio)
+        } finally {
+            dataDb.close()
+        }
     }
 }

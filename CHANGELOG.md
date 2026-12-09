@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - 2026-12-09
+
+### Changed
+
+- Milestone 4 UI wiring: track menus, subtitle timing, skip prompt, lazy external subtitles, and forward-merge of feat/m4-core-logic (v0.4.0)
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

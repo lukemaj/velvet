@@ -45,6 +45,7 @@ class SettingsStateTest {
         override fun openAddons() { opened += "addons" }
         override fun openAbout() { opened += "about" }
         override fun openTraktLists() { opened += "lists" }
+        override fun openTrackSettings() { opened += "tracks" }
         override fun accountChanged() = Unit
         override fun signedIn() = Unit
         override fun signOut() = Unit
@@ -57,19 +58,29 @@ class SettingsStateTest {
         val nav = Nav()
         val state = SettingsState(account, nav, backgroundScope)
         runCurrent()
-        assertEquals(8, state.rows.size)
+        assertEquals(9, state.rows.size)
         // Down to the last row, About and licenses.
-        repeat(7) { state.onRemoteKey(RemoteKey.Down) }
-        assertEquals(7, state.focus.index)
+        repeat(8) { state.onRemoteKey(RemoteKey.Down) }
+        assertEquals(8, state.focus.index)
 
         // Trakt is disconnected, from this TV or elsewhere: the Trakt lists row goes.
         states.value = connected.copy(traktConnected = false)
         runCurrent()
-        assertEquals(7, state.rows.size)
+        assertEquals(8, state.rows.size)
 
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals("focus is on the last row there is, which is still About", listOf("about"), nav.opened)
-        assertEquals(6, state.focus.index)
+        assertEquals(7, state.focus.index)
+    }
+
+    @Test
+    fun audioAndSubtitlesRowOpensTrackSettingsAndWorksWithoutAccount() = runTest {
+        val nav = Nav()
+        val demoSettings = SettingsState(account = null, nav = nav, scope = backgroundScope)
+        runCurrent()
+        assertEquals(listOf("Audio and subtitles", "About and licenses"), demoSettings.rows.map { it.label })
+        demoSettings.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("tracks"), nav.opened)
     }
 
     @Test
@@ -95,11 +106,11 @@ class SettingsStateTest {
     }
 
     @Test
-    fun eightConnectedSettingsRowsScrollWithinThe1080pViewport() = runTest {
+    fun nineConnectedSettingsRowsScrollWithinThe1080pViewport() = runTest {
         val nav = Nav()
         val state = SettingsState(account, nav, backgroundScope)
         runCurrent()
-        assertEquals(8, state.rows.size)
+        assertEquals(9, state.rows.size)
         assertEquals("About and licenses", state.rows.last().label)
         assertEquals(0, state.listState.firstVisibleItemIndex)
         // Top offset (190) + heading (50) + visible rows (SETTINGS_VISIBLE * 114) must fit inside 1080 px.
@@ -107,7 +118,7 @@ class SettingsStateTest {
             "Settings list viewport must fit inside 1080p",
             190 + 50 + SETTINGS_VISIBLE * 114 <= 1080,
         )
-        repeat(7) { state.onRemoteKey(RemoteKey.Down) }
+        repeat(8) { state.onRemoteKey(RemoteKey.Down) }
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf("about"), nav.opened)
     }

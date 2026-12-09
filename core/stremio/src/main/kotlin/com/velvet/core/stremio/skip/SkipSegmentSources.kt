@@ -37,7 +37,7 @@ interface SkipSegmentSource {
 
 class SkipSourceException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-private val IMDB_ID = Regex("^tt[0-9]{7,8}$")
+private val IMDB_ID = Regex("^tt[0-9]{7,}$")
 private val json = Json { ignoreUnknownKeys = true }
 
 /**

@@ -105,6 +105,7 @@ class ScreenRegressionTest {
                 override fun openAddons() = Unit
                 override fun openTraktConnect() = Unit
                 override fun openTraktLists() = Unit
+                override fun openTrackSettings() = Unit
                 override fun openAbout() = Unit
                 override fun accountChanged() = Unit
                 override fun signedIn() = Unit
@@ -114,10 +115,10 @@ class ScreenRegressionTest {
             }
             val state = SettingsState(account, nav, scope)
             withActivity(content = { SettingsScreen(state) }) {
-                compose.waitUntil(3_000L) { state.rows.size == 8 }
+                compose.waitUntil(3_000L) { state.rows.size == 9 }
                 compose.waitForIdle()
-                assertEquals(8, state.rows.size)
-                repeat(7) { state.onRemoteKey(RemoteKey.Down) }
+                assertEquals(9, state.rows.size)
+                repeat(8) { state.onRemoteKey(RemoteKey.Down) }
                 compose.mainClock.advanceTimeBy(1_000L)
                 compose.waitForIdle()
 
