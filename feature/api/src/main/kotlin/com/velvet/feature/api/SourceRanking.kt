@@ -18,20 +18,38 @@ import java.security.MessageDigest
  *    multichannel, unstated, stereo;
  * 4. a source served directly over HTTP, such as a home library, before one
  *    that has to be fetched;
- * 5. size: among files of a sane size the larger one, which has the higher
+ * 5. seeders: of torrents equal in picture and sound, the one more peers
+ *    hold, then one whose addon does not say;
+ * 6. size: among files of a sane size the larger one, which has the higher
  *    bitrate; then files of unstated size; last, files over [OVERSIZE_GB],
  *    so a full-disc remux does not beat an equal web release;
- * 6. the addon's own order.
+ * 7. the addon's own order.
+ *
+ * Before all of that comes whether the source can be expected to start: a
+ * torrent the addon gives fewer than [MIN_SEEDERS] seeders ranks below every
+ * other source, whatever its picture, because the best picture nobody is
+ * sharing does not play.
  *
  * Sources keep their list order on screen; only the default changes.
  */
-fun defaultSourceIndex(sources: List<SourceOption>): Int =
-    sources.indices.maxWithOrNull(
-        compareBy<Int>({ resolutionRank(sources[it].quality) }, { dynamicRangeRank(sources[it].dynamicRange) }, { audioRank(sources[it].audio) })
+fun defaultSourceIndex(sources: List<SourceOption>): Int = rankedSourceIndices(sources).firstOrNull() ?: 0
+
+/** Below this many seeders a torrent is not expected to start in reasonable time. */
+const val MIN_SEEDERS = 5
+
+/** Every source's place in the list, best first, by the order [defaultSourceIndex] describes. */
+fun rankedSourceIndices(sources: List<SourceOption>): List<Int> =
+    sources.indices.sortedWith(
+        compareBy<Int>({ if (sources[it].poorlySeeded) 0 else 1 }, { resolutionRank(sources[it].quality) }, { dynamicRangeRank(sources[it].dynamicRange) }, { audioRank(sources[it].audio) })
             .thenBy { if (sources[it].stream is StreamSource.DirectHttp) 1 else 0 }
+            .thenBy { sources[it].seeders ?: -1 }
             .thenBy { sizeRank(sizeGb(sources[it].sizeLabel)) }
-            .thenBy { -it },
-    ) ?: 0
+            .thenBy { -it }
+            .reversed(),
+    )
+
+/** A torrent its addon says almost nobody holds. One whose addon does not say is given the benefit of the doubt. */
+val SourceOption.poorlySeeded: Boolean get() = stream is StreamSource.RemoteTorrent && seeders != null && seeders < MIN_SEEDERS
 
 internal fun resolutionRank(quality: String): Int = when {
     quality.contains("4K", ignoreCase = true) || quality.contains("2160") -> 4

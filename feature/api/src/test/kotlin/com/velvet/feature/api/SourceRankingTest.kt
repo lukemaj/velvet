@@ -156,4 +156,32 @@ class SourceRankingTest {
         val dtsX = torrent("4K", "HDR10", "DTS:X 7.1", "20 GB")
         assertEquals(0, defaultSourceIndex(listOf(dtsX, trueHd.copy(sizeLabel = "30 GB"))))
     }
+
+
+    @Test
+    fun ofTorrentsEqualInPictureAndSoundTheOneMorePeersHoldPlays() {
+        val few = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB").copy(seeders = 6)
+        val many = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "8 GB").copy(seeders = 60)
+        val unsaid = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "30 GB")
+        // More seeders beat the larger file and the addon's order; a count beats none stated.
+        assertEquals(1, defaultSourceIndex(listOf(few, many, unsaid)))
+        assertEquals(listOf(1, 0, 2), rankedSourceIndices(listOf(few, many, unsaid)))
+        // Seeders decide among equals only: the better picture with enough of them still wins.
+        val lesser = torrent("1080p", "", "E-AC-3 5.1", "4 GB").copy(seeders = 900)
+        assertEquals(0, defaultSourceIndex(listOf(few, lesser)))
+    }
+
+    @Test
+    fun aTorrentAlmostNobodyHoldsComesAfterEveryOtherSource() {
+        val bestPictureNobodyShares = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB").copy(seeders = 4)
+        val plain = torrent("1080p", "", "", "2 GB").copy(seeders = 5)
+        val unsaid = torrent("720p", "", "", "1 GB")
+        assertEquals(1, defaultSourceIndex(listOf(bestPictureNobodyShares, plain)))
+        assertEquals("a torrent whose addon does not say is not held against it", listOf(1, 2, 0), rankedSourceIndices(listOf(bestPictureNobodyShares, plain, unsaid)))
+        // A directly served source has no seeders to count and keeps its place.
+        val home = local("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB")
+        assertEquals(1, defaultSourceIndex(listOf(torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB").copy(seeders = 500), home)))
+        // When nobody shares any of them, the best picture is still the one to try first.
+        assertEquals(0, defaultSourceIndex(listOf(bestPictureNobodyShares, plain.copy(seeders = 1))))
+    }
 }

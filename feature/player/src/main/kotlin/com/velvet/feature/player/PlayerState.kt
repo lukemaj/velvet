@@ -16,6 +16,7 @@ import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.autoplaySource
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.pick
+import com.velvet.feature.api.rankedSourceIndices
 import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.nextInSeason
 import com.velvet.feature.api.seasonAfter
@@ -46,6 +47,12 @@ internal const val OPTIONS = "opts"
 internal const val TIMELINE = "time"
 const val HUD_HIDE_MS = 4_000L
 const val PROGRESS_REPORT_MS = 10_000L
+
+/** How long a torrent source the player chose itself may go without a picture before the next one is tried. */
+const val NO_PICTURE_MS = 20_000L
+
+/** How many sources the player tries by itself before it hands the choice to the viewer. */
+const val SOURCE_TRIES = 3
 private const val SEEK_STEP_MS = 10_000L
 
 /** The player as state: an engine, the HUD's visibility, and focus inside the HUD. */
@@ -245,9 +252,66 @@ class PlayerState(
         startEngine(loaded, from)
         if (problem != null) return
         engine?.let(::announce)
+        watchForPicture()
         refresh()
         focus.focus(restZone())
         armHide()
+    }
+
+    // The sources this player has started by itself, in the order it tried them.
+    private val triedByItself = mutableListOf<Int>()
+
+    // Once the viewer picks a source in the list, the choice is theirs: nothing is tried in its place.
+    private var viewerChose = false
+    private var pictureJob: Job? = null
+
+    /**
+     * A torrent nobody is sharing just now never shows a picture. While the
+     * source was the player's own choice, one that has shown nothing after
+     * [NO_PICTURE_MS] is given up for the next best one, up to [SOURCE_TRIES]
+     * in all; then the list is put in front of the viewer. A directly served
+     * source is not hurried: it has no swarm to wait for, and its own failure
+     * is reported as it is.
+     */
+    private fun watchForPicture() {
+        pictureJob?.cancel()
+        val watched = engine ?: return
+        if (viewerChose || source?.stream !is StreamSource.RemoteTorrent) return
+        pictureJob = scope.launch {
+            delay(NO_PICTURE_MS)
+            // Away from the screen nothing is tried; coming back starts the stream and this watch again.
+            // Nor once the viewer has the source list open: the choice is in their hands.
+            if (engine !== watched || watched.hasPlayed || !started || menu.isOpen) return@launch
+            tryNextSource()
+        }
+    }
+
+    private fun tryNextSource() {
+        val loaded = item ?: return
+        if (sourceIndex !in triedByItself) triedByItself += sourceIndex
+        val next = rankedSourceIndices(loaded.sources).firstOrNull { it !in triedByItself }
+        if (next == null || triedByItself.size >= SOURCE_TRIES) {
+            // The play that was open ends here, as it does for any source that cannot start.
+            if (sessionOpen) report(PlaybackMoment.Stopped)
+            announceJob?.cancel()
+            engine?.release()
+            engine = null
+            problem = if (triedByItself.size > 1) "None of the ${triedByItself.size} sources tried would start. Choose another one." else "This source would not start."
+            hudVisible = true
+            hideJob?.cancel()
+            if (canChooseSource) openOption(2)
+            return
+        }
+        nav.message("Trying another source")
+        // Not remembered as the viewer's choice: it is not one.
+        val from = carried()
+        sourceIndex = next
+        audioIndex = 0
+        startEngine(loaded, from)
+        if (problem != null) return
+        engine?.let(::announce)
+        watchForPicture()
+        refresh()
     }
 
     private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
@@ -396,6 +460,8 @@ class PlayerState(
         // The spot the viewer is at now is newer than anything stored for the other source.
         // A source that never started has no such spot: the saved position still stands.
         val from = carried()
+        viewerChose = true
+        pictureJob?.cancel()
         sourceIndex = i
         loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
         audioIndex = 0
@@ -479,6 +545,7 @@ class PlayerState(
         if (engine?.endsOnStop == true) {
             startEngine(loaded, from)
             if (problem == null) engine?.let(::announce)
+            watchForPicture()
         }
         refresh()
         // The HUD came back up while the app was away; let it fade again.
@@ -488,6 +555,7 @@ class PlayerState(
     fun release() {
         hideJob?.cancel()
         announceJob?.cancel()
+        pictureJob?.cancel()
         // Leaving the player. A finished title already said so, and a stopped app already reported.
         if (sessionOpen) report(PlaybackMoment.Stopped)
         engine?.release()

@@ -4,6 +4,7 @@ import com.velvet.core.model.AddonStream
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.PersonalListItem
+import com.velvet.core.model.StreamSource
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.VideoEpisode
@@ -322,5 +323,11 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
         decodesToPcm = labels.decodesToPcm,
         stream = source,
         bingeGroup = behaviorHints.bingeGroup ?: source.bingeGroup,
+        seeders = if (source is StreamSource.RemoteTorrent) seedersIn(text) else null,
     )
 }
+
+private val SEEDERS = Regex("(?:\\uD83D\\uDC64|\\bseed(?:er)?s?\\b:?)\\s*(\\d+)", I)
+
+/** The seeder count a torrent addon writes into a stream's text: after a person sign, or the word itself. Null when absent. */
+fun seedersIn(text: String): Int? = SEEDERS.find(text)?.groupValues?.get(1)?.toIntOrNull()

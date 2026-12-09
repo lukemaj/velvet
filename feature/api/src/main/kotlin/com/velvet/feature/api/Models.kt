@@ -111,6 +111,8 @@ data class SourceOption(
     val stream: StreamSource? = null,
     /** Sources that share a group continue one another during next-episode autoplay. */
     val bingeGroup: String? = stream?.bingeGroup,
+    /** How many peers the addon says hold this torrent in full. Null when it does not say, and for a direct source. */
+    val seeders: Int? = null,
 )
 
 data class TitleDetails(

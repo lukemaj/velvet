@@ -1,5 +1,7 @@
 package com.velvet.tv.app.data
 
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.AddonStream
 import com.velvet.core.model.LibraryItemState
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
@@ -277,5 +279,23 @@ class MappingTest {
         assertEquals(90_000L, progress.positionMs)
         // And the title screen offers Resume for it.
         assertEquals(progress, titleWatch(row, null).progress)
+    }
+
+
+    @Test
+    fun theSeederCountIsReadFromWhatTheAddonWrites() {
+        assertEquals(55, seedersIn("Fixture.S01E01.1080p.WEB\n\uD83D\uDC64 55 \uD83D\uDCBE 862.74 MB \u2699\uFE0F Relay"))
+        assertEquals(12, seedersIn("1080p WEB | Seeders: 12 | 2.1 GB"))
+        assertEquals(0, seedersIn("\uD83D\uDC64 0"))
+        assertNull("a size or a year is not a seeder count", seedersIn("Fixture 2024 1080p 2.1 GB"))
+    }
+
+    @Test
+    fun aTorrentSourceCarriesItsSeederCountAndADirectOneHasNone() {
+        val text = "Fixture.S01E01.1080p.WEB\n\uD83D\uDC64 55 \uD83D\uDCBE 862.74 MB"
+        val torrent = AddonStream("relay", "Relay", name = "Relay 1080p", description = text, source = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0))
+        assertEquals(55, torrent.toSourceOption(0).seeders)
+        val direct = torrent.copy(source = StreamSource.DirectHttp(url = "https://example.invalid/file"))
+        assertNull("the same words on a directly served file count for nothing", direct.toSourceOption(0).seeders)
     }
 }

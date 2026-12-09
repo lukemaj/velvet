@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -81,6 +82,9 @@ class PlayerStartReportTest {
     /** When set, the lookup of a season's episodes waits here, as a slow addon makes it. */
     private var episodesGate: CompletableDeferred<Unit>? = null
 
+    /** When set, the title's sources are these instead of the usual two. */
+    private var offered: List<SourceOption>? = null
+
     private fun data(reports: MutableList<PlaybackReport>, accountPositionMs: Long) = VelvetData(
         home = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(emptyList())
@@ -104,7 +108,7 @@ class PlayerStartReportTest {
             override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
                 title = film, episode = null, durationMs = 7_200_000L, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
-                sources = listOf(
+                sources = offered ?: listOf(
                     SourceOption("s0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"),
                     // Plays through the streaming server.
                     SourceOption("s1", "1080p", "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0)),
@@ -121,11 +125,16 @@ class PlayerStartReportTest {
     /** What the player asked of the navigator. */
     private val asked = mutableListOf<String>()
 
+    /** What the player told the viewer in passing. */
+    private val said = mutableListOf<String>()
+
     private val nav = object : PlayerNavigator {
         override fun close(screen: KeyTarget) {
             asked += "close"
         }
-        override fun message(text: String) = Unit
+        override fun message(text: String) {
+            said += text
+        }
         override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
             asked += "next s$season e$episode"
         }
@@ -335,5 +344,115 @@ class PlayerStartReportTest {
         state.hiddenPoll()
         runCurrent()
         assertEquals(listOf("next s1 e2"), asked)
+    }
+
+    private fun torrent(id: String, seeders: Int) = SourceOption(
+        id, "1080p", "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = id.first().toString().repeat(40), fileIdx = 0), seeders = seeders,
+    )
+
+    @Test
+    fun aTorrentThatShowsNoPictureIsGivenUpForTheNextBestThreeTimesThenTheListIsShown() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val started = mutableListOf<String>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        // In the addon's order; by seeders the order to try is c, a, d, b.
+        offered = listOf(torrent("a", 40), torrent("b", 6), torrent("c", 90), torrent("d", 20))
+        val state = PlayerState(
+            film.id, null, null, null, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                started += (stream as StreamSource.RemoteTorrent).infoHash.take(1)
+                SlowToDecideEngine(from.positionMs).also { engines += it }
+            },
+            serverMissing = { false },
+        )
+        runCurrent()
+        assertEquals(listOf("c"), started)
+
+        // Nothing is given up early.
+        advanceTimeBy(NO_PICTURE_MS - 1)
+        assertEquals(listOf("c"), started)
+        advanceTimeBy(2)
+        assertEquals(listOf("c", "a"), started)
+        assertTrue("the source that showed nothing is let go", engines.first().released)
+        assertEquals(listOf("Trying another source"), said)
+
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(listOf("c", "a", "d"), started)
+
+        // The third try shows nothing either: no fourth, the viewer chooses.
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals("three tries and no more", listOf("c", "a", "d"), started)
+        assertEquals(2, said.size)
+        assertNull(state.engine)
+        assertTrue(state.failure?.contains("3 sources") == true)
+        assertTrue("the source list is in front of the viewer", state.menu.isOpen)
+
+        // And nothing more happens by itself.
+        advanceTimeBy(5 * NO_PICTURE_MS)
+        assertEquals(3, started.size)
+    }
+
+    @Test
+    fun aSourceThatShowsItsPictureInTimeIsKept() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 40), torrent("b", 30))
+        PlayerState(
+            film.id, null, null, null, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS - 1_000L)
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals(1, engines.size)
+        assertEquals(emptyList<String>(), said)
+    }
+
+    @Test
+    fun aSourceTheViewerPickedIsNotReplacedBehindTheirBack() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 40), torrent("b", 30), torrent("c", 20))
+        val state = PlayerState(
+            film.id, null, null, null, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals(2, engines.size)
+
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals("their source is left to start or fail by itself", 2, engines.size)
+
+        // Nor after the app was left and opened again, which starts their stream over.
+        state.onStop()
+        state.onStart()
+        assertEquals(3, engines.size)
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals(3, engines.size)
+        assertEquals(emptyList<String>(), said)
+    }
+
+    @Test
+    fun aDirectlyServedSourceIsNotHurried() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(
+            SourceOption("h", "1080p", "", "", "", "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file")),
+            torrent("a", 40),
+        )
+        PlayerState(
+            film.id, null, null, null, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals(1, engines.size)
     }
 }
