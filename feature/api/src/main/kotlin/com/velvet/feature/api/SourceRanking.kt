@@ -204,36 +204,51 @@ private fun sameStreamKind(a: StreamSource?, b: StreamSource?): Boolean = when {
     else -> a == null && b == null
 }
 
+/** True when [other] has the same non-URL stable identity as this option. */
+fun SourceOption.sameStableIdentityAs(other: SourceOption): Boolean =
+    if (refreshKey != null || other.refreshKey != null) {
+        refreshKey != null && refreshKey == other.refreshKey
+    } else {
+        sameStreamKind(stream, other.stream) &&
+            addonName == other.addonName &&
+            bingeGroup == other.bingeGroup &&
+            quality == other.quality &&
+            dynamicRange == other.dynamicRange &&
+            audio == other.audio &&
+            sizeBytes == other.sizeBytes &&
+            decodesToPcm == other.decodesToPcm
+    }
+
+/** 0-based position of [index] among entries in [sources] sharing its stable identity. */
+fun stableIdentityOccurrence(sources: List<SourceOption>, index: Int): Int {
+    val target = sources.getOrNull(index) ?: return 0
+    return (0 until index).count { sources[it].sameStableIdentityAs(target) }
+}
+
 /**
- * Finds the refreshed counterpart of [wanted] in [fresh] without relying on
- * the old URL (which may have rotated) or the old list index (which shifts
- * when an addon inserts or reorders entries). Matches only by exact stable
- * identity; if the original source is gone, falls back directly to normal
- * ranking (never a binge-group gate ahead of ranking).
+ * Finds the counterpart of [wanted] in [fresh]:
+ * 1. Exact stream match (same URL/headers or torrent fingerprint) if still present.
+ * 2. Stable non-URL identity match, preferring [preferredOccurrence] among equal keys.
+ * 3. Normal source ranking when the original source is gone.
  */
-fun matchRefreshedSourceIndex(wanted: SourceOption, fresh: List<SourceOption>, runtimeMs: Long): Int {
+fun matchRefreshedSourceIndex(
+    wanted: SourceOption,
+    fresh: List<SourceOption>,
+    runtimeMs: Long,
+    preferredOccurrence: Int = 0,
+): Int {
     if (fresh.isEmpty()) return -1
-    if (wanted.refreshKey != null) {
-        val byKey = fresh.indexOfFirst { it.refreshKey == wanted.refreshKey }
-        if (byKey >= 0) return byKey
-        return defaultSourceIndex(fresh, runtimeMs)
+    val exactStream = wanted.stream?.let(::sourceFingerprint)
+    if (exactStream != null) {
+        val exactMatches = fresh.indices.filter { fresh[it].stream?.let(::sourceFingerprint) == exactStream }
+        if (exactMatches.isNotEmpty()) {
+            return exactMatches.getOrElse(preferredOccurrence) { exactMatches.first() }
+        }
     }
-    if (wanted.stream is StreamSource.RemoteTorrent) {
-        val fp = sourceFingerprint(wanted.stream)
-        val byTorrent = fresh.indexOfFirst { it.stream?.let(::sourceFingerprint) == fp }
-        if (byTorrent >= 0) return byTorrent
+    val stableMatches = fresh.indices.filter { fresh[it].sameStableIdentityAs(wanted) }
+    if (stableMatches.isNotEmpty()) {
+        return stableMatches.getOrElse(preferredOccurrence) { stableMatches.first() }
     }
-    val byExactMetadata = fresh.indexOfFirst { candidate ->
-        sameStreamKind(wanted.stream, candidate.stream) &&
-            candidate.addonName == wanted.addonName &&
-            candidate.bingeGroup == wanted.bingeGroup &&
-            candidate.quality == wanted.quality &&
-            candidate.dynamicRange == wanted.dynamicRange &&
-            candidate.audio == wanted.audio &&
-            candidate.sizeBytes == wanted.sizeBytes &&
-            candidate.decodesToPcm == wanted.decodesToPcm
-    }
-    if (byExactMetadata >= 0) return byExactMetadata
     return defaultSourceIndex(fresh, runtimeMs)
 }
 

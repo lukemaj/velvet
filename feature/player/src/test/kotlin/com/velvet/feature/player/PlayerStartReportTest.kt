@@ -1985,5 +1985,23 @@ class PlayerStartReportTest {
         )
         runCurrent()
         assertEquals(listOf("https://cdn.invalid/harbor.mp4?token=fresh", "https://cdn.invalid/best4k.mp4"), startedUrls)
+
+        // Unchanged list with two identical-metadata direct streams: picking the second starts its own URL.
+        val mirror1 = harborV1.copy(id = "s0", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"))
+        val mirror2 = harborV1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"))
+        offered = listOf(mirror1, mirror2)
+        PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                startedUrls += (stream as StreamSource.DirectHttp).url
+                SlowToDecideEngine(from.positionMs)
+            },
+            serverMissing = { false },
+            sourceChosenByViewer = true,
+            initialSource = mirror2,
+            initialSourceOccurrence = 1,
+        )
+        runCurrent()
+        assertEquals("https://cdn.invalid/mirror2.mp4?token=v1", startedUrls.last())
     }
 }

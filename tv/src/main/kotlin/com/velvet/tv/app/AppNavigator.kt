@@ -174,8 +174,29 @@ class AppNavigator(
         PlayerState(title.id, null, null, null, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series, initiallyStarted = started)
     }
 
-    override fun play(titleId: String, season: Int?, episode: Int?, selectedSource: SourceOption?, sourceChosen: Boolean) =
-        push { PlayerState(titleId, season, episode, null, data, this, it, playbackDeps, sourceChosenByViewer = sourceChosen, initialSource = selectedSource, initiallyStarted = started) }
+    override fun play(
+        titleId: String,
+        season: Int?,
+        episode: Int?,
+        selectedSource: SourceOption?,
+        sourceChosen: Boolean,
+        sourceOccurrence: Int,
+    ) = push {
+        PlayerState(
+            titleId,
+            season,
+            episode,
+            null,
+            data,
+            this,
+            it,
+            playbackDeps,
+            sourceChosenByViewer = sourceChosen,
+            initialSource = selectedSource,
+            initialSourceOccurrence = sourceOccurrence,
+            initiallyStarted = started,
+        )
+    }
 
     override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
         // Swap the finished episode's player for the next one's; Back still leads to Details.

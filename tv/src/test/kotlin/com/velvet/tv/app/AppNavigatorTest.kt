@@ -342,4 +342,59 @@ class AppNavigatorTest {
             (fallbackPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
         )
     }
+
+    @Test
+    fun manuallyPickingSecondOfTwoIdenticalMetadataDirectStreamsStartsSecondUrl() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val mirror1 = com.velvet.feature.api.SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
+            refreshKey = "harbor-same",
+        )
+        val mirror2 = mirror1.copy(
+            id = "s1",
+            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"),
+        )
+        val mirror1v2 = mirror1.copy(id = "s0", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v2"))
+        val mirror2v2 = mirror2.copy(id = "s1", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
+        var playbackSources = listOf(mirror1, mirror2)
+        val base = f.real.data
+        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(mirror1, mirror2)
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
+                base.titles.playback(titleId, season, episode)?.copy(sources = playbackSources)
+        }
+        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
+
+        // Open Details -> Source sheet -> pick the second identical-metadata stream -> Play.
+        nav.openDetails("movie:tt9000001")
+        runCurrent()
+        nav.onKey(RemoteKey.Right) // Source button
+        nav.onKey(RemoteKey.Enter) // open Source sheet
+        nav.onKey(RemoteKey.Down)  // focus second mirror
+        nav.onKey(RemoteKey.Enter) // select second mirror
+        nav.onKey(RemoteKey.Left)  // Play button
+        nav.onKey(RemoteKey.Enter) // Play
+        runCurrent()
+
+        val exactPlayer = nav.top!!.state as PlayerState
+        assertEquals(
+            "unchanged list starts the second mirror's exact URL instead of the first",
+            "https://cdn.invalid/mirror2.mp4?token=v1",
+            (exactPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
+
+        // Back on Details; both URLs rotate -> Play still matches the second mirror by occurrence.
+        nav.onKey(RemoteKey.Back)
+        playbackSources = listOf(mirror1v2, mirror2v2)
+        nav.onKey(RemoteKey.Enter)
+        runCurrent()
+        val rotatedPlayer = nav.top!!.state as PlayerState
+        assertEquals(
+            "rotated URLs still match the second mirror among equal refresh keys",
+            "https://cdn.invalid/mirror2.mp4?token=v2",
+            (rotatedPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+        )
+    }
 }

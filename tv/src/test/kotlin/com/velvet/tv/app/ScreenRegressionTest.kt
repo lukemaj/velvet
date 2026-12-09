@@ -175,7 +175,14 @@ class ScreenRegressionTest {
                 },
             )
             val nav = object : DetailsNavigator {
-                override fun play(titleId: String, season: Int?, episode: Int?, selectedSource: SourceOption?, sourceChosen: Boolean) = Unit
+                override fun play(
+                    titleId: String,
+                    season: Int?,
+                    episode: Int?,
+                    selectedSource: SourceOption?,
+                    sourceChosen: Boolean,
+                    sourceOccurrence: Int,
+                ) = Unit
                 override fun openDetails(titleId: String) = Unit
                 override fun close(screen: KeyTarget) = Unit
                 override fun message(text: String) = Unit

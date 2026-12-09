@@ -95,7 +95,14 @@ class DetailsStateTest {
         val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
         override fun openDetails(titleId: String) = Unit
         val chosen = mutableListOf<Boolean>()
-        override fun play(titleId: String, season: Int?, episode: Int?, selectedSource: SourceOption?, sourceChosen: Boolean) {
+        override fun play(
+            titleId: String,
+            season: Int?,
+            episode: Int?,
+            selectedSource: SourceOption?,
+            sourceChosen: Boolean,
+            sourceOccurrence: Int,
+        ) {
             startedWith += selectedSource
             episodesStarted += season to episode
             chosen += sourceChosen

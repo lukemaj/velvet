@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.6] - 2026-12-09
+
+### Changed
+
+- Milestone 3 review round 5: match refreshed source by exact stream first, then stable identity occurrence, then ranking
+
 ## [0.3.5] - 2026-12-09
 
 ### Changed
