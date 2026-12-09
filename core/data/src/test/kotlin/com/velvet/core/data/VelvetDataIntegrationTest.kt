@@ -7373,4 +7373,167 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_concurrentFlushesAfterInPlacePromotionPreserveRetryWhenTraktFails(): Unit = runBlocking {
+        val prefsName = "issue16_r4_stale_promo_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
+
+        val scrobbleFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val watchlistRemoveFails = java.util.concurrent.atomic.AtomicBoolean(false)
+        val flush2EnteredScrobble = java.util.concurrent.CountDownLatch(1)
+        val releaseFlush2 = java.util.concurrent.CountDownLatch(1)
+        val holdFlush2Scrobble = java.util.concurrent.atomic.AtomicBoolean(false)
+        val scrobbleHitsDuringRace = java.util.concurrent.atomic.AtomicInteger(0)
+        val watchlistRemoveSuccesses = java.util.concurrent.atomic.AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/scrobble/stop" -> {
+                    if (holdFlush2Scrobble.get() && scrobbleHitsDuringRace.incrementAndGet() == 2) {
+                        flush2EnteredScrobble.countDown()
+                        releaseFlush2.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    if (scrobbleFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        MockResponse().setResponseCode(201).setBody("""{"id":901,"action":"scrobble","progress":95.0}""")
+                    }
+                }
+                "/sync/watchlist" -> MockResponse().setResponseCode(201)
+                    .setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                "/sync/watchlist/remove" -> {
+                    if (watchlistRemoveFails.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        watchlistRemoveSuccesses.incrementAndGet()
+                        MockResponse().setResponseCode(200)
+                            .setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val movie = MetaPreview("tt4440099", "movie", "Concurrent Flush Movie")
+        val owned = newClientOn(store)
+        try {
+            // 1. Seed movie on watchlist so removal is real, then queue a failing STOP scrobble ahead of it.
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movie, add = true))
+            scrobbleFails.set(true)
+            val stop = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt4440098"),
+                progressPercent = 95.0,
+                sessionId = "r4_concurrent_flush",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(stop) is ScrobbleExecutionResult.QueuedOffline)
+
+            // 2. Corrupt Stremio user and queue a deferred removal after the STOP scrobble.
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie, add = false))
+
+            // 3. Recover Stremio while Trakt watchlist remove still fails (503). Launch two flushes so BOTH
+            //    snapshot the deferred removal as DEFERRED_WATCHLIST_TOGGLE before Flush 1 promotes it in place!
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            watchlistRemoveFails.set(true)
+            holdFlush2Scrobble.set(true)
+
+            val flush1 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            val flush2 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+
+            // Wait until Flush 1 finishes (having promoted the deferred row in place and hit Trakt 503)
+            // while Flush 2 is still paused on the earlier STOP scrobble with its stale DEFERRED snapshot.
+            assertTrue("Flush 2 must have snapshotted the queue before releasing", flush2EnteredScrobble.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            flush1.await()
+            releaseFlush2.countDown()
+            flush2.await()
+
+            // 4. Trakt recovers: Flush 3 MUST still find and send the promoted removal retry (never deleted by Flush 2)!
+            holdFlush2Scrobble.set(false)
+            scrobbleFails.set(false)
+            watchlistRemoveFails.set(false)
+            val flush3 = owned.account.flushOfflineQueue()
+            assertEquals("promoted removal retry must survive concurrent stale-snapshot flush and succeed on retry", 1, watchlistRemoveSuccesses.get())
+            assertTrue(flush3.succeeded >= 1)
+            assertEquals(0, flush3.failed)
+        } finally {
+            releaseFlush2.countDown()
+            owned.closeActor()
+        }
+    }
+
+    @Test
+    fun issue16_directRemoveAfterRemoteAddCommittedWithoutLocalRowRemovesRemoteBookmark() = runTest {
+        val prefsName = "issue16_r4_remote_orphan_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validUserEnc = requireNotNull(prefs.getString("stremio_user_enc", null))
+
+        val remote = installR15StremioRemote()
+        val baseStremioDispatcher = stremioServer.dispatcher
+        val corruptAfterNextPut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val traktRemoveCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = baseStremioDispatcher.dispatch(request)
+                // Simulate credential failure occurring right after Stremio accepts the PUT
+                // and before Room commits locally!
+                if (request.path == "/api/datastorePut" && corruptAfterNextPut.compareAndSet(true, false)) {
+                    prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+                }
+                return response
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist/remove" -> {
+                    traktRemoveCalls.incrementAndGet()
+                    MockResponse().setResponseCode(200)
+                        .setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                }
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val movie = MetaPreview("tt4440100", "movie", "Remote Orphan Movie")
+        val owned = newClientOn(store)
+        try {
+            // 1. Add reaches Stremio (accepted remotely!), then credential failure blocks Room commit.
+            corruptAfterNextPut.set(true)
+            assertEquals(WatchlistToggleResult.NotSaved("credentials_unreadable"), owned.watchlist.toggleWatchlist(movie, add = true))
+            assertEquals("Stremio remote accepted the add", true, remote.bookmarkActive(movie.id))
+            assertTrue("Room watchlist stayed empty due to failed commit", owned.watchlist.observeWatchlist().first().isEmpty())
+
+            // 2. Credentials recover; user directly removes the movie -> MUST remove the remote Stremio bookmark!
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movie, add = false))
+            assertEquals(
+                "direct remove must remove the active remote Stremio bookmark even when local watchlist_items is empty",
+                false,
+                remote.bookmarkActive(movie.id),
+            )
+            assertEquals("no spurious Trakt remove when key was not in local Trakt watchlist", 0, traktRemoveCalls.get())
+        } finally {
+            owned.closeActor()
+        }
+    }
 }

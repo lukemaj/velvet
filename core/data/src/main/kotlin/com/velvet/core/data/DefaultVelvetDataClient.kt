@@ -436,6 +436,7 @@ class DefaultVelvetDataClient private constructor(
         data object SessionMismatch : DeferredWatchlistClaim
         data object AlreadyHandled : DeferredWatchlistClaim
         data object DroppedOtherAccount : DeferredWatchlistClaim
+        data class Promoted(val dedupeKey: String, val rowId: Long) : DeferredWatchlistClaim
         data class Ready(
             val deferred: DeferredWatchlistToggle,
             val stremioKey: StremioSessionKey,
@@ -1477,9 +1478,21 @@ class DefaultVelvetDataClient private constructor(
             }
             val liveRow = database.offlineMutationDao().findById(entity.id)
                 ?: return@runActorNonCancellable DeferredWatchlistClaim.AlreadyHandled
+            if (liveRow.mutationType != OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) {
+                // Another flush already promoted this row in-place to TRAKT_WATCHLIST_ADD/REMOVE:
+                // never decode it as DeferredWatchlistToggle or delete the promoted retry row.
+                return@runActorNonCancellable if (liveRow.mutationType in OfflineMutationTypes.TRAKT_WATCHLIST_TYPES) {
+                    DeferredWatchlistClaim.Promoted(dedupeKey = liveRow.dedupeKey, rowId = liveRow.id)
+                } else {
+                    DeferredWatchlistClaim.AlreadyHandled
+                }
+            }
             val deferred = liveRow.decodeDeferredWatchlistToggle()
             if (deferred == null) {
-                database.offlineMutationDao().deleteById(liveRow.id)
+                database.offlineMutationDao().deleteByIdAndType(
+                    liveRow.id,
+                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                )
                 return@runActorNonCancellable DeferredWatchlistClaim.AlreadyHandled
             }
             val stremio = readStremioSessionInActor()
@@ -1490,7 +1503,10 @@ class DefaultVelvetDataClient private constructor(
             val resolved = if (!deferred.stremioOwnerKnown) {
                 if (ownerSnapshot.userId == null) {
                     // Deferred during an unreadable Stremio session; never apply to a signed-out state.
-                    database.offlineMutationDao().deleteById(liveRow.id)
+                    database.offlineMutationDao().deleteByIdAndType(
+                        liveRow.id,
+                        OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                    )
                     return@runActorNonCancellable DeferredWatchlistClaim.DroppedOtherAccount
                 }
                 val stamped = deferred.copy(stremioUserId = ownerSnapshot.userId, stremioOwnerKnown = true)
@@ -1504,7 +1520,10 @@ class DefaultVelvetDataClient private constructor(
                 deferred
             }
             if (resolved.stremioUserId != ownerSnapshot.userId) {
-                database.offlineMutationDao().deleteById(liveRow.id)
+                database.offlineMutationDao().deleteByIdAndType(
+                    liveRow.id,
+                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                )
                 return@runActorNonCancellable DeferredWatchlistClaim.DroppedOtherAccount
             }
             val pinnedStremioKey = stremio.key
@@ -1517,6 +1536,12 @@ class DefaultVelvetDataClient private constructor(
             DeferredWatchlistClaim.SessionMismatch -> return TraktMutationSendResult.SESSION_CHANGED
             DeferredWatchlistClaim.AlreadyHandled -> return TraktMutationSendResult.ALREADY_HANDLED
             DeferredWatchlistClaim.DroppedOtherAccount -> return TraktMutationSendResult.DROPPED_OTHER_ACCOUNT
+            is DeferredWatchlistClaim.Promoted -> return sendTraktWatchlistMutationForItem(
+                expectedTraktKey = expectedTraktKey,
+                dedupeKey = claim.dedupeKey,
+                expectedRowId = claim.rowId,
+                reportActiveToggleOutcome = false,
+            )
             is DeferredWatchlistClaim.Ready -> claim
         }
 
@@ -3199,7 +3224,9 @@ class DefaultVelvetDataClient private constructor(
                             ),
                         )
                     }
-                    if (deferredRowId != null && database.offlineMutationDao().findById(deferredRowId) == null) {
+                    if (deferredRowId != null &&
+                        database.offlineMutationDao().findById(deferredRowId)?.mutationType != OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE
+                    ) {
                         return@runActor TogglePlanStep.Ready(
                             TogglePlan(
                                 deferredAlreadyHandled = true,
@@ -3212,10 +3239,17 @@ class DefaultVelvetDataClient private constructor(
                     if (requiredStremioKey != null && stremioSession.key != requiredStremioKey) {
                         if (deferredRowId != null) {
                             val liveRow = database.offlineMutationDao().findById(deferredRowId)
-                            val decoded = liveRow?.decodeDeferredWatchlistToggle()
+                            val decoded = if (liveRow?.mutationType == OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) {
+                                liveRow.decodeDeferredWatchlistToggle()
+                            } else {
+                                null
+                            }
                             val ownerSnap = currentIntentOwnerSnapshotInActor()
                             if (liveRow != null && decoded != null && ownerSnap.known && decoded.stremioOwnerKnown && decoded.stremioUserId != ownerSnap.userId) {
-                                database.offlineMutationDao().deleteById(deferredRowId)
+                                database.offlineMutationDao().deleteByIdAndType(
+                                    deferredRowId,
+                                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                )
                                 return@runActor TogglePlanStep.Ready(
                                     TogglePlan(
                                         droppedOtherAccount = true,
@@ -3378,6 +3412,7 @@ class DefaultVelvetDataClient private constructor(
             val maxSupersededId = plan.maxSupersededId
             var enqueuedRowId: Long? = null
             var traktEnqueueFailure: WatchlistToggleResult? = null
+            var noLocalTraktRow = false
             var nothingToRemove = false
             var deferredAlreadyHandled = false
             // Unmapped-for-Trakt is reported only after the Stremio row's type was checked (D-3).
@@ -3388,7 +3423,9 @@ class DefaultVelvetDataClient private constructor(
                 expectedSessionKey = requiredStremioKey ?: plan.stremioSession.key,
                 expectedType = item.type,
                 beforeRemoteCheckInActor = { _, _ ->
-                    if (deferredRowId != null && database.offlineMutationDao().findById(deferredRowId) == null) {
+                    if (deferredRowId != null &&
+                        database.offlineMutationDao().findById(deferredRowId)?.mutationType != OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE
+                    ) {
                         deferredAlreadyHandled = true
                         return@executeOnlineStremioLibraryWrite LibraryWriteResult.Saved
                     }
@@ -3406,35 +3443,23 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                     // Decided inside this item's write gate, after any earlier toggle of it settled:
-                    // with no bookmark under this exact key a removal has nothing to remove, and
-                    // sending it would remove whatever title Trakt matches by these ids.
+                    // with no local Trakt row under this exact key we must NEVER send a Trakt
+                    // remove (which could remove another key matching the same ids), yet we still
+                    // inspect Stremio remote so an orphaned remote Stremio bookmark (e.g. accepted
+                    // by Stremio right before a credential fault prevented Room commit) is removed.
                     if (!add && startTrakt != null) {
                         val stored = database.watchlistDao().getById(key.storageKey)?.toDomain()
                         if (stored == null) {
-                            // Cancel any superseded pending deferred toggle for this key so a later
-                            // flush cannot resurrect a deferred add after a direct remove.
-                            val liveTrakt = readTraktSessionInActor()
-                            if (liveTrakt is TraktSessionState.Connected && liveTrakt.key == startTrakt.key) {
-                                if (deferredRowId != null) {
-                                    database.offlineMutationDao().deleteById(deferredRowId)
-                                } else if (maxSupersededId > 0L) {
-                                    database.offlineMutationDao().deleteByDedupeKeyUpToId(
-                                        accountScope = liveTrakt.accountScope,
-                                        mutationType = OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
-                                        dedupeKey = key.storageKey,
-                                        maxId = maxSupersededId,
-                                    )
-                                }
-                                notifyAccountChangedInActor()
+                            noLocalTraktRow = true
+                            traktMutation = null
+                            unmappedInGate = false
+                        } else {
+                            stored.ids.takeIf { it.hasAnyTraktMappableId() }?.let { storedIds ->
+                                traktMutation = traktMutation?.copy(ids = storedIds)
                             }
-                            nothingToRemove = true
-                            return@executeOnlineStremioLibraryWrite LibraryWriteResult.Saved
-                        }
-                        stored.ids.takeIf { it.hasAnyTraktMappableId() }?.let { storedIds ->
-                            traktMutation = traktMutation?.copy(ids = storedIds)
-                        }
-                        if (traktMutation?.ids?.hasAnyTraktMappableId() != true) {
-                            unmappedInGate = true
+                            if (traktMutation?.ids?.hasAnyTraktMappableId() != true) {
+                                unmappedInGate = true
+                            }
                         }
                     }
                     null
@@ -3443,6 +3468,47 @@ class DefaultVelvetDataClient private constructor(
                 if (unmappedInGate) {
                     return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.Abort(
                         LibraryWriteResult.NotSaved(UNMAPPED_FOR_TRAKT),
+                    )
+                }
+                if (noLocalTraktRow && startTrakt != null) {
+                    val cancelDeferred: suspend () -> Unit = {
+                        val liveTrakt = readTraktSessionInActor()
+                        if (liveTrakt is TraktSessionState.Connected && liveTrakt.key == startTrakt.key) {
+                            if (deferredRowId != null) {
+                                database.offlineMutationDao().deleteByIdAndType(
+                                    deferredRowId,
+                                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                )
+                            } else if (maxSupersededId > 0L) {
+                                database.offlineMutationDao().deleteByDedupeKeyUpToId(
+                                    accountScope = liveTrakt.accountScope,
+                                    mutationType = OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                    dedupeKey = key.storageKey,
+                                    maxId = maxSupersededId,
+                                )
+                            }
+                            notifyAccountChangedInActor()
+                        }
+                    }
+                    val hasActiveRemoteBookmark = baseItem != null && !baseItem.removed
+                    if (!hasActiveRemoteBookmark) {
+                        nothingToRemove = true
+                        return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.LocalOnlyCommit(cancelDeferred)
+                    }
+                    val subPlan = WatchlistSyncEngine.buildTogglePlan(
+                        item = item,
+                        addToWatchlist = false,
+                        traktConnected = true,
+                        existingLibraryItem = baseItem,
+                        nowEpochMs = now,
+                        explicitIds = explicitIds,
+                    )
+                    return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.Write(
+                        OnlineLibraryTransformOutcome(
+                            updatedItem = subPlan.stremioLibraryMutation,
+                            mirror = MirrorMetadata(isMirror = false, traktAccountScope = null, matchedIdsJson = null),
+                            onCommitInActor = cancelDeferred,
+                        ),
                     )
                 }
                 val sendMutation = traktMutation?.copy(title = item.name, poster = item.poster)
@@ -3534,6 +3600,7 @@ class DefaultVelvetDataClient private constructor(
                                         }
                                         val promoted = database.offlineMutationDao().promoteInPlace(
                                             id = deferredRowId,
+                                            expectedMutationType = OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
                                             mutationType = targetMutationType,
                                             payloadJson = targetPayloadJson,
                                             createdAtMs = traktNow,
@@ -3603,13 +3670,23 @@ class DefaultVelvetDataClient private constructor(
             }
             if (nothingToRemove) {
                 if (deferredRowId != null) {
-                    runActorNonCancellable { database.offlineMutationDao().deleteById(deferredRowId) }
+                    runActorNonCancellable {
+                        database.offlineMutationDao().deleteByIdAndType(
+                            deferredRowId,
+                            OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                        )
+                    }
                 }
                 return WatchlistToggleExecutionOutcome(WatchlistToggleResult.Synced, TraktMutationSendResult.SUCCEEDED)
             }
             if (unmappedInGate && stremioResult == LibraryWriteResult.NotSaved(UNMAPPED_FOR_TRAKT)) {
                 if (deferredRowId != null) {
-                    runActorNonCancellable { database.offlineMutationDao().deleteById(deferredRowId) }
+                    runActorNonCancellable {
+                        database.offlineMutationDao().deleteByIdAndType(
+                            deferredRowId,
+                            OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                        )
+                    }
                 }
                 return WatchlistToggleExecutionOutcome(
                     WatchlistToggleResult.UnmappedForTrakt(item.id),
@@ -3628,7 +3705,7 @@ class DefaultVelvetDataClient private constructor(
                     when (stremioResult) {
                         LibraryWriteResult.Offline -> {
                             runActorNonCancellable {
-                                if (database.offlineMutationDao().findById(deferredRowId) != null) {
+                                if (database.offlineMutationDao().findById(deferredRowId)?.mutationType == OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) {
                                     database.offlineMutationDao().recordFailure(deferredRowId, "stremio_offline")
                                 }
                             }
@@ -3636,10 +3713,17 @@ class DefaultVelvetDataClient private constructor(
                         }
                         LibraryWriteResult.SessionChanged -> runActorNonCancellable {
                             val liveRow = database.offlineMutationDao().findById(deferredRowId)
-                            val decoded = liveRow?.decodeDeferredWatchlistToggle()
+                            val decoded = if (liveRow?.mutationType == OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) {
+                                liveRow.decodeDeferredWatchlistToggle()
+                            } else {
+                                null
+                            }
                             val ownerSnap = currentIntentOwnerSnapshotInActor()
                             if (liveRow != null && decoded != null && ownerSnap.known && decoded.stremioOwnerKnown && decoded.stremioUserId != ownerSnap.userId) {
-                                database.offlineMutationDao().deleteById(deferredRowId)
+                                database.offlineMutationDao().deleteByIdAndType(
+                                    deferredRowId,
+                                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                )
                                 TraktMutationSendResult.DROPPED_OTHER_ACCOUNT
                             } else {
                                 TraktMutationSendResult.QUEUED_OFFLINE
@@ -3649,12 +3733,22 @@ class DefaultVelvetDataClient private constructor(
                             if (stremioResult.reason == "credentials_unreadable") {
                                 TraktMutationSendResult.QUEUED_OFFLINE
                             } else {
-                                runActorNonCancellable { database.offlineMutationDao().deleteById(deferredRowId) }
+                                runActorNonCancellable {
+                                    database.offlineMutationDao().deleteByIdAndType(
+                                        deferredRowId,
+                                        OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                    )
+                                }
                                 TraktMutationSendResult.Rejected(stremioResult.reason)
                             }
                         }
                         LibraryWriteResult.PlaySessionClosed -> {
-                            runActorNonCancellable { database.offlineMutationDao().deleteById(deferredRowId) }
+                            runActorNonCancellable {
+                                database.offlineMutationDao().deleteByIdAndType(
+                                    deferredRowId,
+                                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                )
+                            }
                             TraktMutationSendResult.Rejected("play_session_closed")
                         }
                         else -> TraktMutationSendResult.QUEUED_OFFLINE
@@ -3668,7 +3762,12 @@ class DefaultVelvetDataClient private constructor(
             // 3. Stremio succeeded. If Trakt is disconnected or had no mutation, we are done.
             if (startTrakt == null || traktMutation == null) {
                 if (deferredRowId != null) {
-                    runActorNonCancellable { database.offlineMutationDao().deleteById(deferredRowId) }
+                    runActorNonCancellable {
+                        database.offlineMutationDao().deleteByIdAndType(
+                            deferredRowId,
+                            OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                        )
+                    }
                 }
                 return WatchlistToggleExecutionOutcome(
                     mapToggleWatchlistResult(item.id, stremioResult, traktSendResult = null),
@@ -3679,7 +3778,12 @@ class DefaultVelvetDataClient private constructor(
                 val deferredOutcome = when (failure) {
                     WatchlistToggleResult.SessionChanged -> {
                         if (deferredRowId != null) {
-                            runActorNonCancellable { database.offlineMutationDao().deleteById(deferredRowId) }
+                            runActorNonCancellable {
+                                database.offlineMutationDao().deleteByIdAndType(
+                                    deferredRowId,
+                                    OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE,
+                                )
+                            }
                         }
                         TraktMutationSendResult.SESSION_CHANGED
                     }
