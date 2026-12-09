@@ -667,23 +667,26 @@ class RealData(
             val resolvedMeta = cachedMeta
                 ?: if (com.velvet.feature.api.formatImdbRating(cachedPreview?.imdbRating) == null) meta(key) else null
             val cinemetaImdb = com.velvet.feature.api.formatImdbRating(resolvedMeta?.imdbRating ?: cachedPreview?.imdbRating)
-            val cachedTraktScore = resolvedMeta?.traktRating ?: cachedPreview?.traktRating
-            val cachedTraktVotes = resolvedMeta?.traktVotes ?: cachedPreview?.traktVotes
-            val cachedMdb = resolvedMeta?.mdbListRatings ?: cachedPreview?.mdbListRatings
 
+            // Always delegate to client.meta so its 24 h TTL cache (not unexpiring in-memory maps)
+            // governs freshness for both direct Trakt and MDBList lookups.
             val (traktRating, mdbRatings) = kotlinx.coroutines.coroutineScope {
                 val traktJob = async(io) {
-                    if (com.velvet.feature.api.formatTraktRating(cachedTraktScore, cachedTraktVotes) != null) {
-                        com.velvet.core.model.TraktRating(cachedTraktScore!!, cachedTraktVotes!!)
-                    } else {
-                        runCatching { client.meta.getTraktRating(addonType(key), key.id) }.getOrNull()
+                    try {
+                        client.meta.getTraktRating(addonType(key), key.id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
                     }
                 }
                 val mdbJob = async(io) {
-                    if (cachedMdb != null && !cachedMdb.isEmpty) {
-                        cachedMdb
-                    } else {
-                        runCatching { client.meta.getMdbListRatings(addonType(key), key.id) }.getOrNull()
+                    try {
+                        client.meta.getMdbListRatings(addonType(key), key.id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
                     }
                 }
                 traktJob.await() to mdbJob.await()

@@ -440,12 +440,28 @@ class MappingTest {
         ).toTitle()
         assertEquals(listOf("IMDb 9.0"), cinemetaFallback.ratings.chips())
 
+        // 0% Tomatometer, 0% Popcornmeter, and 0 Metacritic are valid scores and must render.
+        val zeroScores = MetaPreview(
+            id = "tt0000000",
+            type = "movie",
+            name = "Zero Percent Fixture",
+            mdbListRatings = com.velvet.core.model.MdbListRatings(
+                rtCritics = 0,
+                rtAudience = 0,
+                metacritic = 0,
+            ),
+        ).toTitle()
+        assertEquals(
+            listOf("Tomatometer 0%", "Popcornmeter 0%", "Metacritic 0"),
+            zeroScores.ratings.chips(),
+        )
+
         val missingAndInvalid = listOf(
             MetaPreview(id = "tt1", type = "movie", name = "A", imdbRating = null, traktRating = null, traktVotes = null),
             MetaPreview(id = "tt2", type = "movie", name = "B", imdbRating = "N/A", traktRating = 8.5, traktVotes = 0),
             MetaPreview(
                 id = "tt3", type = "movie", name = "C", imdbRating = "0.0", traktRating = 0.0, traktVotes = 100,
-                mdbListRatings = com.velvet.core.model.MdbListRatings(rtCritics = 0, rtAudience = 105, imdb = 0.0, metacritic = -5),
+                mdbListRatings = com.velvet.core.model.MdbListRatings(rtCritics = -1, rtAudience = 105, imdb = 0.0, metacritic = -5),
             ),
             MetaPreview(id = "tt4", type = "movie", name = "D", imdbRating = "11.5", traktRating = 12.0, traktVotes = 50),
         )

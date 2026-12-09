@@ -30,6 +30,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The Home hero's buttons, over stand-in data. */
@@ -226,5 +227,50 @@ class HomeStateTest {
         runCurrent()
         assertEquals(listOf(third.id), asked)
         assertEquals(listOf("Trakt 8.5"), state.ratingsFor(third).chips())
+    }
+
+    @Test
+    fun cancelledHeroRatingsLookupRetriesWhenSlideIsRevisited() = runTest {
+        val firstLookupStarted = CompletableDeferred<Unit>()
+        val firstLookupGate = CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        var firstAttempts = 0
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+                    if (titleId == first.id) {
+                        firstAttempts++
+                        if (firstAttempts == 1) {
+                            firstLookupStarted.complete(Unit)
+                            return firstLookupGate.await()
+                        }
+                        return com.velvet.feature.api.TitleRatings(trakt = "8.9", traktVotes = 500)
+                    }
+                    return com.velvet.feature.api.TitleRatings(imdb = "7.4")
+                }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(customData, nav, backgroundScope, heroRatingsDebounceMs = 0L)
+        runCurrent()
+        assertTrue("first slide lookup started", firstLookupStarted.isCompleted)
+        assertEquals(1, firstAttempts)
+
+        // Move to second slide while first slide's lookup is still in flight -> cancels first lookup.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        assertEquals(second, state.currentFeatured)
+
+        // Move back to first slide (across the 4 hero buttons to the left edge) -> cancelled lookup must retry.
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals(first, state.currentFeatured)
+        assertEquals("cancelled lookup must retry when revisiting slide", 2, firstAttempts)
+        assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
     }
 }

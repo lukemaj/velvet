@@ -12,13 +12,13 @@ data class TitleRatings(
     val trakt: String? = null,
     /** Trakt community vote count when [trakt] is present; null when unavailable. */
     val traktVotes: Int? = null,
-    /** Rotten Tomatoes critics Tomatometer percentage (1..100), or null when missing. */
+    /** Rotten Tomatoes critics Tomatometer percentage (0..100), or null when missing. */
     val rtCritics: Int? = null,
-    /** Rotten Tomatoes audience Popcornmeter percentage (1..100), or null when missing. */
+    /** Rotten Tomatoes audience Popcornmeter percentage (0..100), or null when missing. */
     val rtAudience: Int? = null,
     /** Formatted 1-decimal IMDb score (e.g. `"9.3"`), or null when missing. */
     val imdb: String? = null,
-    /** Metacritic Metascore (1..100), or null when missing. */
+    /** Metacritic Metascore (0..100), or null when missing. */
     val metacritic: Int? = null,
 ) {
     /**
@@ -71,8 +71,8 @@ fun formatTraktRating(rating: Double?, votes: Int? = null): String? {
     return formatTenPointRating(rating)
 }
 
-/** Validates a 1..100 percentage/Metascore rating, returning null when missing or out of range. */
-fun formatHundredPointRating(value: Int?): Int? = value?.takeIf { it in 1..100 }
+/** Validates a 0..100 percentage/Metascore rating, returning null when missing or out of range. */
+fun formatHundredPointRating(value: Int?): Int? = value?.takeIf { it in 0..100 }
 
 private fun formatTenPointRating(value: Double): String? {
     if (!value.isFinite() || value <= 0.0 || value > 10.0) return null

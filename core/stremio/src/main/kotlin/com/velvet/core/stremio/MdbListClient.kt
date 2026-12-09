@@ -5,10 +5,13 @@ import com.velvet.core.model.TelemetryRedactor
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -67,20 +70,34 @@ class MdbListClient(
         }
 
         val dedupeKey = "$mediaType:$cleanId"
-        val created = CompletableDeferred<MdbListRatings?>()
-        val existing = inFlight.putIfAbsent(dedupeKey, created)
-        if (existing != null) return existing.await()
+        while (true) {
+            val created = CompletableDeferred<MdbListRatings?>()
+            val existing = inFlight.putIfAbsent(dedupeKey, created)
+            if (existing != null) {
+                try {
+                    return existing.await()
+                } catch (e: CancellationException) {
+                    // Only rethrow if this caller was cancelled; if the leading caller cancelled
+                    // while we are still active, loop and take over the lookup.
+                    coroutineContext.ensureActive()
+                    continue
+                }
+            }
 
-        return try {
-            val result = executeThrottled(cleanKey, mediaType, cleanId)
-            created.complete(result)
-            result
-        } catch (t: Throwable) {
-            created.complete(null)
-            if (t is kotlinx.coroutines.CancellationException) throw t
-            null
-        } finally {
-            inFlight.remove(dedupeKey, created)
+            return try {
+                val result = executeThrottled(cleanKey, mediaType, cleanId)
+                created.complete(result)
+                result
+            } catch (e: CancellationException) {
+                inFlight.remove(dedupeKey, created)
+                created.cancel(e)
+                throw e
+            } catch (_: Throwable) {
+                created.complete(null)
+                null
+            } finally {
+                inFlight.remove(dedupeKey, created)
+            }
         }
     }
 
@@ -162,30 +179,28 @@ class MdbListClient(
             val source = obj.str("source")?.trim()?.lowercase() ?: continue
             val votes = obj.int("votes")
             if (votes != null && votes <= 0) continue
+            val hasPositiveVotes = votes != null && votes > 0
             val value = obj.double("value")
             val score = obj.double("score")
 
             when (source) {
                 "trakt" -> {
-                    // MDBList reports Trakt on a 0..100 scale (e.g. 87 -> 8.7); accept 0..10 too.
+                    // MDBList always reports Trakt on a 0..100 scale (e.g. 87 -> 8.7, 10 -> 1.0).
                     val raw = value ?: score
-                    val tenPoint = when {
-                        raw == null || !raw.isFinite() || raw <= 0.0 -> null
-                        raw <= 10.0 -> raw
-                        raw <= 100.0 -> raw / 10.0
-                        else -> null
-                    }
+                    val tenPoint = raw
+                        ?.takeIf { it.isFinite() && it > 0.0 && it <= 100.0 }
+                        ?.div(10.0)
                     if (tenPoint != null) {
                         trakt = tenPoint
                         traktVotes = votes?.takeIf { it > 0 }
                     }
                 }
                 "tomatoes" -> {
-                    val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 }
+                    val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
                     if (pct != null) rtCritics = pct
                 }
                 "tomatoesaudience", "popcorn" -> {
-                    val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 }
+                    val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
                     if (pct != null) rtAudience = pct
                 }
                 "imdb" -> {
@@ -193,7 +208,7 @@ class MdbListClient(
                     if (tenPoint != null) imdb = tenPoint
                 }
                 "metacritic" -> {
-                    val metaScore = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 }
+                    val metaScore = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
                     if (metaScore != null) metacritic = metaScore
                 }
             }

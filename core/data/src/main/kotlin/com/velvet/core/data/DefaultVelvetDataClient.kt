@@ -1616,8 +1616,13 @@ class DefaultVelvetDataClient private constructor(
         if (plan.cached != null) return plan.cached
         val clientId = plan.clientId ?: return null
 
-        val fetched = runCatching { traktClient.fetchRatings(clientId, normalizedType, cleanId) }.getOrNull()
-            ?: return null
+        val fetched = try {
+            traktClient.fetchRatings(clientId, normalizedType, cleanId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
 
         val persisted = runActor {
             val current = readStremioSessionInActor()
@@ -1702,8 +1707,13 @@ class DefaultVelvetDataClient private constructor(
         if (plan.cached != null) return plan.cached
         val apiKey = plan.apiKey ?: return null
 
-        val fetched = runCatching { mdbListClient.fetchRatings(apiKey, normalizedType, cleanId) }.getOrNull()
-            ?: return null
+        val fetched = try {
+            mdbListClient.fetchRatings(apiKey, normalizedType, cleanId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
 
         val persisted = runActor {
             val current = readStremioSessionInActor()

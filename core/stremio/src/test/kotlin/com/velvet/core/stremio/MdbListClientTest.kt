@@ -1,9 +1,13 @@
 package com.velvet.core.stremio
 
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -165,5 +169,99 @@ class MdbListClientTest {
         assertNull(rateLimitedClient.fetchRatings("key", "movie", "tt5555555"))
         assertEquals("429 cooldown blocks immediate retry storm", countAfter429, server.requestCount)
         assertTrue(countAfter429 == 3)
+    }
+
+    @Test
+    fun parseTraktScoreAlwaysDividesZeroToHundredScaleAtAllBoundaries() {
+        val client = MdbListClient(apiBaseUrl = server.url("/").toString().trimEnd('/'))
+
+        fun traktFor(rawJson: String): Double? =
+            client.parseRatingsResponse(
+                """{"ratings":[{"source":"trakt","value":$rawJson,"score":$rawJson,"votes":500}]}""",
+            )?.trakt
+
+        assertNull("0 is rejected", traktFor("0"))
+        assertEquals("10 on 0..100 scale is 1.0, not 10.0", 1.0, traktFor("10")!!, 0.0001)
+        assertEquals("87 on 0..100 scale is 8.7", 8.7, traktFor("87")!!, 0.0001)
+        assertEquals("100 on 0..100 scale is 10.0", 10.0, traktFor("100")!!, 0.0001)
+        assertNull(">100 is rejected", traktFor("101"))
+        assertNull("null is rejected", traktFor("null"))
+    }
+
+    @Test
+    fun zeroPercentTomatoesPopcornAndZeroMetacriticWithVotesAreValid() {
+        val client = MdbListClient(apiBaseUrl = server.url("/").toString().trimEnd('/'))
+
+        val withVotes = client.parseRatingsResponse(
+            """
+            {
+              "ratings": [
+                { "source": "tomatoes", "value": 0, "score": 0, "votes": 42 },
+                { "source": "tomatoesaudience", "value": 0, "score": 0, "votes": 120 },
+                { "source": "metacritic", "value": 0, "score": 0, "votes": 15 }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertNotNull(withVotes)
+        assertEquals(0, withVotes!!.rtCritics)
+        assertEquals(0, withVotes.rtAudience)
+        assertEquals(0, withVotes.metacritic)
+
+        val withoutVotes = client.parseRatingsResponse(
+            """
+            {
+              "ratings": [
+                { "source": "tomatoes", "value": 0, "score": 0, "votes": 0 },
+                { "source": "popcorn", "value": 0, "score": 0 },
+                { "source": "metacritic", "value": 0, "score": 0, "votes": 0 }
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertNull("0 without positive votes is ignored", withoutVotes)
+    }
+
+    @Test
+    fun cancelledLeadingDeduplicatedCallerDoesNotReturnNullToWaitingCaller() = runBlocking {
+        // Seed one request so the second request hits the throttle sleeper, giving us a deterministic
+        // pause point to cancel the leading caller while a second caller is awaiting the same key.
+        val clock = AtomicLong(1_000_000L)
+        val leaderPaused = CompletableDeferred<Unit>()
+        val releaseSleeper = CompletableDeferred<Unit>()
+        val sleepCalls = AtomicInteger(0)
+        val client = MdbListClient(
+            apiBaseUrl = server.url("/").toString().trimEnd('/'),
+            minRequestIntervalMs = 500L,
+            clockMs = { clock.get() },
+            sleeper = { ms ->
+                if (sleepCalls.incrementAndGet() == 1) {
+                    leaderPaused.complete(Unit)
+                    releaseSleeper.await()
+                }
+                clock.addAndGet(ms)
+            },
+        )
+        server.enqueue(MockResponse().setBody("""{"ratings":[{"source":"imdb","value":7.5,"votes":100}]}"""))
+        assertNotNull(client.fetchRatings("key", "movie", "tt1000001"))
+
+        server.enqueue(MockResponse().setBody("""{"ratings":[{"source":"tomatoes","value":88,"votes":200}]}"""))
+
+        val leader = async(start = CoroutineStart.UNDISPATCHED) {
+            client.fetchRatings("key", "movie", "tt2000002")
+        }
+        leaderPaused.await()
+
+        val follower = async(start = CoroutineStart.UNDISPATCHED) {
+            client.fetchRatings("key", "movie", "tt2000002")
+        }
+
+        // Cancel the leading caller while the follower is still waiting.
+        leader.cancelAndJoin()
+        releaseSleeper.complete(Unit)
+
+        val followerResult = follower.await()
+        assertNotNull("waiting caller must take over and receive real ratings", followerResult)
+        assertEquals(88, followerResult!!.rtCritics)
     }
 }

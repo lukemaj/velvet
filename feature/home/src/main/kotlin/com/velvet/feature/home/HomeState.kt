@@ -115,9 +115,15 @@ class HomeState(
                 featuredId.collectLatest { id ->
                     if (id == null || id in requestedRatings) return@collectLatest
                     if (heroRatingsDebounceMs > 0L) delay(heroRatingsDebounceMs)
-                    if (!requestedRatings.add(id)) return@collectLatest
-                    val loaded = runCatching { data.titles.ratings(id) }.getOrNull() ?: return@collectLatest
-                    heroRatings = heroRatings + (id to loaded)
+                    val loaded = try {
+                        data.titles.ratings(id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    requestedRatings.add(id)
+                    if (loaded != null) heroRatings = heroRatings + (id to loaded)
                 }
             }
             scope.launch {
@@ -261,9 +267,9 @@ internal fun rowTops(rows: List<HomeRow>, firstTop: Int): IntArray {
  */
 internal fun logoSize(title: Title): Float = when {
     title.name.length <= 12 -> 128f
-    title.name.length <= 18 -> 100f
-    title.name.length <= 30 -> 84f
-    title.name.length <= 44 -> 68f
+    title.name.length <= 18 -> 78f
+    title.name.length <= 30 -> 72f
+    title.name.length <= 44 -> 64f
     else -> 56f
 }
 
