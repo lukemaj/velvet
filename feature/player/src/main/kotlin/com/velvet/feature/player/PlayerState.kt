@@ -374,8 +374,14 @@ class PlayerState(
             skipSegments = loaded.skipSegments
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             // No source handed in: the viewer's remembered choice for this title, else the best one.
-            sourceIndex = (initialSourceIndex ?: chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), catalogRuntimeMs(loaded.title, loaded.episode)))
-                .coerceIn(0, maxOf(0, loaded.sources.size - 1))
+            sourceIndex = (
+                initialSourceIndex ?: chooseSource(
+                    loaded.sources,
+                    data.sourcePicks.pickFor(titleId),
+                    catalogRuntimeMs(loaded.title, loaded.episode),
+                    originalLanguage = loaded.title.originalLanguage,
+                )
+            ).coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
             if (problem != null) return@launch
             if (continuesBinge) bingeGroup = loaded.sources.getOrNull(sourceIndex)?.bingeGroup
@@ -469,7 +475,11 @@ class PlayerState(
 
     // The sources the player may still try by itself, best first.
     private fun untried(loaded: PlaybackItem, withinGroup: Boolean): List<Int> =
-        rankedSourceIndices(loaded.sources, catalogRuntimeMs(loaded.title, loaded.episode)).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
+        rankedSourceIndices(
+            loaded.sources,
+            catalogRuntimeMs(loaded.title, loaded.episode),
+            originalLanguage = loaded.title.originalLanguage,
+        ).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
 
     // [mayTryAnother] is false for a source the viewer picked: when that one fails nothing is
     // tried in its place, and the list is shown.

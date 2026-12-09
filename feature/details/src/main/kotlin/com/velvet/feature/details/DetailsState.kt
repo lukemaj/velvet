@@ -163,7 +163,12 @@ class DetailsState(
             // now and again whenever it changes: this screen stays open under the player, and a
             // source chosen there is the one the label names and Play starts with.
             data.sourcePicks.changes.collect {
-                sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), runtimeMs)
+                sourceIndex = chooseSource(
+                    sources,
+                    data.sourcePicks.pickFor(titleId),
+                    runtimeMs,
+                    originalLanguage = details?.title?.originalLanguage,
+                )
                 sourcesLoaded = true
             }
         }

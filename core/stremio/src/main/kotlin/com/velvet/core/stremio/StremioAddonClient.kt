@@ -534,6 +534,8 @@ class StremioAddonClient(
             description = obj.str("description"),
             releaseInfo = obj.strOrNum("releaseInfo"),
             imdbRating = obj.strOrNum("imdbRating"),
+            country = obj.str("country"),
+            originalLanguage = obj.str("originalLanguage") ?: obj.str("language"),
             genres = obj.stringList("genres"),
         )
     }
@@ -577,6 +579,8 @@ class StremioAddonClient(
             runtime = obj.strOrNum("runtime"),
             releasedIso = obj.str("released"),
             imdbRating = obj.strOrNum("imdbRating"),
+            country = obj.str("country"),
+            originalLanguage = obj.str("originalLanguage") ?: obj.str("language"),
             genres = obj.stringList("genres"),
             cast = obj.stringList("cast"),
             directors = obj.stringList("director"),

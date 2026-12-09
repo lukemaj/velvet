@@ -748,4 +748,55 @@ class TrackSelectionEngineTest {
             TrackSelectionEngine.select(jaAudio, listOf(sub(0, "zh"), sub(1, "zh-CN")), zhHansPrefs).text,
         )
     }
+
+    @Test
+    fun originalLanguageAudioTrackIsPickedOverEnglishWithSubtitlesEnabledAndRememberedStillWins() {
+        val enAtmos = audio(0, "en", output = PASSTHROUGH, atmos = true, channels = 6, codec = "audio/eac3-joc")
+        val ja51 = audio(1, "ja", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val jaCommentary = audio(2, "ja", output = PASSTHROUGH, channels = 6, commentary = true, label = "Commentary")
+        val ru51 = audio(3, "ru", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val enSub = sub(4, "en", label = "English")
+
+        val prefs = TrackPreferences(audioLanguages = listOf("en", "pl"), subtitleLanguage = "en")
+
+        // Japanese-original anime: Japanese audio beats English Atmos, and English subtitles turn on automatically.
+        val jaSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ja51, jaCommentary, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            originalLanguage = "ja",
+        )
+        assertEquals(TrackSelection(pick(1), subPick(4)), jaSelection)
+
+        // When the file has no Japanese track, fall back to user's audio list (English) and spoken subtitle rule (Off).
+        val noJaSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            originalLanguage = "ja",
+        )
+        assertEquals(TrackSelection(pick(0), TextChoice.Off), noJaSelection)
+
+        // A remembered English dub pick still wins over originalLanguage.
+        val rememberedEnglish = TitleTrackMemory(
+            audio = TrackSelectionEngine.rememberAudio(listOf(enAtmos, ja51), enAtmos),
+        )
+        val rememberedSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ja51, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            memory = rememberedEnglish,
+            originalLanguage = "ja",
+        )
+        assertEquals(TrackSelection(pick(0), TextChoice.Off), rememberedSelection)
+
+        // Unknown originalLanguage behaves identically to today (English Atmos picked).
+        val unknownSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ja51, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            originalLanguage = null,
+        )
+        assertEquals(TrackSelection(pick(0), TextChoice.Off), unknownSelection)
+    }
 }

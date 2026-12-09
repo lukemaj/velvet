@@ -287,4 +287,99 @@ class SourceRankingTest {
         assertEquals(0L, catalogRuntimeMs(series.copy(runtimeMinutes = null), null))
         assertEquals(0L, catalogRuntimeMs(null, null))
     }
+
+    @Test
+    fun japaneseOriginal1080pSourceBeats4kRussianOnlyDub() {
+        val rus4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(languages = setOf("ru"))
+        val unmarked4k = torrent("4K", "HDR10", "E-AC-3 5.1", "10 GB")
+        val jpn1080 = torrent("1080p", "", "AAC 2.0", "1.4 GB").copy(languages = setOf("ja"))
+        val dual1080 = torrent("1080p", "HDR10", "E-AC-3 5.1", "3.0 GB").copy(multiAudio = true)
+
+        // Marked Japanese / Dual Audio outrank unmarked, which outranks Russian-only 4K.
+        assertEquals(
+            "1080p Japanese beats 4K Russian-only dub",
+            1,
+            defaultSourceIndex(listOf(rus4k, jpn1080), runtimeMs = 0L, originalLanguage = "ja"),
+        )
+        // Quality order applies within the original-language group (Dual Audio 1080p HDR10 > JPN 1080p SDR),
+        // unmarked sits in the middle, and Russian-only 4K ranks last.
+        assertEquals(
+            listOf(3, 2, 1, 0),
+            rankedSourceIndices(listOf(rus4k, unmarked4k, jpn1080, dual1080), runtimeMs = 0L, originalLanguage = "ja"),
+        )
+        // Playability gates (min seeders, bitrate cap) still outrank language.
+        val unsharedJpn = jpn1080.copy(seeders = 2)
+        assertEquals(
+            "unshared Japanese torrent still ranks below playable unmarked/other sources",
+            listOf(1, 0, 2),
+            rankedSourceIndices(listOf(rus4k, unmarked4k, unsharedJpn), runtimeMs = 0L, originalLanguage = "ja"),
+        )
+    }
+
+    @Test
+    fun germanOriginal720pSourceBeats4kEnglishOnlySource() {
+        val eng4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB").copy(languages = setOf("en"))
+        val ger720 = torrent("720p", "", "AC-3 5.1", "2.5 GB").copy(languages = setOf("de"))
+
+        assertEquals(
+            "720p German source beats 4K English-only dub for a German-original movie",
+            1,
+            defaultSourceIndex(listOf(eng4k, ger720), runtimeMs = 0L, originalLanguage = "de"),
+        )
+    }
+
+    @Test
+    fun englishOriginalTitleAndUnknownOriginalLanguageRankAsToday() {
+        val unmarked4kDv = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "25 GB")
+        val eng1080 = torrent("1080p", "", "AC-3 5.1", "4 GB").copy(languages = setOf("en"))
+        val rus4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "26 GB").copy(languages = setOf("ru"))
+
+        // English-original: standard unmarked 4K DV still beats 1080p explicitly tagged ENG.
+        assertEquals(
+            0,
+            defaultSourceIndex(listOf(unmarked4kDv, eng1080), runtimeMs = 0L, originalLanguage = "en"),
+        )
+        // English-original: a Russian-only dub still loses to unmarked English.
+        assertEquals(
+            listOf(0, 1, 2),
+            rankedSourceIndices(listOf(unmarked4kDv, eng1080, rus4k), runtimeMs = 0L, originalLanguage = "en"),
+        )
+        // Unknown original language (null): ranking is identical to today (rus4k has larger size so wins).
+        assertEquals(
+            listOf(2, 0, 1),
+            rankedSourceIndices(listOf(unmarked4kDv, eng1080, rus4k), runtimeMs = 0L, originalLanguage = null),
+        )
+    }
+
+    @Test
+    fun rememberedPickStillWinsOverOriginalLanguageRanking() {
+        val rus4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB", group = "rus-4k").copy(languages = setOf("ru"))
+        val jpn1080 = torrent("1080p", "", "AAC 2.0", "1.4 GB", group = "jpn-1080").copy(languages = setOf("ja"))
+
+        assertEquals(
+            "without remembered pick, Japanese 1080p wins",
+            1,
+            chooseSource(listOf(rus4k, jpn1080), remembered = null, runtimeMs = 0L, originalLanguage = "ja"),
+        )
+        assertEquals(
+            "remembered pick still wins even when it is not the original language",
+            0,
+            chooseSource(listOf(rus4k, jpn1080), remembered = rus4k.pick, runtimeMs = 0L, originalLanguage = "ja"),
+        )
+    }
+
+    @Test
+    fun sourceLanguageParserReadsTagsFlagsDualAudioAndIgnoresSubtitlesOrTitleWords() {
+        assertEquals(SourceLanguages(setOf("ru"), false), parseSourceLanguages("Torrentio 4K\nShow.S01E01.2160p.RUS.mkv\n🇷🇺"))
+        assertEquals(SourceLanguages(setOf("ja"), false), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [JPN] 🇯🇵"))
+        assertEquals(SourceLanguages(setOf("de"), false), parseSourceLanguages("Das.Leben.der.Anderen.720p.German.DL 🇩🇪"))
+        assertEquals(SourceLanguages(setOf("en", "ja"), true), parseSourceLanguages("Anime.1080p.Dual-Audio.mkv 🇬🇧 / 🇯🇵"))
+        assertEquals(SourceLanguages(emptySet(), true), parseSourceLanguages("Anime.S01E01.1080p.BluRay.Dual.Audio.x265"))
+        assertEquals(SourceLanguages(setOf("it"), false), parseSourceLanguages("Film.2024.1080p.ITA.WEB-DL 🇮🇹"))
+        // Subtitle markers and ordinary title/codec words must not produce bogus audio languages.
+        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [EngSub] [Multi-Subs]"))
+        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("La.Casa.de.Papel.S01E01.1080p.WEB-DL.Real-Debrid"))
+        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("It.2017.2160p.UHD.BluRay.HDR10.DTS-HD.MA.mkv"))
+        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("Anime.S01E01.1080p.VOSTFR.mkv"))
+    }
 }

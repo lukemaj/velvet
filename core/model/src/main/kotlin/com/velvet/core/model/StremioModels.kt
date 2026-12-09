@@ -122,9 +122,11 @@ data class MdbListRatings(
     val metacritic: Int? = null,
     /** Epoch ms when these ratings were originally fetched from MDBList, when known. */
     val fetchedAtMs: Long? = null,
+    /** Normalized original/spoken language (ISO 639-1, e.g. `"ja"`, `"de"`), when MDBList reports one. */
+    val originalLanguage: String? = null,
 ) {
     val isEmpty: Boolean
-        get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null
+        get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null
 }
 
 @Serializable
@@ -142,6 +144,8 @@ data class MetaPreview(
     val traktRating: Double? = null,
     val traktVotes: Int? = null,
     val mdbListRatings: MdbListRatings? = null,
+    val country: String? = null,
+    val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
 ) {
     override fun toString(): String =
@@ -187,6 +191,8 @@ data class MetaItem(
     val traktRatingFetchedAtMs: Long? = null,
     val mdbListRatings: MdbListRatings? = null,
     val mdbListFetchedAtMs: Long? = null,
+    val country: String? = null,
+    val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
     val cast: List<String> = emptyList(),
     val directors: List<String> = emptyList(),
@@ -208,6 +214,8 @@ data class MetaItem(
         traktRating = traktRating,
         traktVotes = traktVotes,
         mdbListRatings = mdbListRatings,
+        country = country,
+        originalLanguage = originalLanguage,
         genres = genres,
     )
 

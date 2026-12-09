@@ -36,8 +36,9 @@ object TrackSelectionEngine {
         text: List<TextTrackCandidate>,
         preferences: TrackPreferences,
         memory: TitleTrackMemory? = null,
+        originalLanguage: String? = null,
     ): TrackSelection {
-        val chosenAudio = selectAudio(audio, preferences, memory)
+        val chosenAudio = selectAudio(audio, preferences, memory, originalLanguage)
         val audioChoice = chosenAudio?.let { AudioChoice.Track(it.ref) } ?: AudioChoice.PlayerDefault
         val textChoice = selectText(text, chosenAudio?.language, preferences, memory)
         return TrackSelection(audioChoice, textChoice)
@@ -75,6 +76,7 @@ object TrackSelectionEngine {
         tracks: List<AudioTrackCandidate>,
         preferences: TrackPreferences,
         memory: TitleTrackMemory?,
+        originalLanguage: String?,
     ): AudioTrackCandidate? {
         memory?.audio?.let { remembered -> rememberedAudio(tracks, remembered)?.let { return it } }
         if (tracks.isEmpty()) return null
@@ -82,7 +84,9 @@ object TrackSelectionEngine {
         // standard tracks first. Commentary and audio description only when the file has nothing
         // else, sound beating silence, and so that the subtitle rule always knows the audio language.
         val eligible = tracks.filter { it.isStandard() }.ifEmpty { tracks }
-        val languages = listOfNotNull(memory?.audio?.language) + preferences.audioLanguages
+        // Remembered language first (if the exact track was absent), then the title's original
+        // language (Issue #26), then the user's ordered audio-language list.
+        val languages = listOfNotNull(memory?.audio?.language, originalLanguage) + preferences.audioLanguages
         for (language in languages) {
             val pool = matchingLanguage(eligible, language) { it.language }
             if (pool.isNotEmpty()) return bestAudio(pool)

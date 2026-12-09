@@ -469,4 +469,56 @@ class MappingTest {
             assertEquals("invalid/missing ratings hide all chips for ${preview.id}", emptyList<String>(), preview.toTitle().ratings.chips())
         }
     }
+
+    @Test
+    fun originalLanguageResolvesFromMdbListThenMetaThenCinemetaCountryAndStreamsCarryLanguageTags() {
+        // 1. MDBList originalLanguage wins over Cinemeta country.
+        val fromMdbList = MetaItem(
+            id = "tt2560140",
+            type = "series",
+            name = "Anime",
+            country = "United States",
+            mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
+        ).toTitle()
+        assertEquals("ja", fromMdbList.originalLanguage)
+
+        // 2. Meta addon originalLanguage wins over Cinemeta country when MDBList is absent.
+        val fromMetaLang = MetaItem(
+            id = "tt0405094",
+            type = "movie",
+            name = "German Film",
+            country = "France",
+            originalLanguage = "de",
+        ).toTitle()
+        assertEquals("de", fromMetaLang.originalLanguage)
+
+        // 3. Cinemeta unambiguous primary country maps when MDBList/meta language are absent.
+        assertEquals("ja", MetaItem(id = "tt1", type = "series", name = "A", country = "Japan").toTitle().originalLanguage)
+        assertEquals("de", MetaItem(id = "tt2", type = "movie", name = "B", country = "Germany, France").toTitle().originalLanguage)
+        assertEquals("en", MetaItem(id = "tt3", type = "movie", name = "C", country = "United States").toTitle().originalLanguage)
+        // Multi-language countries stay unknown (null) rather than guessing wrong.
+        assertNull(MetaItem(id = "tt4", type = "movie", name = "D", country = "Belgium").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt5", type = "movie", name = "E", country = "Switzerland").toTitle().originalLanguage)
+
+        // 4. AddonStream.toSourceOption carries parsed audio languages and multiAudio flag.
+        val rusStream = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n4K",
+            description = "Anime.S01E01.2160p.RUS.mkv\n🇷🇺",
+            source = StreamSource.RemoteTorrent("a".repeat(40), 0),
+        ).toSourceOption(0)
+        assertEquals(setOf("ru"), rusStream.languages)
+        assertFalse(rusStream.multiAudio)
+
+        val jpnStream = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n1080p",
+            description = "[SubsPlease] Anime - 01 (1080p) [JPN]\n🇯🇵",
+            source = StreamSource.RemoteTorrent("b".repeat(40), 0),
+        ).toSourceOption(1)
+        assertEquals(setOf("ja"), jpnStream.languages)
+        assertFalse(jpnStream.multiAudio)
+    }
 }

@@ -109,6 +109,8 @@ data class Title(
     val badges: List<String> = emptyList(),
     /** Public review ratings shown as quiet chips ("IMDb 9.3", "Trakt 8.7"). */
     val ratings: TitleRatings = TitleRatings(),
+    /** Normalized ISO 639-1 original language (e.g. `"ja"`, `"de"`), or null when unknown. */
+    val originalLanguage: String? = null,
     val poster: String? = null,
     /** A real poster carries the title in its artwork, so cards draw no wordmark over it. */
     val posterShowsName: Boolean = false,
@@ -196,6 +198,10 @@ data class SourceOption(
     val seeders: Int? = null,
     /** Subtitles bundled alongside this specific stream by its stream addon. */
     val subtitles: List<ExternalSubtitle> = emptyList(),
+    /** Audio languages stated in the source's addon name, title, or description (ISO 639-1). */
+    val languages: Set<String> = emptySet(),
+    /** True when the source states Dual Audio / Multi Audio (without being Multi-Subs). */
+    val multiAudio: Boolean = false,
 ) {
     /** The size as the source list shows it. Empty when unknown. */
     val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()

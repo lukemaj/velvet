@@ -2,6 +2,7 @@ package com.velvet.core.stremio
 
 import com.velvet.core.model.MdbListRatings
 import com.velvet.core.model.TelemetryRedactor
+import com.velvet.core.model.tracks.LanguageCodes
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -165,7 +166,8 @@ class MdbListClient(
     internal fun parseRatingsResponse(body: String): MdbListRatings? {
         if (body.isBlank()) return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
-        val ratings = root["ratings"] as? JsonArray ?: return null
+        val originalLanguage = LanguageCodes.normalize(root.str("spoken_language") ?: root.str("language"))
+        val ratings = root["ratings"] as? JsonArray
 
         var trakt: Double? = null
         var traktVotes: Int? = null
@@ -174,42 +176,44 @@ class MdbListClient(
         var imdb: Double? = null
         var metacritic: Int? = null
 
-        for (element in ratings) {
-            val obj = element as? JsonObject ?: continue
-            val source = obj.str("source")?.trim()?.lowercase() ?: continue
-            val votes = obj.int("votes")
-            if (votes != null && votes <= 0) continue
-            val hasPositiveVotes = votes != null && votes > 0
-            val value = obj.double("value")
-            val score = obj.double("score")
+        if (ratings != null) {
+            for (element in ratings) {
+                val obj = element as? JsonObject ?: continue
+                val source = obj.str("source")?.trim()?.lowercase() ?: continue
+                val votes = obj.int("votes")
+                if (votes != null && votes <= 0) continue
+                val hasPositiveVotes = votes != null && votes > 0
+                val value = obj.double("value")
+                val score = obj.double("score")
 
-            when (source) {
-                "trakt" -> {
-                    // MDBList always reports Trakt on a 0..100 scale (e.g. 87 -> 8.7, 10 -> 1.0).
-                    val raw = value ?: score
-                    val tenPoint = raw
-                        ?.takeIf { it.isFinite() && it > 0.0 && it <= 100.0 }
-                        ?.div(10.0)
-                    if (tenPoint != null) {
-                        trakt = tenPoint
-                        traktVotes = votes?.takeIf { it > 0 }
+                when (source) {
+                    "trakt" -> {
+                        // MDBList always reports Trakt on a 0..100 scale (e.g. 87 -> 8.7, 10 -> 1.0).
+                        val raw = value ?: score
+                        val tenPoint = raw
+                            ?.takeIf { it.isFinite() && it > 0.0 && it <= 100.0 }
+                            ?.div(10.0)
+                        if (tenPoint != null) {
+                            trakt = tenPoint
+                            traktVotes = votes?.takeIf { it > 0 }
+                        }
                     }
-                }
-                "tomatoes" -> {
-                    val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
-                    if (pct != null) rtCritics = pct
-                }
-                "tomatoesaudience", "popcorn" -> {
-                    val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
-                    if (pct != null) rtAudience = pct
-                }
-                "imdb" -> {
-                    val tenPoint = value?.takeIf { it.isFinite() && it > 0.0 && it <= 10.0 }
-                    if (tenPoint != null) imdb = tenPoint
-                }
-                "metacritic" -> {
-                    val metaScore = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
-                    if (metaScore != null) metacritic = metaScore
+                    "tomatoes" -> {
+                        val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
+                        if (pct != null) rtCritics = pct
+                    }
+                    "tomatoesaudience", "popcorn" -> {
+                        val pct = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
+                        if (pct != null) rtAudience = pct
+                    }
+                    "imdb" -> {
+                        val tenPoint = value?.takeIf { it.isFinite() && it > 0.0 && it <= 10.0 }
+                        if (tenPoint != null) imdb = tenPoint
+                    }
+                    "metacritic" -> {
+                        val metaScore = (value ?: score)?.roundToInt()?.takeIf { it in 1..100 || (it == 0 && hasPositiveVotes) }
+                        if (metaScore != null) metacritic = metaScore
+                    }
                 }
             }
         }
@@ -221,6 +225,7 @@ class MdbListClient(
             rtAudience = rtAudience,
             imdb = imdb,
             metacritic = metacritic,
+            originalLanguage = originalLanguage,
         )
         return parsed.takeUnless { it.isEmpty }
     }
