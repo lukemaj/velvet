@@ -8,9 +8,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
@@ -226,7 +226,7 @@ class SettingsState(
     }
 }
 
-private const val SETTINGS_VISIBLE = 7
+internal const val SETTINGS_VISIBLE = 7
 internal const val SETTINGS_LIST_ROW_WIDTH_PX = 1240
 internal const val SETTINGS_LIST_FOCUS_SCALE = 1.02f
 internal const val SETTINGS_LIST_HORIZONTAL_PADDING_PX = 16
@@ -236,6 +236,7 @@ internal const val SETTINGS_MENU_SCRIM_TEST_TAG = "settings_menu_scrim"
 
 @Composable
 fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
+    val rows = state.rows
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         Column(
             Modifier
@@ -259,8 +260,8 @@ fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
                 ),
                 userScrollEnabled = false,
             ) {
-                items(state.rows.size) { i ->
-                    val row = state.rows[i]
+                items(rows.size) { i ->
+                    val row = rows[i]
                     val focused by state.focus.focusedState(ROWS, i)
                     ListRow(
                         focused, minHeight = 108, corner = 22, scale = SETTINGS_LIST_FOCUS_SCALE, paddingH = 22,

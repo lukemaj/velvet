@@ -330,17 +330,16 @@ private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): St
 }
 
 /**
- * Whether a player has rendered its first frame, kept from the moment it does.
+ * Whether a player has shown a visible picture (a rendered frame after the
+ * black startup cover has lifted), kept from the moment it does.
  *
- * The controller says so only through a status, [FIRST_FRAME_STATUS], in a flow
- * that holds its latest value: a pause, a rebuffer or an error right after the
- * frame replaces that status, and a reader that comes a moment later never sees
- * it. This one reads without being dispatched, so it runs inside the very
- * assignment that sets the status, before anything can replace it. Once set it
- * is never cleared; a new stream gets a new player and a new latch.
+ * Read without being dispatched, inside the assignment that sets
+ * `PlayerUiState.videoVisible`, so a picture shown right before a rebuild or
+ * pause is not missed. Once set it is never cleared; a new stream gets a new
+ * player and a new latch.
  */
 class FirstFrameLatch(states: kotlinx.coroutines.flow.StateFlow<com.velvet.player.PlayerUiState>) {
-    private val latch = StatusLatch(states) { it.status == FIRST_FRAME_STATUS }
+    private val latch = StatusLatch(states) { it.videoVisible }
     val shown: Boolean get() = latch.seen
 
     fun close() = latch.close()
@@ -468,8 +467,9 @@ class ControllerEngine(
                 store.save(
                     PlaybackResumeRecord(
                         contentKey = contentKey, source = withoutCredentials(stream), positionMs = jumpedTo ?: startAt,
-                        // Only a length read from the stream is kept. None has been yet.
-                        durationMs = 0L,
+                        // Keep the measured length from the chosen record so a failed reopen never wipes it;
+                        // a fresh title with none keeps 0 until the stream reports its own length.
+                        durationMs = startMeasuredMs,
                         // A place taken from a record is as old as that record: writing it down
                         // here does not make it newer than what another source has on record.
                         // A jump the viewer made, and the place a play under way stands at, are of now.

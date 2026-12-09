@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.zIndex
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
@@ -256,7 +257,7 @@ private fun RowSection(state: HomeState, row: HomeRow, top: Int, above: Boolean,
             .graphicsLayer { this.alpha = alpha }
             .let { if (first) it.testTag(HOME_FIRST_ROW_TEST_TAG) else it },
     ) {
-        VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+        VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
         val zone = rowZone(row.id)
         when (row) {
             is HomeRow.ContinueWatching -> CardRow(

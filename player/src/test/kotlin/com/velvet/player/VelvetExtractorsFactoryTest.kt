@@ -154,4 +154,62 @@ class VelvetExtractorsFactoryTest {
         }
         assertEquals(listOf("pt-br", "pt-pt", "pt"), outputs.values.map { it.formats.last().language?.lowercase() })
     }
+
+    @Test
+    fun onExtractorSeekResetsPartialEac3SniffBufferSoRetriedJocFrameStillUpgrades() {
+        val jocHeader = byteArrayOf(
+            0x0b, 0x77, 0x05, 0xff.toByte(), 0x3f, 0x86.toByte(), 0x7f, 0xfa.toByte(),
+            0x49, 0x00, 0x8c.toByte(), 0x20, 0x80.toByte(), 0x88.toByte(), 0x00, 0xd0.toByte(),
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x12,
+            0x02, 0x00, 0xc3.toByte(), 0x0c, 0x30, 0xc3.toByte(), 0xfe.toByte(), 0x75,
+        )
+
+        val recorder = RecordingTrackOutput()
+        val guarded = Eac3JocAndFormatGuardTrackOutput(recorder, C.TRACK_TYPE_AUDIO)
+        guarded.format(Format.Builder().setSampleMimeType(MimeTypes.AUDIO_E_AC3).setChannelCount(6).build())
+
+        // Feed partial bytes of an aborted first sample, then seek/retry before sampleMetadata().
+        val abortedPrefix = byteArrayOf(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07)
+        guarded.sampleData(ParsableByteArray(abortedPrefix), abortedPrefix.size, TrackOutput.SAMPLE_DATA_PART_MAIN)
+        guarded.onExtractorSeek()
+
+        // Next sample delivers the real JOC syncframe from byte 0.
+        guarded.sampleData(ParsableByteArray(jocHeader), jocHeader.size, TrackOutput.SAMPLE_DATA_PART_MAIN)
+        guarded.sampleMetadata(0L, C.BUFFER_FLAG_KEY_FRAME, jocHeader.size, 0, null)
+
+        assertEquals(MimeTypes.AUDIO_E_AC3_JOC, recorder.formats.last().sampleMimeType)
+    }
+
+    @Test
+    fun velvetMediaSourceFactoryWithSubtitlesKeepsProgressiveWithoutSubsAndMergesWithSubs() {
+        val dsFactory = androidx.media3.datasource.DataSource.Factory { ByteArrayDataSource(ByteArray(0)) }
+        val factory = createVelvetMediaSourceFactoryWithSubtitles(
+            videoDataSourceFactory = dsFactory,
+            subtitleDataSourceFactory = dsFactory,
+            subtitleParserFactory = SniffingSubtitleParserFactory(contentTypeForFormatId = { null }),
+        )
+
+        val videoOnly = androidx.media3.common.MediaItem.fromUri("https://media.invalid/film.mkv")
+        val videoSource = factory.createMediaSource(videoOnly)
+        assertEquals(
+            androidx.media3.exoplayer.source.ProgressiveMediaSource::class.java,
+            videoSource.javaClass,
+        )
+
+        val subConfig = androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(Uri.parse("https://subs.invalid/en.srt"))
+            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("en")
+            .setId("addon:en")
+            .build()
+        val withSubs = videoOnly.buildUpon().setSubtitleConfigurations(listOf(subConfig)).build()
+        val merged = factory.createMediaSource(withSubs)
+        assertEquals(
+            androidx.media3.exoplayer.source.MergingMediaSource::class.java,
+            merged.javaClass,
+        )
+        assertEquals(
+            listOf("addon:en"),
+            merged.mediaItem.localConfiguration?.subtitleConfigurations?.map { it.id },
+        )
+    }
 }

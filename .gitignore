@@ -29,3 +29,6 @@ scratch/
 bench-out/
 *.log
 *.png
+# App resources and demo-mode design screenshots are not private captures.
+!tv/src/main/res/**/*.png
+!design/screenshots/*.png

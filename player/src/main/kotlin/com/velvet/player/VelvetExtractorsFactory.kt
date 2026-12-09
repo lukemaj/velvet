@@ -5,10 +5,20 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.DataReader
 import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableBitArray
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.source.BundledExtractorsAdapter
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaExtractor
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.Ac3Util
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
@@ -21,22 +31,27 @@ import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mkv.EbmlProcessor
 import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.SubtitleExtractor
+import androidx.media3.extractor.text.SubtitleParser
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Wraps Media3's [DefaultExtractorsFactory] to fix Matroska playback issues on Google TV:
  * 1. [MatroskaExtractor] tags all `A_EAC3` tracks as `audio/eac3` because Matroska lacks an MP4
  *    `dec3` box; sniffing the first E-AC-3 syncframe via [Ac3Util.parseAc3SyncframeInfo] upgrades
  *    Dolby Atmos JOC streams to `audio/eac3-joc` so the Audio HAL opens `AUDIO_FORMAT_E_AC3_JOC`.
- * 2. When a transient HTTP timeout causes `ProgressiveMediaPeriod` to reset `SampleQueue`
- *    (clearing `upstreamFormat`) and retry via `Extractor.seek()`, re-emitting each track's last
- *    [Format] prevents Media3 1.9.0's `SampleQueue.commitSample` `NullPointerException`.
+ * 2. Re-emits each track's last [Format] before its next sample after `seek()` or a read
+ *    `IOException`, preventing Media3 1.9.0's `SampleQueue.commitSample` `NullPointerException`
+ *    when a retry resets `SampleQueue` (`upstreamFormat == null`).
  * 3. [MatroskaExtractor] skips the `FlagCommentary`, `FlagHearingImpaired` and `FlagVisualImpaired`
  *    track flags and the `LanguageBCP47` element; [TrackFlagsMatroskaExtractor] reads the flags into
  *    the format's role flags and the BCP 47 tag over the legacy `Language`, so automatic track
  *    choice sees a flagged commentary track and keeps pt-BR apart from pt-PT.
  * The tracks are announced exactly when Media3 would announce them: the JOC upgrade applies to the
  * playing stream, so the automatic track choice ranks Atmos by label and codec instead.
+ * Failed `open()` retries on extractor or viewer seeks are handled at the [ProgressiveMediaExtractor]
+ * layer by [createVelvetMediaSourceFactory].
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
@@ -68,6 +83,129 @@ internal class VelvetExtractorsFactory(
                 extractor
             }
         }
+}
+
+/**
+ * Builds a [ProgressiveMediaSource.Factory] backed by [ReadAheadDataSource] whose extractor
+ * reports [C.INDEX_UNSET] after `DataSource.open()` or `close()` until `init()` binds a new input.
+ *
+ * Media3 1.9.0's `ProgressiveMediaPeriod$ExtractingLoadable.load()` overwrites
+ * `positionHolder.position` in its `finally` block with `getCurrentInputPosition()` whenever it
+ * differs from [C.INDEX_UNSET]. Because `BundledExtractorsAdapter` keeps the previous load's
+ * closed `ExtractorInput`, a failed `open()` (HTTP 5xx, header timeout) at a seek target (an
+ * extractor `RESULT_SEEK` such as Matroska Cues, or a viewer seek) replaces that target with the
+ * previous load's position. Returning [C.INDEX_UNSET] until `init()` succeeds keeps
+ * `positionHolder.position` at the seek target so Media3 retries it directly without an extra open
+ * at the old position.
+ */
+@OptIn(UnstableApi::class)
+internal fun createVelvetMediaSourceFactory(
+    upstreamDataSourceFactory: DataSource.Factory,
+    extractorsFactory: ExtractorsFactory = VelvetExtractorsFactory(),
+): ProgressiveMediaSource.Factory {
+    val pendingInputActive = ThreadLocal<AtomicBoolean>()
+    val dataSourceFactory = DataSource.Factory {
+        val inputActive = AtomicBoolean(false)
+        pendingInputActive.set(inputActive)
+        // Extractors read element headers a few bytes at a time; serve those from memory.
+        ReadAheadDataSource(upstreamDataSourceFactory.createDataSource()) {
+            inputActive.set(false)
+        }
+    }
+    val progressiveExtractorFactory = ProgressiveMediaExtractor.Factory {
+        val inputActive = pendingInputActive.get()?.also { pendingInputActive.remove() } ?: AtomicBoolean(false)
+        OpenGuardedProgressiveMediaExtractor(BundledExtractorsAdapter(extractorsFactory), inputActive)
+    }
+    return ProgressiveMediaSource.Factory(dataSourceFactory, progressiveExtractorFactory)
+        .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
+}
+
+/**
+ * Composes [createVelvetMediaSourceFactory] (ReadAheadDataSource + OpenGuardedProgressiveMediaExtractor
+ * + VelvetExtractorsFactory) for the video stream with header-isolated external addon subtitle
+ * sources parsed by [subtitleParserFactory] and merged via [MergingMediaSource].
+ */
+@OptIn(UnstableApi::class)
+internal fun createVelvetMediaSourceFactoryWithSubtitles(
+    videoDataSourceFactory: DataSource.Factory,
+    subtitleDataSourceFactory: DataSource.Factory,
+    subtitleParserFactory: SubtitleParser.Factory,
+    extractorsFactory: ExtractorsFactory = VelvetExtractorsFactory(),
+): MediaSource.Factory {
+    val videoFactory = createVelvetMediaSourceFactory(videoDataSourceFactory, extractorsFactory)
+    val errorPolicy = FailFastExpiredUrlLoadErrorHandlingPolicy()
+    return object : MediaSource.Factory {
+        override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
+            videoFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
+            return this
+        }
+
+        override fun setLoadErrorHandlingPolicy(loadErrorHandlingPolicy: LoadErrorHandlingPolicy): MediaSource.Factory {
+            videoFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+            return this
+        }
+
+        override fun getSupportedTypes(): IntArray = videoFactory.supportedTypes
+
+        override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+            val subs = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
+            if (subs.isEmpty()) return videoFactory.createMediaSource(mediaItem)
+            val sources = ArrayList<MediaSource>(1 + subs.size)
+            sources.add(videoFactory.createMediaSource(mediaItem))
+            for (subConfig in subs) {
+                val format = Format.Builder()
+                    .setSampleMimeType(subConfig.mimeType)
+                    .setLanguage(subConfig.language)
+                    .setSelectionFlags(subConfig.selectionFlags)
+                    .setRoleFlags(subConfig.roleFlags)
+                    .setLabel(subConfig.label)
+                    .setId(subConfig.id)
+                    .build()
+                val subSource = if (subtitleParserFactory.supportsFormat(format)) {
+                    val extractorFactory = ExtractorsFactory {
+                        arrayOf(SubtitleExtractor(subtitleParserFactory.create(format), format))
+                    }
+                    ProgressiveMediaSource.Factory(subtitleDataSourceFactory, extractorFactory)
+                        .setLoadOnlySelectedTracks(true)
+                        .setLoadErrorHandlingPolicy(errorPolicy)
+                        .createMediaSource(MediaItem.fromUri(subConfig.uri))
+                } else {
+                    SingleSampleMediaSource.Factory(subtitleDataSourceFactory)
+                        .setLoadErrorHandlingPolicy(errorPolicy)
+                        .createMediaSource(subConfig, C.TIME_UNSET)
+                }
+                sources.add(subSource)
+            }
+            return MergingMediaSource(*sources.toTypedArray())
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal class OpenGuardedProgressiveMediaExtractor(
+    private val delegate: ProgressiveMediaExtractor,
+    private val inputActive: AtomicBoolean,
+) : ProgressiveMediaExtractor by delegate {
+
+    override fun init(
+        dataReader: DataReader,
+        uri: Uri,
+        responseHeaders: MutableMap<String, MutableList<String>>,
+        position: Long,
+        length: Long,
+        output: ExtractorOutput,
+    ) {
+        delegate.init(dataReader, uri, responseHeaders, position, length, output)
+        inputActive.set(true)
+    }
+
+    override fun getCurrentInputPosition(): Long =
+        if (inputActive.get()) delegate.getCurrentInputPosition() else C.INDEX_UNSET.toLong()
+
+    override fun release() {
+        inputActive.set(false)
+        delegate.release()
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -142,6 +280,9 @@ internal class Eac3JocAndFormatGuardTrackOutput(
         if (lastFormat != null) {
             formatNeedsReemit = true
         }
+        // Discard any partial syncframe bytes buffered before the seek or read error so the next
+        // sample starts sniffing at byte 0.
+        sniffLength = 0
     }
 
     override fun format(incoming: Format) {

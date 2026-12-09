@@ -141,6 +141,8 @@ data class WatchProgress(
     val videoId: String? = null,
     /** Where playback resumes, when the data layer says. */
     val positionMs: Long? = null,
+    /** The title's saved length in milliseconds, when the data layer knows. */
+    val durationMs: Long? = null,
 )
 
 data class ContinueItem(val title: Title, val progress: WatchProgress)
@@ -203,6 +205,8 @@ data class SourceOption(
     val subtitles: List<ExternalSubtitle> = emptyList(),
     /** Audio languages stated in the source's addon name, title, or description (normalized ISO 639-1). */
     val languages: Set<String> = emptySet(),
+    /** Stable non-URL identity hash so refreshing an expired direct URL finds the same source after reordering. */
+    val refreshKey: String? = null,
 ) {
     /** The size as the source list shows it. Empty when unknown. */
     val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()

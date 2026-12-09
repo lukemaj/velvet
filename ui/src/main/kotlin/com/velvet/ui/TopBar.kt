@@ -74,7 +74,7 @@ fun TopBar(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
                     padding = PaddingValues(horizontal = (if (tab.icon != null) 18 else 28).px),
                 ) { ink ->
                     if (tab.icon != null) {
-                        VelvetIcon(tab.icon, 30, stroke = if (tab == Tab.Search) 2.2f else 2f, tint = ink)
+                        VelvetIcon(tab.icon, 30, stroke = 2.2f, tint = ink)
                     } else {
                         VText(tab.label.orEmpty(), 26, weight = 600, color = ink, maxLines = 1)
                     }

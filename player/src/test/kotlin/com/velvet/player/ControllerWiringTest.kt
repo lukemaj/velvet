@@ -236,7 +236,11 @@ class ControllerWiringTest {
             assertTrue(resolving.uiState.value.subtitlesEnabled)
 
             lookupDone.complete(Unit)
-            idle()
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (resolving.trackSelectorForTest == null && System.currentTimeMillis() < deadline) {
+                idle()
+                Thread.sleep(10)
+            }
             val params = resolving.trackSelectorForTest!!.parameters
             assertFalse("text enabled in the built player", params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
         } finally {
@@ -580,6 +584,7 @@ class ControllerWiringTest {
         val subUrl = "https://subs.invalid/missing.srt"
         val torrentReq = request().copy(
             source = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0),
+            serverConfig = com.velvet.core.model.RemoteServerConfig.parse("http://127.0.0.1:1").getOrThrow(),
             simulateExpiredUrl = videoUrl,
             externalSubtitles = listOf(
                 ExternalSubtitle(id = "s1", lang = "en", url = subUrl, addonId = "addon.subs", format = SubtitleFormat.SRT),
@@ -615,5 +620,321 @@ class ControllerWiringTest {
             PlaybackException("video 404", video404, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS),
         )
         assertEquals("video 404 triggers torrent URL recovery", "RECOVERING_EXPIRED_URL", controller.uiState.value.status)
+    }
+
+    @Test
+    fun resumingBeforeAPausedRebuildShowsAFrameWaitsForAudioAgain() {
+        started(request())
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        controller.togglePlayPause() // pause
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+        controller.togglePlayPause() // resume before the rebuilt player shows anything
+
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        assertFalse("playing again: the cover waits for audio, not the paused rule", controller.startupRevealedForTest)
+    }
+
+    @Test
+    fun bitmapPixelsAreScannedOnlyWhileAScoredWindowIsOpen() {
+        started(request(subtitles = true, windowSec = 60))
+        controller.cueDisplay = {}
+        val bitmap = android.graphics.Bitmap.createBitmap(10, 10, android.graphics.Bitmap.Config.ARGB_8888).apply { setPixel(1, 1, android.graphics.Color.WHITE) }
+        fun cues() = CueGroup(listOf(Cue.Builder().setBitmap(bitmap).setSize(0.1f).setBitmapHeight(0.1f).build()), 0L)
+        val before = TvCues.pixelScans.get()
+        controller.playerListenerForTest.onCues(cues()) // no window yet
+        assertEquals("no scan outside the window", before, TvCues.pixelScans.get())
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle() // the scored window opens at the first visible frame
+        controller.playerListenerForTest.onCues(cues())
+        assertEquals("scanned inside the window", before + 1, TvCues.pixelScans.get())
+    }
+
+    @Test
+    fun aPcmRetryClearsVideoDecoderCountersBeforeRebuild() {
+        started(request())
+        val oldCounters = androidx.media3.exoplayer.DecoderCounters().apply {
+            renderedOutputBufferCount = 120
+            droppedBufferCount = 4
+        }
+        controller.analyticsListenerForTest.onVideoEnabled(eventTime(), oldCounters)
+        assertEquals(oldCounters, controller.videoDecoderCountersForTest)
+
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+
+        assertEquals("old player counters cleared before rebuilt player reports its own", null, controller.videoDecoderCountersForTest)
+    }
+
+    @Test
+    fun aSourceSwitchResetsVideoAspectAndVideoSizeChangeReplacesDisplayedBitmapCues() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val surface = android.view.SurfaceView(context)
+        val subView = androidx.media3.ui.SubtitleView(context).apply {
+            layout(0, 0, 1920, 1080) // 16:9 viewport
+        }
+        controller.attachViews(surface, subView)
+        val shown = mutableListOf<List<Cue>>()
+        controller.cueDisplay = { shown += it }
+
+        // First stream is 2.4:1 letterboxed.
+        started(request(id = "wide", subtitles = true))
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+
+        // Switch to a second stream; before onVideoSizeChanged arrives, a bitmap cue authored on a
+        // 1920x800 (2.4:1) canvas must NOT use the previous stream's 2.4:1 aspect ratio.
+        started(request(id = "next", subtitles = true))
+        val bitmap = android.graphics.Bitmap.createBitmap(240, 80, android.graphics.Bitmap.Config.ARGB_8888)
+        val rawCue = Cue.Builder()
+            .setBitmap(bitmap)
+            .setPosition(0.1f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setSize(240f / 1920f)
+            .setLine(0.85f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .setBitmapHeight(80f / 800f)
+            .build()
+        controller.playerListenerForTest.onCues(CueGroup(listOf(rawCue), 0L))
+        val beforeAspect = shown.last().single()
+        assertEquals("stale aspect from previous stream was reset", 0.85f, beforeAspect.line, 1e-4f)
+        val observedBeforeResize = controller.subtitleCuesObservedForTest
+
+        // Now stream 2 reports 2.4:1: the currently displayed bitmap cue is re-placed into the
+        // letterboxed video plane without double-counting observed cues.
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        val afterAspect = shown.last().single()
+        assertTrue(
+            "bitmap cue re-placed into letterboxed video plane (line ${afterAspect.line} < ${beforeAspect.line})",
+            afterAspect.line < beforeAspect.line - 0.05f,
+        )
+        assertEquals("re-placing does not double-count cues", observedBeforeResize, controller.subtitleCuesObservedForTest)
+    }
+
+    @Test
+    fun onHardwareFrameRenderedPostsControllerAndMetricsWorkToMainThread() {
+        started(request(windowSec = 60))
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        val gen = controller.playerGenerationForTest
+        val renderNs = System.nanoTime() + 1_000_000_000L
+
+        val worker = Thread { controller.onHardwareFrameRendered(gen, renderNs) }
+        worker.start()
+        worker.join()
+
+        // Before the main looper runs, none of the main-thread controller/metrics state is mutated.
+        assertEquals("firstRenderNs deferred to main thread", -1L, controller.firstRenderNsForTest)
+        assertEquals("window start deferred to main thread", -1L, controller.scoredWindowStartNsForTest)
+        assertEquals("metrics callback deferred to main thread", 0L, controller.buildTelemetryReport().onFrameRenderedCallbacks)
+
+        idle()
+        assertEquals(renderNs, controller.firstRenderNsForTest)
+        assertEquals(renderNs, controller.scoredWindowStartNsForTest)
+        assertEquals(1L, controller.buildTelemetryReport().onFrameRenderedCallbacks)
+    }
+
+    @Test
+    fun pausingBehindTheStartupCoverRevealsAtTheFirstFrameWhileKeepingScoringPaused() {
+        started(request())
+        assertFalse("starts behind cover", controller.startupRevealedForTest)
+
+        // Viewer pauses while still behind the startup cover, before the first frame arrives.
+        controller.togglePlayPause()
+        assertFalse(controller.playerForTest!!.playWhenReady)
+        assertFalse("still covered before any frame", controller.startupRevealedForTest)
+
+        // First frame renders: no audio will play while paused, so the cover lifts at once without
+        // waiting for the 3 s reveal timeout, and scoring stays paused.
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        assertTrue("revealed at first frame when paused behind cover", controller.startupRevealedForTest)
+        assertFalse("scoring stays paused", controller.scoringEligibleForTest)
+    }
+
+    @Test
+    fun consecutivePlayersShareOneBaseOkHttpConnectionPoolAndDispatcher() {
+        started(request(id = "first"))
+        val firstClient = controller.callFactoryForTest!!.clientForTest
+
+        started(request(id = "second"))
+        val secondClient = controller.callFactoryForTest!!.clientForTest
+
+        assertTrue("shared ConnectionPool across players", firstClient.connectionPool === secondClient.connectionPool)
+        assertTrue("shared Dispatcher across players", firstClient.dispatcher === secondClient.dispatcher)
+    }
+
+    @Test
+    fun aDropRecordedBetweenFrameCallbackAndMainDispatchCountsInTheEligibleInterval() {
+        started(request(windowSec = 60))
+        val counters = androidx.media3.exoplayer.DecoderCounters().apply {
+            renderedOutputBufferCount = 10
+            droppedBufferCount = 0
+        }
+        controller.analyticsListenerForTest.onVideoEnabled(eventTime(), counters)
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        val gen = controller.playerGenerationForTest
+        val t0 = System.nanoTime()
+        controller.onHardwareFrameRendered(gen, t0)
+        idle()
+
+        // Seek and enter the 2 s post-READY cooldown.
+        controller.seekTo(10_000L)
+        controller.playerListenerForTest.onPlaybackStateChanged(androidx.media3.common.Player.STATE_READY)
+        val firstAfterReadyNs = System.nanoTime() + 1_000_000L
+        controller.onHardwareFrameRendered(gen, firstAfterReadyNs)
+        idle()
+
+        // Frame callback fires BEFORE the 2 s cooldown boundary while droppedBufferCount == 0.
+        controller.onHardwareFrameRendered(gen, firstAfterReadyNs + 33_000_000L)
+        // Before main dispatches that callback, 1 drop is recorded on the decoder counters.
+        counters.droppedBufferCount = 1
+        idle()
+
+        // Advance past the real 2 s cooldown boundary so the boundary timer opens the eligible
+        // interval from the pre-boundary sample; closing the window must credit that 1 drop
+        // (1 of 1), not attribute it to before the cooldown boundary.
+        val cooldownEndNs = firstAfterReadyNs + EligibleIntervalMetricsTracker.DEFAULT_POST_READY_COOLDOWN_NS
+        val waitMs = ((cooldownEndNs - System.nanoTime()) / 1_000_000L + 20L).coerceAtLeast(0L)
+        if (waitMs > 0L) Thread.sleep(waitMs)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2_100L))
+        assertTrue("eligible interval opened after cooldown boundary", controller.scoringEligibleForTest)
+
+        val report = controller.closeScoredWindowNow()
+        assertEquals("drop recorded after callback must count in the eligible interval", 1L, report.eligibleDroppedFrames)
+        assertEquals("0 eligible renders alongside the 1 drop (1 of 1)", 0L, report.eligibleRenderedFrames)
+        assertEquals(100.0, report.eligibleDropRatePct, 1e-6)
+    }
+
+    @Test
+    fun httpGetCountsAccumulateAcrossAPcmRetryRebuildAndResetOnNewStart() {
+        started(request(id = "run1"))
+        controller.transferListenerForTest!!.recordOpen(excluded = false, position = 500_000L)
+        assertEquals(1, controller.buildTelemetryReport().httpSummary.steadyStateOpens)
+
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+
+        val afterRebuild = controller.buildTelemetryReport().httpSummary
+        assertEquals("steady GET before PCM retry survives rebuild", 1, afterRebuild.steadyStateOpens)
+        assertEquals("total GETs accumulate across PCM retry", 1, afterRebuild.totalOpens)
+
+        // A steady open at a lower offset on the rebuilt player must not be miscounted as a
+        // backward jump against the retired player's lastEndOffsetBytes (500_000L).
+        controller.transferListenerForTest!!.recordOpen(excluded = false, position = 10_000L)
+        assertEquals(
+            "onPlayerRebuilt resets lastEndOffsetBytes so rebuilt player has no false backward jump",
+            0,
+            controller.buildTelemetryReport().httpSummary.backwardJumps,
+        )
+
+        // A new bench run resets GET counts.
+        started(request(id = "run2"))
+        assertEquals(0, controller.buildTelemetryReport().httpSummary.steadyStateOpens)
+        assertEquals(0, controller.buildTelemetryReport().httpSummary.totalOpens)
+    }
+
+    @Test
+    fun aVideoSizeChangeNeverRedrawsACachedBitmapCueWhenSubtitlesAreOff() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val surface = android.view.SurfaceView(context)
+        val subView = androidx.media3.ui.SubtitleView(context).apply {
+            layout(0, 0, 1920, 1080)
+        }
+        controller.attachViews(surface, subView)
+        val shown = mutableListOf<List<Cue>>()
+        controller.cueDisplay = { shown += it }
+
+        started(request(id = "subs", subtitles = true))
+        val bitmap = android.graphics.Bitmap.createBitmap(240, 80, android.graphics.Bitmap.Config.ARGB_8888)
+        val rawCue = Cue.Builder()
+            .setBitmap(bitmap)
+            .setPosition(0.1f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setSize(240f / 1920f)
+            .setLine(0.85f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .setBitmapHeight(80f / 800f)
+            .build()
+        controller.playerListenerForTest.onCues(CueGroup(listOf(rawCue), 0L))
+        assertEquals(1, shown.last().size)
+
+        // Disable subtitles: clears display and cached raw cues.
+        controller.setSubtitlesEnabled(false)
+        assertTrue("cleared when disabled", shown.last().isEmpty())
+
+        // Video size change while subtitles are off must not redraw the old bitmap cue.
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        assertTrue("video size change with subtitles off does not redraw cached bitmap", shown.last().isEmpty())
+
+        // Re-enabling subtitles and resizing must also not resurrect the cleared pre-disable cue.
+        controller.setSubtitlesEnabled(true)
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        assertTrue("re-enabling does not resurrect stale bitmap cue", shown.last().isEmpty())
+    }
+
+    @Test
+    fun pauseInsidePostSeekCooldownCancelsPendingBoundarySoResumeSchedulesANewOne() {
+        started(request(windowSec = 60))
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        val gen = controller.playerGenerationForTest
+        controller.onHardwareFrameRendered(gen, System.nanoTime())
+        idle()
+
+        // Seek and enter the 2 s post-READY cooldown.
+        controller.seekTo(10_000L)
+        controller.playerListenerForTest.onPlaybackStateChanged(androidx.media3.common.Player.STATE_READY)
+        controller.onHardwareFrameRendered(gen, System.nanoTime() + 1_000_000L)
+        idle()
+        assertTrue("cooldown boundary scheduled after first post-seek frame", controller.hasPendingCooldownForTest)
+
+        // Pause inside the 2 s cooldown: cancels the old boundary runnable.
+        controller.togglePlayPause()
+        assertFalse("pause cancels the pending cooldown runnable", controller.hasPendingCooldownForTest)
+
+        // Resume and render a frame: schedules a fresh cooldown boundary for the post-resume frame.
+        controller.togglePlayPause()
+        val afterResumeNs = System.nanoTime() + 1_000_000L
+        controller.onHardwareFrameRendered(gen, afterResumeNs)
+        idle()
+        assertTrue("fresh cooldown boundary scheduled after resume", controller.hasPendingCooldownForTest)
+        assertFalse("still inside the fresh post-resume cooldown", controller.scoringEligibleForTest)
+
+        // Let the fresh post-resume cooldown boundary elapse and verify scoring opens cleanly.
+        val newBoundaryNs = afterResumeNs + EligibleIntervalMetricsTracker.DEFAULT_POST_READY_COOLDOWN_NS
+        val waitMs = ((newBoundaryNs - System.nanoTime()) / 1_000_000L + 20L).coerceAtLeast(0L)
+        if (waitMs > 0L) Thread.sleep(waitMs)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2_100L))
+        assertTrue("eligible interval opens at the fresh post-resume cooldown boundary", controller.scoringEligibleForTest)
+    }
+
+    @Test
+    fun videoVisibleStaysFalseAfterFirstFrameUntilStartupCoverLifts() {
+        started(request())
+        val gen = controller.playerGenerationForTest
+
+        // Media3 renders the first frame while the black startup cover is still waiting on audio playout.
+        controller.playerListenerForTest.onRenderedFirstFrame()
+        controller.onHardwareFrameRendered(gen, System.nanoTime())
+        idle()
+
+        assertEquals("PLAYING", controller.uiState.value.status)
+        assertFalse("startup cover is still up", controller.startupRevealedForTest)
+        assertFalse("viewer has not seen a picture while covered", controller.uiState.value.videoVisible)
+
+        // Audio playout starts and lifts the startup cover: now videoVisible becomes true.
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        idle()
+
+        assertTrue(controller.startupRevealedForTest)
+        assertTrue("viewer sees the picture once the cover lifts", controller.uiState.value.videoVisible)
     }
 }

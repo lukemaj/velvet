@@ -62,6 +62,9 @@ internal class StartupCoordinator(private val effects: Effects) {
     /** The startup runs paused (a rebuild while the viewer had paused): reveal at the first frame. */
     fun onPausedStartup(nowNs: Long) = reveal(gate.onPausedStartup(), nowNs)
 
+    /** The viewer resumed before the reveal: wait for audio playout again. */
+    fun onPlaybackResumed() = gate.onResumed()
+
     private fun reveal(reason: StartupVideoGate.Reason?, nowNs: Long) {
         if (reason == null) return
         revealNs = nowNs

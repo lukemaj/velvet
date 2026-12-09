@@ -155,8 +155,29 @@ class SearchState(
             results = found
             focus.forget(TOP)
             focus.forget(MORE)
+            reconcileResultsFocus(found)
             topState.scrollToItem(0)
             moreState.scrollToItem(0)
+        }
+    }
+
+    /**
+     * When new results replace the old ones while focus sits in a results row,
+     * move focus to a valid card in the new results (or back to the keyboard if empty)
+     * so focus never points past the end or stays hidden in an emptied MORE row.
+     */
+    private fun reconcileResultsFocus(found: SearchResults) {
+        when (focus.zoneId) {
+            TOP -> when {
+                found.top.isNotEmpty() -> focus.focus(TOP, 0)
+                found.more.isNotEmpty() -> focus.focus(MORE, 0)
+                else -> focus.focus(KEYBOARD)
+            }
+            MORE -> when {
+                found.more.isNotEmpty() -> focus.focus(MORE, 0)
+                found.top.isNotEmpty() -> focus.focus(TOP, 0)
+                else -> focus.focus(KEYBOARD)
+            }
         }
     }
 
