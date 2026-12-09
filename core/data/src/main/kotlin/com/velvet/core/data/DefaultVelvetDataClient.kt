@@ -525,6 +525,12 @@ class DefaultVelvetDataClient private constructor(
         ) : ScrobbleClaim
     }
 
+    private sealed interface HistoryReconcileClaim {
+        data class Claimed(val entry: TraktHistoryEntry) : HistoryReconcileClaim
+        data object AlreadyOwned : HistoryReconcileClaim
+        data class Abort(val result: ScrobbleExecutionResult) : HistoryReconcileClaim
+    }
+
     private sealed interface LibraryWriteGateClaim {
         data class Abort(val result: LibraryWriteResult) : LibraryWriteGateClaim
         data class WaitOn(val deferred: CompletableDeferred<Unit>) : LibraryWriteGateClaim
@@ -582,11 +588,13 @@ class DefaultVelvetDataClient private constructor(
                 if ((stremioKey == null) != (stremioUser == null)) {
                     // A torn pair reads as signed out either way, so a clear that does not persist is harmless.
                     stampUnknownOwnerIntentsInActor(roomStremioOwner ?: "")
+                    stremioSessionGen++
                     credentialsStore.clearStremioSession()
                     clearStremioLocalDataInActor()
                 } else if (stremioUser != null) {
                     if (roomStremioOwner != null && roomStremioOwner != stremioUser.id) {
                         stampUnknownOwnerIntentsInActor(roomStremioOwner)
+                        stremioSessionGen++
                         clearStremioLocalDataInActor()
                     }
                     database.syncMetadataDao().upsert(
@@ -594,6 +602,7 @@ class DefaultVelvetDataClient private constructor(
                     )
                 } else if (roomStremioOwner != null) {
                     stampUnknownOwnerIntentsInActor(roomStremioOwner)
+                    stremioSessionGen++
                     clearStremioLocalDataInActor()
                 }
                 stremioStartupValidated = true
@@ -4427,6 +4436,8 @@ class DefaultVelvetDataClient private constructor(
             existingDurableRowId: Long?,
         ): ScrobbleExecutionResult {
             var pinnedTraktKey: TraktSessionKey? = null
+            var pinnedStremioGen: Long? = null
+            var pinnedStremioOwner: IntentOwnerSnapshot? = null
             var claimed: ScrobbleClaim.Claimed? = null
             try {
                 while (claimed == null) {
@@ -4446,11 +4457,27 @@ class DefaultVelvetDataClient private constructor(
                             }
                             return@runActorNonCancellable ScrobbleClaim.SkipNow("trakt_disconnected")
                         }
-                        // Fix #5: Pin the originating Trakt session on the first actor turn before waiting!
+                        // Fix #5 / Issue #16: Pin originating Trakt session AND Stremio viewer on
+                        // the first actor turn before waiting so a duplicate call cannot adopt the
+                        // next viewer's identity after an account switch or sign-out.
                         if (pinnedTraktKey == null) {
                             pinnedTraktKey = current.key
-                        } else if (current.key != pinnedTraktKey) {
-                            return@runActorNonCancellable ScrobbleClaim.SkipNow("account_scope_mismatch")
+                            if (existingDurableRowId == null) {
+                                pinnedStremioOwner = currentIntentOwnerSnapshotInActor()
+                                pinnedStremioGen = stremioSessionGen
+                            }
+                        } else {
+                            if (current.key != pinnedTraktKey) {
+                                return@runActorNonCancellable ScrobbleClaim.SkipNow("account_scope_mismatch")
+                            }
+                            if (existingDurableRowId == null) {
+                                val liveOwner = currentIntentOwnerSnapshotInActor()
+                                val stremioChanged = stremioSessionGen != pinnedStremioGen ||
+                                    (pinnedStremioOwner?.known == true && liveOwner.known && liveOwner.userId != pinnedStremioOwner.userId)
+                                if (stremioChanged) {
+                                    return@runActorNonCancellable ScrobbleClaim.SkipNow(DROPPED_OTHER_ACCOUNT_REASON)
+                                }
+                            }
                         }
                         val activeScope = current.accountScope
                         if (expectedAccountScope != null && activeScope != expectedAccountScope) {
@@ -4649,24 +4676,27 @@ class DefaultVelvetDataClient private constructor(
                                 conflictWatchedAt = conflictWatchedAt,
                             )
                             if (exactMatches.size == 1) {
-                                val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
-                                    expectedKey = plan.session.key,
-                                    activeScope = activeScope,
-                                    playId = plan.playId,
-                                    scopedCompletionKey = scopedCompletionKey,
-                                    candidates = exactMatches,
-                                    durableRowId = plan.durableRowId,
-                                )
-                                if (claimedEntry != null) {
-                                    return ScrobbleExecutionResult.Sent(
-                                        TraktScrobbleResult(
-                                            action = "scrobble",
-                                            progressPercent = request.progressPercent,
-                                            historyEntryRecorded = true,
-                                            alreadyRecorded = true,
-                                            historyId = claimedEntry.historyId,
-                                        ),
+                                when (
+                                    val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
+                                        plan = plan,
+                                        activeScope = activeScope,
+                                        scopedCompletionKey = scopedCompletionKey,
+                                        candidates = exactMatches,
                                     )
+                                ) {
+                                    is HistoryReconcileClaim.Claimed -> {
+                                        return ScrobbleExecutionResult.Sent(
+                                            TraktScrobbleResult(
+                                                action = "scrobble",
+                                                progressPercent = request.progressPercent,
+                                                historyEntryRecorded = true,
+                                                alreadyRecorded = true,
+                                                historyId = claimedEntry.entry.historyId,
+                                            ),
+                                        )
+                                    }
+                                    is HistoryReconcileClaim.Abort -> return claimedEntry.result
+                                    HistoryReconcileClaim.AlreadyOwned -> Unit
                                 }
                                 // Unique exact match is ALREADY owned by another play: stay pending until
                                 // conflict window expires, then allow a fresh POST for this distinct play.
@@ -4674,6 +4704,10 @@ class DefaultVelvetDataClient private constructor(
                                     return ScrobbleExecutionResult.QueuedOffline(plan.playId)
                                 }
                             } else {
+                                checkScrobbleDispatchOwnershipInActor(
+                                    plan = plan,
+                                    completesHistoryEntry = true,
+                                )?.let { return it }
                                 // 0 matches (off-timestamp) or >1 matches (ambiguous tie): stay pending
                                 // until conflictExpiresAt, then park so flushes stop looping forever!
                                 if (expired) {
@@ -4699,24 +4733,27 @@ class DefaultVelvetDataClient private constructor(
                                 )
                             }
                             if (candidates.isNotEmpty()) {
-                                val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
-                                    expectedKey = plan.session.key,
-                                    activeScope = activeScope,
-                                    playId = plan.playId,
-                                    scopedCompletionKey = scopedCompletionKey,
-                                    candidates = candidates,
-                                    durableRowId = plan.durableRowId,
-                                )
-                                if (claimedEntry != null) {
-                                    return ScrobbleExecutionResult.Sent(
-                                        TraktScrobbleResult(
-                                            action = "scrobble",
-                                            progressPercent = request.progressPercent,
-                                            historyEntryRecorded = true,
-                                            alreadyRecorded = true,
-                                            historyId = claimedEntry.historyId,
-                                        ),
+                                when (
+                                    val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
+                                        plan = plan,
+                                        activeScope = activeScope,
+                                        scopedCompletionKey = scopedCompletionKey,
+                                        candidates = candidates,
                                     )
+                                ) {
+                                    is HistoryReconcileClaim.Claimed -> {
+                                        return ScrobbleExecutionResult.Sent(
+                                            TraktScrobbleResult(
+                                                action = "scrobble",
+                                                progressPercent = request.progressPercent,
+                                                historyEntryRecorded = true,
+                                                alreadyRecorded = true,
+                                                historyId = claimedEntry.entry.historyId,
+                                            ),
+                                        )
+                                    }
+                                    is HistoryReconcileClaim.Abort -> return claimedEntry.result
+                                    HistoryReconcileClaim.AlreadyOwned -> Unit
                                 }
                             }
                         }
@@ -4797,16 +4834,18 @@ class DefaultVelvetDataClient private constructor(
                                 conflictWatchedAt = conflictWatchedAt,
                             )
                             if (exactMatches.size == 1) {
-                                val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
-                                    expectedKey = plan.session.key,
-                                    activeScope = activeScope,
-                                    playId = plan.playId,
-                                    scopedCompletionKey = scopedCompletionKey,
-                                    candidates = exactMatches,
-                                    durableRowId = plan.durableRowId,
-                                )
-                                if (claimedEntry != null) {
-                                    return ScrobbleExecutionResult.Sent(result.copy(historyId = claimedEntry.historyId))
+                                when (
+                                    val claimedEntry = claimFirstUnconsumedHistoryAndCompletePlay(
+                                        plan = plan,
+                                        activeScope = activeScope,
+                                        scopedCompletionKey = scopedCompletionKey,
+                                        candidates = exactMatches,
+                                    )
+                                ) {
+                                    is HistoryReconcileClaim.Claimed ->
+                                        return ScrobbleExecutionResult.Sent(result.copy(historyId = claimedEntry.entry.historyId))
+                                    is HistoryReconcileClaim.Abort -> return claimedEntry.result
+                                    HistoryReconcileClaim.AlreadyOwned -> Unit
                                 }
                             }
                         }
@@ -5059,19 +5098,40 @@ class DefaultVelvetDataClient private constructor(
         }
 
         /**
-         * Atomically iterates through [candidates] (sorted closest-first) inside the actor and claims
-         * the first unconsumed history ID, falling back to subsequent candidates when a closer one is
-         * already owned by another play.
+         * Atomically re-verifies bound Trakt + Stremio ownership inside the actor before claiming
+         * the first unconsumed history ID from [candidates] (sorted closest-first). A viewer switch
+         * during history lookup drops the foreign durable row with zero history claim or completion.
          */
         private suspend fun claimFirstUnconsumedHistoryAndCompletePlay(
-            expectedKey: TraktSessionKey,
+            plan: ScrobbleClaim.Claimed,
             activeScope: String,
-            playId: String,
             scopedCompletionKey: String,
             candidates: List<TraktHistoryEntry>,
-            durableRowId: Long?,
-        ): TraktHistoryEntry? = runActorNonCancellable {
-            if (readTraktSessionInActor().key != expectedKey) return@runActorNonCancellable null
+        ): HistoryReconcileClaim = runActorNonCancellable {
+            when (
+                verifyTraktMutationOwnershipInActor(
+                    expectedTraktKey = plan.session.key,
+                    expectedStremioUserId = plan.stremioUserId,
+                )
+            ) {
+                TraktDispatchOwnership.TraktSessionChanged,
+                TraktDispatchOwnership.CredentialsUnreadable,
+                -> return@runActorNonCancellable HistoryReconcileClaim.Abort(
+                    ScrobbleExecutionResult.QueuedOffline(plan.playId),
+                )
+                TraktDispatchOwnership.DroppedOtherAccount -> {
+                    plan.durableRowId?.let { database.offlineMutationDao().deleteById(it) }
+                    return@runActorNonCancellable HistoryReconcileClaim.Abort(
+                        ScrobbleExecutionResult.Skipped(DROPPED_OTHER_ACCOUNT_REASON),
+                    )
+                }
+                TraktDispatchOwnership.Ready -> Unit
+            }
+            if (plan.durableRowId != null && database.offlineMutationDao().findById(plan.durableRowId) == null) {
+                return@runActorNonCancellable HistoryReconcileClaim.Abort(
+                    ScrobbleExecutionResult.Skipped("stale_queued_row"),
+                )
+            }
             for (candidate in candidates) {
                 val historyKey = "$activeScope:${candidate.historyId}"
                 if (database.consumedTraktHistoryDao().exists(historyKey)) {
@@ -5083,18 +5143,18 @@ class DefaultVelvetDataClient private constructor(
                         ConsumedTraktHistoryEntity(
                             historyKey = historyKey,
                             accountScope = activeScope,
-                            playId = playId,
+                            playId = plan.playId,
                             consumedAtMs = now,
                         ),
                     )
                     database.completedScrobbleDao().insert(
                         CompletedScrobbleEntity(scopedCompletionKey, now),
                     )
-                    durableRowId?.let { database.offlineMutationDao().deleteById(it) }
+                    plan.durableRowId?.let { database.offlineMutationDao().deleteById(it) }
                 }
-                return@runActorNonCancellable candidate
+                return@runActorNonCancellable HistoryReconcileClaim.Claimed(candidate)
             }
-            null
+            HistoryReconcileClaim.AlreadyOwned
         }
 
         private fun matchesHistoryEntry(request: TraktScrobbleRequest, entry: TraktHistoryEntry): Boolean {

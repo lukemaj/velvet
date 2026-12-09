@@ -8604,4 +8604,317 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_duplicateStopWaitingAcrossSwitchAndPositiveHistoryAfterSwitchDropWithZeroForeignWrites(): Unit = runBlocking {
+        val prefsName = "issue16_r12_dup_and_history_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        val tokenExpiresInSec = 3600L
+        store.saveTraktSession(
+            "alice",
+            TraktToken("tok_init", "ref_0", tokenExpiresInSec, clock.get() / 1000L),
+        )
+
+        val stremioEmailToAccount = mapOf(
+            "u1@example.invalid" to ("auth_u1" to "u1"),
+            "u2@example.invalid" to ("auth_u2" to "u2"),
+        )
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/login" -> {
+                        val email = Regex(""""email"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1) ?: "u2@example.invalid"
+                        val (authKey, uid) = stremioEmailToAccount[email] ?: ("auth_u2" to "u2")
+                        MockResponse().setBody(
+                            """{"result":{"authKey":"$authKey","user":{"_id":"$uid","email":"$email"}}}""",
+                        )
+                    }
+                    "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
+                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                    "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+                }
+            }
+        }
+
+        val failStopPost = AtomicBoolean(false)
+        val pauseNextRefresh = AtomicBoolean(false)
+        val refreshEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val releaseRefresh = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val pauseNextHistory = AtomicBoolean(false)
+        val historyEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val releaseHistory = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val historyResponseBody = java.util.concurrent.atomic.AtomicReference("[]")
+        val refreshCounter = AtomicInteger(0)
+        val scrobbleIdCounter = AtomicInteger(9500)
+        val stopPosts = AtomicInteger(0)
+
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                return when {
+                    path == "/oauth/token" -> {
+                        val n = refreshCounter.incrementAndGet()
+                        if (pauseNextRefresh.compareAndSet(true, false)) {
+                            refreshEntered.get()?.countDown()
+                            releaseRefresh.get()?.await(10, TimeUnit.SECONDS)
+                        }
+                        val createdAt = clock.get() / 1000L
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"access_token":"tok_ref_$n","refresh_token":"ref_$n","expires_in":$tokenExpiresInSec,"created_at":$createdAt}""",
+                        )
+                    }
+                    path == "/scrobble/stop" -> {
+                        stopPosts.incrementAndGet()
+                        if (failStopPost.get()) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            val hid = scrobbleIdCounter.incrementAndGet()
+                            MockResponse().setResponseCode(201).setBody(
+                                """{"id":$hid,"action":"scrobble","progress":95.0}""",
+                            )
+                        }
+                    }
+                    path.startsWith("/sync/history") -> {
+                        if (pauseNextHistory.compareAndSet(true, false)) {
+                            historyEntered.get()?.countDown()
+                            releaseHistory.get()?.await(10, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setResponseCode(200)
+                            .setHeader("X-Pagination-Page-Count", "1")
+                            .setBody(historyResponseBody.get())
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody("[]")
+                }
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            // --- Subcase A: Duplicate STOP waiting on inFlightScrobbles across u1 -> u2 switch during refresh -> zero POSTs/writes ---
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            stopPosts.set(0)
+            val enteredA = CountDownLatch(1)
+            val releaseA = CountDownLatch(1)
+            refreshEntered.set(enteredA)
+            releaseRefresh.set(releaseA)
+            pauseNextRefresh.set(true)
+
+            val reqA = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120001"),
+                progressPercent = 95.0,
+                sessionId = "r12_dup_stop",
+                occurredAtEpochMs = clock.get(),
+            )
+            val stopA1 = async(Dispatchers.IO) { owned.scrobble.scrobble(reqA) }
+            assertTrue("first STOP must pause inside /oauth/token refresh", enteredA.await(5, TimeUnit.SECONDS))
+
+            // Start duplicate STOP under u1 while stopA1 holds inFlightScrobbles and waits on /oauth/token.
+            val stopA2 = async(Dispatchers.IO) { owned.scrobble.scrobble(reqA) }
+            kotlinx.coroutines.delay(150)
+
+            // Switch viewer u1 -> u2 while stopA1 is in refresh and stopA2 is waiting on the gate.
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseA.countDown()
+
+            val resA1 = stopA1.await()
+            val resA2 = stopA2.await()
+            assertEquals(ScrobbleExecutionResult.Skipped("stremio_account_changed"), resA1)
+            assertEquals(
+                "duplicate STOP started under u1 must not acquire u2's identity after waiting",
+                ScrobbleExecutionResult.Skipped("stremio_account_changed"),
+                resA2,
+            )
+            assertEquals("duplicate STOP across viewer switch must send ZERO /scrobble/stop POSTs", 0, stopPosts.get())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+            assertFalse(db.completedScrobbleDao().exists("trakt:alice:${reqA.idempotencyKey}"))
+
+            // --- Subcase B: Positive matching Trakt history response after u2 -> u1 switch -> zero foreign claim/completion/POSTs ---
+            failStopPost.set(true)
+            val stopBTime = clock.get()
+            val reqB = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120002"),
+                progressPercent = 95.0,
+                sessionId = "r12_pos_history",
+                occurredAtEpochMs = stopBTime,
+            )
+            assertTrue(owned.scrobble.scrobble(reqB) is ScrobbleExecutionResult.QueuedOffline)
+            assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+            failStopPost.set(false)
+            stopPosts.set(0)
+            val watchedAtIsoB = java.time.Instant.ofEpochMilli(stopBTime).toString()
+            historyResponseBody.set(
+                """[{"id":77701,"watched_at":"$watchedAtIsoB","type":"movie","movie":{"ids":{"imdb":"tt9120002"}}}]""",
+            )
+            val enteredB = CountDownLatch(1)
+            val releaseB = CountDownLatch(1)
+            historyEntered.set(enteredB)
+            releaseHistory.set(releaseB)
+            pauseNextHistory.set(true)
+
+            val flushB = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue("STOP replay must pause inside /sync/history lookup", enteredB.await(5, TimeUnit.SECONDS))
+
+            assertEquals("u1", owned.account.signInStremioWithPassword("u1@example.invalid", "pw").id)
+            releaseB.countDown()
+
+            val resB = flushB.await()
+            assertEquals("positive history match after viewer switch must not count as succeeded", 0, resB.succeeded)
+            assertEquals("positive history match after viewer switch must drop as stale", 1, resB.droppedAsStale)
+            assertEquals(0, resB.failed)
+            assertEquals("zero /scrobble/stop POSTs after positive history response post-switch", 0, stopPosts.get())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+            assertFalse(
+                "must NOT claim Trakt history entry after viewer switched",
+                db.consumedTraktHistoryDao().exists("trakt:alice:77701"),
+            )
+            assertFalse(
+                "must NOT mark previous viewer's play complete after viewer switched",
+                db.completedScrobbleDao().exists("trakt:alice:${reqB.idempotencyKey}"),
+            )
+
+            // --- Subcase C1: Same-viewer duplicate STOP during refresh succeeds once and dedups ---
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            stopPosts.set(0)
+            historyResponseBody.set("[]")
+            val enteredC1 = CountDownLatch(1)
+            val releaseC1 = CountDownLatch(1)
+            refreshEntered.set(enteredC1)
+            releaseRefresh.set(releaseC1)
+            pauseNextRefresh.set(true)
+
+            val reqC1 = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120003"),
+                progressPercent = 95.0,
+                sessionId = "r12_same_dup",
+                occurredAtEpochMs = clock.get(),
+            )
+            val stopC1a = async(Dispatchers.IO) { owned.scrobble.scrobble(reqC1) }
+            assertTrue(enteredC1.await(5, TimeUnit.SECONDS))
+            val stopC1b = async(Dispatchers.IO) { owned.scrobble.scrobble(reqC1) }
+            kotlinx.coroutines.delay(150)
+            releaseC1.countDown()
+
+            assertTrue(stopC1a.await() is ScrobbleExecutionResult.Sent)
+            assertEquals(ScrobbleExecutionResult.Skipped("duplicate_completion_already_recorded"), stopC1b.await())
+            assertEquals(1, stopPosts.get())
+            assertTrue(db.completedScrobbleDao().exists("trakt:alice:${reqC1.idempotencyKey}"))
+
+            // --- Subcase C2: Same-viewer positive history match reconciles and completes cleanly ---
+            failStopPost.set(true)
+            val stopC2Time = clock.get()
+            val reqC2 = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120004"),
+                progressPercent = 95.0,
+                sessionId = "r12_same_history",
+                occurredAtEpochMs = stopC2Time,
+            )
+            assertTrue(owned.scrobble.scrobble(reqC2) is ScrobbleExecutionResult.QueuedOffline)
+            failStopPost.set(false)
+            stopPosts.set(0)
+            val watchedAtIsoC2 = java.time.Instant.ofEpochMilli(stopC2Time).toString()
+            historyResponseBody.set(
+                """[{"id":77702,"watched_at":"$watchedAtIsoC2","type":"movie","movie":{"ids":{"imdb":"tt9120004"}}}]""",
+            )
+            val flushC2 = owned.account.flushOfflineQueue()
+            assertEquals(1, flushC2.succeeded)
+            assertEquals(0, flushC2.droppedAsStale)
+            assertEquals(0, stopPosts.get())
+            assertTrue(db.consumedTraktHistoryDao().exists("trakt:alice:77702"))
+            assertTrue(db.completedScrobbleDao().exists("trakt:alice:${reqC2.idempotencyKey}"))
+
+            // --- Subcase D1: Signed-out duplicate STOP rejects sign-in during wait, succeeds when staying signed out ---
+            owned.account.signOutStremio()
+            clock.addAndGet((tokenExpiresInSec + 100L) * 1000L)
+            stopPosts.set(0)
+            historyResponseBody.set("[]")
+            val enteredD1 = CountDownLatch(1)
+            val releaseD1 = CountDownLatch(1)
+            refreshEntered.set(enteredD1)
+            releaseRefresh.set(releaseD1)
+            pauseNextRefresh.set(true)
+
+            val reqD1 = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120005"),
+                progressPercent = 95.0,
+                sessionId = "r12_signedout_switch",
+                occurredAtEpochMs = clock.get(),
+            )
+            val stopD1a = async(Dispatchers.IO) { owned.scrobble.scrobble(reqD1) }
+            assertTrue(enteredD1.await(5, TimeUnit.SECONDS))
+            val stopD1b = async(Dispatchers.IO) { owned.scrobble.scrobble(reqD1) }
+            kotlinx.coroutines.delay(150)
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseD1.countDown()
+
+            assertEquals(ScrobbleExecutionResult.Skipped("stremio_account_changed"), stopD1a.await())
+            assertEquals(ScrobbleExecutionResult.Skipped("stremio_account_changed"), stopD1b.await())
+            assertEquals(0, stopPosts.get())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+            assertFalse(db.completedScrobbleDao().exists("trakt:alice:${reqD1.idempotencyKey}"))
+
+            owned.account.signOutStremio()
+            stopPosts.set(0)
+            val reqD2 = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120006"),
+                progressPercent = 95.0,
+                sessionId = "r12_signedout_same",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(reqD2) is ScrobbleExecutionResult.Sent)
+            assertEquals(ScrobbleExecutionResult.Skipped("duplicate_completion_already_recorded"), owned.scrobble.scrobble(reqD2))
+            assertEquals(1, stopPosts.get())
+
+            // --- Subcase D2: Unknown Stremio owner at process start stays queued and replays once same viewer is readable ---
+            assertEquals("u1", owned.account.signInStremioWithPassword("u1@example.invalid", "pw").id)
+        } finally {
+            owned.closeActor()
+        }
+
+        // Fresh client starts with unreadable Stremio user -> unknown owner queues STOP without sending, then replays on recovery.
+        val validU1EncAfterClose = requireNotNull(prefs.getString("stremio_user_enc", null))
+        prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+        val coldClient = newClientOn(store)
+        try {
+            stopPosts.set(0)
+            val reqUnknown = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt9120007"),
+                progressPercent = 95.0,
+                sessionId = "r12_unknown_startup",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(coldClient.scrobble.scrobble(reqUnknown) is ScrobbleExecutionResult.QueuedOffline)
+            assertEquals(0, stopPosts.get())
+            assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+            prefs.edit().putString("stremio_user_enc", validU1EncAfterClose).commit()
+            val flushRecover = coldClient.account.flushOfflineQueue()
+            assertEquals(1, flushRecover.succeeded)
+            assertEquals(0, flushRecover.droppedAsStale)
+            assertEquals(1, stopPosts.get())
+            assertTrue(db.completedScrobbleDao().exists("trakt:alice:${reqUnknown.idempotencyKey}"))
+        } finally {
+            coldClient.closeActor()
+        }
+    }
 }
