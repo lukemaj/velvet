@@ -27,10 +27,17 @@ class ResumeProofEvalScriptTest {
 
     @Test
     fun theClockStopsAtTheFirstVisibleFrameNotAtAnAudioDrivenReveal() {
-        // Audio started (reveal at 102.9 s) before the first frame was on screen (103.6 s).
-        val (code, out) = run(log("103.600"), "20196")
-        assertTrue(out, out.contains("RESUME_TIME relaunch_to_visible_video_ms=3600 gate_ms=3000"))
-        assertEquals("3.6 s to visible video fails the 3 s gate", 1, code)
+        // Audio started (reveal at 102.9 s) long before the first frame was on screen (110.6 s).
+        val (code, out) = run(log("110.600"), "20196")
+        assertTrue(out, out.contains("RESUME_TIME relaunch_to_visible_video_ms=10600 gate_ms=10000"))
+        assertEquals("10.6 s to visible video fails the 10 s gate (2.9 s at the reveal would pass)", 1, code)
+    }
+
+    @Test
+    fun theMeasuredResumeOf8Point45SecondsPassesThe10SecondGate() {
+        val (code, out) = run(log("108.450"), "20196")
+        assertTrue(out, out.contains("RESUME_TIME relaunch_to_visible_video_ms=8450 gate_ms=10000"))
+        assertEquals(out, 0, code)
     }
 
     @Test

@@ -157,6 +157,7 @@ internal fun StremioLibraryItem.toProgress(videos: List<VideoEpisode>? = null): 
         lastWatchedEpochMs = state.lastWatchedEpochMs ?: mtimeEpochMs.takeIf { it > 0L },
         videoId = state.videoId?.takeIf { isSeriesType(type) },
         positionMs = state.timeOffsetMs,
+        durationMs = state.durationMs.takeIf { it > 0L },
     )
 }
 
@@ -258,8 +259,13 @@ fun seasonsOf(videos: List<VideoEpisode>): List<Int> {
     return seasons.filter { it > 0 } + seasons.filter { it == 0 }
 }
 
+/**
+ * One episode per (season, number), keeping the first entry the addon listed for
+ * each number so the row matches [videoIdOf] and never emits duplicate keys.
+ */
 internal fun episodesOf(videos: List<VideoEpisode>, season: Int): List<Episode> =
     videos.filter { it.season == season && it.episode != null }
+        .distinctBy { it.episode }
         .sortedBy { it.episode }
         .map { Episode(season = season, number = it.episode!!, name = it.title?.takeIf { t -> t.isNotBlank() } ?: "Episode ${it.episode}", still = it.thumbnail) }
 
@@ -342,6 +348,8 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
     val labels = streamLabels(text, behaviorHints.videoSize)
     // Nothing recognisable: show the addon's own first line so sources stay tellable apart.
     val fallback = (name ?: description).orEmpty().lineSequence().firstOrNull().orEmpty().trim().take(28)
+    val torrent = source as? StreamSource.RemoteTorrent
+    val group = behaviorHints.bingeGroup ?: source.bingeGroup
     return SourceOption(
         id = "s$index",
         quality = labels.quality.ifEmpty { if (labels.dynamicRange.isEmpty()) fallback.ifEmpty { "Source ${index + 1}" } else "" },
@@ -351,9 +359,21 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
         addonName = addonName,
         decodesToPcm = labels.decodesToPcm,
         stream = source,
-        bingeGroup = behaviorHints.bingeGroup ?: source.bingeGroup,
-        seeders = if (source is StreamSource.RemoteTorrent) seedersIn(text) else null,
+        bingeGroup = group,
+        seeders = if (torrent != null) seedersIn(text) else null,
         subtitles = subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = addonId) else it },
+        refreshKey = com.velvet.feature.api.stableStreamKey(
+            addonId = addonId,
+            addonName = addonName,
+            name = name,
+            description = description,
+            filename = behaviorHints.filename,
+            videoHash = behaviorHints.videoHash,
+            bingeGroup = group,
+            sizeBytes = labels.sizeBytes,
+            infoHash = torrent?.infoHash,
+            fileIdx = torrent?.fileIdx,
+        ),
     )
 }
 

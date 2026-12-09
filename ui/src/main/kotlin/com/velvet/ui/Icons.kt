@@ -22,7 +22,7 @@ class IconPart(val d: String, val filled: Boolean = false, val alpha: Float = 1f
 /** The prototype's own line icons (docs/design/visual-directions/src/shared/kit.js). */
 enum class VIcon(vararg val parts: IconPart) {
     Search(IconPart("M4.5 11a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0M16 16l5 5")),
-    Settings(IconPart("M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1")),
+    Settings(IconPart("M18.70 13.67L20.91 14.98L19.04 18.23L16.79 16.96L13.90 18.63L13.87 21.21L10.13 21.21L10.10 18.63L7.21 16.96L4.96 18.23L3.09 14.98L5.30 13.67L5.30 10.33L3.09 9.02L4.96 5.77L7.21 7.04L10.10 5.37L10.13 2.79L13.87 2.79L13.90 5.37L16.79 7.04L19.04 5.77L20.91 9.02L18.70 10.33ZM8.90 12a3.10 3.10 0 1 0 6.20 0a3.10 3.10 0 1 0 -6.20 0")),
     Play(IconPart("M7 4.5v15l12.5-7.5z", filled = true), IconPart("M7 4.5v15l12.5-7.5z")),
     Pause(
         IconPart("M7 4.5h2a1 1 0 0 1 1 1v13a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1v-13a1 1 0 0 1 1 -1zM15 4.5h2a1 1 0 0 1 1 1v13a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1v-13a1 1 0 0 1 1 -1z", filled = true),

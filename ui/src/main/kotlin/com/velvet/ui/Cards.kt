@@ -72,10 +72,19 @@ fun <T> CardRow(
         itemsIndexed(items, key = { _, item -> key(item) }) { index, item ->
             val focused by focus.focusedState(zone, index)
             val after by remember(focus, zone, index) { derivedStateOf { focus.zoneId == zone && focus.index < index } }
-            Box(Modifier.zoneItem(focus, zone, index, label(item))) { card(item, index, focused, after) }
+            Box(cardRowItemModifier(focus, zone, index, label(item), focused)) { card(item, index, focused, after) }
         }
     }
 }
+
+/** Places [zIndex] on the LazyRow item container so a focused card's halo paints above its neighbours. */
+internal fun cardRowItemModifier(
+    focus: ZoneFocus,
+    zone: String,
+    index: Int,
+    label: String,
+    focused: Boolean,
+): Modifier = Modifier.zIndex(if (focused) 1f else 0f).zoneItem(focus, zone, index, label)
 
 @Composable
 private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int) {

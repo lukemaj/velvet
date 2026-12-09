@@ -12,6 +12,7 @@ import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.firstEpisodeOf
 import com.velvet.feature.api.pick
@@ -214,6 +215,10 @@ class DetailsState(
     /** Episode number in progress within the shown season, if any. */
     fun episodeInProgress(): Int? = watch.progress?.takeIf { isSeries && it.season == season }?.episode
 
+    /** Live progress for [number] when it is the episode currently in progress in the shown season. */
+    fun episodeProgress(number: Int): WatchProgress? =
+        watch.progress?.takeIf { isSeries && it.season == season && it.episode == number }
+
     /** Whether the account has this episode of the shown season marked watched. Never guessed from the resume point. */
     fun isWatchedEpisode(number: Int): Boolean = EpisodeRef(season, number) in watch.watchedEpisodes
 
@@ -236,7 +241,7 @@ class DetailsState(
         // would take focus and have nowhere to put it.
         if (d.seasons.isEmpty()) return
         // Only the season that is picked has its episodes fetched.
-        val items = d.seasons.map { s -> MenuItem(if (s == 0) "Specials" else "Season $s") }
+        val items = d.seasons.map { s -> MenuItem(seasonLabel(s)) }
         menu.open(
             MenuModel("Season", items, selected = d.seasons.indexOf(season).coerceAtLeast(0)) { i ->
                 scope.launch {
@@ -261,3 +266,6 @@ class DetailsState(
         return focus.handle(key)
     }
 }
+
+/** How a season number reads in headings and menus: season 0 is Specials. */
+fun seasonLabel(season: Int): String = if (season == 0) "Specials" else "Season $season"

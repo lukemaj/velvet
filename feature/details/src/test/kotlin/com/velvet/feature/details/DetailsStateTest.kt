@@ -296,4 +296,28 @@ class DetailsStateTest {
         runCurrent()
         assertEquals(emptyList<String>(), noRatings.details?.title?.ratings?.chips())
     }
+
+    @Test
+    fun episodeProgressBarReadsLiveWatchStateNotOpeningSnapshot() = runTest {
+        // Series opens with episode 1 at 80% (10 min left).
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 1, fraction = 0.8f, remainingMinutes = 10))
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(0.8f, state.episodeProgress(1)?.fraction)
+        assertEquals(null, state.episodeProgress(2))
+
+        // Viewer plays episode 2 to 25% (35 min left) and returns to Details.
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.25f, remainingMinutes = 35))
+        runCurrent()
+        assertEquals(null, state.episodeProgress(1))
+        assertEquals(0.25f, state.episodeProgress(2)?.fraction)
+        assertEquals(35, state.episodeProgress(2)?.remainingMinutes)
+    }
+
+    @Test
+    fun seasonZeroIsLabelledSpecials() {
+        assertEquals("Specials", seasonLabel(0))
+        assertEquals("Season 1", seasonLabel(1))
+        assertEquals("Season 2", seasonLabel(2))
+    }
 }
