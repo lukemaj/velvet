@@ -2004,4 +2004,32 @@ class PlayerStartReportTest {
         runCurrent()
         assertEquals("https://cdn.invalid/mirror2.mp4?token=v1", startedUrls.last())
     }
+
+    @Test
+    fun releasingPlayerDuringSuspendedPlaybackLookupNeverConstructsAnEngine() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        var enginesBuilt = 0
+        val base = data(mutableListOf(), accountPositionMs = 0L)
+        val titles = object : TitleRepository by base.titles {
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? {
+                // Simulate a lookup that finishes right across cancellation (non-cancellable return).
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
+                return base.titles.playback(titleId, season, episode)
+            }
+        }
+        val d = VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val state = PlayerState(
+            film.id, null, null, 0, d, nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ ->
+                enginesBuilt++
+                SlowToDecideEngine(from.positionMs)
+            },
+            serverMissing = { false },
+        )
+        runCurrent()
+        state.release()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("cancelled/released start must never construct an engine", 0, enginesBuilt)
+    }
 }

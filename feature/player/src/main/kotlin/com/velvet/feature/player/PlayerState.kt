@@ -33,6 +33,7 @@ import com.velvet.ui.ZoneFocus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 interface PlayerNavigator {
@@ -238,6 +239,8 @@ class PlayerState(
 
     /** False between the app leaving the screen and coming back. Nothing starts playing then. */
     private var started = initiallyStarted
+    private var released = false
+    private var loadJob: Job? = null
     private var startWhenVisible: SavedPosition? = null
 
     /**
@@ -317,16 +320,19 @@ class PlayerState(
     }
 
     init {
-        scope.launch {
+        loadJob = scope.launch {
             if (resumeSeries && this@PlayerState.season == null) {
                 val details = data.titles.details(titleId)
+                if (released || !isActive) return@launch
                 val first = details?.seasons?.firstOrNull()
                 val start = details?.progress?.let { p -> if (p.season != null && p.episode != null) EpisodeRef(p.season!!, p.episode!!) else null }
                     ?: first?.let { firstEpisodeOf(it, data.titles.episodes(titleId, it).map { e -> e.number }) }
+                if (released || !isActive) return@launch
                 this@PlayerState.season = start?.season
                 this@PlayerState.episode = start?.episode
             }
             val loaded = data.titles.playback(titleId, this@PlayerState.season, this@PlayerState.episode)
+            if (released || !isActive) return@launch
             if (loaded == null) {
                 // A launcher card or link for a title the account no longer has.
                 nav.message("This title is no longer available")
@@ -528,7 +534,7 @@ class PlayerState(
         if (!started) return
         refreshJob = scope.launch {
             val fresh = data.titles.refreshSources(titleId, season, episode)
-            if (!started) return@launch
+            if (released || !started || !isActive) return@launch
             pendingRefresh = null
             val updated = if (fresh.isNotEmpty()) loaded.copy(sources = fresh) else loaded
             item = updated
@@ -589,7 +595,7 @@ class PlayerState(
     // shown the play is under way, and every engine after that carries it on from exactly
     // where it is, whichever screen the viewer picked its source on.
     private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
-        if (!started) return
+        if (released || !started || !scope.isActive) return
         notePicture()
         // Where the play stands is kept here whatever comes of this start: a source that
         // cannot even be tried leaves the failure screen, and the play is still where it was.
@@ -926,6 +932,9 @@ class PlayerState(
     }
 
     fun release() {
+        released = true
+        loadJob?.cancel()
+        loadJob = null
         hideJob?.cancel()
         announceJob?.cancel()
         pictureJob?.cancel()
