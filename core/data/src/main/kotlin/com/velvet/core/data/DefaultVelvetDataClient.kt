@@ -181,8 +181,9 @@ class DefaultVelvetDataClient private constructor(
      */
     private class PlaySessionSlot(
         val itemId: String,
-        /** Null until the first write resolves it from the fresh remote row (a resume of "this title"). */
-        var videoId: String?,
+        val videoId: String,
+        /** The cache-bypassing episode-order refetch already ran for this play. */
+        var episodeOrderRefetched: Boolean = false,
         var state: PlaySession,
         var lastPushAttemptMs: Long? = null,
         var lastAttemptFailed: Boolean = false,
@@ -725,6 +726,7 @@ class DefaultVelvetDataClient private constructor(
         itemId: String,
         expectedSessionKey: StremioSessionKey? = null,
         expectedSessionGeneration: Long? = null,
+        expectedType: String? = null,
         beforeRemoteCheckInActor: (suspend (StremioSessionState, LibraryItemEntity?) -> LibraryWriteResult?)? = null,
         beforeTransformOutsideActor: (suspend (StremioSessionState, StremioLibraryItem?) -> Unit)? = null,
         transform: suspend (
@@ -809,12 +811,15 @@ class DefaultVelvetDataClient private constructor(
                 }
             }
 
+            val baseItemForPrepare = if (active.session is StremioSessionState.SignedIn) {
+                fetchedRemote
+            } else {
+                active.existingEntity?.toDomain()
+            }
+            // D-3: Stremio keys library rows by id alone. A row with this id but another type is
+            // another title: refuse the write and touch nothing.
+            if (isTypeConflict(expectedType, baseItemForPrepare)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             if (beforeTransformOutsideActor != null) {
-                val baseItemForPrepare = if (active.session is StremioSessionState.SignedIn) {
-                    fetchedRemote
-                } else {
-                    active.existingEntity?.toDomain()
-                }
                 beforeTransformOutsideActor(active.session, baseItemForPrepare)
             }
 
@@ -833,6 +838,9 @@ class DefaultVelvetDataClient private constructor(
                     fetchedRemote
                 } else {
                     liveExisting?.toDomain()
+                }
+                if (isTypeConflict(expectedType, baseItem)) {
+                    return@runActor OnlineLibraryTransformResult.Abort(LibraryWriteResult.NotSaved(TYPE_CONFLICT))
                 }
                 val now = clockMs()
                 transform(current, liveExisting, baseItem, now)
@@ -902,6 +910,10 @@ class DefaultVelvetDataClient private constructor(
             }
         }
     }
+
+    private fun isTypeConflict(expectedType: String?, row: StremioLibraryItem?): Boolean =
+        expectedType != null && row != null &&
+            WatchlistKey.normalizeType(row.type) != WatchlistKey.normalizeType(expectedType)
 
     // --- Cancellation-safe Trakt token refresh ---
 
@@ -1044,7 +1056,11 @@ class DefaultVelvetDataClient private constructor(
             database.offlineMutationDao().deleteById(rowId)
             database.watchlistDao().deleteById(key.storageKey)
             val existing = database.libraryItemDao().getById(mutation.itemId)
-            if (existing != null && existing.mirrorTraktAccountScope == expectedTraktKey.accountScope) {
+            if (existing != null &&
+                existing.mirrorTraktAccountScope == expectedTraktKey.accountScope &&
+                // D-3: a same-id row of another type is another title; never touch it.
+                WatchlistKey.normalizeType(existing.type) == key.type
+            ) {
                 database.libraryItemDao().setVelvetAddedMirror(
                     id = mutation.itemId,
                     isMirror = false,
@@ -1052,6 +1068,60 @@ class DefaultVelvetDataClient private constructor(
                     matchedIdsJson = null,
                 )
             }
+        }
+    }
+
+    /**
+     * Trakt refused a removal for good, so the title is still on the Trakt watchlist: put the
+     * Velvet watchlist row back and record the intent as "on the watchlist" for running syncs.
+     */
+    private suspend fun restoreWatchlistRowAfterRejectedRemovalInActor(mutation: TraktWatchlistMutation, rowId: Long) {
+        val key = mutation.watchlistKey()
+        database.withTransaction {
+            database.offlineMutationDao().deleteById(rowId)
+            database.watchlistDao().upsert(
+                WatchlistItem(
+                    id = key.contentId,
+                    type = key.type,
+                    title = mutation.title ?: key.contentId,
+                    poster = mutation.poster,
+                    ids = mutation.ids,
+                    listedAtEpochMs = clockMs(),
+                    source = WatchlistSource.TRAKT,
+                ).toEntity(),
+            )
+        }
+        recordWatchlistIntentInActor(key, add = true, ids = mutation.ids)
+    }
+
+    /**
+     * Second half of the rollback of a refused removal: re-activates the Stremio bookmark the
+     * toggle tombstoned (and its Velvet mirror flag), online like every Stremio library write. A row
+     * of another type, an active row, or a missing row is left alone; an offline Stremio leaves the
+     * bookmark removed there while the watchlist row (Trakt's state) is back.
+     */
+    private suspend fun restoreStremioBookmarkAfterRejectedRemoval(mutation: TraktWatchlistMutation, traktScope: String) {
+        val key = mutation.watchlistKey()
+        executeOnlineStremioLibraryWrite(itemId = mutation.itemId, expectedType = key.type) { _, existingEntity, baseItem, now ->
+            if (baseItem == null || !baseItem.removed) return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
+            OnlineLibraryTransformResult.Write(
+                OnlineLibraryTransformOutcome(
+                    updatedItem = baseItem.copy(
+                        removed = false,
+                        temp = false,
+                        mtimeEpochMs = maxOf(now, baseItem.mtimeEpochMs + 1L),
+                    ),
+                    mirror = if (mutation.restoreAsMirror) {
+                        MirrorMetadata(isMirror = true, traktAccountScope = traktScope, matchedIdsJson = mutation.restoreMirrorMatchedIdsJson)
+                    } else {
+                        MirrorMetadata(
+                            isMirror = existingEntity?.velvetAddedMirror ?: false,
+                            traktAccountScope = existingEntity?.mirrorTraktAccountScope,
+                            matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
+                        )
+                    },
+                ),
+            )
         }
     }
 
@@ -1184,7 +1254,7 @@ class DefaultVelvetDataClient private constructor(
                 throw e
             } catch (e: TraktApiException) {
                 val rejection = terminalTraktRejectionReason(e)
-                runActorNonCancellable {
+                val outcome = runActorNonCancellable {
                     val live = readTraktSessionInActor()
                     if (live !is TraktSessionState.Connected || live.key != active.session.key) {
                         return@runActorNonCancellable TraktMutationSendResult.SESSION_CHANGED
@@ -1195,7 +1265,11 @@ class DefaultVelvetDataClient private constructor(
                         dedupeKey = dedupeKey,
                     )?.id == active.row.id
                     if (rejection != null && stillLive) {
-                        handleUnmatchedTraktWatchlistMutationInActor(active.session.key, active.mutation, active.row.id)
+                        if (active.mutation.add) {
+                            handleUnmatchedTraktWatchlistMutationInActor(active.session.key, active.mutation, active.row.id)
+                        } else {
+                            restoreWatchlistRowAfterRejectedRemovalInActor(active.mutation, active.row.id)
+                        }
                         val rejected = TraktMutationSendResult.Rejected(rejection)
                         recordActiveToggleOutcomeInActor(active.row.id, rejected)
                         return@runActorNonCancellable rejected
@@ -1208,6 +1282,10 @@ class DefaultVelvetDataClient private constructor(
                             ?: TraktMutationSendResult.ALREADY_HANDLED
                     }
                 }
+                if (outcome is TraktMutationSendResult.Rejected && !active.mutation.add) {
+                    restoreStremioBookmarkAfterRejectedRemoval(active.mutation, active.session.accountScope)
+                }
+                outcome
             } catch (_: Exception) {
                 runActorNonCancellable {
                     val live = readTraktSessionInActor()
@@ -1615,35 +1693,34 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun openPlaySession(
             item: MetaPreview,
-            videoId: String?,
+            videoId: String,
             isNewPlay: Boolean,
-        ): PlaySessionHandle = runActorNonCancellable {
-            // Without a videoId the play resumes the video of the account's library row; that row is
-            // read fresh at the first write, never from a possibly stale or empty Room cache here.
-            val resolvedVideoId = videoId
+        ): PlaySessionHandle {
+            // D-4: every play names its video (movie: its id; series: the episode).
+            require(videoId.isNotBlank()) { "videoId is required" }
+            require(WatchlistKey.normalizeType(item.type) != "series" || videoId != item.id) {
+                "a series play must name the episode"
+            }
+            return runActorNonCancellable { openPlaySessionInActor(item, videoId, isNewPlay) }
+        }
+
+        private fun openPlaySessionInActor(item: MetaPreview, videoId: String, isNewPlay: Boolean): PlaySessionHandle {
             // One active play per item: a new handle supersedes every earlier handle for this item.
             playSessions.entries.removeAll { it.value.itemId == item.id }
             val id = ++nextPlaySessionId
             playSessions[id] = PlaySessionSlot(
                 itemId = item.id,
-                videoId = resolvedVideoId,
+                videoId = videoId,
                 state = PlaySession.NotEstablished(isNewPlay = isNewPlay),
             )
-            PlaySessionHandle(
+            return PlaySessionHandle(
                 id = id,
                 accountSessionGeneration = stremioSessionGen,
                 item = item,
-                videoId = resolvedVideoId,
+                videoId = videoId,
                 isNewPlay = isNewPlay,
             )
         }
-
-        /**
-         * The play's video: the handle's own, else the video of the fresh base row (a resume keeps
-         * the remote episode id), else the item id. Pinned on the slot once resolved.
-         */
-        private fun resolvePlayVideoIdInActor(slot: PlaySessionSlot, item: MetaPreview, baseItem: StremioLibraryItem?): String =
-            slot.videoId ?: baseItem?.state?.videoId ?: item.id
 
         private fun establishSessionFromRemoteInActor(
             slot: PlaySessionSlot,
@@ -1697,7 +1774,7 @@ class DefaultVelvetDataClient private constructor(
             val wasUncommittedNewPlay =
                 (existing is PlaySession.NotEstablished && existing.isNewPlay) ||
                     (existing is PlaySession.Established && existing.resetPendingCommit)
-            val committedForThisVideo = committedItem.state.videoId == (slot.videoId ?: committedItem.state.videoId)
+            val committedForThisVideo = committedItem.state.videoId == slot.videoId
             slot.state = if (watched) {
                 val baseTimeWatched = if (committedForThisVideo && !wasUncommittedNewPlay) {
                     committedItem.state.timeWatchedMs
@@ -1746,7 +1823,7 @@ class DefaultVelvetDataClient private constructor(
             val slot = playSessions[handleId] ?: return EpisodeOrderNeed.NONE
             val cur = slot.state
             if (cur is PlaySession.Closed) return EpisodeOrderNeed.NONE
-            val targetVideoId = resolvePlayVideoIdInActor(slot, item, baseItem)
+            val targetVideoId = slot.videoId
             val clampedDur = if (durationMs > 0L) durationMs else (baseItem?.state?.durationMs ?: 0L)
             val switchedVideo = baseItem?.state?.videoId != null && baseItem.state.videoId != targetVideoId
             val willReset = when (cur) {
@@ -1772,12 +1849,19 @@ class DefaultVelvetDataClient private constructor(
             val willComplete = clampedDur > 0L && !alreadyFlagged &&
                 candidateTw.toDouble() > clampedDur.toDouble() * LibraryProgressCalculator.WATCHED_THRESHOLD_COEF
             if (!willComplete && !alreadyFlagged) return EpisodeOrderNeed.NONE
+            val hasCacheRow = database.metaCacheDao().get("${item.type}|${item.id}") != null
             val cachedIds = getOrderedVideoIdsFromCacheInActor(item.type, item.id)
             return when {
-                cachedIds.isEmpty() -> EpisodeOrderNeed.FETCH
-                // A cached order without this episode is known to be incomplete: bypass the cache.
-                !cachedIds.contains(targetVideoId) -> EpisodeOrderNeed.REFRESH
-                else -> EpisodeOrderNeed.NONE
+                cachedIds.contains(targetVideoId) -> EpisodeOrderNeed.NONE
+                !hasCacheRow -> EpisodeOrderNeed.FETCH
+                // A cached order that is empty or lacks this episode is known to be incomplete:
+                // bypass the cache, at most once per play (a play has one video), so later ticks
+                // do not refetch on every write.
+                slot.episodeOrderRefetched -> EpisodeOrderNeed.NONE
+                else -> {
+                    slot.episodeOrderRefetched = true
+                    EpisodeOrderNeed.REFRESH
+                }
             }
         }
 
@@ -1854,6 +1938,7 @@ class DefaultVelvetDataClient private constructor(
             val result = executeOnlineStremioLibraryWrite(
                 itemId = item.id,
                 expectedSessionGeneration = handle.accountSessionGeneration,
+                expectedType = item.type,
                 beforeRemoteCheckInActor = { session, existingEntity ->
                     val slot = playSessions[handle.id]
                     if (slot == null || slot.state is PlaySession.Closed) {
@@ -1862,8 +1947,7 @@ class DefaultVelvetDataClient private constructor(
                     val now = clockMs()
                     val clampedPos = positionMs.coerceAtLeast(0L)
                     val existing = existingEntity?.toDomain()
-                    // Preview only: the write itself resolves the video from the fresh remote row.
-                    val targetVideoId = slot.videoId ?: existing?.state?.videoId ?: item.id
+                    val targetVideoId = slot.videoId
                     val activeSession = slot.state
                     val prevPos = when (activeSession) {
                         is PlaySession.NotEstablished -> activeSession.lastPositionMs
@@ -1966,8 +2050,7 @@ class DefaultVelvetDataClient private constructor(
                         LibraryWriteResult.NotSaved(PLAY_SESSION_CLOSED),
                     )
                 }
-                val targetVideoId = resolvePlayVideoIdInActor(slot, item, baseItem)
-                slot.videoId = targetVideoId
+                val targetVideoId = slot.videoId
                 val orderedVideoIds = episodeOrderInActor(item, targetVideoId, fetchedMetaForCompletion)
                 val clampedPos = positionMs.coerceAtLeast(0L)
                 val established = establishSessionFromRemoteInActor(slot, targetVideoId, baseItem, clampedPos)
@@ -2063,6 +2146,7 @@ class DefaultVelvetDataClient private constructor(
             return executeOnlineStremioLibraryWrite(
                 itemId = item.id,
                 expectedSessionGeneration = handle.accountSessionGeneration,
+                expectedType = item.type,
                 beforeRemoteCheckInActor = { session, _ ->
                     val slot = playSessions[handle.id]
                         ?: return@executeOnlineStremioLibraryWrite LibraryWriteResult.NotSaved(PLAY_SESSION_CLOSED)
@@ -2118,8 +2202,7 @@ class DefaultVelvetDataClient private constructor(
                 if (slot.state is PlaySession.Closed) {
                     return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
                 }
-                val targetVideoId = resolvePlayVideoIdInActor(slot, item, baseItem)
-                slot.videoId = targetVideoId
+                val targetVideoId = slot.videoId
                 val orderedVideoIds = episodeOrderInActor(item, targetVideoId, fetchedMetaForCompletion)
                 val clampedPos = positionMs.coerceAtLeast(0L)
                 val established = establishSessionFromRemoteInActor(slot, targetVideoId, baseItem, clampedPos)
@@ -2203,7 +2286,7 @@ class DefaultVelvetDataClient private constructor(
                 return markEpisodeWatched(item = item, videoId = videoId, orderedVideoIds = emptyList(), watched = watched)
             }
 
-            return executeOnlineStremioLibraryWrite(itemId = item.id) { _, existingEntity, baseItem, now ->
+            return executeOnlineStremioLibraryWrite(itemId = item.id, expectedType = item.type) { _, existingEntity, baseItem, now ->
                 val prevState = baseItem?.state ?: LibraryItemState()
                 val targetVideoId = videoId ?: prevState.videoId ?: item.id
 
@@ -2281,13 +2364,19 @@ class DefaultVelvetDataClient private constructor(
             // Resolve complete episode order from metadata (cache-first via MetaRepository).
             // Distinguishes network/addon failure (fetchedMeta == null) from HTTP 200 with videos=[].
             var metaFetchFailed = false
-            val fetchedMeta = try {
-                fetchMetaForSession(item.type, item.id, forceRefresh = false, expectedKey = startKey)
+            suspend fun fetchOrder(forceRefresh: Boolean): MetaItem? = try {
+                fetchMetaForSession(item.type, item.id, forceRefresh = forceRefresh, expectedKey = startKey)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 metaFetchFailed = true
                 null
+            }
+            var fetchedMeta = fetchOrder(forceRefresh = false)
+            // A cached episode list that is empty or lacks this episode is refetched once from the
+            // addons before the mark is refused.
+            if (fetchedMeta != null && !sortVideosToOrderedIds(fetchedMeta.videos).contains(videoId)) {
+                fetchOrder(forceRefresh = true)?.let { fetchedMeta = it }
             }
             val metaOrder = fetchedMeta?.let { sortVideosToOrderedIds(it.videos) }.orEmpty()
 
@@ -2315,6 +2404,7 @@ class DefaultVelvetDataClient private constructor(
             return executeOnlineStremioLibraryWrite(
                 itemId = item.id,
                 expectedSessionKey = startKey,
+                expectedType = item.type,
             ) { _, existingEntity, baseItem, now ->
                 val currentItem = baseItem ?: StremioLibraryItem(
                     id = item.id,
@@ -2540,7 +2630,6 @@ class DefaultVelvetDataClient private constructor(
             data class TogglePlan(
                 val credentialsUnreadable: Boolean = false,
                 val unmappedForTrakt: Boolean = false,
-                val nothingToRemove: Boolean = false,
                 val stremioSession: StremioSessionState,
                 val traktSession: TraktSessionState,
                 val traktMutation: TraktWatchlistMutation?,
@@ -2567,16 +2656,6 @@ class DefaultVelvetDataClient private constructor(
                 // A removal sends the Trakt ids stored for this exact key (full ids from the last
                 // sync); ids are send data only and never select which row is removed.
                 val storedRow = database.watchlistDao().getById(key.storageKey)?.toDomain()
-                if (!add && traktSession is TraktSessionState.Connected && storedRow == null) {
-                    // No bookmark under this exact key: a removal has nothing to remove. Sending it
-                    // would remove whatever title Trakt matches by these ids, possibly another key's.
-                    return@runActor TogglePlan(
-                        nothingToRemove = true,
-                        stremioSession = stremioSession,
-                        traktSession = traktSession,
-                        traktMutation = null,
-                    )
-                }
                 val storedIds = storedRow?.ids?.takeIf { it.hasAnyTraktMappableId() }
                 val sendIds = if (!add && storedIds != null) storedIds else explicitIds
                 val togglePlan = WatchlistSyncEngine.buildTogglePlan(
@@ -2608,22 +2687,45 @@ class DefaultVelvetDataClient private constructor(
             if (plan.unmappedForTrakt) {
                 return WatchlistToggleResult.UnmappedForTrakt(item.id)
             }
-            if (plan.nothingToRemove) {
-                return WatchlistToggleResult.Synced
-            }
 
             // 2. Online-only Stremio library bookmark/mirror write FIRST (single fresh GET + PUT).
             //    When Trakt is connected, local watchlist_items + offline_mutations + epoch commit
             //    atomically inside the same Room transaction as library_items ONLY after Stremio saves.
-            val traktMutation = plan.traktMutation
+            var traktMutation = plan.traktMutation
             val startTrakt = plan.traktSession as? TraktSessionState.Connected
             var enqueuedRowId: Long? = null
             var traktEnqueueFailure: WatchlistToggleResult? = null
+            var nothingToRemove = false
 
             val stremioResult = executeOnlineStremioLibraryWrite(
                 itemId = item.id,
                 expectedSessionKey = plan.stremioSession.key,
+                expectedType = item.type,
+                beforeRemoteCheckInActor = { _, _ ->
+                    // Decided inside this item's write gate, after any earlier toggle of it settled:
+                    // with no bookmark under this exact key a removal has nothing to remove, and
+                    // sending it would remove whatever title Trakt matches by these ids.
+                    if (!add && startTrakt != null) {
+                        val stored = database.watchlistDao().getById(key.storageKey)?.toDomain()
+                        if (stored == null) {
+                            nothingToRemove = true
+                            return@executeOnlineStremioLibraryWrite LibraryWriteResult.Saved
+                        }
+                        stored.ids.takeIf { it.hasAnyTraktMappableId() }?.let { storedIds ->
+                            traktMutation = traktMutation?.copy(ids = storedIds)
+                        }
+                    }
+                    null
+                },
             ) { _, existingEntity, baseItem, now ->
+                val sendMutation = traktMutation?.copy(
+                    title = item.name,
+                    poster = item.poster,
+                    // A removal Trakt refuses for good is rolled back to this bookmark state.
+                    restoreAsMirror = !add && startTrakt != null && existingEntity?.velvetAddedMirror == true &&
+                        existingEntity.mirrorTraktAccountScope == startTrakt.accountScope,
+                    restoreMirrorMatchedIdsJson = if (!add) existingEntity?.mirrorMatchedIdsJson else null,
+                )
                 val subPlan = WatchlistSyncEngine.buildTogglePlan(
                     item = item,
                     addToWatchlist = add,
@@ -2636,7 +2738,7 @@ class DefaultVelvetDataClient private constructor(
                     subPlan.markAsVelvetAddedMirror && startTrakt != null -> MirrorMetadata(
                         isMirror = true,
                         traktAccountScope = startTrakt.accountScope,
-                        matchedIdsJson = traktMutation?.ids?.let {
+                        matchedIdsJson = sendMutation?.ids?.let {
                             json.encodeToString(TraktMediaIds.serializer(), it)
                         },
                     )
@@ -2647,22 +2749,20 @@ class DefaultVelvetDataClient private constructor(
                         matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                     )
                 }
-                // A Stremio row with this id but another type belongs to another title (the Stremio
-                // library is keyed by id only): leave it untouched and only record the Trakt intent.
                 val libraryMutation = subPlan.stremioLibraryMutation
-                val traktCommit: (suspend () -> Unit)? = if (startTrakt != null && traktMutation != null) {
+                val traktCommit: (suspend () -> Unit)? = if (startTrakt != null && sendMutation != null) {
                             {
                                 val liveTrakt = readTraktSessionInActor()
                                 if (liveTrakt.isUnreadable) {
                                     traktEnqueueFailure = WatchlistToggleResult.NotSaved("credentials_unreadable")
-                                    if (libraryMutation != null) database.libraryItemDao().setVelvetAddedMirror(item.id, false, null, null)
+                                    database.libraryItemDao().setVelvetAddedMirror(item.id, false, null, null)
                                 } else if (liveTrakt !is TraktSessionState.Connected || liveTrakt.key != startTrakt.key) {
                                     traktEnqueueFailure = WatchlistToggleResult.SessionChanged
-                                    if (libraryMutation != null) database.libraryItemDao().setVelvetAddedMirror(item.id, false, null, null)
+                                    database.libraryItemDao().setVelvetAddedMirror(item.id, false, null, null)
                                 } else {
                                     val traktNow = clockMs()
                                     val traktScope = liveTrakt.accountScope
-                                    recordWatchlistIntentInActor(key, add, traktMutation.ids)
+                                    recordWatchlistIntentInActor(key, add, sendMutation.ids)
                                     if (add) {
                                         database.watchlistDao().upsert(
                                             WatchlistItem(
@@ -2670,7 +2770,7 @@ class DefaultVelvetDataClient private constructor(
                                                 type = key.type,
                                                 title = item.name,
                                                 poster = item.poster,
-                                                ids = traktMutation.ids,
+                                                ids = sendMutation.ids,
                                                 listedAtEpochMs = traktNow,
                                                 source = WatchlistSource.TRAKT,
                                             ).toEntity(),
@@ -2698,7 +2798,7 @@ class DefaultVelvetDataClient private constructor(
                                                 OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE
                                             },
                                             dedupeKey = key.storageKey,
-                                            payloadJson = json.encodeToString(TraktWatchlistMutation.serializer(), traktMutation),
+                                            payloadJson = json.encodeToString(TraktWatchlistMutation.serializer(), sendMutation),
                                             createdAtMs = traktNow,
                                         ),
                                     )
@@ -2709,11 +2809,6 @@ class DefaultVelvetDataClient private constructor(
                         } else {
                             null
                         }
-                if (libraryMutation == null) {
-                    return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.LocalOnlyCommit {
-                        traktCommit?.invoke()
-                    }
-                }
                 OnlineLibraryTransformResult.Write(
                     OnlineLibraryTransformOutcome(
                         updatedItem = libraryMutation,
@@ -2722,6 +2817,8 @@ class DefaultVelvetDataClient private constructor(
                     ),
                 )
             }
+
+            if (nothingToRemove) return WatchlistToggleResult.Synced
 
             // If Stremio did NOT save, return the Stremio failure immediately (zero local watchlist
             // or Trakt queue rows left behind!).
@@ -2854,7 +2951,7 @@ class DefaultVelvetDataClient private constructor(
                 val itemCount: Int,
                 val personalListsCount: Int,
                 val stremioSession: StremioSessionState,
-                val mirrorRemovalCandidates: List<Pair<String, Long>>,
+                val mirrorRemovalCandidates: List<Triple<String, Long, String>>,
             )
 
             val committed = runActor {
@@ -2989,7 +3086,7 @@ class DefaultVelvetDataClient private constructor(
                 val mirrorRemovals = if (!currentStremio.isUnreadable && currentStremio.key == startSnap.stremioSession.key) {
                     reconciliation.stremioMirrorRemovals.mapNotNull { rem ->
                         val expectedMtime = startSnap.ownedMirrorMtimes[rem.id] ?: return@mapNotNull null
-                        rem.id to expectedMtime
+                        Triple(rem.id, expectedMtime, rem.type)
                     }
                 } else {
                     emptyList()
@@ -3005,11 +3102,13 @@ class DefaultVelvetDataClient private constructor(
 
             // Apply Stremio mirror removals online-only (re-checking mtime & zero progress inside the write!).
             var removedCount = 0
-            for ((mirrorId, expectedMtime) in committed.mirrorRemovalCandidates) {
+            for ((mirrorId, expectedMtime, mirrorType) in committed.mirrorRemovalCandidates) {
                 var didRemove = false
                 val res = executeOnlineStremioLibraryWrite(
                     itemId = mirrorId,
                     expectedSessionKey = committed.stremioSession.key,
+                    // A row now holding another type's title at this id is left alone (D-3).
+                    expectedType = mirrorType,
                 ) { _, existingEntity, baseItem, now ->
                     if (existingEntity == null ||
                         !existingEntity.velvetAddedMirror ||
@@ -4108,6 +4207,7 @@ class DefaultVelvetDataClient private constructor(
         private const val CONFLICT_HISTORY_QUERY_PAD_MS = 60L * 1000L
         private const val DEFAULT_CONFLICT_PARK_DURATION_MS = 24L * 60L * 60L * 1000L
         private const val PLAY_SESSION_CLOSED = "play_session_closed"
+        private const val TYPE_CONFLICT = "type_conflict"
         private const val KEY_LAST_SYNC_MS = "stremio_last_sync_ms"
         private const val KEY_STREMIO_DATA_OWNER = "stremio_data_owner"
         private const val KEY_TRAKT_DATA_OWNER = "trakt_data_owner"

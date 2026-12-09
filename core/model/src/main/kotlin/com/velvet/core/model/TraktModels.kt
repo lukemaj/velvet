@@ -296,8 +296,7 @@ data class WatchlistTogglePlan(
     val addToWatchlist: Boolean,
     val traktMutation: TraktWatchlistMutation?,
     val unmappedForTrakt: Boolean,
-    /** Null when the Stremio row with this id is another type's title: leave it untouched. */
-    val stremioLibraryMutation: StremioLibraryItem?,
+    val stremioLibraryMutation: StremioLibraryItem,
     val markAsVelvetAddedMirror: Boolean,
 )
 
@@ -308,6 +307,12 @@ data class TraktWatchlistMutation(
     val type: String,
     val ids: TraktMediaIds,
     val createdAtEpochMs: Long,
+    /** Display data to restore the watchlist row if Trakt refuses a removal for good. */
+    val title: String? = null,
+    val poster: String? = null,
+    /** The removed Stremio bookmark was a Velvet-added mirror; restore it as one on rollback. */
+    val restoreAsMirror: Boolean = false,
+    val restoreMirrorMatchedIdsJson: String? = null,
 )
 
 data class ExternalTraktReconciliation(
@@ -350,11 +355,7 @@ object WatchlistSyncEngine {
             null
         }
 
-        val sameTypeRow = existingLibraryItem == null ||
-            WatchlistKey.normalizeType(existingLibraryItem.type) == WatchlistKey.normalizeType(item.type)
-        val updatedLibraryItem = if (!sameTypeRow) {
-            null
-        } else if (existingLibraryItem != null) {
+        val updatedLibraryItem = if (existingLibraryItem != null) {
             existingLibraryItem.copy(
                 name = item.name.ifBlank { existingLibraryItem.name },
                 poster = item.poster ?: existingLibraryItem.poster,
@@ -381,7 +382,7 @@ object WatchlistSyncEngine {
             traktMutation = traktMutation,
             unmappedForTrakt = unmappedForTrakt,
             stremioLibraryMutation = updatedLibraryItem,
-            markAsVelvetAddedMirror = addToWatchlist && traktConnected && !unmappedForTrakt && sameTypeRow &&
+            markAsVelvetAddedMirror = addToWatchlist && traktConnected && !unmappedForTrakt &&
                 (existingLibraryItem == null || existingLibraryItem.removed),
         )
     }

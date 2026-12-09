@@ -623,5 +623,14 @@ class M2DomainLogicTest {
             knownLocal = listOf(localImdbMovie, localTmdbMovie),
         )
         assertEquals("Order of local rows must not change the choice", newest.map { it.key }, swapped.map { it.key })
+
+        // Equal on both: the smallest id wins, whatever the input order.
+        val sameTimeImdb = localImdbMovie.copy(listedAtEpochMs = 0L)
+        for (locals in listOf(listOf(localTmdbMovie, sameTimeImdb), listOf(sameTimeImdb, localTmdbMovie))) {
+            assertEquals(
+                listOf(WatchlistKey.of("movie", "tmdb:550")),
+                WatchlistSyncEngine.canonicalizeTraktWatchlist(traktRows = listOf(movieRow), knownLocal = locals).map { it.key },
+            )
+        }
     }
 }
