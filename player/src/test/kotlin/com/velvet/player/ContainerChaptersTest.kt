@@ -1060,6 +1060,166 @@ class ContainerChaptersTest {
     }
 
     @Test
+    fun malformedCreditsBeforeParentAndInvertedEndSuppressChapterSkipsWhileGuardingRemote() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        val remoteCredits = listOf(
+            com.velvet.core.model.skip.SkipEvidence.Segment(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                type = CREDITS,
+                startMs = 1_200_000L, // 20:00
+                endMs = 1_440_000L, // 24:00
+            ),
+        )
+
+        // 1. Credits child placed before its parent (Episode 0..21:00, Closing 21:00..24:00 with
+        //    nested End Credits 20:30..20:45) fails well-formedness -> zero chapter skips.
+        val episodeChapter = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 0L) +
+                ebmlUint(0x92, 1_260_000_000_000L) + // 21:00
+                ebmlElement(0x80, ebmlString(0x85, "Episode")),
+        )
+        val creditsBeforeParent = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_230_000_000_000L) + // 20:30 (before parent 21:00!)
+                ebmlUint(0x92, 1_245_000_000_000L) + // 20:45
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val protectedSceneAt2130 = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_290_000_000_000L) + // 21:30
+                ebmlUint(0x92, 1_320_000_000_000L) + // 22:00
+                ebmlElement(0x80, ebmlString(0x85, "Post-Credits Scene")),
+        )
+        val closingWithEarlyChild = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00
+                ebmlUint(0x92, 1_440_000_000_000L) + // 24:00
+                ebmlElement(0x80, ebmlString(0x85, "Closing")) +
+                creditsBeforeParent +
+                protectedSceneAt2130,
+        )
+        val earlyChildStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, episodeChapter + closingWithEarlyChild)),
+        )
+        val earlyChildChapters = extractMkvChaptersFromBytes(earlyChildStream)
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(earlyChildChapters, 1_440_000L), 1_440_000L),
+        )
+        // Remote skips still apply and are still guarded by the file's protected scene at 21:30.
+        assertEquals(
+            listOf(SkipSegment(CREDITS, 1_200_000L, 1_290_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(earlyChildChapters, 1_440_000L) + remoteCredits,
+                1_440_000L,
+            ),
+        )
+
+        // 2a. Inverted credits marker: explicit end 0.5 ms before start (21:00 -> 20:59.9995) fails
+        //     well-formedness -> zero chapter skips (never falls back to 24:00 duration).
+        val invertedCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00.000
+                ebmlUint(0x92, 1_259_999_500_000L) + // 20:59.9995 (0.5 ms before start)
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val invertedStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, invertedCredits + protectedSceneAt2130)),
+        )
+        val invertedChapters = extractMkvChaptersFromBytes(invertedStream)
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(invertedChapters, 1_440_000L), 1_440_000L),
+        )
+        assertEquals(
+            listOf(SkipSegment(CREDITS, 1_200_000L, 1_290_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(invertedChapters, 1_440_000L) + remoteCredits,
+                1_440_000L,
+            ),
+        )
+
+        // 2b. Inverted credits marker within the SAME millisecond (0.5 ms before start: .8ms -> .3ms).
+        val sameMsInvertedCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_800_000L) +
+                ebmlUint(0x92, 1_260_000_300_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val sameMsInvertedStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, sameMsInvertedCredits)),
+        )
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(extractMkvChaptersFromBytes(sameMsInvertedStream), 1_440_000L),
+                1_440_000L,
+            ),
+        )
+
+        // 3. Sub-second rounding: a 999.2 ms credits interval straddling a millisecond boundary
+        //    (1260000.9 ms -> 1261000.1 ms) must NOT inflate to 1_000 ms on independent truncation.
+        val almostOneSecondCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_900_000L) +
+                ebmlUint(0x92, 1_261_000_100_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val almostOneSecondStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, almostOneSecondCredits)),
+        )
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(extractMkvChaptersFromBytes(almostOneSecondStream), 1_440_000L),
+                1_440_000L,
+            ),
+        )
+
+        // 4. Well-formed file still produces its expected chapter skips.
+        val wellFormedEdition = ebmlElement(
+            0x45B9,
+            ebmlElement(
+                0xB6,
+                ebmlUint(0x91, 0L) +
+                    ebmlUint(0x92, 90_000_000_000L) +
+                    ebmlElement(0x80, ebmlString(0x85, "Opening")),
+            ) +
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 90_000_000_000L) +
+                        ebmlUint(0x92, 1_260_000_000_000L) +
+                        ebmlElement(0x80, ebmlString(0x85, "Episode")),
+                ) +
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 1_260_000_000_000L) +
+                        ebmlUint(0x92, 1_440_000_000_000L) +
+                        ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+                ),
+        )
+        val wellFormedStream = ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, wellFormedEdition))
+        assertEquals(
+            listOf(
+                SkipSegment(INTRO, 0L, 90_000L, CHAPTERS),
+                SkipSegment(CREDITS, 1_260_000L, 1_440_000L, CHAPTERS),
+            ),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(extractMkvChaptersFromBytes(wellFormedStream), 1_440_000L),
+                1_440_000L,
+            ),
+        )
+    }
+
+    @Test
     fun mp4ChplTruncatedAndUnreadableTitlesStillActAsBoundaries() {
         // Case 1: Entry 2 has a valid timestamp at 20:50 (1_250_000ms), but its title bytes are truncated.
         // It must still emit an unclassified boundary at 20:50 so End Credits ends at 20:50, not 24:00.

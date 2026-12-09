@@ -124,6 +124,38 @@ object SkipSegmentMerger {
         val kind: ChapterKind?,
     )
 
+    /**
+     * Validates that a container chapter table is structurally well-formed before trusting it to
+     * generate skip spans: every atom has non-negative start and `end >= start` when an end is
+     * given, every child starts at or after its parent and lies within its parent's `[start, end]`
+     * when the parent has an end, and siblings at every level are in non-decreasing start order.
+     */
+    internal fun isWellFormedChapterTree(chapters: List<ContainerChapter>): Boolean {
+        fun checkLevel(nodes: List<ContainerChapter>, parentStartMs: Long?, parentEndMs: Long?): Boolean {
+            var prevStartMs = Long.MIN_VALUE
+            for (node in nodes) {
+                if (node.startMs < 0L) return false
+                if (node.startMs < prevStartMs) return false
+                prevStartMs = node.startMs
+                val nodeEnd = node.endMs
+                if (nodeEnd != null && nodeEnd < node.startMs) return false
+                if (parentStartMs != null && node.startMs < parentStartMs) return false
+                if (parentEndMs != null) {
+                    if (node.startMs > parentEndMs) return false
+                    if (nodeEnd != null && nodeEnd > parentEndMs) return false
+                }
+                if (node.children.isNotEmpty()) {
+                    val childParentEnd = earlierEnd(nodeEnd, parentEndMs)
+                    if (!checkLevel(node.children, parentStartMs = node.startMs, parentEndMs = childParentEnd)) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+        return checkLevel(chapters, parentStartMs = null, parentEndMs = null)
+    }
+
     /** Classifies container chapters by title; untitled or ordinary chapters say nothing. */
     fun chapterEvidence(chapters: List<ContainerChapter>, durationMs: Long?): List<SkipEvidence> {
         val knownDuration = durationMs?.takeIf { it > 0 }
@@ -158,6 +190,18 @@ object SkipSegmentMerger {
             }
         }
         collectProtected(chapters, parentExplicitEndMs = null)
+
+        // Malformed chapter tables create no chapter-derived skip spans; protected scenes already
+        // collected above still guard remote skips.
+        if (!isWellFormedChapterTree(chapters)) {
+            return evidence.sortedBy { item ->
+                when (item) {
+                    is SkipEvidence.Segment -> item.startMs ?: 0L
+                    is SkipEvidence.ProtectedScene -> item.startMs
+                    is SkipEvidence.OtherCut -> 0L
+                }
+            }
+        }
 
         // 2. Collect skip-constraining boundaries using the same range rules as the skip walk.
         val allBoundaries = mutableListOf<ChapterBoundary>()

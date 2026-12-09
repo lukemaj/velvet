@@ -194,7 +194,7 @@ class SkipSegmentMergerTest {
             seg(CHAPTERS, CREDITS, 1_330_000, 1_390_000),
             seg(CHAPTERS, PREVIEW, 1_390_000, 1_400_000),
         )
-        assertEquals(expected, SkipSegmentMerger.chapterEvidence(chapters.shuffled(java.util.Random(7)), 1_400_000))
+        assertEquals(expected, SkipSegmentMerger.chapterEvidence(chapters, 1_400_000))
         // Open-ended INTRO/RECAP (no explicit end and no next chapter) is dropped; CREDITS stays open.
         assertEquals(
             emptyList<SkipEvidence>(),
@@ -273,14 +273,14 @@ class SkipSegmentMergerTest {
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(overlapping, 1_440_000), 1_440_000),
         )
 
-        // Negative start time is dropped and inverted explicit end never produces a backward jump.
+        // Malformed chapter tables (negative start time or inverted explicit end) produce no chapter skips.
         val malformed = listOf(
             ContainerChapter("Recap", startMs = -5_000, endMs = 10_000),
             ContainerChapter("Opening", startMs = 30_000, endMs = 10_000),
             ContainerChapter("Episode", startMs = 90_000),
         )
         assertEquals(
-            listOf(out(INTRO, 30_000, 90_000, CHAPTERS)),
+            emptyList<SkipSegment>(),
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(malformed, 1_440_000), 1_440_000),
         )
     }
@@ -565,5 +565,89 @@ class SkipSegmentMergerTest {
             out(CREDITS, 1_320_000, 1_440_000, CHAPTERS),
             SkipSegmentMerger.clipAtProtectedSceneStarts(scenes, out(CREDITS, 1_320_000, 1_440_000, CHAPTERS)),
         )
+    }
+
+    @Test
+    fun chapterTreeValidatorRejectsMalformedTablesAndAcceptsWellFormedOnes() {
+        val wellFormed = listOf(
+            ContainerChapter("Opening", 0, 90_000),
+            ContainerChapter(
+                "Closing",
+                1_260_000,
+                1_440_000,
+                children = listOf(
+                    ContainerChapter("End Credits", 1_260_000, 1_320_000),
+                    ContainerChapter("Post-Credits Scene", 1_320_000, 1_380_000),
+                ),
+            ),
+        )
+        assertEquals(true, SkipSegmentMerger.isWellFormedChapterTree(wellFormed))
+        assertEquals(
+            listOf(out(INTRO, 0, 90_000, CHAPTERS), out(CREDITS, 1_260_000, 1_320_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(wellFormed, 1_440_000), 1_440_000),
+        )
+
+        // 1. Inverted end < start.
+        val invertedEnd = listOf(
+            ContainerChapter("End Credits", 1_260_000, 1_259_999),
+            ContainerChapter("Post-Credits Scene", 1_320_000, 1_380_000),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(invertedEnd))
+        assertEquals(
+            listOf(scene(CHAPTERS, 1_320_000, 1_380_000)),
+            SkipSegmentMerger.chapterEvidence(invertedEnd, 1_440_000),
+        )
+
+        // 2. Child starting before parent.
+        val childBeforeParent = listOf(
+            ContainerChapter(
+                "Closing",
+                1_260_000,
+                1_440_000,
+                children = listOf(
+                    ContainerChapter("End Credits", 1_230_000, 1_245_000),
+                    ContainerChapter("Post-Credits Scene", 1_320_000, 1_380_000),
+                ),
+            ),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(childBeforeParent))
+        assertEquals(
+            listOf(scene(CHAPTERS, 1_320_000, 1_380_000)),
+            SkipSegmentMerger.chapterEvidence(childBeforeParent, 1_440_000),
+        )
+
+        // 3. Child exceeding parent's explicit end.
+        val childPastParentEnd = listOf(
+            ContainerChapter(
+                "Closing",
+                1_260_000,
+                1_320_000,
+                children = listOf(ContainerChapter("End Credits", 1_260_000, 1_380_000)),
+            ),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(childPastParentEnd))
+        assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(childPastParentEnd, 1_440_000))
+
+        // 4. Out-of-order siblings (top-level and nested).
+        val unorderedTopLevel = listOf(
+            ContainerChapter("End Credits", 1_260_000, 1_440_000),
+            ContainerChapter("Opening", 0, 90_000),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(unorderedTopLevel))
+        assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(unorderedTopLevel, 1_440_000))
+
+        val unorderedChildren = listOf(
+            ContainerChapter(
+                "Closing",
+                1_200_000,
+                1_440_000,
+                children = listOf(
+                    ContainerChapter("End Credits", 1_260_000, 1_320_000),
+                    ContainerChapter("Part 1", 1_230_000, 1_260_000),
+                ),
+            ),
+        )
+        assertEquals(false, SkipSegmentMerger.isWellFormedChapterTree(unorderedChildren))
+        assertEquals(emptyList<SkipEvidence>(), SkipSegmentMerger.chapterEvidence(unorderedChildren, 1_440_000))
     }
 }
