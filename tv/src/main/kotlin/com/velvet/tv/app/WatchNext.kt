@@ -51,12 +51,17 @@ data class WatchNextCard(
     val lastWatchedEpochMs: Long?,
 )
 
-/** Position and duration follow from what is left and how far along the title is. */
+/**
+ * Position and duration follow from what is left and how far along the title
+ * is. A title whose length is not known still gets its card, with the place it
+ * resumes and a duration of zero: no length is made up for it.
+ */
 fun watchNextCard(item: ContinueItem): WatchNextCard {
     val p = item.progress
-    val remainingMs = p.remainingMinutes * 60_000L
+    val left = p.remainingMinutes
+    val remainingMs = (left ?: 0) * 60_000L
     val fraction = p.fraction.coerceIn(0f, 0.99f)
-    val durationMs = (remainingMs / (1f - fraction)).toLong()
+    val durationMs = if (left == null) 0L else (remainingMs / (1f - fraction)).toLong()
     return WatchNextCard(
         key = item.title.id,
         title = item.title.name,
@@ -64,7 +69,7 @@ fun watchNextCard(item: ContinueItem): WatchNextCard {
         isEpisode = item.title.kind == TitleKind.Series,
         season = p.season,
         episode = p.episode,
-        positionMs = durationMs - remainingMs,
+        positionMs = if (left == null) p.positionMs ?: 0L else durationMs - remainingMs,
         durationMs = durationMs,
         // The launcher loads artwork itself, so only web artwork can be handed over.
         posterUrl = item.title.landscape?.takeIf { it.startsWith("http://") || it.startsWith("https://") },

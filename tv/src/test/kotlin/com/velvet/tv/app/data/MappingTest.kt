@@ -238,4 +238,44 @@ class MappingTest {
         assertFalse(titleWatch(outside.copy(state = LibraryItemState()), null).watched)
         assertFalse("no row, nothing saved", titleWatch(null, null).watched)
     }
+
+
+    @Test
+    fun anAddonsShowIsASeriesOnEveryScreen() {
+        assertEquals(TitleKind.Series, kindOf("show"))
+        assertEquals(TitleKind.Series, kindOf("series"))
+        assertEquals(TitleKind.Movie, kindOf("movie"))
+        assertEquals(TitleKind.Series, MetaPreview(id = "tt2", type = "show", name = "S").toTitle().kind)
+        // Its row in the library names the episode in progress, as a series' row does.
+        val row = StremioLibraryItem(
+            id = "tt2", name = "S", type = "show", mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 600_000L, videoId = "tt2:1:2"),
+        )
+        val progress = row.toProgress()
+        assertEquals(1 to 2, progress.season to progress.episode)
+        assertEquals("tt2:1:2", progress.videoId)
+    }
+
+    @Test
+    fun aRowOfAnotherKindUnderTheSameIdIsNotThisTitles() {
+        val seriesRow = StremioLibraryItem(id = "tt5", name = "S", type = "series", mtimeEpochMs = 1L)
+        assertFalse(seriesRow.isRowOf(ContentKey("movie", "tt5")))
+        assertTrue(seriesRow.isRowOf(ContentKey("series", "tt5")))
+        assertTrue("a show is a series", seriesRow.isRowOf(ContentKey("show", "tt5")))
+        assertFalse((null as StremioLibraryItem?).isRowOf(ContentKey("movie", "tt5")))
+    }
+
+    @Test
+    fun aResumePointWithNoLengthIsProgressWithNothingToMeasure() {
+        val row = StremioLibraryItem(
+            id = "tt6", name = "F", type = "movie", removed = true, temp = true, mtimeEpochMs = 1L,
+            state = LibraryItemState(timeOffsetMs = 90_000L, durationMs = 0L),
+        )
+        assertTrue("the data layer has it in Continue Watching", row.isInContinueWatching)
+        val progress = row.toProgress()
+        assertNull(progress.remainingMinutes)
+        assertEquals(90_000L, progress.positionMs)
+        // And the title screen offers Resume for it.
+        assertEquals(progress, titleWatch(row, null).progress)
+    }
 }

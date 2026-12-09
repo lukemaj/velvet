@@ -270,9 +270,12 @@ class AppNavigator(
         // The card names its episode by the addon's own id. The title's episode list says
         // which season and episode that is; without them the player would not know what to play.
         linkJob?.cancel()
+        // The account the card was opened under. The lookup takes a while; if another account
+        // has taken its place by then, the card was not this one's and opens nothing.
+        val openedUnder = real.root.value
         linkJob = appScope.launch {
             val found = real.episodeFor(link.titleId, videoId)
-            if (stack.size != 1) return@launch
+            if (stack.size != 1 || real.root.value != openedUnder) return@launch
             if (found == null) toast.show("This episode is no longer available") else play(link.titleId, found.season, found.episode, null)
         }
     }

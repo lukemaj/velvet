@@ -1,5 +1,7 @@
 package com.velvet.feature.home
 
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.CompletableDeferred
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.HomeRepository
 import com.velvet.feature.api.HomeRow
@@ -40,6 +42,9 @@ class HomeStateTest {
     private val savedWatched = MutableStateFlow(setOf(second.id))
     private val calls = mutableListOf<Pair<String, Boolean>>()
 
+    /** A title whose saved flag takes a while to read: its lookup waits here. */
+    private val lookupTakes = mutableMapOf<String, CompletableDeferred<Unit>>()
+
     private val data = VelvetData(
         home = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
@@ -61,7 +66,8 @@ class HomeStateTest {
             override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = emptyList()
             override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
-            override fun watch(titleId: String): Flow<TitleWatch> = savedWatched.map { TitleWatch(watched = titleId in it) }
+            override fun watch(titleId: String): Flow<TitleWatch> =
+                savedWatched.map { TitleWatch(watched = titleId in it) }.onStart { lookupTakes[titleId]?.await() }
         },
         search = object : SearchRepository {
             override suspend fun trending() = SearchResults("", emptyList(), emptyList())
@@ -102,5 +108,35 @@ class HomeStateTest {
         runCurrent()
         assertEquals(second, state.currentFeatured)
         assertEquals(true, state.heroWatched)
+    }
+
+
+    @Test
+    fun aPressBeforeTheFocusedTitlesFlagHasArrivedChangesNothing() = runTest {
+        // The first title is not watched; the second is, and its flag is slow to read.
+        val slow = CompletableDeferred<Unit>()
+        lookupTakes[second.id] = slow
+        val state = HomeState(data, nav, backgroundScope)
+        runCurrent()
+        assertEquals(false, state.heroWatched)
+
+        // Along the buttons to Info, one more to the right for the next title, then back to Watched.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        assertEquals(second, state.currentFeatured)
+        state.onRemoteKey(RemoteKey.Left)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        // What is held is the first title's flag, not watched. Acting on it would mark the
+        // second watched, which it already is, or worse: nothing is sent.
+        assertEquals(emptyList<Pair<String, Boolean>>(), calls)
+
+        // With its own flag read, the button shows it and the press takes the mark back.
+        slow.complete(Unit)
+        runCurrent()
+        assertEquals(true, state.heroWatched)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(listOf(second.id to false), calls)
     }
 }

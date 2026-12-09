@@ -48,11 +48,14 @@ data class WatchProgress(
     val season: Int? = null,
     val episode: Int? = null,
     val fraction: Float,
-    val remainingMinutes: Int,
+    /** Null when the title's length is not known: then there is a place to resume and no progress to draw. */
+    val remainingMinutes: Int?,
     /** When this title was last played, when the data layer knows. */
     val lastWatchedEpochMs: Long? = null,
     /** The data layer's own id of the episode in progress, for ids that do not spell out season and episode. */
     val videoId: String? = null,
+    /** Where playback resumes, when the data layer says. */
+    val positionMs: Long? = null,
 )
 
 data class ContinueItem(val title: Title, val progress: WatchProgress)

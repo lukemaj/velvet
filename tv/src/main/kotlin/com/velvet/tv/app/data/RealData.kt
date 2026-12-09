@@ -19,6 +19,7 @@ import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.WatchlistKey
 import com.velvet.core.model.TraktMediaIds
 import com.velvet.core.model.TraktMediaType
 import com.velvet.core.model.TraktScrobbleAction
@@ -346,7 +347,9 @@ class RealData(
      * For a signed-in account its first value is the real one, not a placeholder:
      * a section made of several of these shows all its rows at once, in order,
      * instead of each as it arrives with focus landing on whichever came first.
-     * Between two accounts there is always a stretch with none, which empties it.
+     * One account straight after another may leave no stretch with none in
+     * between, so a flow that must never show the earlier account's value
+     * while the next one's is on its way starts with [nothing] itself.
      */
     private fun <T> owned(nothing: T, ofAccount: (Int) -> Flow<T>): Flow<T> = session.filterNotNull().flatMapLatest { now ->
         if (!now.signedIn) flowOf(nothing) else ofAccount(now.number)
@@ -386,7 +389,7 @@ class RealData(
 
     // ---- rows ----
 
-    private fun typeLabel(type: String) = when (type) {
+    private fun typeLabel(type: String) = when (WatchlistKey.normalizeType(type)) {
         "movie" -> "Movies"
         "series" -> "Series"
         else -> type.replaceFirstChar { it.uppercase() }
@@ -420,7 +423,8 @@ class RealData(
 
     private val continueRow: Flow<HomeRow?> = owned(null) { startedIn ->
         client.library.observeContinueWatching().map { items ->
-            items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
+            // Everything the data layer has in Continue Watching, a title whose length is not known included.
+            items.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
                 list.forEach { seen(it.toPreview(), startedIn) }
                 HomeRow.ContinueWatching("continue", "Continue Watching", list.map(StremioLibraryItem::toContinueItem))
             }
@@ -428,7 +432,7 @@ class RealData(
     }
 
     private val continueWatching: Flow<List<ContinueItem>> = client.library.observeContinueWatching()
-        .map { items -> items.filter { it.progressFraction > 0f }.distinctBy { it.type to it.id }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
+        .map { items -> items.distinctBy { it.type to it.id }.take(WATCH_NEXT_ITEMS).map(StremioLibraryItem::toContinueItem) }
         .distinctUntilChanged().flowOn(io)
 
     /**
@@ -471,7 +475,7 @@ class RealData(
 
     private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = owned(null) { startedIn ->
         client.library.observeLibrary().map { items ->
-            items.filter { it.isInLibrary && it.type == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
+            items.filter { it.isInLibrary && WatchlistKey.normalizeType(it.type) == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
                 ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview(), startedIn) }.uniqueTitles()) }
         }
     }
@@ -494,7 +498,7 @@ class RealData(
 
     /** One section's addon catalogs, for the account now signed in; none while no account is known. */
     private fun sectionCatalogs(type: String): Flow<List<HomeRow>> =
-        owned<List<HomeRow>>(emptyList()) { startedIn -> catalogRows(limit = 12, withType = false, startedIn = startedIn) { it.type == type } }
+        owned<List<HomeRow>>(emptyList()) { startedIn -> catalogRows(limit = 12, withType = false, startedIn = startedIn) { WatchlistKey.normalizeType(it.type) == type } }
 
     // One load of the Home catalogs serves the hero, the rows and Search's first page. It
     // stops five seconds after the last of them stops listening and then forgets what it
@@ -536,10 +540,13 @@ class RealData(
     private val watchState = object : WatchStateRepository {
         override val watchlist: StateFlow<Set<String>> = owned(emptySet<String>()) {
             client.watchlist.observeWatchlist().map { items -> items.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
+                // Empty at every account change, until this account's own list has been read.
+                .onStart { emit(emptySet()) }
         }.flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
         override val watched: StateFlow<Set<String>> = owned(emptySet<String>()) {
             client.library.observeLibrary().map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
+                .onStart { emit(emptySet()) }
         }.flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
         // The sets above follow the data layer, which keeps a change only when it was
@@ -577,11 +584,12 @@ class RealData(
     }
 
     // What the account's library says about a title: progress, the position to resume at.
-    // Nothing while no account is known, whatever the data layer may still hold.
+    // Nothing while no account is known, whatever the data layer may still hold. The data
+    // layer finds a row by id alone; a row of another kind under that id is another title.
     private suspend fun libraryItem(key: ContentKey): StremioLibraryItem? {
         val startedIn = epoch
         val item = withContext(io) { runCatching { client.library.observeItem(key.id).first() }.getOrNull() }
-        return item.takeIf { accountKnown && startedIn == epoch }
+        return item.takeIf { it.isRowOf(key) && accountKnown && startedIn == epoch }
     }
 
     private val titles = object : TitleRepository {
@@ -590,14 +598,15 @@ class RealData(
             val meta = meta(key)
             // An addon that cannot describe the title still leaves what the row showed.
             val title = meta?.toTitle() ?: previews[titleId]?.toTitle() ?: return null
-            val progress = libraryItem(key)?.takeIf { it.isInContinueWatching && it.progressFraction > 0f }?.toProgress(meta?.videos)
+            val progress = libraryItem(key)?.takeIf { it.isInContinueWatching }?.toProgress(meta?.videos)
             return TitleDetails(title = title, seasons = seasonsOf(meta?.videos.orEmpty()), progress = progress, related = emptyList())
         }
 
         override fun watch(titleId: String): Flow<TitleWatch> {
             val key = ContentKey.parse(titleId) ?: return flowOf(TitleWatch())
-            // The row is read by its id, so a title outside the library is covered too.
-            return owned(TitleWatch()) { client.library.observeItem(key.id).map { item -> titleWatch(item, meta(key)?.videos) } }
+            // The row is read by its id, so a title outside the library is covered too, and
+            // counts only when it is of this title's kind.
+            return owned(TitleWatch()) { client.library.observeItem(key.id).map { item -> titleWatch(item.takeIf { it.isRowOf(key) }, meta(key)?.videos) } }
                 .distinctUntilChanged().flowOn(io)
         }
 
@@ -683,8 +692,9 @@ class RealData(
         // The data layer says this play is over: it was finished, or another play of the title took its place.
         var over = false
 
-        // The viewer has been told that this title's id is taken by another title in the library.
-        var conflictSaid = false
+        // The library refuses this play: the title's id is taken by another title of another
+        // kind. The viewer was told when this was found, and Trakt hears nothing of the play.
+        var conflict = false
     }
     private val sessions = ConcurrentHashMap<String, Session>()
 
@@ -724,6 +734,12 @@ class RealData(
                 .getOrNull()?.also { session.handle = it }
         }
 
+        fun refusedAsAnotherTitle() {
+            if (session.conflict || stale()) return
+            session.conflict = true
+            messages.tryEmit(TYPE_CONFLICT)
+        }
+
         // One library write. The bookkeeping moves only when the write was kept, so a failed
         // one is tried again. A play the data layer has closed gets no more writes.
         suspend fun record(): LibraryWriteResult? {
@@ -740,10 +756,7 @@ class RealData(
             }
             // The account holds another title under this id. No write of this play will be
             // kept; the viewer is told once, not at every tick.
-            if (result.isTypeConflict && !session.conflictSaid && !stale()) {
-                session.conflictSaid = true
-                messages.tryEmit(TYPE_CONFLICT)
-            }
+            if (result.isTypeConflict) refusedAsAnotherTitle()
             return result
         }
 
@@ -757,7 +770,10 @@ class RealData(
                 val due = kotlin.math.abs(r.positionMs - session.lastLibraryWritePositionMs) >= LIBRARY_WRITE_MS
                 if (!session.wroteLibrary || r.seeked || due || (r.moment == PlaybackMoment.Paused && r.positionMs > 0L)) record()
             }
-            PlaybackMoment.Stopped, PlaybackMoment.Finished -> {
+            // A play that never showed a picture watched nothing, so its end writes nothing:
+            // settling a title from the saved position it would only have resumed at could
+            // mark it watched and take it off Continue Watching.
+            PlaybackMoment.Stopped, PlaybackMoment.Finished -> if (r.played) {
                 // The data layer must know which episode this was before it settles it.
                 if (!session.wroteLibrary) record()
                 if (stale()) return
@@ -771,7 +787,7 @@ class RealData(
                     if (!stale()) {
                         if (result == LibraryWriteResult.Offline) messages.tryEmit(PROGRESS_NOT_SAVED)
                         if (result.isTypeConflict) {
-                            if (!session.conflictSaid) messages.tryEmit(TYPE_CONFLICT)
+                            refusedAsAnotherTitle()
                         } else if (result is LibraryWriteResult.NotSaved && !result.playIsOver) {
                             messages.tryEmit(PROGRESS_REFUSED)
                         }
@@ -791,7 +807,8 @@ class RealData(
             PlaybackMoment.Stopped, PlaybackMoment.Finished -> if (r.played) TraktScrobbleAction.STOP else TraktScrobbleAction.PAUSE
             PlaybackMoment.Progress -> null
         }
-        if (action != null && !stale()) {
+        // A play the library refused as another title is not Trakt's to hear of either.
+        if (action != null && !session.conflict && !stale()) {
             runCatching {
                 client.scrobble.scrobble(
                     TraktScrobbleRequest(

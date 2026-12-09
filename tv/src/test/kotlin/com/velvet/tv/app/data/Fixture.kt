@@ -23,6 +23,7 @@ import com.velvet.core.model.AddonStream
 import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioUser
 import com.velvet.core.model.TraktMediaIds
@@ -109,6 +110,13 @@ internal class SteeredWatchlist(private val real: WatchlistRepository) : Watchli
 
     override suspend fun toggleWatchlist(item: MetaPreview, add: Boolean, explicitIds: TraktMediaIds?): WatchlistToggleResult =
         answer ?: real.toggleWatchlist(item, add, explicitIds)
+
+    /** False while the watchlist is still being read: a new reader waits and is given nothing yet. */
+    val arrives = MutableStateFlow(true)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeWatchlist(): Flow<List<WatchlistItem>> =
+        arrives.flatMapLatest { arrived -> if (arrived) real.observeWatchlist() else flow { awaitCancellation() } }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

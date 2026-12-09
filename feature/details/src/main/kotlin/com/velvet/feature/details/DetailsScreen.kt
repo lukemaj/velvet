@@ -168,7 +168,8 @@ private fun BottomRow(state: DetailsState) {
                     ep.still, 316, 16, focused, restRing = ep.number == now,
                     overlay = {
                         when {
-                            ep.number == now -> ProgressBar(
+                            // No bar for an episode whose length is not known.
+                            ep.number == now -> if (details.progress?.remainingMinutes != null) ProgressBar(
                                 details.progress?.fraction ?: 0f,
                                 Modifier.align(Alignment.BottomStart).padding(start = 16.px, end = 16.px, bottom = 14.px).fillMaxWidth(),
                             )

@@ -139,6 +139,13 @@ class PlayerState(
     // Whether any engine of the open play has shown a picture.
     private var shownInThisPlay = false
 
+    // An engine's first picture comes after its last report as often as not. It is noted
+    // whenever a report goes out and before an engine is let go, so a picture shown just
+    // before a source switch still counts for the play.
+    private fun notePicture() {
+        if (sessionOpen && engine?.hasPlayed == true) shownInThisPlay = true
+    }
+
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
         // Before a play is open there is nothing to pause, resume or stop.
@@ -160,12 +167,19 @@ class PlayerState(
     private var started = true
     private var startWhenVisible: SavedPosition? = null
 
-    /** The position the title was opened with: the account's, and when it was saved. */
-    private var opened = SavedPosition(0L, 0L)
+    /**
+     * The position the current engine was started with: the account's and when it
+     * was saved, or after a source switch the spot the viewer was at then.
+     */
+    private var handedIn = SavedPosition(0L, 0L)
 
-    /** Where the engine that replaces the current one starts. */
+    /**
+     * Where the engine that replaces the current one starts. An engine that has
+     * not shown a picture yet stands where it was told to start, which after a
+     * source switch is no longer where the title was opened.
+     */
     private fun carried(): SavedPosition =
-        carriedPosition(engine?.positionMs(), engine?.hasPlayed == true, opened, System.currentTimeMillis())
+        carriedPosition(engine?.positionMs(), engine?.hasPlayed == true, handedIn, System.currentTimeMillis())
 
     private var announceJob: Job? = null
 
@@ -216,7 +230,7 @@ class PlayerState(
             problem = loaded.problem
             if (problem != null) return@launch
             val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs)
-            opened = from
+            handedIn = from
             if (!started) {
                 // The lookup finished after the viewer left for the launcher. Playing now
                 // would be sound from a screen nobody sees; wait until the app is back.
@@ -248,9 +262,11 @@ class PlayerState(
             problem = "This source needs your streaming server. Set its address in Settings, then play again."
             return
         }
+        notePicture()
         engine?.release()
         problem = null
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
+        handedIn = from
         engine = engines.create(key, stream, loaded, from, subtitleIndex > 0, scope)
     }
 
@@ -307,7 +323,9 @@ class PlayerState(
             val candidates = if (next != null) data.titles.sources(titleId, next.season, next.episode) else emptyList()
             val pick = if (next != null) autoplaySource(played, candidates) else null
             // Autoplay only continues the same binge group; otherwise the viewer chooses.
-            if (next != null && pick != null) nav.playNext(titleId, next.season, next.episode, candidates.indexOf(pick)) else nav.close(this@PlayerState)
+            // And only in front of a viewer: if the app left the screen while the next episode
+            // was looked up, nothing starts playing behind the launcher.
+            if (next != null && pick != null && started) nav.playNext(titleId, next.season, next.episode, candidates.indexOf(pick)) else nav.close(this@PlayerState)
         }
     }
 

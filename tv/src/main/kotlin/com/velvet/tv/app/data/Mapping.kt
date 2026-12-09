@@ -39,7 +39,18 @@ data class ContentKey(val type: String, val id: String) {
     }
 }
 
-internal fun kindOf(type: String): TitleKind = if (type == "series") TitleKind.Series else TitleKind.Movie
+/** Whether an addon's type names a series. Addons also write "show"; the data layer reads both as one. */
+internal fun isSeriesType(type: String): Boolean = WatchlistKey.normalizeType(type) == "series"
+
+internal fun kindOf(type: String): TitleKind = if (isSeriesType(type)) TitleKind.Series else TitleKind.Movie
+
+/**
+ * Whether a library row is this title's. The data layer finds a row by id
+ * alone, and a movie and a series can share one id; the row of the other
+ * kind says nothing about this title.
+ */
+internal fun StremioLibraryItem?.isRowOf(key: ContentKey): Boolean =
+    this != null && WatchlistKey.normalizeType(type) == WatchlistKey.normalizeType(key.type)
 
 /**
  * Stremio's public artwork host serves a backdrop and a logo for any IMDb id.
@@ -103,13 +114,15 @@ fun seasonEpisodeOf(videoId: String?): Pair<Int, Int>? {
 /** [videos], the title's episode list when it is known, names the episode in progress exactly. */
 internal fun StremioLibraryItem.toProgress(videos: List<VideoEpisode>? = null): WatchProgress {
     val listed = videos?.firstOrNull { it.id == state.videoId }?.let { v -> if (v.season != null && v.episode != null) v.season!! to v.episode!! else null }
-    val se = if (type == "series") listed ?: seasonEpisodeOf(state.videoId) else null
+    val se = if (isSeriesType(type)) listed ?: seasonEpisodeOf(state.videoId) else null
     val leftMs = (state.durationMs - state.timeOffsetMs).coerceAtLeast(0L)
     return WatchProgress(
         season = se?.first, episode = se?.second, fraction = progressFraction,
-        remainingMinutes = ((leftMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1),
+        // A row can hold a resume point and no length. What is left is then not known.
+        remainingMinutes = if (state.durationMs > 0L) ((leftMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1) else null,
         lastWatchedEpochMs = state.lastWatchedEpochMs ?: mtimeEpochMs.takeIf { it > 0L },
-        videoId = state.videoId?.takeIf { type == "series" },
+        videoId = state.videoId?.takeIf { isSeriesType(type) },
+        positionMs = state.timeOffsetMs,
     )
 }
 
@@ -199,7 +212,7 @@ fun titleWatch(item: StremioLibraryItem?, videos: List<VideoEpisode>?): TitleWat
         .filter { it.season != null && it.episode != null && marks.getVideo(it.id) }
         .mapTo(HashSet()) { EpisodeRef(it.season!!, it.episode!!) }
     return TitleWatch(
-        progress = item.takeIf { it.isInContinueWatching && it.progressFraction > 0f }?.toProgress(videos),
+        progress = item.takeIf { it.isInContinueWatching }?.toProgress(videos),
         watched = item.isWatched,
         watchedEpisodes = watchedEpisodes,
     )

@@ -69,12 +69,19 @@ class HomeState(
 
     val currentFeatured: Title? get() = featured.getOrNull(featuredIndex)
 
+    // The saved watched flag of one title, as last read: the title's id and the flag.
+    private var heroWatch by mutableStateOf<Pair<String, Boolean>?>(null)
+
+    // The flag of the title the hero shows now. Null while its lookup has not arrived: what
+    // is held then is nothing, or an earlier title's flag.
+    private val featuredWatched: Boolean? get() = heroWatch?.takeIf { it.first == currentFeatured?.id }?.second
+
     /**
      * Whether the account has the featured title marked watched: the saved flag,
      * also for a title that is not in the library, which most featured ones are not.
+     * False until that title's own flag has been read.
      */
-    var heroWatched by mutableStateOf(false)
-        private set
+    val heroWatched: Boolean get() = featuredWatched == true
 
     // The title the hero shows now, for the lookup of its watched flag.
     private val featuredId = MutableStateFlow<String?>(null)
@@ -90,7 +97,7 @@ class HomeState(
         if (hasHero) {
             scope.launch {
                 @OptIn(ExperimentalCoroutinesApi::class)
-                featuredId.flatMapLatest { id -> if (id == null) flowOf(false) else data.titles.watch(id).map { it.watched } }.collect { heroWatched = it }
+                featuredId.flatMapLatest { id -> if (id == null) flowOf(null) else data.titles.watch(id).map { id to it.watched } }.collect { heroWatch = it }
             }
             scope.launch {
                 data.home.featured.collect {
@@ -154,7 +161,9 @@ class HomeState(
                         // kept leaves them as they were; the viewer is told why.
                         1 -> scope.launch { data.watchState.setOnWatchlist(t.id, t.id !in data.watchState.watchlist.value).notice?.let(nav::message) }
                         // The same saved flag the button shows, so pressing it again takes the mark back.
-                        2 -> scope.launch { data.watchState.setWatched(t.id, !heroWatched).notice?.let(nav::message) }
+                        // Until this title's flag has been read there is nothing to turn around: a
+                        // press then could act on the flag of the title shown before.
+                        2 -> featuredWatched?.let { watched -> scope.launch { data.watchState.setWatched(t.id, !watched).notice?.let(nav::message) } }
                         else -> nav.openDetails(t.id)
                     }
                 },

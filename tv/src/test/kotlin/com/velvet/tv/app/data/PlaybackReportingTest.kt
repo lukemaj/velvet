@@ -322,12 +322,17 @@ class PlaybackReportingTest {
 
         // A stop at 85 percent would count the title as watched. Nothing was watched.
         assertEquals(listOf("START at 85%", "PAUSE at 85%"), f.scrobbles)
+        // The library is not asked to settle the title either: from the place it would only
+        // have resumed at, that would mark it watched and take it off Continue Watching.
+        assertEquals(listOf("record pos=$nearTheEnd seek=false"), f.library.calls)
+        f.library.calls.clear()
 
         // The same after a picture was shown is a real stop.
         f.scrobbles.clear()
         send.report(report(PlaybackMoment.Started, nearTheEnd))
         send.report(report(PlaybackMoment.Stopped, nearTheEnd))
         assertEquals(listOf("START at 85%", "STOP at 85%"), f.scrobbles)
+        assertEquals(listOf("record pos=$nearTheEnd seek=false", "finish pos=$nearTheEnd"), f.library.calls)
     }
 
     @Test
@@ -361,5 +366,31 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Stopped, 25_000L))
 
         assertEquals("and not again", listOf("This title conflicts with another one in your library"), said)
+        // Trakt knows a title by its id too. A play the library refused as another title is
+        // not sent there as this one: no start, no stop.
+        assertEquals(emptyList<String>(), f.scrobbles)
+    }
+
+
+    @Test
+    fun aPlayThatShowedItsFirstPictureAfterItStartedIsSettledAtItsEnd() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        // As the player reports it: the start is known before the first frame is on screen.
+        send.report(report(PlaybackMoment.Started, 0L).copy(played = false))
+        send.report(report(PlaybackMoment.Progress, 40_000L))
+        send.report(report(PlaybackMoment.Stopped, 50_000L))
+        assertEquals(listOf("record pos=0 seek=false", "record pos=40000 seek=false", "finish pos=50000"), f.library.calls)
+    }
+
+    @Test
+    fun aConflictFoundOnlyWhenThePlayIsSettledStillKeepsTheStopFromTrakt() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        send.report(report(PlaybackMoment.Started, 0L))
+        // The other title arrived on the account while this one played.
+        f.library.answers += LibraryWriteResult.NotSaved("type_conflict")
+        send.report(report(PlaybackMoment.Stopped, film * 95 / 100))
+        assertEquals(listOf("START at 0%"), f.scrobbles)
     }
 }

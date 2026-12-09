@@ -46,21 +46,27 @@ class PlayerStartReportTest {
     private class SlowToDecideEngine(private val askedMs: Long) : PlayerEngine {
         val decided = CompletableDeferred<Long>()
 
-        /** Set once the first frame is on screen. Until then the engine has decided where to start and shown nothing. */
-        var pictureShown: Boolean? = null
+        /**
+         * Set once the first frame is on screen. As with the real engine that is after it
+         * has decided where to start: a new engine has shown nothing.
+         */
+        var pictureShown = false
+
+        /** Where playback has got to, once it is past the place it started. */
+        var nowMs: Long? = null
         var released = false
         override val playing = true
-        override val ended = false
+        override var ended = false
         override val durationMs = 7_200_000L
         override val decodingToPcm: Boolean? = null
         override val buffering = false
-        override val hasPlayed get() = pictureShown ?: decided.isCompleted
+        override val hasPlayed get() = pictureShown
         override val endsOnStop = true
         override val error: String? = null
         override val video: VideoOutput? = null
         override suspend fun awaitStart(): Long = decided.await()
         override fun bufferedMs(): Long? = null
-        override fun positionMs(): Long = if (decided.isCompleted) decided.getCompleted() else askedMs
+        override fun positionMs(): Long = nowMs ?: if (decided.isCompleted) decided.getCompleted() else askedMs
         override fun togglePlay() = Unit
         override fun seekTo(positionMs: Long) = Unit
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
@@ -71,6 +77,9 @@ class PlayerStartReportTest {
     }
 
     private val film = Title("movie:fixture", "Fixture", TitleKind.Movie)
+
+    /** When set, the lookup of a season's episodes waits here, as a slow addon makes it. */
+    private var episodesGate: CompletableDeferred<Unit>? = null
 
     private fun data(reports: MutableList<PlaybackReport>, accountPositionMs: Long) = VelvetData(
         home = object : HomeRepository {
@@ -85,13 +94,18 @@ class PlayerStartReportTest {
         },
         titles = object : TitleRepository {
             override suspend fun details(titleId: String): TitleDetails? = null
-            override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
-            override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = emptyList()
+            override suspend fun episodes(titleId: String, season: Int): List<Episode> {
+                episodesGate?.await()
+                return listOf(Episode(season, 1, "One"), Episode(season, 2, "Two"))
+            }
+            // The next episode has a source of the same release as the one that played.
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
+                listOf(SourceOption("n0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"))
             override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
                 title = film, episode = null, durationMs = 7_200_000L, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
                 sources = listOf(
-                    SourceOption("s0", "4K", "", "", "", "Relay"),
+                    SourceOption("s0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"),
                     // Plays through the streaming server.
                     SourceOption("s1", "1080p", "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0)),
                 ), audioTracks = emptyList(), subtitleTracks = emptyList(), skipSegments = emptyList(),
@@ -104,10 +118,17 @@ class PlayerStartReportTest {
         playback = PlaybackReporter { reports += it },
     )
 
+    /** What the player asked of the navigator. */
+    private val asked = mutableListOf<String>()
+
     private val nav = object : PlayerNavigator {
-        override fun close(screen: KeyTarget) = Unit
+        override fun close(screen: KeyTarget) {
+            asked += "close"
+        }
         override fun message(text: String) = Unit
-        override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+        override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
+            asked += "next s$season e$episode"
+        }
         override fun notAvailable(what: String) = Unit
     }
 
@@ -173,7 +194,7 @@ class PlayerStartReportTest {
         val engines = mutableListOf<SlowToDecideEngine>()
         val state = PlayerState(
             film.id, null, null, 0, data(reports, accountPositionMs = 6_120_000L), nav, backgroundScope, deps = null,
-            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.pictureShown = false; engines += it } },
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
         )
         runCurrent()
         // The engine knows it resumes at 85 percent, and is still loading the first frame.
@@ -200,12 +221,13 @@ class PlayerStartReportTest {
         runCurrent()
         engines.single().decided.complete(10_000L)
         runCurrent()
-        assertEquals(true, reports.last().played)
+        assertEquals("the start is reported before the first frame", listOf(false), reports.map { it.played })
+        // The first frame comes a moment later, and no report goes out before the switch.
+        engines.single().pictureShown = true
 
         // The viewer switches source; the new engine has not shown anything when they leave.
         chooseSecondSource(state)
         runCurrent()
-        engines.last().pictureShown = false
         state.release()
 
         assertEquals(PlaybackMoment.Stopped, reports.last().moment)
@@ -243,5 +265,75 @@ class PlayerStartReportTest {
         // Leaving afterwards reports nothing more.
         state.release()
         assertEquals(2, reports.size)
+    }
+
+    @Test
+    fun aSourceSwitchLeftBeforeItsFirstPictureComesBackWhereTheViewerWas() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<Long>()
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 10_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> started += from.positionMs; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        // Opened at the account's 10 s, and watched on to the tenth minute.
+        engines.single().decided.complete(10_000L)
+        engines.single().pictureShown = true
+        engines.single().nowMs = 600_000L
+        runCurrent()
+
+        // Another source is chosen, and the app is left before that source has a position of its own.
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals(listOf(10_000L, 600_000L), started)
+        state.onStop()
+        state.onStart()
+
+        assertEquals("the stream starts over where the viewer was, not where the title was opened", listOf(10_000L, 600_000L, 600_000L), started)
+    }
+
+    @Test
+    fun theNextEpisodeDoesNotStartBehindTheLauncher() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        episodesGate = CompletableDeferred()
+        val state = PlayerState(
+            "series:fixture", 1, 1, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        runCurrent()
+
+        // The episode ends, and while the next one is looked up the viewer goes to the launcher.
+        engines.single().ended = true
+        state.hiddenPoll()
+        runCurrent()
+        state.onStop()
+        episodesGate!!.complete(Unit)
+        runCurrent()
+
+        assertEquals("no player is opened for the next episode; this one closes", listOf("close"), asked)
+    }
+
+    @Test
+    fun theNextEpisodeStartsWhenTheViewerIsStillThere() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = PlayerState(
+            "series:fixture", 1, 1, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        runCurrent()
+        engines.single().ended = true
+        state.hiddenPoll()
+        runCurrent()
+        assertEquals(listOf("next s1 e2"), asked)
     }
 }

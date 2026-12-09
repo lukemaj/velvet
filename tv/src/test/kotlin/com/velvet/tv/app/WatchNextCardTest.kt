@@ -61,4 +61,12 @@ class WatchNextCardTest {
         val numbered = watchNextCard(ContinueItem(title(TitleKind.Series, "x"), progress.copy(season = 1, episode = 12)))
         assertEquals(PlayLink("fixture", 1, 12), numbered.link)
     }
+
+
+    @Test
+    fun aTitleOfUnknownLengthGetsACardWithItsPlaceAndNoMadeUpLength() {
+        val card = watchNextCard(ContinueItem(title(TitleKind.Movie, "x"), WatchProgress(fraction = 0f, remainingMinutes = null, positionMs = 90_000L)))
+        assertEquals(90_000L, card.positionMs)
+        assertEquals(0L, card.durationMs)
+    }
 }

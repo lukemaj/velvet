@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Title
+import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.formatRemaining
 import kotlinx.coroutines.flow.collectLatest
 
@@ -149,6 +150,12 @@ fun PosterCard(title: Title, focused: Boolean, after: Boolean, modifier: Modifie
     }
 }
 
+/** What a Continue Watching card says under the name: the episode, and what is left when that is known. */
+fun continueLine(p: WatchProgress): String = listOfNotNull(
+    if (p.season != null && p.episode != null) "S${p.season} · E${p.episode}" else null,
+    p.remainingMinutes?.let(::formatRemaining),
+).joinToString(" · ")
+
 /** Continue Watching: a 16:9 card with the wordmark, what is left, and progress. */
 @Composable
 fun ContinueCard(item: ContinueItem, focused: Boolean, after: Boolean, modifier: Modifier = Modifier) {
@@ -158,12 +165,13 @@ fun ContinueCard(item: ContinueItem, focused: Boolean, after: Boolean, modifier:
             Column(Modifier.align(Alignment.BottomStart).padding(start = 22.px, end = 22.px, bottom = 20.px)) {
                 TitleLogo(item.title, 32f, maxWidth = 300, maxLines = 2)
                 val p = item.progress
-                val left = formatRemaining(p.remainingMinutes)
-                VText(
-                    if (p.season != null && p.episode != null) "S${p.season} · E${p.episode} · $left" else left,
-                    22, Modifier.padding(top = 6.px, bottom = 12.px), weight = 500, color = VelvetColors.white(0.86f), maxLines = 1,
-                )
-                ProgressBar(p.fraction, Modifier.fillMaxWidth())
+                // A title whose length is not known has a place to resume and nothing to measure
+                // it against: no time left and no bar.
+                val line = continueLine(p)
+                if (line.isNotEmpty()) {
+                    VText(line, 22, Modifier.padding(top = 6.px, bottom = 12.px), weight = 500, color = VelvetColors.white(0.86f), maxLines = 1)
+                }
+                if (p.remainingMinutes != null) ProgressBar(p.fraction, Modifier.fillMaxWidth())
             }
         }
     }

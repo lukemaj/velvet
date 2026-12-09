@@ -1,5 +1,6 @@
 package com.velvet.tv.app
 
+import kotlinx.coroutines.CompletableDeferred
 import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SignInState
 import com.velvet.feature.home.HomeState
@@ -187,5 +188,38 @@ class AppNavigatorTest {
         advanceTimeBy(1_000L)
         runCurrent()
         assertTrue(nav.root is SignInState)
+    }
+
+
+    @Test
+    fun aLauncherCardStillBeingLookedUpWhenAnotherAccountTakesOverOpensNoPlayer() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        // A's card names its episode by the addon's own id, so the title's episode list is asked for.
+        f.metaGate = CompletableDeferred()
+        nav.openPlayback(PlayLink("series:tt9000101", null, null, videoId = "tt9000101:1:2"))
+        assertEquals(1, nav.stack.size)
+
+        // B is signed in before the answer is back. B starts on a Home of one screen, as A had.
+        f.account.value = signedInAs("user-b")
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, nav.stack.size)
+
+        f.metaGate!!.complete(Unit)
+        runCurrent()
+        assertEquals("A's card does not start playing for B", 1, nav.stack.size)
+        assertTrue(nav.root is HomeState)
+    }
+
+    @Test
+    fun aLauncherCardLookedUpUnderTheSameAccountOpensItsEpisode() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        f.metaGate = CompletableDeferred()
+        nav.openPlayback(PlayLink("series:tt9000101", null, null, videoId = "tt9000101:1:2"))
+        f.metaGate!!.complete(Unit)
+        runCurrent()
+        assertEquals("the player is on top of Home", 2, nav.stack.size)
     }
 }

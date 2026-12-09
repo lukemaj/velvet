@@ -1,5 +1,7 @@
 package com.velvet.tv.app.data
 
+import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.LibraryItemState
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.data.WatchlistToggleResult
@@ -949,5 +951,77 @@ class AccountSessionTest {
         // Queued for Trakt is its own message.
         f.watchlist.answer = WatchlistToggleResult.QueuedOffline
         assertEquals("Will sync to Trakt", watch.setOnWatchlist(id, false).notice)
+    }
+
+
+    @Test
+    fun aSeriesMarkedWatchedSaysNothingAboutTheMovieWithTheSameId() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        val movie = mutableListOf<Boolean>()
+        val series = mutableListOf<Boolean>()
+        backgroundScope.launch(dispatcher) { f.real.data.titles.watch("movie:tt7654322").collect { movie += it.watched } }
+        backgroundScope.launch(dispatcher) { f.real.data.titles.watch("series:tt7654322").collect { series += it.watched } }
+        runCurrent()
+
+        // The account marks the series. The data layer finds its row by the id the two share.
+        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setWatched("series:tt7654322", true))
+        runCurrent()
+
+        assertEquals(true, series.last())
+        assertEquals("the movie is another title", false, movie.last())
+    }
+
+    @Test
+    fun aTitleWithAResumePointAndNoKnownLengthIsInContinueWatchingAndOnTheLauncher() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // As the data layer holds a title played from an addon that never said how long it is.
+        f.library.continuing.value = listOf(
+            StremioLibraryItem(
+                id = "tt7654323", name = "No Length", type = "movie", removed = true, temp = true, mtimeEpochMs = 5L,
+                state = LibraryItemState(timeOffsetMs = 90_000L, durationMs = 0L),
+            ),
+        )
+        val home = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+        f.real.sync()
+        runCurrent()
+
+        val row = home.last().filterIsInstance<HomeRow.ContinueWatching>().single()
+        assertEquals(listOf("movie:tt7654323"), row.items.map { it.title.id })
+        assertNull("with no time left to state and no bar to draw", row.items.single().progress.remainingMinutes)
+        assertEquals(listOf("movie:tt7654323"), published.last().map { it.title.id })
+    }
+
+    @Test
+    fun oneAccountStraightAfterAnotherNeverShowsTheFirstOnesWatchlistMarks() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        // A's data cannot be wiped, so the next account is let in to browse with the stores shut.
+        val stored = Stored().apply { fails = true }
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        f.account.value = signedInAs("user-b")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(f.real.accountKnown)
+        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setOnWatchlist("movie:tt7654324", true))
+        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setWatched("movie:tt7654324", true))
+        runCurrent()
+        assertTrue("movie:tt7654324" in f.real.data.watchState.watchlist.value)
+
+        // C takes B's place with no stretch of nobody in between, and C's list is still being read.
+        f.watchlist.arrives.value = false
+        f.account.value = signedInAs("user-c")
+        runCurrent()
+
+        assertTrue(f.real.accountKnown)
+        assertEquals("B's bookmarks are not shown as C's", emptySet<String>(), f.real.data.watchState.watchlist.value)
+
+        // Once C's own list has been read it is shown.
+        f.watchlist.arrives.value = true
+        runCurrent()
+        assertTrue(f.real.data.watchState.watchlist.value.isNotEmpty())
     }
 }
