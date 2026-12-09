@@ -73,7 +73,10 @@ class SkipSegmentRepositoryTest {
         assertEquals(
             SkipSegments(
                 segments = listOf(SkipSegment(CREDITS, 7_039_000, 7_512_000, THE_INTRO_DB)),
-                protectedStartsMs = listOf(7_512_000L, 7_540_000L),
+                protectedIntervals = listOf(
+                    com.velvet.core.model.skip.ProtectedInterval(7_512_000L, 7_546_000L),
+                    com.velvet.core.model.skip.ProtectedInterval(7_540_000L, 7_580_000L),
+                ),
             ),
             result,
         )
@@ -191,7 +194,9 @@ class SkipSegmentRepositoryTest {
                     SkipSegment(INTRO, 0, 90_000, CHAPTERS),
                     SkipSegment(CREDITS, 1_200_000, 1_300_000, CHAPTERS),
                 ),
-                protectedStartsMs = listOf(1_300_000L),
+                protectedIntervals = listOf(
+                    com.velvet.core.model.skip.ProtectedInterval(1_300_000L, 1_340_000L),
+                ),
             ),
             chaptersOnly,
         )
@@ -219,7 +224,9 @@ class SkipSegmentRepositoryTest {
                     SkipSegment(INTRO, 5_000, 23_346, CHAPTERS),
                     SkipSegment(CREDITS, 1_332_115, 1_360_000, THE_INTRO_DB),
                 ),
-                protectedStartsMs = listOf(1_360_000L),
+                protectedIntervals = listOf(
+                    com.velvet.core.model.skip.ProtectedInterval(1_360_000L, 1_390_000L),
+                ),
             ),
             merged,
         )

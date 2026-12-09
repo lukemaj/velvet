@@ -221,10 +221,10 @@ class InMemorySubtitleOffsetRepository : SubtitleOffsetRepository {
     }
 }
 
-/** Result of loading skip segments, including any protected scene starts that no skip may cross. */
+/** Result of loading skip segments, including any protected scene intervals that no skip may cross or start inside. */
 data class LoadedSkipSegments(
     val segments: List<SkipSegment>,
-    val protectedStartsMs: List<Long> = emptyList(),
+    val protectedIntervals: List<com.velvet.core.model.skip.ProtectedInterval> = emptyList(),
 )
 
 /** Loads merged skip segments once the stream's real duration is known. */

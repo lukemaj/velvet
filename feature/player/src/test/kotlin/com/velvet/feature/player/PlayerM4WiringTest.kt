@@ -2007,7 +2007,7 @@ class PlayerM4WiringTest {
             skipLoader = SkipSegmentLoader.withProtected {
                 com.velvet.feature.api.LoadedSkipSegments(
                     segments = listOf(SkipSegment(1_260_000L, 1_440_000L, "Skip credits")),
-                    protectedStartsMs = listOf(1_380_000L), // 23:00
+                    protectedIntervals = listOf(com.velvet.core.model.skip.ProtectedInterval(1_380_000L, 1_410_000L)), // 23:00..23:30
                 )
             },
         )
@@ -2060,13 +2060,13 @@ class PlayerM4WiringTest {
                 if (query.chapters.isEmpty()) {
                     com.velvet.feature.api.LoadedSkipSegments(
                         segments = listOf(SkipSegment(0L, 90_000L, "Skip intro")),
-                        protectedStartsMs = listOf(1_380_000L), // 23:00
+                        protectedIntervals = listOf(com.velvet.core.model.skip.ProtectedInterval(1_380_000L, 1_410_000L)), // 23:00..23:30
                     )
                 } else {
                     // Simulates HTTP 503 from remote source: chapter-only credits 21:00..24:00.
                     com.velvet.feature.api.LoadedSkipSegments(
                         segments = listOf(SkipSegment(1_260_000L, 1_440_000L, "Skip credits")),
-                        protectedStartsMs = emptyList(),
+                        protectedIntervals = emptyList(),
                     )
                 }
             },
@@ -2112,5 +2112,90 @@ class PlayerM4WiringTest {
         assertTrue("HUD focus must not land on SKIP at 23:10", state.focus.zoneId != SKIP)
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(1_390_000L, engine.posMs)
+    }
+
+    @Test
+    fun creditsStartingInsideKnownProtectedSceneIsMovedPastSceneAndBlockedInsideItOnFailedRefresh() = runTest {
+        // Round-13 reproduction: 24-minute episode where Lookup 1 reports a protected scene from
+        // 23:00 to 23:30. An embedded End Credits chapter starts at 23:05. When the remote source
+        // fails during refresh (chapter-only 23:05..24:00), the segment shifts to 23:30..24:00:
+        // at 23:10 no Skip is offered and Up then Enter leaves playback at 23:10 (never jumping
+        // to 24:00), while at 23:35 (after the scene ends) Skip Credits lands at 24:00.
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 1_390_000L } // 23:10
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader.withProtected { query ->
+                if (query.chapters.isEmpty()) {
+                    com.velvet.feature.api.LoadedSkipSegments(
+                        segments = listOf(SkipSegment(0L, 90_000L, "Skip intro")),
+                        protectedIntervals = listOf(
+                            com.velvet.core.model.skip.ProtectedInterval(1_380_000L, 1_410_000L), // 23:00..23:30
+                        ),
+                    )
+                } else {
+                    com.velvet.feature.api.LoadedSkipSegments(
+                        segments = listOf(SkipSegment(1_385_000L, 1_440_000L, "Skip credits")), // 23:05..24:00
+                        protectedIntervals = emptyList(),
+                    )
+                }
+            },
+        )
+        runCurrent()
+
+        engine.chapters = listOf(ContainerChapter.fromMs("End Credits", startMs = 1_385_000L))
+        state.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(
+            listOf(SkipSegment(1_410_000L, 1_440_000L, "Skip credits")),
+            state.skipSegments,
+        )
+
+        // At 23:10 (inside 23:00..23:30): no Skip offered; Up + Enter leaves playback at 23:10.
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertNull("no Skip segment may be active inside 23:00..23:30 protected scene", state.segment)
+        assertFalse("no Skip prompt may be visible at 23:10", state.skipPromptVisible)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_390_000L, engine.posMs)
+        if (!engine.playing) state.onRemoteKey(RemoteKey.Play)
+
+        // At 23:35 (after 23:30 scene end): shifted Skip Credits (23:30..24:00) is offered and seeks to 24:00.
+        engine.posMs = 1_415_000L
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        assertEquals(SkipSegment(1_410_000L, 1_440_000L, "Skip credits"), state.segment)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_440_000L, engine.posMs)
+
+        // Unknown-end protected scene at 23:00 drops the 23:05..24:00 credits segment completely.
+        val unknownEndEngine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 1_390_000L }
+        val unknownEndState = makePlayer(
+            engineFactory = { _, _ -> unknownEndEngine },
+            skipLoader = SkipSegmentLoader.withProtected { query ->
+                if (query.chapters.isEmpty()) {
+                    com.velvet.feature.api.LoadedSkipSegments(
+                        segments = listOf(SkipSegment(0L, 90_000L, "Skip intro")),
+                        protectedIntervals = listOf(
+                            com.velvet.core.model.skip.ProtectedInterval(1_380_000L, null),
+                        ),
+                    )
+                } else {
+                    com.velvet.feature.api.LoadedSkipSegments(
+                        segments = listOf(SkipSegment(1_385_000L, 1_440_000L, "Skip credits")),
+                        protectedIntervals = emptyList(),
+                    )
+                }
+            },
+        )
+        runCurrent()
+        unknownEndEngine.chapters = listOf(ContainerChapter.fromMs("End Credits", startMs = 1_385_000L))
+        unknownEndState.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(emptyList<SkipSegment>(), unknownEndState.skipSegments)
     }
 }

@@ -707,50 +707,112 @@ class SkipSegmentMergerTest {
 
     @Test
     fun guardedSkipTargetMsCapsSeekAtEarliestProtectedStartAtOrAfterPosition() {
-        // Caps at earliest protected start strictly after position.
+        // (a) guardSkipRange cuts end at earliest protected start after start.
+        assertEquals(
+            1_260_000L to 1_380_000L,
+            SkipSegmentMerger.guardSkipRange(
+                startMs = 1_260_000L,
+                endMs = 1_440_000L,
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
+            ),
+        )
+        // (b) guardSkipRange shifts start past a protected interval with known end, or drops if < 1 s remains.
+        assertEquals(
+            1_410_000L to 1_440_000L,
+            SkipSegmentMerger.guardSkipRange(
+                startMs = 1_385_000L,
+                endMs = 1_440_000L,
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
+            ),
+        )
+        assertEquals(
+            null,
+            SkipSegmentMerger.guardSkipRange(
+                startMs = 1_385_000L,
+                endMs = 1_410_500L,
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
+            ),
+        )
+        // (c) guardSkipRange drops a segment starting inside a protected interval with unknown end.
+        assertEquals(
+            null,
+            SkipSegmentMerger.guardSkipRange(
+                startMs = 1_385_000L,
+                endMs = 1_440_000L,
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, null)),
+            ),
+        )
+        // Seek guard: caps at earliest protected start strictly after position.
         assertEquals(
             1_380_000L,
             SkipSegmentMerger.guardedSkipTargetMs(
                 positionMs = 1_270_000L,
                 segmentEndMs = 1_440_000L,
-                protectedStartsMs = listOf(1_410_000L, 1_380_000L),
+                protectedIntervals = listOf(
+                    ProtectedInterval(1_410_000L, 1_420_000L),
+                    ProtectedInterval(1_380_000L, 1_400_000L),
+                ),
             ),
         )
-        // Protected start before position is already behind the viewer and ignored.
+        // Seek guard: refuses to skip while position lies inside a known protected interval.
         assertEquals(
-            1_440_000L,
+            null,
             SkipSegmentMerger.guardedSkipTargetMs(
                 positionMs = 1_390_000L,
                 segmentEndMs = 1_440_000L,
-                protectedStartsMs = listOf(1_380_000L),
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
             ),
         )
-        // Protected start equal to current position blocks the skip completely (returns null).
+        // Seek guard: refuses to skip when inside a protected interval with unknown end.
+        assertEquals(
+            null,
+            SkipSegmentMerger.guardedSkipTargetMs(
+                positionMs = 1_390_000L,
+                segmentEndMs = 1_440_000L,
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, null)),
+            ),
+        )
+        // Seek guard: once position is past a protected interval's known end, skipping is allowed.
+        assertEquals(
+            1_440_000L,
+            SkipSegmentMerger.guardedSkipTargetMs(
+                positionMs = 1_415_000L,
+                segmentEndMs = 1_440_000L,
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
+            ),
+        )
+        // Seek guard: protected start equal to current position blocks the skip completely.
         assertEquals(
             null,
             SkipSegmentMerger.guardedSkipTargetMs(
                 positionMs = 1_380_000L,
                 segmentEndMs = 1_440_000L,
-                protectedStartsMs = listOf(1_380_000L),
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
             ),
         )
-        // Protected start after segment end leaves segment end unchanged.
+        // Seek guard: protected start after segment end leaves segment end unchanged.
         assertEquals(
             1_320_000L,
             SkipSegmentMerger.guardedSkipTargetMs(
                 positionMs = 1_270_000L,
                 segmentEndMs = 1_320_000L,
-                protectedStartsMs = listOf(1_380_000L),
+                protectedIntervals = listOf(ProtectedInterval(1_380_000L, 1_410_000L)),
             ),
         )
-        // protectedSceneStartsMs includes both declared protected scenes and gaps between remote credits.
-        val starts = SkipSegmentMerger.protectedSceneStartsMs(
+        // protectedIntervals includes both declared protected scenes and gaps between remote credits.
+        val intervals = SkipSegmentMerger.protectedIntervals(
             listOf(
                 seg(THE_INTRO_DB, CREDITS, 1_200_000, 1_250_000),
                 seg(THE_INTRO_DB, CREDITS, 1_280_000, 1_350_000),
                 scene(CHAPTERS, 1_380_000, 1_410_000),
             ),
         )
-        assertEquals(listOf(1_250_000L, 1_380_000L), starts)
+        assertEquals(
+            listOf(
+                ProtectedInterval(1_250_000L, 1_280_000L),
+                ProtectedInterval(1_380_000L, 1_410_000L),
+            ),
+            intervals,
+        )
     }
 }

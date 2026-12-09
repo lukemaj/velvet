@@ -64,32 +64,79 @@ object SkipSegmentMerger {
     }
 
     /**
-     * Collects the start timestamp (ms) of every protected scene from [evidence], including both
-     * declared [SkipEvidence.ProtectedScene]s and gaps between credits spans of a remote source.
+     * Collects every protected scene interval from [evidence], including both declared
+     * [SkipEvidence.ProtectedScene]s and gaps between credits spans of a remote source.
      */
-    fun protectedSceneStartsMs(evidence: List<SkipEvidence>): List<Long> {
+    fun protectedIntervals(evidence: List<SkipEvidence>): List<ProtectedInterval> {
         val otherCut = evidence.any { it is SkipEvidence.OtherCut }
         val segments = evidence.filterIsInstance<SkipEvidence.Segment>()
             .filterNot { otherCut && it.source == SkipSource.INTRO_DB && it.type == SkipSegmentType.CREDITS }
-        return protectedScenes(evidence, segments).map { it.startMs }.distinct()
+        return protectedScenes(evidence, segments)
+            .map { ProtectedInterval(startMs = it.startMs, endMs = it.endMs) }
+            .distinct()
+    }
+
+    /**
+     * Shapes a skip range `[startMs, endMs]` against all known [protectedIntervals]:
+     * - (a) cuts `end` at the earliest protected start after `start`;
+     * - (b) if `start` lies inside a protected interval with a known end, moves `start` to that
+     *   end (dropping the range if `< MIN_SEGMENT_MS` remains);
+     * - (c) if `start` lies inside a protected interval with unknown end (or a zero-extent
+     *   protected marker right at `start`), drops it.
+     */
+    fun guardSkipRange(
+        startMs: Long,
+        endMs: Long,
+        protectedIntervals: List<ProtectedInterval>,
+    ): Pair<Long, Long>? {
+        if (endMs - startMs < MIN_SEGMENT_MS) return null
+        var start = startMs
+        var end = endMs
+        val ordered = protectedIntervals.sortedBy { it.startMs }
+        for (interval in ordered) {
+            if (end - start < MIN_SEGMENT_MS) return null
+            val pStart = interval.startMs
+            val pEnd = interval.endMs
+            when {
+                pStart > start && pStart < end -> end = pStart
+                start >= pStart && pEnd == null -> return null
+                start == pStart && pEnd == pStart -> return null
+                start >= pStart && pEnd != null && start < pEnd -> start = pEnd
+            }
+        }
+        if (end - start < MIN_SEGMENT_MS) return null
+        for (interval in ordered) {
+            val pStart = interval.startMs
+            val pEnd = interval.endMs
+            if (pStart >= start && pStart < end) {
+                end = pStart
+            } else if (start >= pStart && (pEnd == null || start < pEnd)) {
+                return null
+            }
+        }
+        return if (end - start >= MIN_SEGMENT_MS) start to end else null
     }
 
     /**
      * Final seek-time guard shared by every skip path (normal, pending refresh, and pre-skip sync).
-     * Caps [segmentEndMs] at the earliest known protected scene start at or after [positionMs],
-     * returning null when no forward seek target remains clear of protected scenes.
+     * Refuses to skip while [positionMs] lies inside any known protected interval, and caps
+     * [segmentEndMs] at the earliest known protected start at or after [positionMs].
      */
     fun guardedSkipTargetMs(
         positionMs: Long,
         segmentEndMs: Long,
-        protectedStartsMs: List<Long>,
+        protectedIntervals: List<ProtectedInterval>,
     ): Long? {
         if (segmentEndMs <= positionMs) return null
-        val earliestProtected = protectedStartsMs
-            .asSequence()
-            .filter { it >= positionMs }
-            .minOrNull()
-        val target = if (earliestProtected != null) minOf(segmentEndMs, earliestProtected) else segmentEndMs
+        var target = segmentEndMs
+        for (interval in protectedIntervals) {
+            val pStart = interval.startMs
+            val pEnd = interval.endMs
+            if (positionMs >= pStart && (pEnd == null || positionMs < pEnd)) return null
+            if (pStart >= positionMs && pStart < target) {
+                target = pStart
+            }
+        }
         return target.takeIf { it > positionMs }
     }
 

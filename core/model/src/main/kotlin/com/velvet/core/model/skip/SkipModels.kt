@@ -119,10 +119,16 @@ data class SkipQuery(
     data class KitsuEpisode(val kitsuId: Long, val episode: Int)
 }
 
+/** A protected scene interval that no skip may cross or start inside; a null [endMs] means unknown end. */
+data class ProtectedInterval(
+    val startMs: Long,
+    val endMs: Long? = null,
+)
+
 data class SkipSegments(
     val segments: List<SkipSegment>,
     /** Sources that failed (network, HTTP error, bad body); their absence is not "no segments". */
     val failedSources: Set<SkipSource> = emptySet(),
-    /** Start timestamps (ms) of protected scenes known from all evidence in this lookup. */
-    val protectedStartsMs: List<Long> = emptyList(),
+    /** Protected scene intervals known from all evidence in this lookup. */
+    val protectedIntervals: List<ProtectedInterval> = emptyList(),
 )

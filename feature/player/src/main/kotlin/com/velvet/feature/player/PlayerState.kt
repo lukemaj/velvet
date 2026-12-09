@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.skip.ContainerChapter
+import com.velvet.core.model.skip.ProtectedInterval
 import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegmentMerger
@@ -208,7 +209,7 @@ class PlayerState(
     private var loadedSkipEngine: PlayerEngine? = null
     private var loadedSkipDurationMs: Long = 0L
     private var loadedSkipChapters: List<ContainerChapter> = emptyList()
-    private var loadedProtectedStartsMs: List<Long> = emptyList()
+    private var loadedProtectedIntervals: List<ProtectedInterval> = emptyList()
     private var lastSyncedOffsetKey: SubtitleOffsetKey? = null
     private var lastSyncedOffsetEngine: PlayerEngine? = null
     private var pendingSubtitlePick: Pair<PlayerEngine, com.velvet.core.model.tracks.TrackRef?>? = null
@@ -716,7 +717,7 @@ class PlayerState(
         loadedSkipEngine = null
         loadedSkipDurationMs = 0L
         loadedSkipChapters = emptyList()
-        loadedProtectedStartsMs = emptyList()
+        loadedProtectedIntervals = emptyList()
         lastPromptedSegment = null
         dismissSkipPrompt()
         setGuardedSkipSegments(current.skipSegments)
@@ -759,7 +760,7 @@ class PlayerState(
         if (dur <= 0L) {
             if (skipSegments.isNotEmpty() && chapters != loadedSkipChapters) {
                 setGuardedSkipSegments(
-                    reconcilePendingSkipSegments(skipSegments, chapters, durationMs = 0L, allKnownProtectedStartsMs()),
+                    reconcilePendingSkipSegments(skipSegments, chapters, durationMs = 0L, allKnownProtectedIntervals()),
                 )
                 updateActiveSegment(positionMs)
             }
@@ -786,7 +787,7 @@ class PlayerState(
         // Never leave a wider stale remote-only segment active while a chapter/duration refresh is pending.
         if (skipSegments.isNotEmpty()) {
             setGuardedSkipSegments(
-                reconcilePendingSkipSegments(skipSegments, chapters, dur, allKnownProtectedStartsMs()),
+                reconcilePendingSkipSegments(skipSegments, chapters, dur, allKnownProtectedIntervals()),
             )
             updateActiveSegment(positionMs)
         }
@@ -806,8 +807,8 @@ class PlayerState(
                 updateActiveSegment(positionMs)
                 return@launch
             }
-            if (fetched.protectedStartsMs.isNotEmpty()) {
-                loadedProtectedStartsMs = (loadedProtectedStartsMs + fetched.protectedStartsMs).distinct()
+            if (fetched.protectedIntervals.isNotEmpty()) {
+                loadedProtectedIntervals = (loadedProtectedIntervals + fetched.protectedIntervals).distinct()
             }
             val nextSegments = if (fetched.segments.isNotEmpty() || loaded.skipSegments.isEmpty()) {
                 fetched.segments
@@ -820,42 +821,37 @@ class PlayerState(
     }
 
     /**
-     * Shapes [raw] against all currently known protected scene starts: cuts every segment's end at
-     * the earliest known protected start at or after its own start and drops any remainder so no
-     * Skip button is ever offered past a protected scene start.
+     * Shapes [raw] against all currently known protected scene intervals: cuts every segment's end
+     * at the earliest protected start after its start, shifts any segment starting inside a known
+     * protected interval past that interval's end, and drops any segment starting inside a
+     * protected interval with unknown end or leaving less than [SkipSegmentMerger.MIN_SEGMENT_MS].
      */
     private fun setGuardedSkipSegments(raw: List<SkipSegment>) {
-        skipSegments = guardSkipSegments(raw, allKnownProtectedStartsMs())
+        skipSegments = guardSkipSegments(raw, allKnownProtectedIntervals())
     }
 
     private fun guardSkipSegments(
         segments: List<SkipSegment>,
-        protectedStartsMs: List<Long>,
+        protectedIntervals: List<ProtectedInterval>,
     ): List<SkipSegment> {
-        if (segments.isEmpty() || protectedStartsMs.isEmpty()) return segments
+        if (segments.isEmpty() || protectedIntervals.isEmpty()) return segments
         return segments.mapNotNull { seg ->
-            val guardedEnd = SkipSegmentMerger.guardedSkipTargetMs(seg.startMs, seg.endMs, protectedStartsMs)
+            val (start, end) = SkipSegmentMerger.guardSkipRange(seg.startMs, seg.endMs, protectedIntervals)
                 ?: return@mapNotNull null
-            if (guardedEnd - seg.startMs < SkipSegmentMerger.MIN_SEGMENT_MS) {
-                null
-            } else if (guardedEnd == seg.endMs) {
-                seg
-            } else {
-                seg.copy(endMs = guardedEnd)
-            }
+            if (start == seg.startMs && end == seg.endMs) seg else seg.copy(startMs = start, endMs = end)
         }
     }
 
     /**
      * Reconciles already-loaded [existing] skip segments while a refreshed lookup is pending:
-     * only narrows or drops existing segments against incoming [chapters] and [protectedStartsMs],
+     * only narrows or drops existing segments against incoming [chapters] and [protectedIntervals],
      * never widens them or surfaces new unverified segments before the full lookup returns.
      */
     private fun reconcilePendingSkipSegments(
         existing: List<SkipSegment>,
         chapters: List<ContainerChapter>,
         durationMs: Long,
-        protectedStartsMs: List<Long>,
+        protectedIntervals: List<ProtectedInterval>,
     ): List<SkipSegment> {
         val knownDur = durationMs.takeIf { it > 0L }
         val existingByType = mutableMapOf<SkipSegmentType, MutableList<SkipSegment>>()
@@ -876,45 +872,45 @@ class PlayerState(
             }
         }
         val chapterEv = SkipSegmentMerger.chapterEvidence(chapters, knownDur)
-        val protectedEv = protectedStartsMs.map { startMs ->
-            SkipEvidence.ProtectedScene(source = SkipSource.THE_INTRO_DB, startMs = startMs, endMs = null)
+        val protectedEv = protectedIntervals.map { interval ->
+            SkipEvidence.ProtectedScene(
+                source = SkipSource.THE_INTRO_DB,
+                startMs = interval.startMs,
+                endMs = interval.endMs,
+            )
         }
-        val allProtectedStarts = (protectedStartsMs + SkipSegmentMerger.protectedSceneStartsMs(chapterEv)).distinct()
+        val allProtected = (protectedIntervals + SkipSegmentMerger.protectedIntervals(chapterEv)).distinct()
         val merged = SkipSegmentMerger.merge(typedEvidence + protectedEv + chapterEv, knownDur).flatMap { seg ->
             val resolvedEnd = seg.endMs ?: knownDur ?: return@flatMap emptyList()
             existingByType[seg.type].orEmpty().mapNotNull { prev ->
                 val start = maxOf(seg.startMs, prev.startMs)
                 val end = minOf(resolvedEnd, prev.endMs)
-                val guardedEnd = SkipSegmentMerger.guardedSkipTargetMs(start, end, allProtectedStarts)
+                val (guardedStart, guardedEnd) = SkipSegmentMerger.guardSkipRange(start, end, allProtected)
                     ?: return@mapNotNull null
-                if (guardedEnd - start >= SkipSegmentMerger.MIN_SEGMENT_MS) {
-                    SkipSegment(startMs = start, endMs = guardedEnd, label = skipSegmentLabelOf(seg.type))
-                } else {
-                    null
-                }
+                SkipSegment(startMs = guardedStart, endMs = guardedEnd, label = skipSegmentLabelOf(seg.type))
             }
         }.distinct()
         val guardedUntyped = untyped.mapNotNull { seg ->
             val clampedEnd = if (knownDur != null) minOf(seg.endMs, knownDur) else seg.endMs
-            val guardedEnd = SkipSegmentMerger.guardedSkipTargetMs(seg.startMs, clampedEnd, allProtectedStarts)
+            val (guardedStart, guardedEnd) = SkipSegmentMerger.guardSkipRange(seg.startMs, clampedEnd, allProtected)
                 ?: return@mapNotNull null
-            seg.copy(endMs = guardedEnd)
+            seg.copy(startMs = guardedStart, endMs = guardedEnd)
         }
         return (merged + guardedUntyped).sortedBy { it.startMs }
     }
 
-    private fun allKnownProtectedStartsMs(): List<Long> {
+    private fun allKnownProtectedIntervals(): List<ProtectedInterval> {
         val currentChapters = engine?.chapters.orEmpty()
         val dur = engine?.measuredDurationMs?.takeIf { it > 0L } ?: durationMs.takeIf { it > 0L }
         val fromChapters = buildList {
             if (currentChapters.isNotEmpty()) {
-                addAll(SkipSegmentMerger.protectedSceneStartsMs(SkipSegmentMerger.chapterEvidence(currentChapters, dur)))
+                addAll(SkipSegmentMerger.protectedIntervals(SkipSegmentMerger.chapterEvidence(currentChapters, dur)))
             }
             if (loadedSkipChapters.isNotEmpty() && loadedSkipChapters != currentChapters) {
-                addAll(SkipSegmentMerger.protectedSceneStartsMs(SkipSegmentMerger.chapterEvidence(loadedSkipChapters, dur)))
+                addAll(SkipSegmentMerger.protectedIntervals(SkipSegmentMerger.chapterEvidence(loadedSkipChapters, dur)))
             }
         }
-        return (loadedProtectedStartsMs + fromChapters).distinct()
+        return (loadedProtectedIntervals + fromChapters).distinct()
     }
 
     private fun skipSegmentTypeOf(label: String): SkipSegmentType? = when (label.trim().lowercase()) {
@@ -1172,7 +1168,7 @@ class PlayerState(
         val pos = positionMs
         val active = activeSegment(pos, skipSegments)
         val targetMs = active?.let {
-            SkipSegmentMerger.guardedSkipTargetMs(pos, it.endMs, allKnownProtectedStartsMs())
+            SkipSegmentMerger.guardedSkipTargetMs(pos, it.endMs, allKnownProtectedIntervals())
         }
         if (active == null || targetMs == null) {
             dismissSkipPrompt()

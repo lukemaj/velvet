@@ -113,7 +113,7 @@ class AppGraph(context: Context) {
             val loaded = skipSegmentRepository.load(query)
             com.velvet.feature.api.LoadedSkipSegments(
                 segments = loaded.segments.mapNotNull { it.toUiSkipSegment(query.durationMs) },
-                protectedStartsMs = loaded.protectedStartsMs,
+                protectedIntervals = loaded.protectedIntervals,
             )
         }
     }
