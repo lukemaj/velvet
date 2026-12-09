@@ -36,8 +36,9 @@ import androidx.room.migration.Migration
         SyncMetadataEntity::class,
         TitleTrackMemoryEntity::class,
         SubtitleOffsetEntity::class,
+        KitsuMalCacheEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class VelvetDataDatabase : RoomDatabase() {
@@ -53,10 +54,11 @@ abstract class VelvetDataDatabase : RoomDatabase() {
     abstract fun syncMetadataDao(): SyncMetadataDao
     abstract fun titleTrackMemoryDao(): TitleTrackMemoryDao
     abstract fun subtitleOffsetDao(): SubtitleOffsetDao
+    abstract fun kitsuMalCacheDao(): KitsuMalCacheDao
 
     companion object {
         const val DB_NAME = "velvet_data.db"
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_2_3, MIGRATION_3_4)
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         fun create(context: Context): VelvetDataDatabase =
             Room.databaseBuilder(

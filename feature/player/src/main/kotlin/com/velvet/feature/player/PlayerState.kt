@@ -6,7 +6,13 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.ContainerChapter
+import com.velvet.core.model.skip.ProtectedInterval
+import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
+import com.velvet.core.model.skip.SkipSegmentMerger
+import com.velvet.core.model.skip.SkipSegmentType
+import com.velvet.core.model.skip.SkipSource
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.subtitles.SubtitleOffsetSteps
 import com.velvet.core.model.tracks.LiveAudioTrack
@@ -202,6 +208,8 @@ class PlayerState(
     private var lastPromptedSegment: SkipSegment? = null
     private var loadedSkipEngine: PlayerEngine? = null
     private var loadedSkipDurationMs: Long = 0L
+    private var loadedSkipChapters: List<ContainerChapter> = emptyList()
+    private var loadedProtectedIntervals: List<ProtectedInterval> = emptyList()
     private var lastSyncedOffsetKey: SubtitleOffsetKey? = null
     private var lastSyncedOffsetEngine: PlayerEngine? = null
     private var pendingSubtitlePick: Pair<PlayerEngine, com.velvet.core.model.tracks.TrackRef?>? = null
@@ -384,7 +392,7 @@ class PlayerState(
                 return@launch nav.close(this@PlayerState)
             }
             item = withLatestOriginalLanguage(loaded)
-            skipSegments = loaded.skipSegments
+            setGuardedSkipSegments(loaded.skipSegments)
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             if (released || !isActive) return@launch
             // Re-read the cached original language after the suspending track-memory lookup so
@@ -708,9 +716,11 @@ class PlayerState(
         skipLoadJob?.cancel()
         loadedSkipEngine = null
         loadedSkipDurationMs = 0L
+        loadedSkipChapters = emptyList()
+        loadedProtectedIntervals = emptyList()
         lastPromptedSegment = null
         dismissSkipPrompt()
-        skipSegments = current.skipSegments
+        setGuardedSkipSegments(current.skipSegments)
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         // A jump the viewer made is where they asked to be. It is not a record to be weighed
         // against this TV's, nor a resume point to be dropped for being a few seconds in.
@@ -746,27 +756,176 @@ class PlayerState(
         val e = engine ?: return
         val loaded = item ?: return
         val dur = e.measuredDurationMs
-        if (dur <= 0L) return
-        if (e === loadedSkipEngine && dur == loadedSkipDurationMs) return
+        val chapters = e.chapters
+        if (dur <= 0L) {
+            if (skipSegments.isNotEmpty() && chapters != loadedSkipChapters) {
+                setGuardedSkipSegments(
+                    reconcilePendingSkipSegments(skipSegments, chapters, durationMs = 0L, allKnownProtectedIntervals()),
+                )
+                updateActiveSegment(positionMs)
+            }
+            return
+        }
+        if (e === loadedSkipEngine && dur == loadedSkipDurationMs && chapters == loadedSkipChapters) return
         val ep = if (season != null && episode != null) SkipQuery.Episode(season!!, episode!!) else null
         val anime = loaded.malId?.let { SkipQuery.AnimeEpisode(it, episode ?: 1) }
-        if (loaded.imdbId == null && anime == null) {
+        val kitsu = if (anime == null) {
+            loaded.kitsuId?.let { SkipQuery.KitsuEpisode(it, loaded.kitsuEpisode ?: episode ?: 1) }
+        } else {
+            null
+        }
+        if (loaded.imdbId == null && anime == null && kitsu == null && chapters.isEmpty()) {
             loadedSkipEngine = e
             loadedSkipDurationMs = dur
+            loadedSkipChapters = chapters
             return
         }
         loadedSkipEngine = e
         loadedSkipDurationMs = dur
+        loadedSkipChapters = chapters
         skipLoadJob?.cancel()
-        val query = SkipQuery(imdbId = loaded.imdbId, episode = ep, anime = anime, durationMs = dur)
+        // Never leave a wider stale remote-only segment active while a chapter/duration refresh is pending.
+        if (skipSegments.isNotEmpty()) {
+            setGuardedSkipSegments(
+                reconcilePendingSkipSegments(skipSegments, chapters, dur, allKnownProtectedIntervals()),
+            )
+            updateActiveSegment(positionMs)
+        }
+        val query = SkipQuery(
+            imdbId = loaded.imdbId,
+            episode = ep,
+            anime = anime,
+            durationMs = dur,
+            kitsu = kitsu,
+            chapters = chapters,
+        )
         skipLoadJob = scope.launch {
-            val fetched = runCatching { data.skipSegments.load(query) }.getOrNull() ?: return@launch
+            val fetched = runCatching { data.skipSegments.loadWithProtected(query) }.getOrNull()
             if (engine !== e) return@launch
-            if (fetched.isNotEmpty() || loaded.skipSegments.isEmpty()) {
-                skipSegments = fetched
+            if (fetched == null) {
+                setGuardedSkipSegments(skipSegments)
                 updateActiveSegment(positionMs)
+                return@launch
+            }
+            if (fetched.protectedIntervals.isNotEmpty()) {
+                loadedProtectedIntervals = (loadedProtectedIntervals + fetched.protectedIntervals).distinct()
+            }
+            val nextSegments = if (fetched.segments.isNotEmpty() || loaded.skipSegments.isEmpty()) {
+                fetched.segments
+            } else {
+                skipSegments
+            }
+            setGuardedSkipSegments(nextSegments)
+            updateActiveSegment(positionMs)
+        }
+    }
+
+    /**
+     * Shapes [raw] against all currently known protected scene intervals: cuts every segment's end
+     * at the earliest protected start after its start, shifts any segment starting inside a known
+     * protected interval past that interval's end, and drops any segment starting inside a
+     * protected interval with unknown end or leaving less than [SkipSegmentMerger.MIN_SEGMENT_MS].
+     */
+    private fun setGuardedSkipSegments(raw: List<SkipSegment>) {
+        skipSegments = guardSkipSegments(raw, allKnownProtectedIntervals())
+    }
+
+    private fun guardSkipSegments(
+        segments: List<SkipSegment>,
+        protectedIntervals: List<ProtectedInterval>,
+    ): List<SkipSegment> {
+        if (segments.isEmpty() || protectedIntervals.isEmpty()) return segments
+        return segments.mapNotNull { seg ->
+            val (start, end) = SkipSegmentMerger.guardSkipRange(seg.startMs, seg.endMs, protectedIntervals)
+                ?: return@mapNotNull null
+            if (start == seg.startMs && end == seg.endMs) seg else seg.copy(startMs = start, endMs = end)
+        }
+    }
+
+    /**
+     * Reconciles already-loaded [existing] skip segments while a refreshed lookup is pending:
+     * only narrows or drops existing segments against incoming [chapters] and [protectedIntervals],
+     * never widens them or surfaces new unverified segments before the full lookup returns.
+     */
+    private fun reconcilePendingSkipSegments(
+        existing: List<SkipSegment>,
+        chapters: List<ContainerChapter>,
+        durationMs: Long,
+        protectedIntervals: List<ProtectedInterval>,
+    ): List<SkipSegment> {
+        val knownDur = durationMs.takeIf { it > 0L }
+        val existingByType = mutableMapOf<SkipSegmentType, MutableList<SkipSegment>>()
+        val typedEvidence = mutableListOf<SkipEvidence>()
+        val untyped = mutableListOf<SkipSegment>()
+        for (seg in existing) {
+            val type = skipSegmentTypeOf(seg.label)
+            if (type != null) {
+                existingByType.getOrPut(type) { mutableListOf() } += seg
+                typedEvidence += SkipEvidence.Segment(
+                    source = SkipSource.THE_INTRO_DB,
+                    type = type,
+                    startMs = seg.startMs,
+                    endMs = seg.endMs,
+                )
+            } else {
+                untyped += seg
             }
         }
+        val chapterEv = SkipSegmentMerger.chapterEvidence(chapters, knownDur)
+        val protectedEv = protectedIntervals.map { interval ->
+            SkipEvidence.ProtectedScene(
+                source = SkipSource.THE_INTRO_DB,
+                startMs = interval.startMs,
+                endMs = interval.endMs,
+            )
+        }
+        val allProtected = (protectedIntervals + SkipSegmentMerger.protectedIntervals(chapterEv)).distinct()
+        val merged = SkipSegmentMerger.merge(typedEvidence + protectedEv + chapterEv, knownDur).flatMap { seg ->
+            val resolvedEnd = seg.endMs ?: knownDur ?: return@flatMap emptyList()
+            existingByType[seg.type].orEmpty().mapNotNull { prev ->
+                val start = maxOf(seg.startMs, prev.startMs)
+                val end = minOf(resolvedEnd, prev.endMs)
+                val (guardedStart, guardedEnd) = SkipSegmentMerger.guardSkipRange(start, end, allProtected)
+                    ?: return@mapNotNull null
+                SkipSegment(startMs = guardedStart, endMs = guardedEnd, label = skipSegmentLabelOf(seg.type))
+            }
+        }.distinct()
+        val guardedUntyped = untyped.mapNotNull { seg ->
+            val clampedEnd = if (knownDur != null) minOf(seg.endMs, knownDur) else seg.endMs
+            val (guardedStart, guardedEnd) = SkipSegmentMerger.guardSkipRange(seg.startMs, clampedEnd, allProtected)
+                ?: return@mapNotNull null
+            seg.copy(startMs = guardedStart, endMs = guardedEnd)
+        }
+        return (merged + guardedUntyped).sortedBy { it.startMs }
+    }
+
+    private fun allKnownProtectedIntervals(): List<ProtectedInterval> {
+        val currentChapters = engine?.chapters.orEmpty()
+        val dur = engine?.measuredDurationMs?.takeIf { it > 0L } ?: durationMs.takeIf { it > 0L }
+        val fromChapters = buildList {
+            if (currentChapters.isNotEmpty()) {
+                addAll(SkipSegmentMerger.protectedIntervals(SkipSegmentMerger.chapterEvidence(currentChapters, dur)))
+            }
+            if (loadedSkipChapters.isNotEmpty() && loadedSkipChapters != currentChapters) {
+                addAll(SkipSegmentMerger.protectedIntervals(SkipSegmentMerger.chapterEvidence(loadedSkipChapters, dur)))
+            }
+        }
+        return (loadedProtectedIntervals + fromChapters).distinct()
+    }
+
+    private fun skipSegmentTypeOf(label: String): SkipSegmentType? = when (label.trim().lowercase()) {
+        "skip intro" -> SkipSegmentType.INTRO
+        "skip recap" -> SkipSegmentType.RECAP
+        "skip credits" -> SkipSegmentType.CREDITS
+        "skip preview" -> SkipSegmentType.PREVIEW
+        else -> null
+    }
+
+    private fun skipSegmentLabelOf(type: SkipSegmentType): String = when (type) {
+        SkipSegmentType.INTRO -> "Skip intro"
+        SkipSegmentType.RECAP -> "Skip recap"
+        SkipSegmentType.CREDITS -> "Skip credits"
+        SkipSegmentType.PREVIEW -> "Skip preview"
     }
 
     private fun offsetKeyFor(track: LiveTextTrack): SubtitleOffsetKey? {
@@ -842,9 +1001,10 @@ class PlayerState(
     }
 
     private fun showSkipPrompt(active: SkipSegment) {
+        val keepFocus = skipPromptVisible && skipPromptFocused && lastPromptedSegment?.label == active.label
         lastPromptedSegment = active
         skipPromptVisible = true
-        skipPromptFocused = false
+        skipPromptFocused = keepFocus
         armSkipPromptHide()
     }
 
@@ -1003,9 +1163,14 @@ class PlayerState(
     }
 
     private fun skipSegment() {
+        syncPlaybackMetadata()
+        setGuardedSkipSegments(skipSegments)
         val pos = positionMs
         val active = activeSegment(pos, skipSegments)
-        if (active == null || active.endMs <= pos) {
+        val targetMs = active?.let {
+            SkipSegmentMerger.guardedSkipTargetMs(pos, it.endMs, allKnownProtectedIntervals())
+        }
+        if (active == null || targetMs == null) {
             dismissSkipPrompt()
             segment = active
             if (active == null) lastPromptedSegment = null
@@ -1014,8 +1179,8 @@ class PlayerState(
         }
         dismissSkipPrompt()
         segment = active
-        engine?.seekTo(active.endMs)
-        engine?.let { jumped(it, active.endMs) }
+        engine?.seekTo(targetMs)
+        engine?.let { jumped(it, targetMs) }
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
         focus.focus(TIMELINE)

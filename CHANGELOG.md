@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.6] - 2026-12-09
+
+### Changed
+
+- Milestone 4 skip follow-ups: read MKV/MP4 container chapters and map Kitsu ids to MyAnimeList ids for AniSkip (#19, #20)
+
 ## [0.4.5] - 2026-12-09
 
 ### Changed

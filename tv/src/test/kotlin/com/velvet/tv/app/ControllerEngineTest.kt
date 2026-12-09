@@ -480,6 +480,29 @@ class ControllerEngineTest {
     }
 
     @Test
+    fun controllerEngineForwardsContainerChaptersFromControllerUiState() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val engine = engine(player, startMs = 0L)
+        runCurrent()
+        assertEquals(emptyList<com.velvet.core.model.skip.ContainerChapter>(), engine.chapters)
+
+        val expected = listOf(
+            com.velvet.core.model.skip.ContainerChapter.fromMs("Opening", 0L, 4_000L),
+            com.velvet.core.model.skip.ContainerChapter.fromMs("Episode", 4_000L, 20_000L),
+        )
+        player.uiState.value = PlayerUiState(
+            status = "READY",
+            playbackState = Player.STATE_READY,
+            durationMs = 20_000L,
+            chapters = expected,
+        )
+        runCurrent()
+        assertEquals(expected, engine.chapters)
+        assertEquals(20_000L, engine.measuredDurationMs)
+        engine.release()
+    }
+
+    @Test
     fun controllerEnginePassesExternalSubtitlesIntoPlaybackRequestEvenWhenInitiallyDisabled() = runTest(UnconfinedTestDispatcher()) {
         val player = Stub()
         val subs = listOf(
