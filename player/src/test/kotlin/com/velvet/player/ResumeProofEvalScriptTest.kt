@@ -10,9 +10,9 @@ import org.junit.Test
 class ResumeProofEvalScriptTest {
     private val script = File(System.getProperty("user.dir")).resolve("../scripts/bench/resume-proof-eval.sh").canonicalFile
 
-    private fun run(log: String, saved: String): Pair<Int, String> {
+    private fun run(log: String, saved: String, oldPid: String = "4100", newPid: String = "5200"): Pair<Int, String> {
         val file = File.createTempFile("relaunch", ".log").apply { writeText(log); deleteOnExit() }
-        val process = ProcessBuilder("bash", script.path, file.path, "fx", saved).redirectErrorStream(true).start()
+        val process = ProcessBuilder("bash", script.path, file.path, "fx", saved, oldPid, newPid).redirectErrorStream(true).start()
         process.waitFor(20, TimeUnit.SECONDS)
         return process.exitValue() to process.inputStream.bufferedReader().readText()
     }
@@ -59,5 +59,19 @@ class ResumeProofEvalScriptTest {
         val (code, out) = run(log("102.950").lines().filterNot { "EXPIRED_URL" in it }.joinToString("\n"), "20196")
         assertTrue(out, out.contains("404/410"))
         assertEquals(1, code)
+    }
+
+    @Test
+    fun anEmptyNewPidFails() {
+        val (code, out) = run(log("102.950"), "20196", newPid = "")
+        assertTrue(out, out.contains("PID missing"))
+        assertEquals(1, code)
+    }
+
+    @Test
+    fun twoProcessesOrTheKilledPidFail() {
+        assertEquals(1, run(log("102.950"), "20196", newPid = "5200 5300").first)
+        assertEquals(1, run(log("102.950"), "20196", oldPid = "4100", newPid = "4100").first)
+        assertEquals(1, run(log("102.950"), "20196", oldPid = "").first)
     }
 }

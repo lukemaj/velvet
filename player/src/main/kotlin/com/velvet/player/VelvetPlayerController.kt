@@ -112,6 +112,8 @@ class VelvetPlayerController(
 
     private var surfaceView: SurfaceView? = null
     private var subtitleView: SubtitleView? = null
+    /** Where cues are shown (the attached SubtitleView); replaceable in tests. */
+    internal var cueDisplay: (List<androidx.media3.common.text.Cue>) -> Unit = { subtitleView?.setCues(it) }
 
     private var player: ExoPlayer? = null
     private var trackSelector: DefaultTrackSelector? = null
@@ -136,6 +138,7 @@ class VelvetPlayerController(
     private var ttffMs: Long? = null
     private var rebufferCount: Int = 0
     private var subtitleCuesObserved: Int = 0
+    private val cueCounter = SubtitleCueCounter()
     private var pcmRetryCount: Int = 0
     private var pcmFallbackActive: Boolean = false
     private var expiredUrlRecoveries: Int = 0
@@ -158,6 +161,8 @@ class VelvetPlayerController(
             }
         },
     )
+    /** Bumped whenever the player is released, so callbacks from an older player are ignored. */
+    @Volatile private var playerGeneration: Int = 0
     @Volatile private var firstRenderNs: Long = -1L
     @Volatile private var secondRenderNs: Long = -1L
     private var audioPlayoutStartNs: Long = -1L
@@ -338,6 +343,7 @@ class VelvetPlayerController(
         forcePcm: Boolean,
     ) {
         releasePlayerOnly()
+        val generation = playerGeneration
 
         val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
         val abortable = AbortableCallFactory(requestHeaders = requestHeaders)
@@ -355,7 +361,7 @@ class VelvetPlayerController(
         val observingCodecFactory = ObservingMediaCodecAdapterFactory(
             context = appContext,
             observer = { _, renderTimeNs ->
-                onHardwareFrameRendered(renderTimeNs)
+                onHardwareFrameRendered(generation, renderTimeNs)
             },
             selfCheckInjectGapMs = if (forcePcm) 0 else request.selfCheckInjectGapMs,
             onSelfCheckGapInjected = {
@@ -437,6 +443,7 @@ class VelvetPlayerController(
         )
         cancelPendingCooldown()
         transferListener?.onSeekOrSwitchStarted()
+        cueCounter.onSeekStarted()
         exo.seekTo(positionMs.coerceAtLeast(0L))
         logRedacted("SEEK fixture=${currentRequest?.fixtureId} targetMs=$positionMs")
     }
@@ -461,14 +468,16 @@ class VelvetPlayerController(
             metricsTracker.onPlayerReady(System.nanoTime())
         }
         if (!enabled) {
-            subtitleView?.setCues(emptyList())
+            cueDisplay(emptyList())
         }
         updateUiSnapshot(_uiState.value.status)
     }
 
     fun togglePlayPause() {
         val exo = player ?: return
-        if (exo.isPlaying) {
+        // playWhenReady is the user's intent; isPlaying is false while buffering, so it would
+        // turn a pause request during buffering into a play.
+        if (exo.playWhenReady) {
             val counters = readCounters()
             metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
             exo.pause()
@@ -485,6 +494,7 @@ class VelvetPlayerController(
             metricsTracker.onScoredWindowClosed(System.nanoTime(), counters.first, counters.second)
             windowClosed = true
             windowClosedNs = System.nanoTime()
+            cueCounter.onWindowClosed()
             logRedacted("WINDOW_CLOSED fixture=${currentRequest?.fixtureId}")
         }
         val report = writeTelemetryReport()
@@ -563,16 +573,22 @@ class VelvetPlayerController(
         }
     }
 
-    private fun onHardwareFrameRendered(renderTimeNs: Long) {
+    /** Codec callback thread. A frame from an older player generation (or a post that lands after a rebuild) is ignored. */
+    internal fun onHardwareFrameRendered(generation: Int, renderTimeNs: Long) {
+        if (generation != playerGeneration) return
         val callbackNowNs = System.nanoTime()
         if (firstRenderNs < 0L) {
             firstRenderNs = renderTimeNs
-            mainHandler.post { startup.onFrameRendered(renderTimeNs) }
+            mainHandler.post {
+                if (generation == playerGeneration) startup.onFrameRendered(renderTimeNs, System.nanoTime())
+            }
         } else if (secondRenderNs < 0L) {
             secondRenderNs = renderTimeNs
             mainHandler.post {
-                startup.onFrameRendered(renderTimeNs)
-                logStartupTimeline()
+                if (generation == playerGeneration) {
+                    startup.onFrameRendered(renderTimeNs, System.nanoTime())
+                    logStartupTimeline()
+                }
             }
         }
         val counters = readCounters()
@@ -666,6 +682,7 @@ class VelvetPlayerController(
     private fun startScoredWindowTimer(request: PlaybackRequest, startNs: Long) {
         if (request.windowSec <= 0 || windowTimerJob != null) return
         windowStartNs = startNs
+        cueCounter.onWindowStarted()
         windowTimerJob = scope.launch {
             logRedacted("WINDOW_START fixture=${request.fixtureId} windowSec=${request.windowSec} tailSec=${request.tailSec}")
             delay(request.windowSec * 1_000L)
@@ -826,7 +843,7 @@ class VelvetPlayerController(
         applySubtitleSelection(enabled = true, choice = choice, tracks = tracks)
     }
 
-    private val subtitleToggle = SubtitleToggle(
+    internal var subtitleToggle = SubtitleToggle(
         currentTextTracks = { textTrackOptions(player?.currentTracks) },
         apply = { enabled, choice -> applySubtitleSelection(enabled, choice, player?.currentTracks) },
     )
@@ -906,6 +923,7 @@ class VelvetPlayerController(
                         "cbLagMs=${TelemetryNumbers.fixed(metricsTracker.estimatedCallbackLagMs(), 1)} " +
                         "httpSteady=${report.httpSummary.steadyStateOpens} " +
                         "httpBack=${report.httpSummary.backwardJumps} cues=${report.subtitleCuesObserved} " +
+                        "cuesWindow=${cueCounter.inWindow} cuesAfterSeek=${cueCounter.inWindowAfterSeek} " +
                         "ttffMs=${report.ttffMs} expiredRec=${report.expiredUrlRecoveries} pcmRetry=${report.pcmRetryCount} " +
                         "selfCheckDetected=${report.selfCheckDetected}",
                 )
@@ -952,6 +970,7 @@ class VelvetPlayerController(
         ttffMs = null
         rebufferCount = 0
         subtitleCuesObserved = 0
+        cueCounter.reset()
         pcmRetryCount = 0
         pcmFallbackActive = false
         expiredUrlRecoveries = 0
@@ -991,6 +1010,9 @@ class VelvetPlayerController(
     }
 
     private fun releasePlayerOnly() {
+        playerGeneration++
+        // The old source's cues must not stay on screen over the next source.
+        cueDisplay(emptyList())
         callFactory?.abortAll()
         callFactory = null
         player?.let { exo ->
@@ -1021,6 +1043,17 @@ class VelvetPlayerController(
         }
         return null
     }
+
+    // Test seams: tests drive the controller's own listeners and read the state they set.
+    internal val playerListenerForTest: Player.Listener get() = playerListener
+    internal val analyticsListenerForTest: AnalyticsListener get() = analyticsListener
+    internal val playerForTest: ExoPlayer? get() = player
+    internal val trackSelectorForTest: DefaultTrackSelector? get() = trackSelector
+    internal val playerGenerationForTest: Int get() = playerGeneration
+    internal val firstRenderNsForTest: Long get() = firstRenderNs
+    internal val startupRevealedForTest: Boolean get() = startup.revealed
+    internal val scoredWindowStartNsForTest: Long get() = windowStartNs
+    internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1069,11 +1102,12 @@ class VelvetPlayerController(
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            subtitleView?.setCues(cueGroup.cues)
+            cueDisplay(cueGroup.cues)
             val hasVisibleCue = cueGroup.cues.any { !it.text.isNullOrBlank() || it.bitmap != null }
             if (hasVisibleCue) {
                 subtitleCuesObserved++
             }
+            cueCounter.onCues(hasVisibleCue)
         }
 
         override fun onPlayerError(error: PlaybackException) {

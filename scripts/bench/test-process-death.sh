@@ -100,7 +100,6 @@ for _ in $(seq 1 40); do
 done
 
 NEW_PID="$(adb -s "$TV_ADB" shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || true)"
-echo "RELAUNCH_PID new_pid=${NEW_PID} (old_pid=${OLD_PID})"
 adb -s "$TV_ADB" shell am force-stop "$PKG" || true
 
 if [[ "$RESUMED" -ne 1 ]]; then
@@ -111,6 +110,6 @@ echo "$LOGS" | grep -E "RELAUNCH_START|PREPARE|EXPIRED_URL|FIRST_FRAME|VIDEO_REV
 
 # 404/410 observed by the app, saved vs visible position, relaunch -> first visible video (strict parsing).
 EVAL_OK=0
-"$SCRIPT_DIR/resume-proof-eval.sh" "$RELAUNCH_LOG" "$FIXTURE_ID" "${SAVED_MS:-}" || EVAL_OK=1
+"$SCRIPT_DIR/resume-proof-eval.sh" "$RELAUNCH_LOG" "$FIXTURE_ID" "${SAVED_MS:-}" "$OLD_PID" "$NEW_PID" || EVAL_OK=1
 
-[[ "$EVAL_OK" -eq 0 && "$NEW_PID" != "$OLD_PID" ]]
+[[ "$EVAL_OK" -eq 0 ]]

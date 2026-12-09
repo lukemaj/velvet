@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.10] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 5: cue gate after seek, drop baseline at the visible frame, player-generation frame callbacks, play/pause by playWhenReady, PID gate, PCM retry re-awaits reveal, subtitle choice restored on relaunch, controller wiring tests
+
 ## [0.1.9] - 2026-12-09
 
 ### Changed

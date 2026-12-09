@@ -21,13 +21,8 @@ internal class OneShotPcmRetry(
     fun onAudioSinkFailure(positionMs: Long, nowNs: Long, nowMonoMs: Long, counters: Pair<Long, Long>): Boolean {
         if (used) return false
         used = true
-        tracker().onSeekOrTrackSwitchStarted(
-            nowNs = nowNs,
-            nowMonoMs = nowMonoMs,
-            countersRendered = counters.first,
-            countersDropped = counters.second,
-            recordSeekLatency = false,
-        )
+        // The rebuilt player's startup is covered again: the tracker waits for the reveal.
+        tracker().onRestart(nowNs, counters.first, counters.second)
         restartStartup()
         rebuild(positionMs)
         return true

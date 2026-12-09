@@ -39,7 +39,7 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
     private lateinit var resumeStore: PlaybackResumeStore
     private lateinit var debugConfigStore: DebugConfigStore
-    private lateinit var controller: VelvetPlayerController
+    internal lateinit var controller: VelvetPlayerController
     private val launchSequence = LaunchSequence()
 
     private lateinit var surfaceView: SurfaceView
@@ -114,7 +114,12 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                controller.setSubtitlesEnabled(!controller.uiState.value.subtitlesEnabled)
+                val enabled = !controller.uiState.value.subtitlesEnabled
+                controller.setSubtitlesEnabled(enabled)
+                debugConfigStore.getLastContentKey()?.let { key ->
+                    val language = debugConfigStore.getSubtitleChoice(key)?.language
+                    debugConfigStore.saveSubtitleChoice(key, enabled, language)
+                }
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
@@ -134,6 +139,7 @@ class MainActivity : AppCompatActivity() {
                 manualInputContainer.visibility = View.GONE
                 request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
                 debugConfigStore.saveLastContentKey(request.contentKey)
+                debugConfigStore.saveSubtitleChoice(request.contentKey, request.subtitlesEnabled, request.preferredSubtitleLanguage)
                 launchSequence.startNow { controller.start(request) }
                 return
             }
@@ -154,13 +160,19 @@ class MainActivity : AppCompatActivity() {
                         debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG),
                     ) ?: debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG)
                     manualInputContainer.visibility = View.GONE
+                    // An explicit extra wins; otherwise the relaunch restores the content's last subtitle choice.
+                    val savedSubtitles = debugConfigStore.getSubtitleChoice(lastKey)
                     controller.start(
                         PlaybackRequest(
                             fixtureId = TelemetryRedactor.sanitizeFixtureId(extras?.getString(EXTRA_FIXTURE_ID) ?: lastKey),
                             contentKey = lastKey,
                             source = saved.source,
                             serverConfig = serverCfg,
-                            subtitlesEnabled = extras?.getBoolean(EXTRA_SUBTITLES_ENABLED, false) ?: false,
+                            subtitlesEnabled = extras?.takeIf { it.containsKey(EXTRA_SUBTITLES_ENABLED) }
+                                ?.getBoolean(EXTRA_SUBTITLES_ENABLED)
+                                ?: savedSubtitles?.enabled
+                                ?: false,
+                            preferredSubtitleLanguage = extras?.getString(EXTRA_SUBTITLE_LANG) ?: savedSubtitles?.language,
                             windowSec = extras?.getInt(EXTRA_WINDOW_SEC, 0) ?: 0,
                             tailSec = extras?.getInt(EXTRA_TAIL_SEC, 10) ?: 10,
                             simulateExpiredUrl = simulateExpired,

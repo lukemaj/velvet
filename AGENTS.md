@@ -11,6 +11,7 @@ Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 3
 ```
 
 - Run unit and contract tests (`:core:model`, `:core:stremio`, `:core:storage`, `:player`) via `./gradlew testDebugUnitTest`.
+- Test a change to controller wiring through the real `VelvetPlayerController` with Robolectric (`player/src/test/kotlin/com/velvet/player/ControllerWiringTest.kt`), not only the extracted state classes.
 - Use the Google TV emulator (`velvet_googletv_34`) for build, install, and UI-flow checks only.
 - Run all 4K Dolby Vision, HDR10+, Dolby Atmos, memory (PSS), and smoothness proofs on the physical reference Google TV.
 

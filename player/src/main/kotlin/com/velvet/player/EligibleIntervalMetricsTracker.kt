@@ -35,8 +35,8 @@ class EligibleIntervalMetricsTracker(
     private var awaitingReveal: Boolean = false
     private var hiddenFrameRendered: Boolean = false
     private var revealNs: Long = -1L
-    private var revealRendered: Long = 0L
-    private var revealDropped: Long = 0L
+    /** Recent DecoderCounters samples (time, rendered, dropped) so an interval can open with the counters of its moment. */
+    private val counterHistory = ArrayDeque<LongArray>()
     private var readyNs: Long = -1L
     // Latest DecoderCounters sample taken at or before the cooldown boundary; an interval
     // opened at the boundary starts from it so drops after the boundary are never skipped.
@@ -93,12 +93,27 @@ class EligibleIntervalMetricsTracker(
         updateLatestCounters(countersRendered, countersDropped)
         awaitingReveal = false
         this.revealNs = revealNs
-        revealRendered = countersRendered
-        revealDropped = countersDropped
+        sample(revealNs, countersRendered, countersDropped)
         // A pause during startup moves the phase to EXCLUDED_PAUSED, so a paused player never opens here.
         if (phase == Phase.EXCLUDED_STARTUP && scoringArmed && hiddenFrameRendered) {
             openEligibleInterval(revealNs, countersRendered, countersDropped)
         }
+    }
+
+    /**
+     * The player was rebuilt (PCM one-shot retry): the new startup is covered again, so the
+     * tracker returns to waiting for the reveal, like at the start of a session.
+     */
+    @Synchronized
+    internal fun onRestart(nowNs: Long, countersRendered: Long, countersDropped: Long) {
+        updateLatestCounters(countersRendered, countersDropped)
+        sample(nowNs, countersRendered, countersDropped)
+        if (phase == Phase.EXCLUDED_POST_WINDOW) return
+        if (phase == Phase.ELIGIBLE) closeEligibleInterval(nowNs, countersRendered, countersDropped)
+        phase = Phase.EXCLUDED_STARTUP
+        awaitingReveal = true
+        hiddenFrameRendered = false
+        revealNs = -1L
     }
 
     @Synchronized
@@ -199,6 +214,7 @@ class EligibleIntervalMetricsTracker(
         onFrameRenderedCallbacks++
         recordCallbackDeliveryLag(callbackNowNs - renderTimeNs)
         updateLatestCounters(countersRendered, countersDropped)
+        sample(callbackNowNs, countersRendered, countersDropped)
         recordStartupTransition(renderTimeNs)
 
         val pending = pendingClose
@@ -220,9 +236,11 @@ class EligibleIntervalMetricsTracker(
                     if (revealNs >= 0L && renderTimeNs < revealNs) {
                         // Rendered while covered, delivered after the reveal: it became visible
                         // at the reveal, so scoring (and drop counting) starts there.
-                        openEligibleInterval(revealNs, revealRendered, revealDropped)
+                        openAt(revealNs, countersRendered, countersDropped)
                     } else {
-                        openEligibleInterval(renderTimeNs, countersRendered, countersDropped)
+                        // First visible frame: drops count from its render moment, not from this
+                        // (later) callback delivery.
+                        openAt(renderTimeNs, countersRendered, countersDropped)
                         lastFrameInIntervalNs = renderTimeNs
                     }
                 }
@@ -440,6 +458,17 @@ class EligibleIntervalMetricsTracker(
         return copy[copy.size / 2]
     }
 
+    private fun sample(timeNs: Long, rendered: Long, dropped: Long) {
+        counterHistory.addLast(longArrayOf(timeNs, rendered, dropped))
+        while (counterHistory.size > COUNTER_HISTORY) counterHistory.removeFirst()
+    }
+
+    /** Opens at [startNs] with the latest counter sample taken at or before it (else the given counters). */
+    private fun openAt(startNs: Long, countersRendered: Long, countersDropped: Long) {
+        val before = counterHistory.lastOrNull { it[0] <= startNs }
+        openEligibleInterval(startNs, before?.get(1) ?: countersRendered, before?.get(2) ?: countersDropped)
+    }
+
     private fun updateLatestCounters(rendered: Long, dropped: Long) {
         if (rendered > lastKnownRenderedCounters) lastKnownRenderedCounters = rendered
         if (dropped > lastKnownDroppedCounters) lastKnownDroppedCounters = dropped
@@ -463,6 +492,7 @@ class EligibleIntervalMetricsTracker(
         const val DEFAULT_FREEZE_THRESHOLD_NS = 150_000_000L
         const val DEFAULT_POST_READY_COOLDOWN_NS = 2_000_000_000L
         private const val CALLBACK_LAG_WINDOW = 16
+        private const val COUNTER_HISTORY = 64
         private const val MAX_CALLBACK_DELIVERY_LAG_NS = 200_000_000L
     }
 }

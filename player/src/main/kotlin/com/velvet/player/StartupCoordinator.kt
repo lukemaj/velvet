@@ -36,8 +36,12 @@ internal class StartupCoordinator(private val effects: Effects) {
         effects.setCovered(true)
     }
 
-    /** A rendered frame's render time (posted from the codec callback thread). */
-    fun onFrameRendered(renderNs: Long) {
+    /**
+     * A rendered frame's render time (posted from the codec callback thread), processed at [nowNs].
+     * A reveal triggered by a frame (no audio track) uncovers the video now, so that is when the
+     * viewer first sees it, not the frame's earlier render time.
+     */
+    fun onFrameRendered(renderNs: Long, nowNs: Long) {
         if (firstRenderNs < 0L) {
             firstRenderNs = renderNs
             if (!gate.revealed) effects.scheduleRevealTimeout(StartupVideoGate.REVEAL_TIMEOUT_MS)
@@ -45,7 +49,7 @@ internal class StartupCoordinator(private val effects: Effects) {
         if (gate.revealed) {
             reportVisible(VideoVisibleClock.visibleAtNs(revealNs, renderNs))
         } else {
-            reveal(gate.onFrameRendered(), renderNs)
+            reveal(gate.onFrameRendered(), nowNs)
         }
     }
 

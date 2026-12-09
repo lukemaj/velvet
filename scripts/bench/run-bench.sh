@@ -165,6 +165,8 @@ echo "MEMINFO: ${MEMINFO_LINE}"
 echo "CPU_TAIL: ${CPU_LINE}"
 echo "${INTERFERENCE_REPORT}"
 echo "SUMMARY_LINE: ${TELEMETRY_SUMMARY_LINE}"
+CUE_OK=1
+"$SCRIPT_DIR/cue-gate.sh" "$TELEMETRY_SUMMARY_LINE" "$SUBTITLES_ENABLED" "${SEEK_SCHEDULE_SEC:-}" || CUE_OK=0
 echo "TELEMETRY_JSON:"
 echo "$TELEMETRY_JSON"
 echo "HDR_SYSTEMUI_SUMMARY:"
@@ -188,4 +190,4 @@ if [[ "$CONTAMINATED" -eq 1 ]]; then
   echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
   exit 3
 fi
-[[ "$BENCH_DONE_SEEN" -eq 1 ]]
+[[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 ]]

@@ -31,8 +31,8 @@ class Round4FixesTest {
         startup.reset()
         startup.onAudioPlayoutStarted(1_700 * ms) // audio-driven reveal, nothing rendered yet
         assertNull("no video on screen yet", effects.visibleNs)
-        startup.onFrameRendered(1_950 * ms)
-        startup.onFrameRendered(1_992 * ms)
+        startup.onFrameRendered(1_950 * ms, 2_060 * ms)
+        startup.onFrameRendered(1_992 * ms, 2_100 * ms)
         assertEquals(1_950 * ms, effects.visibleNs)
         assertEquals(1, effects.events.count { it == "visible" })
     }
@@ -42,7 +42,7 @@ class Round4FixesTest {
         val effects = RecordingEffects()
         val startup = StartupCoordinator(effects)
         startup.reset()
-        startup.onFrameRendered(1_550 * ms)
+        startup.onFrameRendered(1_550 * ms, 1_660 * ms)
         startup.onAudioPlayoutStarted(1_700 * ms)
         assertEquals(1_700 * ms, effects.visibleNs)
     }
@@ -58,7 +58,7 @@ class Round4FixesTest {
         val effects = RecordingEffects()
         val startup = StartupCoordinator(effects)
         startup.reset()
-        startup.onFrameRendered(1_000 * ms)
+        startup.onFrameRendered(1_000 * ms, 1_110 * ms)
         startup.onAudioPlayoutStarted(1_200 * ms)
         val tracker = EligibleIntervalMetricsTracker()
         tracker.onFrameRendered(1_000 * ms, 1_000L, 1, 0)

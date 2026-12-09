@@ -2,16 +2,24 @@
 set -uo pipefail
 
 # Evaluates a process-death relaunch from the app's own log lines (logcat -v monotonic).
-# Usage: resume-proof-eval.sh <relaunch_log_file> <fixture_id> <saved_position_ms>
-# Gates: the app observed HTTP 404/410 on the expired URL; the position shown when video first
+# Usage: resume-proof-eval.sh <relaunch_log_file> <fixture_id> <saved_position_ms> <old_pid> <new_pid>
+# Gates: the relaunched app runs as one new process (new PID non-empty, numeric, different from the
+# killed one); the app observed HTTP 404/410 on the expired URL; the position shown when video first
 # became visible is within +-3 s of the saved Room position; relaunch -> first visible video <= 3 s.
 # Numbers must use '.' as the decimal separator (telemetry is formatted with Locale.ROOT).
 
-LOG="$1"; FIXTURE_ID="$2"; SAVED_MS="${3:-}"
+LOG="$1"; FIXTURE_ID="$2"; SAVED_MS="${3:-}"; OLD_PID="${4:-}"; NEW_PID="${5:-}"
 FAIL=0
 fail() { echo "FAIL: $*" >&2; FAIL=1; }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 is_decimal() { [[ "$1" =~ ^[0-9]+\.[0-9]+$ ]]; }
+
+echo "RELAUNCH_PID old_pid=${OLD_PID:-none} new_pid=${NEW_PID:-none}"
+if ! is_uint "$OLD_PID" || ! is_uint "$NEW_PID"; then
+  fail "old or new PID missing or not a single number (no relaunched process to judge)."
+elif [[ "$NEW_PID" == "$OLD_PID" ]]; then
+  fail "the relaunched process has the killed PID."
+fi
 
 if ! grep -qE "EXPIRED_URL_HTTP_(404|410) fixture=${FIXTURE_ID}_relaunch" "$LOG"; then
   fail "app did not report an HTTP 404/410 on the expired URL."
