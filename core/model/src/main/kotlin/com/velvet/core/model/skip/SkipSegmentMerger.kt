@@ -41,7 +41,22 @@ object SkipSegmentMerger {
         }
         return SkipSegmentType.entries
             .flatMap { type -> mergeType(usable.filter { it.type == type }) }
+            .mapNotNull { segment -> clipAtProtectedSceneStarts(scenes, segment) }
             .sortedWith(compareBy<SkipSegment> { it.startMs }.thenBy { it.type })
+    }
+
+    private fun clipAtProtectedSceneStarts(
+        scenes: List<SkipEvidence.ProtectedScene>,
+        segment: SkipSegment,
+    ): SkipSegment? {
+        var end = segment.endMs
+        for (scene in scenes) {
+            if (scene.startMs >= segment.startMs && (end == null || scene.startMs < end)) {
+                end = scene.startMs
+            }
+        }
+        if (end != null && end - segment.startMs < MIN_SEGMENT_MS) return null
+        return segment.copy(endMs = end)
     }
 
     private fun mergeType(ofType: List<SkipSegment>): List<SkipSegment> {
@@ -114,14 +129,25 @@ object SkipSegmentMerger {
         val knownDuration = durationMs?.takeIf { it > 0 }
         val allBoundaries = mutableListOf<ChapterBoundary>()
         fun collectBoundaries(nodes: List<ContainerChapter>, parentEndMs: Long?) {
-            for (node in nodes) {
-                if (node.startMs < 0L) continue
-                if (parentEndMs != null && node.startMs >= parentEndMs) continue
+            val sorted = nodes
+                .filter { it.startMs >= 0L && (parentEndMs == null || it.startMs < parentEndMs) }
+                .sortedBy { it.startMs }
+            var nextSiblingIdx = 0
+            for (node in sorted) {
+                while (nextSiblingIdx < sorted.size && sorted[nextSiblingIdx].startMs <= node.startMs) {
+                    nextSiblingIdx++
+                }
+                val nextSibling = sorted.getOrNull(nextSiblingIdx)
                 allBoundaries += ChapterBoundary(node.startMs, classify(node.title))
-                val explicitEnd = node.endMs?.takeIf { it > node.startMs }
-                val childParentEnd = earlierEnd(explicitEnd, parentEndMs)
                 if (node.children.isNotEmpty()) {
-                    collectBoundaries(node.children, childParentEnd)
+                    val explicitEnd = node.endMs
+                        ?.takeIf { it > node.startMs }
+                        ?.let { if (parentEndMs != null) minOf(it, parentEndMs) else it }
+                    val nextSiblingStart = nextSibling?.startMs
+                        ?.let { if (parentEndMs != null) minOf(it, parentEndMs) else it }
+                        ?.takeIf { it > node.startMs }
+                    val ownLevelEnd = explicitEnd ?: nextSiblingStart ?: parentEndMs
+                    collectBoundaries(node.children, ownLevelEnd)
                 }
             }
         }
@@ -194,9 +220,9 @@ object SkipSegmentMerger {
                     }
                 }
                 if (chapter.children.isNotEmpty()) {
-                    // Scope the parent's end strictly to this chapter's own nested subtree.
-                    val childParentEnd = earlierEnd(explicitEnd, earlierEnd(nextSiblingStart, parentEndMs))
-                    walkLevel(chapter.children, childParentEnd)
+                    // Preserve the parent's explicit end for descendants (never shorten it by an
+                    // overlapping sibling; allBoundaries still constrains skip descendants).
+                    walkLevel(chapter.children, ownLevelEnd)
                 }
             }
         }

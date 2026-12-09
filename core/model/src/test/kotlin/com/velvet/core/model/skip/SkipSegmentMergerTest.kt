@@ -484,4 +484,41 @@ class SkipSegmentMergerTest {
             ),
         )
     }
+
+    @Test
+    fun outOfRangeChildUnderOpenEndedParentDoesNotShortenLaterSkip() {
+        // Parent "Act 1" (0..null) followed by sibling "Act 2" (60s..null) and "End Credits" (1200s..1440s).
+        // A malformed child of "Act 1" starting at 1230s is outside Act 1's sibling bound (60s), so
+        // boundary collection must discard it just like walkLevel instead of shortening End Credits.
+        val chapters = listOf(
+            ContainerChapter(
+                "Act 1",
+                startMs = 0L,
+                endMs = null,
+                children = listOf(ContainerChapter("Out of range", startMs = 1_230_000L)),
+            ),
+            ContainerChapter("Act 2", startMs = 60_000L),
+            ContainerChapter("End Credits", startMs = 1_200_000L, endMs = 1_440_000L),
+        )
+        assertEquals(
+            listOf(out(CREDITS, 1_200_000, 1_440_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(chapters, 1_440_000), 1_440_000),
+        )
+    }
+
+    @Test
+    fun finalGuardClipsAnySkipSpanAtProtectedSceneStartAndDropsSubSecondRemainders() {
+        // Regardless of skip type or source, any span reaching a ProtectedScene's start is cut
+        // there, and any clipped remainder shorter than MIN_SEGMENT_MS is dropped.
+        val evidence = listOf(
+            seg(ANI_SKIP, INTRO, 0, 90_000),
+            seg(THE_INTRO_DB, CREDITS, 1_259_500, 1_440_000), // only 500ms before scene at 1_260_000 -> dropped
+            SkipEvidence.ProtectedScene(CHAPTERS, startMs = 60_000, endMs = 70_000),
+            SkipEvidence.ProtectedScene(CHAPTERS, startMs = 1_260_000, endMs = null),
+        )
+        assertEquals(
+            listOf(out(INTRO, 0, 60_000, ANI_SKIP)),
+            SkipSegmentMerger.merge(evidence, 1_440_000),
+        )
+    }
 }

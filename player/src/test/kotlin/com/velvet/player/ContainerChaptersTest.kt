@@ -827,6 +827,71 @@ class ContainerChaptersTest {
     }
 
     @Test
+    fun overlappingSiblingCreditsDoesNotShortenNestedProtectedSceneInsideParentExplicitEnd() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        // Parent chapter explicitly encloses a nested Post-Credits Scene from 21:00 to 22:00,
+        // while a sibling chapter starts End Credits at 21:30..24:00.
+        // The overlapping sibling must NOT clip the protected scene to 21:30:
+        // - No Skip Credits at 21:30 (chapter credits shift to 22:00..24:00).
+        // - Remote credits 20:00..24:00 are cut at 21:00.
+        val nestedProtectedScene = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00
+                ebmlUint(0x92, 1_320_000_000_000L) + // 22:00
+                ebmlElement(0x80, ebmlString(0x85, "Post-Credits Scene")),
+        )
+        val parentChapter = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00
+                ebmlUint(0x92, 1_320_000_000_000L) + // 22:00
+                ebmlElement(0x80, ebmlString(0x85, "Chapter 12")) +
+                nestedProtectedScene,
+        )
+        val overlappingSiblingCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_290_000_000_000L) + // 21:30
+                ebmlUint(0x92, 1_440_000_000_000L) + // 24:00
+                ebmlElement(0x80, ebmlString(0x85, "End Credits")),
+        )
+        val stream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, parentChapter + overlappingSiblingCredits)),
+        )
+        val chapters = extractMkvChaptersFromBytes(stream)
+        val chapterOnlyMerged = SkipSegmentMerger.merge(
+            SkipSegmentMerger.chapterEvidence(chapters, durationMs = 1_440_000L),
+            durationMs = 1_440_000L,
+        )
+        assertEquals(
+            listOf(SkipSegment(CREDITS, 1_320_000L, 1_440_000L, CHAPTERS)),
+            chapterOnlyMerged,
+        )
+
+        // Same check when remote credits span 20:00..24:00 alongside the chapters.
+        val remoteCredits = listOf(
+            com.velvet.core.model.skip.SkipEvidence.Segment(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                type = CREDITS,
+                startMs = 1_200_000L, // 20:00
+                endMs = 1_440_000L, // 24:00
+            ),
+        )
+        val remoteOnlyWithParent = extractMkvChaptersFromBytes(
+            ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, ebmlElement(0x45B9, parentChapter))),
+        )
+        assertEquals(
+            listOf(SkipSegment(CREDITS, 1_200_000L, 1_260_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(remoteOnlyWithParent, durationMs = 1_440_000L) + remoteCredits,
+                durationMs = 1_440_000L,
+            ),
+        )
+    }
+
+    @Test
     fun mp4ChplTruncatedAndUnreadableTitlesStillActAsBoundaries() {
         // Case 1: Entry 2 has a valid timestamp at 20:50 (1_250_000ms), but its title bytes are truncated.
         // It must still emit an unclassified boundary at 20:50 so End Credits ends at 20:50, not 24:00.
