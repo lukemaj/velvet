@@ -45,27 +45,32 @@ private val FLAG_TO_LANGUAGE: Map<String, String> = mapOf(
     "\uD83C\uDDF7\uD83C\uDDF8" to "sr", // 🇷🇸
 )
 
-// Any subtitle marker (`SUB`, `SUBS`, `Subbed`, `Subtitle`, `Subtitles`, `EngSub`, `HardSub`,
-// `Multi-Subs`, `SUB[JPN]`, `VOSTFR`) makes bare language tokens and flags in the name ambiguous.
-// Does not match words that merely start with "sub" (`SubsPlease`, `Submarine`, `The.Substance`).
+// Any subtitle marker (`SUB`, `SUBS`, `Subbed`, `Subtitle`, `Subtitles`, `Subtitled`, `EngSub`,
+// `HardSub`, `SoftSub`, `Multi-Subs`, `SUB[JPN]`, `VOSTFR`) makes bare language tokens and flags
+// in the field ambiguous. Does not match words that merely start with "sub" (`SubsPlease`,
+// `Submarine`, `The.Substance`).
 private val SUBTITLE_MARKER = Regex(
-    """(?i)(?:(?<![\p{L}\d])vostfr|sub(?:s|bed|titles?)?)(?![\p{L}\d])""",
+    """(?i)(?:(?<![\p{L}\d])vostfr|sub(?:s|bed|titled|titles?)?)(?![\p{L}\d])""",
 )
 
-// Explicit `Audio: ...` sections where flags, 2-letter/3-letter codes, and full names are audio.
-// Uses horizontal whitespace `[ \t]` only so a section never crosses a line break.
-private val AUDIO_SECTION = Regex(
-    """(?i)(?<![\p{L}\d])audio[ \t]*[:=][ \t]*([^|\n\r•·\x{1F4BE}\x{1F464}\u2699]+)""",
+// Subtitle qualifiers that bind to an immediately preceding language token or flag
+// (`JPN Subs`, `ENG.SUB`, `ENG.HardSub`, `ENG.SoftSub`, `English.Subtitled`, `🇯🇵 Subs`).
+private val QUALIFYING_SUBTITLE_WORD = Regex(
+    """(?i)^(?:(?:hard|soft)[ \t._-]*)?sub(?:s|bed|titled|titles?)?$""",
 )
 
-// Explicit `Dual-Audio` / `Multi-Audio` headers followed immediately by audio language tokens/flags.
+// Explicit audio list headers (all parsed by the single shared `scanExplicitAudioList` grammar):
+// `Audio: ...`, `Dual-Audio...`, `Multi-Audio...`, and `MULTi...`. Uses `[ \t]` only, never `\s`.
+private val AUDIO_SECTION_HEADER = Regex(
+    """(?i)(?<![\p{L}\d])audio[ \t]*[:=]""",
+)
+
 private val EXPLICIT_AUDIO_LIST_HEADER = Regex(
-    """(?i)(?<![\p{L}\d])(?:dual|multi)[ \t._-]*audio(?![\p{L}\d])""",
+    """(?i)(?<![\p{L}\d])(?:dual|multi)[ \t._-]*audio(?![\p{L}\d])(?:[ \t]*[:=])?""",
 )
 
-// `MULTi` header that may introduce an explicit audio list (`MULTi: JPN, ENG`, `MULTi.JPN-ENG`).
 private val MULTI_LIST_HEADER = Regex(
-    """(?i)(?<![\p{L}\d])multi(?![\p{L}\d])""",
+    """(?i)(?<![\p{L}\d])multi(?![\p{L}\d])(?:[ \t]*[:=])?""",
 )
 
 // Full language names (case-insensitive, separator-bounded).
@@ -157,7 +162,12 @@ private val AUDIO_SECTION_TWO_LETTER_TAGS: Map<String, String> = mapOf(
 // Separator-bounded word tokens (not touching letters or digits).
 private val BOUNDED_WORD = Regex("""(?<![\p{L}\d])([\p{L}]+)(?![\p{L}\d])""")
 
-private const val LIST_SEPARATORS = " \t._-/+,:=(" + "["
+// Separators permitted inside an explicit audio list (`, / + - . _`, space, tab).
+// Anything else (`(`, `[`, `|`, `•`, line break, non-language word, subtitle marker) stops the scan.
+private const val AUDIO_LIST_SEPARATORS = " \t,/+-._"
+
+// Horizontal binding separators between a language/flag and its subtitle qualifier (`JPN Subs`, `ENG.SUB`).
+private const val SUB_QUALIFIER_SEPARATORS = " \t.-_"
 
 /**
  * Parses each stream metadata field (`addonName`, `name`, `description`, `filename`) on its own
@@ -178,32 +188,32 @@ fun parseSourceLanguages(vararg fields: String?): Set<String> {
  * Conservatively extracts explicit audio languages (normalized ISO 639-1, Norwegian unified as
  * `"no"`) from a single source metadata field (addon name, stream title, description, or filename).
  *
- * When a release name or description contains any subtitle marker (`SUB`, `SUBS`, `Subtitles`,
- * `EngSub`, `Multi-Subs`, `VOSTFR`, etc.), bare language tokens and flags are ambiguous and do
- * not count as audio: only explicit audio sections (`Audio: ...`, `Dual-Audio.JPN-ENG`, explicit
- * `MULTi` audio lists) count, leaving ambiguous subtitle-marked names unmarked (possibly original).
- * Names without any subtitle marker use standard token and flag parsing.
+ * When a field contains any subtitle marker (`SUB`, `SUBS`, `Subbed`, `Subtitle`, `Subtitles`,
+ * `Subtitled`, `EngSub`, `HardSub`, `SoftSub`, `Multi-Subs`, `VOSTFR`, etc.), bare language tokens
+ * and flags are ambiguous and do not count as audio: only explicit audio lists (`Audio: ...`,
+ * `Dual-Audio...`, `Multi-Audio...`, `MULTi...`) parsed by [scanExplicitAudioList] count, leaving
+ * ambiguous subtitle-marked fields unmarked (possibly original). Fields without any subtitle marker
+ * also scan bare tokens and flags.
  */
 fun parseSourceLanguages(text: String): Set<String> {
     if (text.isBlank()) return emptySet()
     val found = LinkedHashSet<String>()
     if (SUBTITLE_MARKER.containsMatchIn(text)) {
-        for (section in AUDIO_SECTION.findAll(text)) {
-            val raw = section.groupValues[1]
-            val cut = SUBTITLE_MARKER.find(raw)?.range?.first ?: raw.length
-            scanSegment(raw.substring(0, cut), found, allowTwoLetter = true)
+        for (header in AUDIO_SECTION_HEADER.findAll(text)) {
+            scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
         }
         for (header in EXPLICIT_AUDIO_LIST_HEADER.findAll(text)) {
-            scanExplicitAudioList(text, header.range.last + 1, requireExplicitMulti = false, into = found)
+            scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
         }
         for (header in MULTI_LIST_HEADER.findAll(text)) {
-            scanExplicitAudioList(text, header.range.last + 1, requireExplicitMulti = true, into = found)
+            val delimited = text[header.range.last] in ":="
+            scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = delimited, into = found)
         }
         return found
     }
 
-    for (section in AUDIO_SECTION.findAll(text)) {
-        scanSegment(section.groupValues[1], found, allowTwoLetter = true)
+    for (header in AUDIO_SECTION_HEADER.findAll(text)) {
+        scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
     }
     scanSegment(text, found, allowTwoLetter = false)
     return found
@@ -230,61 +240,72 @@ private fun lookupWord(raw: String, allowTwoLetter: Boolean): String? {
     return null
 }
 
+/**
+ * Unified explicit audio list scanner shared by `Audio:`, `Dual-Audio`, `Multi-Audio`, and `MULTi`
+ * headers. Reads only pure language tokens, flag emoji, and [AUDIO_LIST_SEPARATORS], stopping at
+ * the first `(`, `[`, `|`, `•`, line break, subtitle marker, or compound non-language word
+ * (`JPNSUB`, `JapaneseSub`). Any language token or flag immediately followed by a subtitle marker
+ * (`Sub`, `Subs`, `Subtitles`, `Subtitled`, `HardSub`, `SoftSub`) is not audio and ends the scan.
+ */
 private fun scanExplicitAudioList(
     text: String,
     startIndex: Int,
-    requireExplicitMulti: Boolean,
+    allowTwoLetter: Boolean,
     into: MutableSet<String>,
 ) {
     val n = text.length
     var pos = startIndex
-    var delimited = false
-    while (pos < n && text[pos] in " \t") pos++
-    if (pos < n && text[pos] in ":=([") {
-        delimited = true
-    }
-    val collected = LinkedHashSet<String>()
+    var count = 0
     while (pos < n) {
         val sepStart = pos
-        while (pos < n && text[pos] in LIST_SEPARATORS) pos++
-        if (pos == sepStart && collected.isNotEmpty()) break
+        while (pos < n && text[pos] in AUDIO_LIST_SEPARATORS) pos++
+        if (pos == sepStart && count > 0) break
         if (pos >= n) break
 
         // Check for a flag emoji (4 UTF-16 code units).
         if (pos + 4 <= n) {
             val flagLang = FLAG_TO_LANGUAGE[text.substring(pos, pos + 4)]
             if (flagLang != null) {
-                collected += flagLang
                 pos += 4
+                if (nextTokenIsQualifyingSubtitleMarker(text, pos)) break
+                into += flagLang
+                count++
                 continue
             }
         }
 
-        // Read the next alphanumeric word token.
+        // Read the entire maximal alphanumeric word so compound tokens (`JPNSUB`, `JapaneseSub`)
+        // are never split in half.
         if (!text[pos].isLetter()) break
         val wordStart = pos
-        while (pos < n && (text[pos].isLetterOrDigit())) pos++
+        while (pos < n && text[pos].isLetterOrDigit()) pos++
         val word = text.substring(wordStart, pos)
-        val allowTwo = !requireExplicitMulti || delimited
-        val lang = lookupWord(word, allowTwoLetter = allowTwo) ?: break
-
-        // For bare `MULTi.<LANG>.SUB`, a token immediately followed by a subtitle marker is
-        // ambiguous (e.g. `MULTi.ENG.SUB.mkv`), so stop without counting it.
-        if (requireExplicitMulti && !delimited && nextTokenIsSubtitleMarker(text, pos)) {
-            break
-        }
-        collected += lang
+        val lang = lookupWord(word, allowTwoLetter = allowTwoLetter) ?: break
+        if (nextTokenIsQualifyingSubtitleMarker(text, pos)) break
+        into += lang
+        count++
     }
-    into.addAll(collected)
 }
 
-private fun nextTokenIsSubtitleMarker(text: String, fromIndex: Int): Boolean {
+private fun nextTokenIsQualifyingSubtitleMarker(text: String, fromIndex: Int): Boolean {
+    val n = text.length
     var i = fromIndex
-    while (i < text.length && text[i] in " \t._-/+([") i++
-    if (i >= text.length || !text[i].isLetter()) return false
+    while (i < n && text[i] in SUB_QUALIFIER_SEPARATORS) i++
+    if (i == fromIndex || i >= n || !text[i].isLetter()) return false
     val start = i
-    while (i < text.length && text[i].isLetterOrDigit()) i++
-    return SUBTITLE_MARKER.matches(text.substring(start, i))
+    while (i < n && text[i].isLetterOrDigit()) i++
+    val word = text.substring(start, i)
+    if (QUALIFYING_SUBTITLE_WORD.matches(word)) return true
+    if (word.equals("hard", ignoreCase = true) || word.equals("soft", ignoreCase = true)) {
+        var j = i
+        while (j < n && text[j] in SUB_QUALIFIER_SEPARATORS) j++
+        if (j > i && j < n && text[j].isLetter()) {
+            val subStart = j
+            while (j < n && text[j].isLetterOrDigit()) j++
+            return QUALIFYING_SUBTITLE_WORD.matches(text.substring(subStart, j))
+        }
+    }
+    return false
 }
 
 /**

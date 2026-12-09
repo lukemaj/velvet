@@ -404,66 +404,51 @@ class SourceRankingTest {
     }
 
     @Test
-    fun subtitleQualifiersAndFlagsNeverCountAsAudio() {
-        // Any release name with a subtitle marker and no explicit audio section is ambiguous and
-        // stays unmarked (possibly original) rather than guessing which tokens are audio vs subs.
-        assertEquals(emptySet<String>(), parseSourceLanguages("Film.2160p.RUS.SUB[JPN].mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("ENG.SUB.SRP"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Film.2160p.RUS.SUB.JPN.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("GER.SUB.ENG"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("German.Sub.English"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("RUS.SUB.ENG"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("JPN.Sub.EN"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.SUB.ENG.ITA.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.Subs.EN.FR.DE.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Anime.1080p.Multi-Subs.JPN.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Show.S01E01.1080p.ENG.SUB.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Show.S01E01.1080p.JPN.ENGSUB.mkv"))
-        assertEquals(emptySet<String>(), parseSourceLanguages("Film.2024.1080p.MULTi.ENG.SUB.mkv"))
-
-        // Explicit audio sections still count even when subtitle markers are present; flags and
-        // tokens outside the explicit audio section are ignored.
-        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subs 🇯🇵"))
-        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subtitles 🇯🇵 🇬🇧"))
-        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS Subs 🇯🇵"))
-        assertEquals(setOf("ja", "en"), parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.Multi-Subs.mkv"))
-        assertEquals(setOf("ja", "en"), parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.SUB.FR.mkv"))
-        assertEquals(setOf("ja", "en"), parseSourceLanguages("Film.2024.1080p.MULTi.JPN-ENG.Multi-Subs.mkv"))
-        assertEquals(setOf("ja", "en"), parseSourceLanguages("Film.2024.1080p.MULTi: JPN, ENG | Subs 🇫🇷"))
-
-        // Words that merely begin with "sub" are not subtitle markers and keep normal parsing.
-        assertEquals(setOf("ja"), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [JPN] 🇯🇵"))
-        assertEquals(setOf("ru"), parseSourceLanguages("The.Substance.2024.2160p.RUS.mkv"))
-
-        // End-to-end ranking for Japanese original:
-        // explicit Japanese audio (tier 2) > unmarked subtitle-marked releases (tier 1) > Russian-only dub (tier 0).
-        val rusWithJpnFlagSubs = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(
-            languages = parseSourceLanguages("Audio: RUS | Subs 🇯🇵"),
-        )
-        val rusSubBracketJpn = torrent("1080p", "", "AC-3 5.1", "4 GB").copy(
-            languages = parseSourceLanguages("Film.2160p.RUS.SUB[JPN].mkv"),
-        )
-        val jpnSubEng = torrent("1080p", "", "AC-3 5.1", "5 GB").copy(
-            languages = parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"),
-        )
-        val dualAudioJpn = torrent("1080p", "", "AAC 2.0", "2 GB").copy(
-            languages = parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.Multi-Subs.mkv"),
-        )
-        assertEquals(
-            listOf(3, 2, 1, 0),
-            rankedSourceIndices(
-                listOf(rusWithJpnFlagSubs, rusSubBracketJpn, jpnSubEng, dualAudioJpn),
-                runtimeMs = 0L,
-                originalLanguage = "ja",
-            ),
-        )
-    }
-
-    @Test
-    fun perFieldSubtitleMarkerAndLineBreakBoundaries() {
+    fun subtitleMarkerAndExplicitAudioListGrammar() {
         data class Case(val label: String, val fields: List<String?>, val expected: Set<String>)
         val cases = listOf(
+            // Round 4 explicit audio list grammar cases
+            Case("Audio: RUS (JPN Subs)", listOf("Audio: RUS (JPN Subs)"), setOf("ru")),
+            Case("Audio: RUS, JPN Subs", listOf("Audio: RUS, JPN Subs"), setOf("ru")),
+            Case("Audio: RUS / JPN Subs", listOf("Audio: RUS / JPN Subs"), setOf("ru")),
+            Case("Audio: RUS, JPNSUB", listOf("Audio: RUS, JPNSUB"), setOf("ru")),
+            Case("Audio: RUS, JPSUB", listOf("Audio: RUS, JPSUB"), setOf("ru")),
+            Case("Audio: RUS, JapaneseSub", listOf("Audio: RUS, JapaneseSub"), setOf("ru")),
+            Case("Audio: RUS (JPN Subtitles)", listOf("Audio: RUS (JPN Subtitles)"), setOf("ru")),
+            Case("Dual.Audio.ENG.SUB.mkv", listOf("Anime.S01E01.2160p.Dual.Audio.ENG.SUB.mkv"), emptySet()),
+            Case("Dual.Audio.EN.Subs", listOf("Dual.Audio.EN.Subs"), emptySet()),
+            Case("Dual.Audio.English.Sub", listOf("Dual.Audio.English.Sub"), emptySet()),
+            Case("Dual-Audio.JPN.Sub", listOf("Dual-Audio.JPN.Sub"), emptySet()),
+            Case("MULTi (ENG SUB)", listOf("Film.2024.MULTi (ENG SUB)"), emptySet()),
+            Case("Dual-Audio JP flag Subs", listOf("Dual-Audio 🇯🇵 Subs"), emptySet()),
+            Case("MULTi.ENG.HardSub", listOf("MULTi.ENG.HardSub"), emptySet()),
+            Case("Dual-Audio.JPN-ENG", listOf("Dual-Audio.JPN-ENG"), setOf("ja", "en")),
+            Case("MULTi.VFF", listOf("MULTi.VFF"), setOf("fr")),
+            Case("Audio: RUS | Subs JP flag", listOf("Audio: RUS | Subs 🇯🇵"), setOf("ru")),
+            Case("English.Subtitled", listOf("English.Subtitled"), emptySet()),
+            // Round 3 subtitle-marked ambiguous names -> unmarked
+            Case("RUS.SUB[JPN]", listOf("Film.2160p.RUS.SUB[JPN].mkv"), emptySet()),
+            Case("ENG.SUB.SRP", listOf("ENG.SUB.SRP"), emptySet()),
+            Case("RUS.SUB.JPN", listOf("Film.2160p.RUS.SUB.JPN.mkv"), emptySet()),
+            Case("JPN.SUB.ENG", listOf("Anime.1080p.JPN.SUB.ENG.mkv"), emptySet()),
+            Case("GER.SUB.ENG", listOf("GER.SUB.ENG"), emptySet()),
+            Case("German.Sub.English", listOf("German.Sub.English"), emptySet()),
+            Case("RUS.SUB.ENG", listOf("RUS.SUB.ENG"), emptySet()),
+            Case("JPN.Sub.EN", listOf("JPN.Sub.EN"), emptySet()),
+            Case("SUB.ENG.ITA", listOf("Movie.1080p.SUB.ENG.ITA.mkv"), emptySet()),
+            Case("Subs.EN.FR.DE", listOf("Movie.1080p.Subs.EN.FR.DE.mkv"), emptySet()),
+            Case("Multi-Subs.JPN", listOf("Anime.1080p.Multi-Subs.JPN.mkv"), emptySet()),
+            Case("ENG.SUB.mkv", listOf("Show.S01E01.1080p.ENG.SUB.mkv"), emptySet()),
+            Case("JPN.ENGSUB.mkv", listOf("Show.S01E01.1080p.JPN.ENGSUB.mkv"), emptySet()),
+            Case("MULTi.ENG.SUB.mkv", listOf("Film.2024.1080p.MULTi.ENG.SUB.mkv"), emptySet()),
+            Case("Audio: RUS | Subtitles JP GB flags", listOf("Audio: RUS | Subtitles 🇯🇵 🇬🇧"), setOf("ru")),
+            Case("Dual-Audio.JPN-ENG.Multi-Subs", listOf("Anime.1080p.Dual-Audio.JPN-ENG.Multi-Subs.mkv"), setOf("ja", "en")),
+            Case("MULTi.JPN-ENG.Multi-Subs", listOf("Film.2024.1080p.MULTi.JPN-ENG.Multi-Subs.mkv"), setOf("ja", "en")),
+            Case("MULTi: JPN, ENG | Subs FR flag", listOf("Film.2024.1080p.MULTi: JPN, ENG | Subs 🇫🇷"), setOf("ja", "en")),
+            // Non-subtitle "sub*" words keep normal parsing
+            Case("SubsPlease [JPN] flag", listOf("[SubsPlease] Anime - 01 (1080p) [JPN] 🇯🇵"), setOf("ja")),
+            Case("The.Substance RUS", listOf("The.Substance.2024.2160p.RUS.mkv"), setOf("ru")),
+            // Per-field & line-break boundaries
             Case(
                 "Subs in description does not hide JPN in filename",
                 listOf("Torrentio", "Torrentio 1080p", "Show.S01E01\nSubs: EN", "Show.S01E01.1080p.JPN.mkv"),
@@ -484,28 +469,44 @@ class SourceRankingTest {
                 listOf("Movie\nAudio:\nIT.2017.1080p.mkv"),
                 emptySet(),
             ),
-            Case(
-                "single field ENG.Sub + JP flag never counts en as audio",
-                listOf("Anime.S01E01.1080p.ENG.Sub\n🇯🇵"),
-                emptySet(),
-            ),
-            Case(
-                "single field ENG.SUB + JPN never counts en as audio",
-                listOf("Anime.S01E01.1080p.ENG.SUB\nJPN"),
-                emptySet(),
-            ),
-            Case(
-                "single field RUS.Sub + JP flag never counts ru as audio",
-                listOf("Anime.S01E01.1080p.RUS.Sub\n🇯🇵"),
-                emptySet(),
-            ),
-            Case("ENG.HardSub is unmarked", listOf("ENG.HardSub"), emptySet()),
-            Case("HardSub.ENG is unmarked", listOf("HardSub.ENG"), emptySet()),
-            Case("SoftSub.ENG is unmarked", listOf("SoftSub.ENG"), emptySet()),
-            Case("RUS.HardSub.JPN is unmarked", listOf("RUS.HardSub.JPN"), emptySet()),
+            Case("single field ENG.Sub + JP flag", listOf("Anime.S01E01.1080p.ENG.Sub\n🇯🇵"), emptySet()),
+            Case("single field ENG.SUB + JPN", listOf("Anime.S01E01.1080p.ENG.SUB\nJPN"), emptySet()),
+            Case("single field RUS.Sub + JP flag", listOf("Anime.S01E01.1080p.RUS.Sub\n🇯🇵"), emptySet()),
+            Case("ENG.HardSub", listOf("ENG.HardSub"), emptySet()),
+            Case("HardSub.ENG", listOf("HardSub.ENG"), emptySet()),
+            Case("SoftSub.ENG", listOf("SoftSub.ENG"), emptySet()),
+            Case("RUS.HardSub.JPN", listOf("RUS.HardSub.JPN"), emptySet()),
         )
         for (case in cases) {
             assertEquals(case.label, case.expected, parseSourceLanguages(*case.fields.toTypedArray()))
         }
+    }
+
+    @Test
+    fun japaneseOriginalTitleRanksConfirmedJapaneseOverUnmarkedOverRussianOnly() {
+        val rusOnly4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "14 GB").copy(
+            languages = parseSourceLanguages("Audio: RUS (JPN Subs)"),
+        )
+        val rusCommaJpnSubs4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(
+            languages = parseSourceLanguages("Audio: RUS, JPN Subs"),
+        )
+        val unmarkedDualAudioSub4k = torrent("4K", "HDR10", "E-AC-3 5.1", "10 GB").copy(
+            languages = parseSourceLanguages("Anime.S01E01.2160p.Dual.Audio.ENG.SUB.mkv"),
+        )
+        val unmarkedSub1080 = torrent("1080p", "", "AC-3 5.1", "4 GB").copy(
+            languages = parseSourceLanguages("Anime.1080p.JPN.SUB.ENG.mkv"),
+        )
+        val confirmedJpn1080 = torrent("1080p", "", "AAC 2.0", "2 GB").copy(
+            languages = parseSourceLanguages("Anime.1080p.Dual-Audio.JPN-ENG.Multi-Subs.mkv"),
+        )
+
+        assertEquals(
+            listOf(4, 2, 3, 0, 1),
+            rankedSourceIndices(
+                listOf(rusOnly4k, rusCommaJpnSubs4k, unmarkedDualAudioSub4k, unmarkedSub1080, confirmedJpn1080),
+                runtimeMs = 0L,
+                originalLanguage = "ja",
+            ),
+        )
     }
 }

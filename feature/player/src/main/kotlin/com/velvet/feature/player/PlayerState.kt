@@ -1127,13 +1127,29 @@ class PlayerState(
         hideJob?.cancel()
     }
 
+    private fun rerankAutomaticSourceIfUnplayed(loaded: PlaybackItem): PlaybackItem {
+        val refreshed = withLatestOriginalLanguage(loaded)
+        item = refreshed
+        val played = everShown || engine?.hasPlayed == true
+        if (!played && initialSourceIndex == null && !viewerChose && triedByItself.isEmpty()) {
+            sourceIndex = chooseSource(
+                refreshed.sources,
+                data.sourcePicks.pickFor(titleId),
+                catalogRuntimeMs(refreshed.title, refreshed.episode),
+                originalLanguage = refreshed.title.originalLanguage,
+            ).coerceIn(0, maxOf(0, refreshed.sources.size - 1))
+            if (continuesBinge) bingeGroup = refreshed.sources.getOrNull(sourceIndex)?.bingeGroup
+        }
+        return refreshed
+    }
+
     /** The app is visible again. A real stream was torn down in [onStop] and starts over where it stopped. */
     fun onStart() {
         started = true
         val loaded = item ?: return
         startWhenVisible?.let { from ->
             startWhenVisible = null
-            return begin(loaded, from)
+            return begin(rerankAutomaticSourceIfUnplayed(loaded), from)
         }
         val from = stoppedAt ?: return
         stoppedAt = null
@@ -1146,7 +1162,7 @@ class PlayerState(
             return
         }
         if (engine?.endsOnStop == true) {
-            startEngine(loaded, from)
+            startEngine(rerankAutomaticSourceIfUnplayed(loaded), from)
             // The stream starts over playing. A Pause from before the app was left is over.
             viewerPaused = false
             if (problem == null) engine?.let(::announce)
