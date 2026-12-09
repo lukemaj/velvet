@@ -350,4 +350,70 @@ class SubtitleRelaunchTest {
         org.junit.Assert.assertFalse(secondDb.isOpen)
         org.junit.Assert.assertSame(before, AppStores.resumeStore(context))
     }
+
+    @Test
+    fun returningAfterOnStopRestartsExplicitStreamAtSavedPositionWithSavedSubtitles() {
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/a.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx")
+            .putExtra(MainActivity.EXTRA_SUBTITLES_ENABLED, true)
+            .putExtra(MainActivity.EXTRA_SUBTITLE_LANG, "pl")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        waitFor { prepareLine() != null }
+        // Viewer turns subtitles off, advances to 25 s, then presses Home (onStop) without destroying the activity.
+        launched.get().onKeyDown(KeyEvent.KEYCODE_DPAD_UP, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
+        launched.pause().stop()
+        seedResume(25_000L)
+        ShadowLog.clear()
+
+        // Returning to the stopped activity calls onStart/onResume and must restart playback at 25 s.
+        launched.start().resume()
+        waitFor { prepareLine() != null }
+
+        val prepare = prepareLine().orEmpty()
+        assertTrue("restarts explicit stream after onStop: $prepare", prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/a.mp4")))
+        assertTrue("resumes at saved position after onStop: $prepare", prepare.contains("startPosMs=25000"))
+        assertTrue("keeps saved subtitle choice after onStop: $prepare", prepare.contains("subs=false subLang=pl"))
+    }
+
+    @Test
+    fun returningAfterOnStopRestartsRoomRelaunchAndRespectsNewIntentAndIdleManualInput() {
+        // 1. Room relaunch (playingExtras == null): Home then return restarts from Room.
+        DebugConfigStore(context).saveLastContentKey("fx")
+        seedResume(20_000L)
+        val launched = Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        waitFor { prepareLine() != null }
+        launched.pause().stop()
+        seedResume(35_000L)
+        ShadowLog.clear()
+
+        launched.start().resume()
+        waitFor { prepareLine() != null }
+        val resumed = prepareLine().orEmpty()
+        assertTrue("Room relaunch restarts at updated saved position: $resumed", resumed.contains("startPosMs=35000"))
+
+        // 2. Stopping and returning via onNewIntent starts the new intent once (onStart does not override it).
+        launched.pause().stop()
+        ShadowLog.clear()
+        val newIntent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/new.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx_new")
+            .putExtra(MainActivity.EXTRA_RESUME_FROM_SAVED, false)
+        launched.newIntent(newIntent).start().resume()
+        waitFor { prepareLine() != null }
+        val prepares = ShadowLog.getLogsForTag("VelvetTelemetry").map { it.msg }.filter { it.startsWith("PREPARE ") }
+        assertEquals("onNewIntent + onStart must prepare only once: $prepares", 1, prepares.size)
+        assertTrue(prepares.single(), prepares.single().contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/new.mp4")))
+        assertTrue(prepares.single(), prepares.single().contains("startPosMs=0"))
+    }
+
+    @Test
+    fun idleManualInputActivityStartsNothingOnReturnAfterOnStop() {
+        val idle = Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup()
+        ShadowLog.clear()
+        idle.pause().stop()
+        idle.start().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        org.junit.Assert.assertNull("idle manual-input activity must not start playback on return", prepareLine())
+    }
 }

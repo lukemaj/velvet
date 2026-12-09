@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
      * Null when playback came from a Room relaunch (the Room row is then its own source).
      */
     private var playingExtras: Bundle? = null
+    private var stopped: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,11 +104,25 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        stopped = false
         handleLaunchIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!stopped) return
+        stopped = false
+        val playing = playingExtras
+        when {
+            playing != null -> startFromExtras(playing, recreated = true)
+            manualInputContainer.visibility != View.VISIBLE ->
+                relaunchFromSaved(extras = null, none = { showManualInput() })
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        stopped = true
         controller.onStop()
     }
 
