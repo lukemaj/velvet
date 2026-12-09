@@ -75,9 +75,13 @@ class MainActivity : AppCompatActivity() {
 
         // A recreated activity (configuration change, or restored after process death) still carries
         // its original launch intent; replaying it would restart at 0 with the launch defaults.
-        // Treat it as a relaunch: resume from Room with the content's saved subtitle choice.
-        val recreated = savedInstanceState != null || intent?.getBooleanExtra(EXTRA_LAUNCH_HANDLED, false) == true
-        if (recreated) relaunchFromSaved(extras = null) else handleLaunchIntent(intent)
+        // Treat it as a relaunch: resume from Room with the content's saved subtitle choice. With
+        // no Room row yet (nothing was shown before the recreate), start the launch intent again.
+        if (savedInstanceState != null) {
+            relaunchFromSaved(extras = null, none = { handleLaunchIntent(intent, keepSavedSubtitles = true) })
+        } else {
+            handleLaunchIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -135,31 +139,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleLaunchIntent(intent: Intent?) {
+    /** [keepSavedSubtitles]: a recreated activity keeps the viewer's saved subtitle choice over the intent's. */
+    private fun handleLaunchIntent(intent: Intent?, keepSavedSubtitles: Boolean = false) {
         val extras = intent?.extras
         if (extras != null && hasPlaybackExtras(extras)) {
-            val request = parsePlaybackRequest(extras)
+            val parsed = parsePlaybackRequest(extras)
+            val saved = parsed?.let { debugConfigStore.getSubtitleChoice(it.contentKey) }
+            val request = if (parsed != null && keepSavedSubtitles && saved != null) {
+                parsed.copy(subtitlesEnabled = saved.enabled, preferredSubtitleLanguage = saved.language)
+            } else {
+                parsed
+            }
             if (request != null) {
                 manualInputContainer.visibility = View.GONE
                 request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
                 debugConfigStore.saveLastContentKey(request.contentKey)
                 debugConfigStore.saveSubtitleChoice(request.contentKey, request.subtitlesEnabled, request.preferredSubtitleLanguage)
-                intent.putExtra(EXTRA_LAUNCH_HANDLED, true)
                 launchSequence.startNow { controller.start(request) }
                 return
             }
         }
-        relaunchFromSaved(extras)
+        relaunchFromSaved(extras, none = { showManualInput() })
     }
 
-    /** Process-death relaunch recovery: resume the last content from Room. [extras] may override bench settings. */
-    private fun relaunchFromSaved(extras: Bundle?) {
+    /**
+     * Process-death relaunch recovery: resume the last content from Room. [extras] may override
+     * bench settings; [none] runs when there is nothing to resume.
+     */
+    private fun relaunchFromSaved(extras: Bundle?, none: () -> Unit) {
         val lastKey = debugConfigStore.getLastContentKey()
         if (lastKey != null) {
             lifecycleScope.launch {
                 launchSequence.resumeThenStart(
                     lookup = { resumeStore.get(lastKey) },
-                    none = { showManualInput() },
+                    none = none,
                     start = { saved ->
                     val serverCfg = debugConfigStore.getServerConfig()
                     val simulateExpired = extras?.getString(EXTRA_SIMULATE_EXPIRED_URL)
@@ -192,7 +205,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         } else {
-            showManualInput()
+            none()
         }
     }
 
@@ -449,8 +462,6 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SOURCE_TYPE = "source_type"
         const val EXTRA_STREAM_URL = "stream_url"
-        /** Set in-process on a launch intent once it started playback, so a recreate does not replay it. */
-        const val EXTRA_LAUNCH_HANDLED = "velvet_launch_handled"
         const val EXTRA_INFO_HASH = "info_hash"
         const val EXTRA_FILE_IDX = "file_idx"
         const val EXTRA_SOURCES = "sources"

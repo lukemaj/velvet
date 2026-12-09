@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# Subtitle gate from the app's last SUMMARY line for exactly this fixture id.
+# Subtitle gate from the app's last SUMMARY line for exactly this fixture id (fixture-lines.sh).
 # Usage: cue-gate.sh <log_file> <fixture_id> <subtitles_enabled true|false> <seek_schedule_csv or empty> <window_after_last_seek true|false>
 # Subtitles off: nothing to judge. Window after the last seek (or no seeks): at least one visible
 # cue inside the scored window. Seeks inside the window: at least one cue before the first seek
@@ -12,7 +12,8 @@ if [[ "$SUBS" != "true" ]]; then
   echo "CUE_GATE skipped (subtitles off)"
   exit 0
 fi
-SUMMARY="$(grep -E "SUMMARY fixture=${FIXTURE_ID}([^A-Za-z0-9_]|$)" "$LOG" 2>/dev/null | tail -n 1 || true)"
+# The last SUMMARY for exactly this fixture id (written again after the tail).
+SUMMARY="$("$(dirname "$0")/fixture-lines.sh" "$LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 field() { echo "$SUMMARY" | sed -nE "s/.* $1=([^ ]+).*/\1/p"; }
 WINDOW="$(field cuesWindow)"; AFTER="$(field cuesAfterSeek)"
 if [[ ! "$WINDOW" =~ ^[0-9]+$ || ! "$AFTER" =~ ^[0-9]+$ ]]; then

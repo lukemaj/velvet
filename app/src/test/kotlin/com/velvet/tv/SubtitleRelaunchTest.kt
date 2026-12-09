@@ -103,4 +103,24 @@ class SubtitleRelaunchTest {
         assertTrue(prepare, prepare.contains("subs=false subLang=pl"))
         assertTrue(prepare, prepare.contains("startPosMs=20000"))
     }
+
+    @Test
+    fun aRecreateWithNoSavedPositionRestartsTheLaunchIntentWithTheViewersSubtitles() {
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/fx.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx")
+            .putExtra(MainActivity.EXTRA_SUBTITLES_ENABLED, true)
+            .putExtra(MainActivity.EXTRA_SUBTITLE_LANG, "pl")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        waitFor { launched.get().controller.uiState.value.subtitlesEnabled }
+        launched.get().onKeyDown(KeyEvent.KEYCODE_DPAD_UP, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
+        ShadowLog.clear()
+
+        launched.recreate() // no Room row: nothing was shown yet
+        waitFor { prepareLine() != null }
+
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("subs=false subLang=pl"))
+        assertTrue(prepare, prepare.contains("startPosMs=0"))
+    }
 }

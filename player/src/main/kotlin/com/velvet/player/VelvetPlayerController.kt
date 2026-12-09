@@ -74,6 +74,12 @@ data class PlaybackRequest(
     val loadControlConfig: LoadControlConfig = LoadControlConfig(),
 )
 
+/** Viewer input a rebuilt player inherits from the one it replaces. */
+internal data class ViewerChoice(
+    val playWhenReady: Boolean = true,
+    val textParameters: androidx.media3.exoplayer.trackselection.DefaultTrackSelector.Parameters? = null,
+)
+
 data class PlayerUiState(
     val fixtureId: String = "idle",
     val status: String = "IDLE",
@@ -159,7 +165,17 @@ class VelvetPlayerController(
             val req = currentRequest
             val url = currentResolvedUrl
             if (req != null && url != null) {
-                buildAndStartExoPlayer(request = req, streamUrl = url, startPositionMs = positionMs, forcePcm = true)
+                // The rebuilt player keeps the viewer's pause and subtitle choice.
+                buildAndStartExoPlayer(
+                    request = req,
+                    streamUrl = url,
+                    startPositionMs = positionMs,
+                    forcePcm = true,
+                    viewer = ViewerChoice(
+                        playWhenReady = player?.playWhenReady ?: true,
+                        textParameters = trackSelector?.parameters,
+                    ),
+                )
             }
         },
     )
@@ -303,9 +319,9 @@ class VelvetPlayerController(
             },
             resolveUrl = { savedRecord ->
                 when {
+                    // The resume record supplies only the position; the stream URL always comes from
+                    // the requested source (a stored URL may belong to another source).
                     !sanitizedRequest.simulateExpiredUrl.isNullOrBlank() -> sanitizedRequest.simulateExpiredUrl
-                    savedRecord?.lastResolvedUrl != null && sanitizedRequest.source is StreamSource.RemoteTorrent ->
-                        savedRecord.lastResolvedUrl!!
                     else -> resolveFreshStreamUrl(sanitizedRequest)
                 }
             },
@@ -351,6 +367,7 @@ class VelvetPlayerController(
         streamUrl: String,
         startPositionMs: Long,
         forcePcm: Boolean,
+        viewer: ViewerChoice = ViewerChoice(),
     ) {
         releasePlayerOnly()
         val generation = playerGeneration
@@ -395,6 +412,12 @@ class VelvetPlayerController(
             if (request.subtitlesEnabled && !request.preferredSubtitleLanguage.isNullOrBlank()) {
                 builder.setPreferredTextLanguage(request.preferredSubtitleLanguage)
             }
+            // Text choices carried from a replaced player (on/off and an explicit track). Audio
+            // overrides are not carried: the rebuilt player may decode audio differently.
+            viewer.textParameters?.let { old ->
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, old.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+                old.overrides.values.filter { it.type == C.TRACK_TYPE_TEXT }.forEach { builder.addOverride(it) }
+            }
             parameters = builder.build()
         }
         trackSelector = selector
@@ -429,7 +452,7 @@ class VelvetPlayerController(
 
         val mediaItem = MediaItem.fromUri(streamUrl)
         exo.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
-        exo.playWhenReady = true
+        exo.playWhenReady = viewer.playWhenReady
         exo.prepare()
 
         markStartup("prepare")
@@ -733,12 +756,20 @@ class VelvetPlayerController(
     }
 
     private fun persistResumePositionNow(): Long? {
+        val exo = player ?: return null
+        return saveResume(exo.currentPosition, exo.duration)
+    }
+
+    /**
+     * The one resume write. Nothing is saved before the current source's first visible frame,
+     * nor without a known position and duration (a 0 duration would corrupt the record).
+     */
+    private fun saveResume(positionMs: Long, durationMs: Long): Long? {
         if (!resumeSaveArmed) return null
         val req = currentRequest ?: return null
-        val exo = player ?: return null
-        val pos = exo.currentPosition.coerceAtLeast(0L)
-        val dur = exo.duration.coerceAtLeast(0L)
-        if (pos <= 0L) return null
+        val pos = positionMs
+        val dur = durationMs
+        if (pos <= 0L || dur <= 0L) return null
         val record = PlaybackResumeRecord(
             contentKey = req.contentKey,
             source = req.source,
@@ -777,29 +808,19 @@ class VelvetPlayerController(
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
                 currentResolvedUrl = freshUrl
-                runCatching {
-                    resumeStore.save(
-                        PlaybackResumeRecord(
-                            contentKey = req.contentKey,
-                            source = req.source,
-                            positionMs = resumePos,
-                            durationMs = recoveringPlayer?.duration?.coerceAtLeast(0L) ?: 0L,
-                            updatedAtMs = System.currentTimeMillis(),
-                            lastResolvedUrl = freshUrl,
-                        ),
-                    )
-                }
+                saveResume(resumePos, recoveringPlayer?.duration ?: C.TIME_UNSET)
             },
             apply = { freshUrl, resumePos ->
                 RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existingPlayer ->
-                    currentRequest = req.copy(simulateExpiredUrl = null)
+                    // Keep viewer input made while recovery was pending (subtitles, pause): only the URL changes.
+                    val now = (currentRequest ?: req).copy(simulateExpiredUrl = null)
+                    currentRequest = now
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
                     existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
-                    existingPlayer.playWhenReady = true
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
                     logRedacted(
-                        "PREPARE fixture=${req.fixtureId} subs=${req.subtitlesEnabled} " +
+                        "PREPARE fixture=${now.fixtureId} subs=${now.subtitlesEnabled} " +
                             "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
                     )
                     updateUiSnapshot("PREPARING")

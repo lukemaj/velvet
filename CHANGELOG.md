@@ -6,6 +6,12 @@
 
 - Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
 
+## [0.1.13] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 7: one resume save path (no write before a frame or without a duration), stream URL always from the requested source, recovery and PCM retry keep viewer input, recreate falls back to the launch intent, exact fixture-id field matching, bench scripts as test inputs
+
 ## [0.1.12] - 2026-12-09
 
 ### Changed
