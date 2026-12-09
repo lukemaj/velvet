@@ -16,6 +16,7 @@ import com.velvet.player.PlayerUiState
 import com.velvet.tv.app.data.TemporaryResumeRows
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
@@ -77,16 +78,42 @@ class ControllerEngineTest {
     }
 
     @Test
-    fun aFirstFrameStatusThatWasMissedIsMadeUpForOncePlaybackHasMovedOn() = runTest(UnconfinedTestDispatcher()) {
+    fun aFirstFrameIsKeptEvenWhenItsStatusIsReplacedBeforeAnyoneCouldReadIt() = runTest(StandardTestDispatcher()) {
+        val player = Stub()
+        val engine = engine(player, startMs = 0L)
+        runCurrent()
+        // The frame is rendered and, in the same breath, the viewer's Pause or a rebuffer puts
+        // another status in its place. A reader that waits its turn sees only the last one.
+        player.uiState.value = PlayerUiState(status = FIRST_FRAME_STATUS, playbackState = Player.STATE_READY)
+        player.uiState.value = PlayerUiState(status = "BUFFERING", playbackState = Player.STATE_BUFFERING)
+        assertTrue("the picture was shown, and that is not forgotten", engine.hasPlayed)
+        runCurrent()
+        assertTrue(engine.hasPlayed)
+        engine.release()
+    }
+
+    @Test
+    fun readyAndMovingOnIsStillNoPictureWithoutAFirstFrame() = runTest(UnconfinedTestDispatcher()) {
         val player = Stub()
         val engine = engine(player, startMs = 300_000L)
         runCurrent()
-        player.uiState.value = PlayerUiState(status = "READY", playbackState = Player.STATE_READY, positionMs = 300_400L, durationMs = 7_200_000L)
+        player.uiState.value = PlayerUiState(status = "READY", playbackState = Player.STATE_READY, positionMs = 320_000L, durationMs = 7_200_000L)
         runCurrent()
         assertFalse(engine.hasPlayed)
-        player.uiState.value = player.uiState.value.copy(positionMs = 301_200L)
+        engine.release()
+    }
+
+    @Test
+    fun aFailureIsReadFromItsMessageAfterThePlayerHasGoneIdle() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val engine = engine(player, startMs = 0L)
         runCurrent()
-        assertTrue(engine.hasPlayed)
+        // The decoder fails; the player reports the error and at once goes idle, which is the
+        // status a reader finds. The message is still there.
+        player.uiState.value = PlayerUiState(status = "IDLE", playbackState = Player.STATE_IDLE, lastError = "ERROR_CODE_DECODING_FAILED: MediaCodecVideoDecoderException")
+        runCurrent()
+        assertEquals("ERROR_CODE_DECODING_FAILED: MediaCodecVideoDecoderException", engine.error)
+        assertFalse("it is not still loading", engine.buffering)
         engine.release()
     }
 }

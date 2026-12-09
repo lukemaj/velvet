@@ -53,7 +53,12 @@ const val NO_PICTURE_MS = 20_000L
 
 /** How many sources the player tries by itself before it hands the choice to the viewer. */
 const val SOURCE_TRIES = 3
-private const val MENU_RECHECK_MS = 500L
+
+/** How often a source that has shown no picture is looked at. */
+const val WATCH_STEP_MS = 1_000L
+
+/** How far apart two readings of a torrent's progress are taken. */
+const val PROGRESS_STEP_MS = 5_000L
 private const val SEEK_STEP_MS = 10_000L
 
 /** The player as state: an engine, the HUD's visibility, and focus inside the HUD. */
@@ -82,7 +87,9 @@ class PlayerState(
      * stays in the release that episode played, its binge group; when that has
      * nothing left the viewer chooses.
      */
-    private val continuesBinge: Boolean = false,
+    val continuesBinge: Boolean = false,
+    /** Asks the streaming server how a torrent is coming along. Null when it cannot say. */
+    private val torrentProgress: suspend (StreamSource.RemoteTorrent) -> TorrentProgress? = deps?.torrentProgress ?: { null },
 ) : KeyTarget {
     private var season: Int? = season
     private var episode: Int? = episode
@@ -197,6 +204,13 @@ class PlayerState(
     private fun carried(): SavedPosition =
         carriedPosition(engine?.positionMs(), engine?.hasPlayed == true, handedIn, System.currentTimeMillis())
 
+    // A jump the viewer makes while the source still loads is where they want to be. The engine
+    // has shown nothing, so it is not asked where the viewer is; the jump is kept here, and
+    // an engine that replaces this one starts from it.
+    private fun jumped(e: PlayerEngine) {
+        if (!e.hasPlayed) handedIn = SavedPosition(e.positionMs(), System.currentTimeMillis())
+    }
+
     private var announceJob: Job? = null
 
     /**
@@ -292,26 +306,46 @@ class PlayerState(
     private var bingeGroup: String? = null
 
     /**
-     * A torrent nobody is sharing just now never shows a picture. While the
-     * source was the player's own choice, one that has shown nothing after
-     * [NO_PICTURE_MS] is given up for the next best one, up to [SOURCE_TRIES]
-     * in all; then the list is put in front of the viewer. A directly served
-     * source is not hurried: it has no swarm to wait for, and its own failure
-     * is reported as it is.
+     * Watches a source the player chose itself until it shows a picture, and
+     * gives it up for the next best one when it will not: up to [SOURCE_TRIES]
+     * in all, then the list is put in front of the viewer.
+     *
+     * A source that fails outright, a stream the TV cannot decode for one, is
+     * given up at once. A torrent that has shown nothing after [NO_PICTURE_MS]
+     * is given up if it is going nowhere: no peers, or nothing downloaded over
+     * the last [PROGRESS_STEP_MS]. One that is downloading is left to it, and
+     * looked at again every [PROGRESS_STEP_MS], until the engine's own limit
+     * fails it. When the server cannot say how the torrent is doing, the time
+     * alone decides. A directly served source has no swarm to wait for and is
+     * not hurried; only its failure counts.
      */
     private fun watchForPicture() {
         pictureJob?.cancel()
         val watched = engine ?: return
-        if (viewerChose || source?.stream !is StreamSource.RemoteTorrent) return
+        if (viewerChose) return
+        val torrent = source?.stream as? StreamSource.RemoteTorrent
         pictureJob = scope.launch {
-            delay(NO_PICTURE_MS)
+            var waitedMs = 0L
+            var before: TorrentProgress? = null
             while (true) {
+                delay(WATCH_STEP_MS)
+                waitedMs += WATCH_STEP_MS
                 // Away from the screen nothing is tried; coming back starts the stream and this watch again.
                 if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
                 // With a menu open nothing changes under the viewer's hands. It is looked at
                 // again once the menu is closed; a source picked there ends this watch.
-                if (!menu.isOpen) break
-                delay(MENU_RECHECK_MS)
+                if (menu.isOpen) continue
+                if (watched.error != null) break
+                if (torrent == null) continue
+                // A reading one step before the first decision, to measure progress against.
+                if (waitedMs == NO_PICTURE_MS - PROGRESS_STEP_MS) before = torrentProgress(torrent)
+                if (waitedMs < NO_PICTURE_MS || (waitedMs - NO_PICTURE_MS) % PROGRESS_STEP_MS != 0L) continue
+                val now = torrentProgress(torrent)
+                if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
+                val earlier = before
+                val moving = now != null && earlier != null && now.peers > 0 && now.downloadedBytes > earlier.downloadedBytes
+                if (!moving && !menu.isOpen) break
+                before = now
             }
             tryNextSource()
         }
@@ -344,8 +378,9 @@ class PlayerState(
         // Not remembered as the viewer's choice: it is not one.
         val from = carried()
         // A viewer who pressed Pause while the source was loading wants it paused. The source
-        // changed without their doing; what they asked for did not.
-        val paused = engine?.playing == false
+        // changed without their doing; what they asked for did not. An engine that stopped
+        // itself, having failed or run out of time, is not a viewer who paused.
+        val paused = viewerPaused
         sourceIndex = next
         audioIndex = 0
         startEngine(loaded, from)
@@ -442,7 +477,8 @@ class PlayerState(
                 delay(HUD_HIDE_MS)
                 // Paused playback, an open menu, and a stream that is still loading keep the
                 // HUD up: a hidden HUD over a picture that has not started is a blank screen.
-                if (engine?.playing == true && engine?.buffering != true && !menu.isOpen) break
+                // Ready is not a picture either: the controls go only once a frame is on screen.
+                if (engine?.playing == true && engine?.buffering != true && engine?.hasPlayed == true && !menu.isOpen) break
             }
             hudVisible = false
         }
@@ -455,9 +491,13 @@ class PlayerState(
         armHide()
     }
 
+    // The viewer's own Pause, as opposed to an engine that stopped playing by itself.
+    private var viewerPaused = false
+
     private fun togglePlay() {
         val e = engine ?: return
         e.togglePlay()
+        viewerPaused = !e.playing
         report(if (e.playing) PlaybackMoment.Resumed else PlaybackMoment.Paused)
         refresh()
         armHide()
@@ -466,6 +506,7 @@ class PlayerState(
     private fun seekBy(deltaMs: Long) {
         val e = engine ?: return
         e.seekTo((e.positionMs() + deltaMs).coerceIn(0L, e.durationMs))
+        jumped(e)
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
     }
@@ -473,6 +514,7 @@ class PlayerState(
     private fun skipSegment() {
         val s = segment ?: return
         engine?.seekTo(s.endMs)
+        engine?.let(::jumped)
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
         focus.focus(TIMELINE)
@@ -494,11 +536,12 @@ class PlayerState(
         }
     }
 
+    // The tick stays on the source that is current; [highlighted] is only where focus starts.
     private fun openSourceList(highlighted: Int) {
         val loaded = item ?: return
         menu.open(MenuModel("Source", loaded.sources.map { s ->
             MenuItem(joined(s.quality, s.dynamicRange), joined(s.audio, s.sizeLabel, s.addonName), if (s.decodesToPcm) pcmBadge(s).first else null)
-        }, highlighted) { pickSource(it) })
+        }, selected = sourceIndex, focused = highlighted) { pickSource(it) })
     }
 
     private fun pickSource(i: Int) {
@@ -513,6 +556,7 @@ class PlayerState(
         // The spot the viewer is at now is newer than anything stored for the other source.
         // A source that never started has no such spot: the saved position still stands.
         val from = carried()
+        viewerPaused = false
         sourceIndex = i
         loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
         audioIndex = 0

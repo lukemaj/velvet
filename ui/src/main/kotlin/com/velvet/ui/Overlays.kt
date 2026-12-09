@@ -46,7 +46,12 @@ private const val MENU_VISIBLE = 7
 class MenuItem(val label: String, val detail: String? = null, val tag: String? = null)
 
 /** An open pop-up list. The owner keeps one in state while the menu shows. */
-class MenuModel(val title: String, val items: List<MenuItem>, val selected: Int, val onPick: (Int) -> Unit)
+/**
+ * [selected] is the item that is in force now and carries the tick. [focused]
+ * is where focus starts, which is the same item unless the owner points the
+ * viewer at another one.
+ */
+class MenuModel(val title: String, val items: List<MenuItem>, val selected: Int, val focused: Int = selected, val onPick: (Int) -> Unit)
 
 /**
  * A pop-up list as state: opening traps focus in the menu, closing gives it
@@ -72,7 +77,7 @@ class MenuHost(private val focus: () -> ZoneFocus) {
         previousTrap = f.trap
         menu = model
         f.trap = setOf(MENU_ZONE)
-        f.focus(MENU_ZONE, model.selected)
+        f.focus(MENU_ZONE, model.focused)
     }
 
     fun close() {
@@ -110,7 +115,7 @@ fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier =
         ) {
             VText(model.title, 28, Modifier.padding(start = 20.px, end = 20.px, bottom = 12.px), weight = 700)
             // A long list (every source an addon found) scrolls inside the menu.
-            val listState = remember(model) { LazyListState((model.selected - MENU_VISIBLE / 2).coerceAtLeast(0)) }
+            val listState = remember(model) { LazyListState((model.focused - MENU_VISIBLE / 2).coerceAtLeast(0)) }
             ColumnScroll(focus, MENU_ZONE, listState, pitch = 84, visible = MENU_VISIBLE)
             LazyColumn(
                 Modifier.height((84 * minOf(model.items.size, MENU_VISIBLE)).px), state = listState, userScrollEnabled = false,

@@ -49,6 +49,9 @@ class DetailsStateTest {
     private val series = Title("series:fixture", "Fixture", TitleKind.Series)
     private val sourcesAskedFor = mutableListOf<Pair<Int?, Int?>>()
 
+    /** The seasons the series' addon lists. Some list none. */
+    private var seasonsListed = listOf(1)
+
     private val data = VelvetData(
         home = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(emptyList())
@@ -66,7 +69,7 @@ class DetailsStateTest {
         },
         titles = object : TitleRepository {
             override suspend fun details(titleId: String) =
-                if (titleId == series.id) TitleDetails(series, listOf(1), held.value.progress, emptyList()) else TitleDetails(film, emptyList(), null, emptyList())
+                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList()) else TitleDetails(film, emptyList(), null, emptyList())
             override suspend fun episodes(titleId: String, season: Int): List<Episode> =
                 if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it") } else emptyList()
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
@@ -204,5 +207,26 @@ class DetailsStateTest {
         state.onRemoteKey(RemoteKey.Left)
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf(false, false, true), nav.chosen)
+    }
+
+
+    @Test
+    fun aSeriesWithNoSeasonsListedDoesNotTrapFocusInAnEmptyMenu() = runTest {
+        seasonsListed = emptyList()
+        val nav = Plays()
+        val state = DetailsState(series.id, data, nav, backgroundScope)
+        runCurrent()
+
+        // Down to the season button, OK, OK again, Back, and Up.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Back)
+        state.onRemoteKey(RemoteKey.Up)
+        assertEquals("no menu with nothing in it was opened", false, state.menu.isOpen)
+
+        // Focus is on Play: OK starts playback.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1, nav.startedWith.size)
     }
 }

@@ -190,6 +190,9 @@ internal class Fixture(
     var showCatalog: CatalogRef? = null
     val showCatalogItems = listOf(MetaPreview(id = "tt7700001", type = "show", name = "Fixture Show"))
 
+    /** When set, the only type word the account's addons answer to, as an addon does that declares "show" and not "series". */
+    var addonsWord: String? = null
+
     /** The types the addons were asked with: for a title's details, and for its streams. */
     val metaAskedWith = mutableListOf<String>()
     val streamsAskedWith = mutableListOf<String>()
@@ -232,7 +235,7 @@ internal class Fixture(
         override val meta: MetaRepository = object : MetaRepository {
             override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? {
                 metaAskedWith += type
-                if (noDetails) return null
+                if (noDetails || (addonsWord != null && type != addonsWord)) return null
                 val variant = metaVariant
                 metaGate?.await()
                 return fake.meta.getMeta(type, id, forceRefresh)?.let { it.copy(name = it.name + variant) }
@@ -251,6 +254,8 @@ internal class Fixture(
                 val asked = id + streamsVariant
                 streamsAskedWith += type
                 streamsGate?.await()
+                // An addon is not asked at all in a word it did not declare.
+                if (addonsWord != null && type != addonsWord) return AddonFanOutResult(emptyList())
                 return fake.streams.getStreams(type, asked)
             }
         }

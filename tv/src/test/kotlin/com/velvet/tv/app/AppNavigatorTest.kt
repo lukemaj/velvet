@@ -237,4 +237,17 @@ class AppNavigatorTest {
         nav.play("movie:tt9000001", null, null, 0)
         assertEquals(false, (nav.top!!.state as PlayerState).keepsToViewersSource)
     }
+
+
+    @Test
+    fun theNextEpisodesPlayerIsToldItContinuesABinge() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        nav.play("series:tt9000101", 1, 1, 0)
+        assertEquals(false, (nav.top!!.state as PlayerState).continuesBinge)
+
+        nav.playNext("series:tt9000101", 1, 2, 0)
+        assertEquals("one player, the next episode's", 2, nav.stack.size)
+        assertTrue((nav.top!!.state as PlayerState).continuesBinge)
+    }
 }

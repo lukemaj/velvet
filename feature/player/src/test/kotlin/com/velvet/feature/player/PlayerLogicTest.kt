@@ -133,19 +133,4 @@ class PlayerLogicTest {
         // And the next source then resumes there, even with an older record of its own.
         assertEquals(1_800_000L, startPosition(local = null, requested = carriedPosition(0L, false, opened, 9_000L), durationMs = 7_200_000L))
     }
-
-
-    @Test
-    fun aPictureIsTheFirstRenderedFrameNotAPlayerThatIsMerelyReady() {
-        // Ready, at the place it starts: buffers are full and nothing has been drawn.
-        assertFalse(pictureShown(already = false, status = "READY", ready = true, positionMs = 300_000L, startMs = 300_000L))
-        assertFalse(pictureShown(already = false, status = "BUFFERING", ready = false, positionMs = 0L, startMs = 300_000L))
-        // The controller's first-frame status.
-        assertTrue(pictureShown(already = false, status = FIRST_FRAME_STATUS, ready = true, positionMs = 300_000L, startMs = 300_000L))
-        // That status was replaced before it could be read, and playback has plainly moved on.
-        assertTrue(pictureShown(already = false, status = "READY", ready = true, positionMs = 301_000L, startMs = 300_000L))
-        assertFalse("not ready, so a position past the start proves nothing", pictureShown(already = false, status = "BUFFERING", ready = false, positionMs = 305_000L, startMs = 300_000L))
-        // Once shown, shown.
-        assertTrue(pictureShown(already = true, status = "BUFFERING", ready = false, positionMs = 0L, startMs = 0L))
-    }
 }

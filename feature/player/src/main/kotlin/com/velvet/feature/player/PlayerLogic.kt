@@ -99,17 +99,3 @@ fun pcmBadge(source: SourceOption): Pair<String, String> {
 
 /** The status the controller sets in `Player.Listener.onRenderedFirstFrame`, and nowhere else. */
 const val FIRST_FRAME_STATUS = "PLAYING"
-
-/** How far playback must have moved on from its start to prove pictures are being shown. */
-const val MOVED_ON_MS = 1_000L
-
-/**
- * Whether a picture of this stream has been shown. That is the first rendered
- * frame, which the controller marks with [FIRST_FRAME_STATUS]; a player that
- * is merely ready has shown nothing. The status is read from a flow that keeps
- * only its latest value, so the one that says "first frame" can be replaced
- * before it is read; playback that has since moved on by [MOVED_ON_MS] while
- * ready has shown its frames all the same. Once true it stays true.
- */
-fun pictureShown(already: Boolean, status: String, ready: Boolean, positionMs: Long, startMs: Long): Boolean =
-    already || status == FIRST_FRAME_STATUS || (ready && positionMs - startMs >= MOVED_ON_MS)

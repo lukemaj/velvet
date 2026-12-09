@@ -60,11 +60,14 @@ class PlayerStartReportTest {
         override var ended = false
         override val durationMs = 7_200_000L
         override val decodingToPcm: Boolean? = null
-        // As the real engine: loading until its first picture.
-        override val buffering get() = !pictureShown
+        /** The player has buffered enough to play. That is not yet a picture. */
+        var ready = false
+
+        // As the real engine: loading until it is ready, or showing a picture, or has failed.
+        override val buffering get() = !(ready || pictureShown) && error == null
         override val hasPlayed get() = pictureShown
         override val endsOnStop = true
-        override val error: String? = null
+        override var error: String? = null
         override val video: VideoOutput? = null
         override suspend fun awaitStart(): Long = decided.await()
         override fun bufferedMs(): Long? = null
@@ -72,7 +75,9 @@ class PlayerStartReportTest {
         override fun togglePlay() {
             playing = !playing
         }
-        override fun seekTo(positionMs: Long) = Unit
+        override fun seekTo(positionMs: Long) {
+            nowMs = positionMs
+        }
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
         override fun onStop() = Unit
         override fun release() {
@@ -390,6 +395,8 @@ class PlayerStartReportTest {
         assertTrue(state.failure?.contains("3 sources") == true)
         assertTrue("the source list is in front of the viewer", state.menu.isOpen)
         assertEquals("on the best source not tried yet", 1, state.focus.index)
+        assertEquals("while the tick stays on the source that was last tried, the current one", 3, state.menu.menu!!.selected)
+        assertEquals("Choose another source", state.chooseSourceLabel)
 
         // And nothing more happens by itself.
         advanceTimeBy(5 * NO_PICTURE_MS)
@@ -463,13 +470,14 @@ class PlayerStartReportTest {
     private fun grouped(id: String, seeders: Int, group: String) = torrent(id, seeders).copy(bingeGroup = group)
 
     private fun player(reports: MutableList<PlaybackReport>, engines: MutableList<SlowToDecideEngine>, started: MutableList<String>, scope: kotlinx.coroutines.CoroutineScope,
-        accountPositionMs: Long = 0L, sourceIndex: Int? = null, chosen: Boolean = false, binge: Boolean = false) = PlayerState(
+        accountPositionMs: Long = 0L, sourceIndex: Int? = null, chosen: Boolean = false, binge: Boolean = false,
+        progress: suspend (StreamSource.RemoteTorrent) -> TorrentProgress? = { null }) = PlayerState(
         film.id, null, null, sourceIndex, data(reports, accountPositionMs), nav, scope, deps = null,
         engines = { _, stream, _, from, _, _ ->
             started += (stream as StreamSource.RemoteTorrent).infoHash.take(1) + "@" + from.positionMs
             SlowToDecideEngine(from.positionMs).also { engines += it }
         },
-        serverMissing = { false }, sourceChosenByViewer = chosen, continuesBinge = binge,
+        serverMissing = { false }, sourceChosenByViewer = chosen, continuesBinge = binge, torrentProgress = progress,
     )
 
     @Test
@@ -601,6 +609,12 @@ class PlayerStartReportTest {
         assertTrue("the list is shown, with the one source to try again", state.menu.isOpen)
         assertEquals(0, state.focus.index)
 
+        // Back closes the list; OK on the screen behind it brings it up again.
+        state.onRemoteKey(RemoteKey.Back)
+        assertEquals(false, state.menu.isOpen)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue("a title with one source can still be tried again", state.menu.isOpen)
+
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf("a@0", "a@0"), started)
         assertNull(state.failure)
@@ -683,5 +697,151 @@ class PlayerStartReportTest {
         engines.last().pictureShown = true
         advanceTimeBy(HUD_HIDE_MS + 1)
         assertEquals(false, state.hudVisible)
+    }
+
+    @Test
+    fun aTorrentThatIsDownloadingIsNotGivenUpAtTwentySeconds() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        // The server has peers for it and the bytes keep coming.
+        var bytes = 0L
+        var coming = true
+        val state = player(mutableListOf(), engines, started, backgroundScope, progress = {
+            if (coming) bytes += 10_000_000L
+            TorrentProgress(peers = 6, downloadedBytes = bytes)
+        })
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals("still loading, and getting somewhere", listOf("a@0"), started)
+        advanceTimeBy(2 * PROGRESS_STEP_MS)
+        assertEquals(listOf("a@0"), started)
+
+        // Then the download stops. One reading later it is given up.
+        coming = false
+        advanceTimeBy(PROGRESS_STEP_MS + 1)
+        assertEquals(listOf("a@0", "b@0"), started)
+        assertEquals(listOf("Trying another source"), said)
+        assertTrue(state.engine === engines.last())
+    }
+
+    @Test
+    fun aTorrentWithNoPeersIsGivenUpAtTwentySeconds() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        var bytes = 0L
+        player(mutableListOf(), engines, started, backgroundScope, progress = { TorrentProgress(peers = 0, downloadedBytes = ++bytes) })
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS - 1)
+        assertEquals(1, started.size)
+        advanceTimeBy(2)
+        assertEquals(listOf("a@0", "b@0"), started)
+    }
+
+    @Test
+    fun aDownloadingTorrentIsLeftUntilItsEngineGivesUp() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        var bytes = 0L
+        player(mutableListOf(), engines, started, backgroundScope, progress = { bytes += 1_000_000L; TorrentProgress(3, bytes) })
+        runCurrent()
+        advanceTimeBy(44_000L)
+        assertEquals(listOf("a@0"), started)
+        // The engine's own limit: it fails the stream and stops.
+        engines.single().error = "The stream did not start within 45 seconds."
+        engines.single().playing = false
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        assertEquals(listOf("a@0", "b@0"), started)
+        assertEquals("the next source plays: nobody pressed Pause", true, engines.last().playing)
+    }
+
+    @Test
+    fun aSourceTheTvCannotDecodeIsGivenUpAtOnce() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        var bytes = 0L
+        player(mutableListOf(), engines, started, backgroundScope, progress = { bytes += 1_000_000L; TorrentProgress(3, bytes) })
+        runCurrent()
+        advanceTimeBy(2_500L)
+        engines.single().error = "ERROR_CODE_DECODING_FAILED: MediaCodecVideoDecoderException"
+        advanceTimeBy(WATCH_STEP_MS)
+        assertEquals("no twenty seconds on a screen that says Loading", listOf("a@0", "b@0"), started)
+    }
+
+    @Test
+    fun aDirectSourceThatFailsOutrightIsFollowedByTheNextOne() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(
+            SourceOption("h", "4K", "", "", "", "Harbor", stream = StreamSource.DirectHttp(url = "https://example.invalid/file")),
+            torrent("a", 40),
+        )
+        val state = PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        assertEquals(0, state.sourceIndex)
+        engines.single().error = "ERROR_CODE_DECODING_FORMAT_UNSUPPORTED"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        assertEquals(2, engines.size)
+        assertEquals(1, state.sourceIndex)
+    }
+
+    @Test
+    fun aListLeftOpenPastTheEnginesLimitDoesNotStartTheNextSourcePaused() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        openSourceList(state)
+        // The viewer leaves the list open. At 45 seconds the engine fails its stream and stops.
+        advanceTimeBy(45_000L)
+        engines.single().error = "The stream did not start within 45 seconds."
+        engines.single().playing = false
+        advanceTimeBy(5_000L)
+        assertEquals(listOf("a@0"), started)
+
+        state.onRemoteKey(RemoteKey.Back)
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        assertEquals(listOf("a@0", "b@0"), started)
+        assertEquals("an engine that stopped itself is not a viewer who paused", true, engines.last().playing)
+    }
+
+    @Test
+    fun theControlsStayUntilAFrameIsOnScreenNotUntilThePlayerIsReady() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90))
+        val state = player(mutableListOf(), engines, mutableListOf(), backgroundScope, sourceIndex = 0, chosen = true)
+        runCurrent()
+        engines.single().decided.complete(0L)
+        // Buffered and ready; the screen is still black.
+        engines.single().ready = true
+        advanceTimeBy(3 * HUD_HIDE_MS)
+        assertTrue("controls over a black screen are all the viewer has", state.hudVisible)
+
+        engines.single().pictureShown = true
+        advanceTimeBy(HUD_HIDE_MS + 1)
+        assertEquals(false, state.hudVisible)
+    }
+
+    @Test
+    fun aJumpMadeWhileTheSourceLoadsIsWhereTheNextTryStarts() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        engines.single().decided.complete(0L)
+        runCurrent()
+        // Nothing on screen yet; the viewer skips ahead three times.
+        repeat(3) { state.onRemoteKey(RemoteKey.FastForward) }
+
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals("the next source starts where the viewer asked to be", listOf("a@0", "b@30000"), started)
     }
 }

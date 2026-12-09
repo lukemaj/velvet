@@ -220,6 +220,9 @@ class DetailsState(
 
     private fun openSeasonMenu() {
         val d = details ?: return
+        // A series whose addon lists no seasons has nothing to choose: a menu with no entries
+        // would take focus and have nowhere to put it.
+        if (d.seasons.isEmpty()) return
         // Only the season that is picked has its episodes fetched.
         val items = d.seasons.map { s -> MenuItem(if (s == 0) "Specials" else "Season $s") }
         menu.open(

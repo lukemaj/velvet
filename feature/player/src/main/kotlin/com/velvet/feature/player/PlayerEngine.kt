@@ -149,6 +149,8 @@ class PlaybackDeps(
      */
     val resumeRows: () -> PlaybackResumeDao,
     val serverConfig: () -> RemoteServerConfig?,
+    /** Asks the streaming server how a torrent is coming along. Null when it cannot say. */
+    val torrentProgress: suspend (StreamSource.RemoteTorrent) -> TorrentProgress? = { null },
     /** Outlives a screen: the last position is written here after a player has closed. */
     val background: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 )
@@ -183,6 +185,30 @@ private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): St
     }
 }
 
+/**
+ * Whether a player has rendered its first frame, kept from the moment it does.
+ *
+ * The controller says so only through a status, [FIRST_FRAME_STATUS], in a flow
+ * that holds its latest value: a pause, a rebuffer or an error right after the
+ * frame replaces that status, and a reader that comes a moment later never sees
+ * it. This one reads without being dispatched, so it runs inside the very
+ * assignment that sets the status, before anything can replace it. Once set it
+ * is never cleared; a new stream gets a new player and a new latch.
+ */
+class FirstFrameLatch(states: kotlinx.coroutines.flow.StateFlow<com.velvet.player.PlayerUiState>) {
+    @Volatile
+    var shown: Boolean = false
+        private set
+    private val job = CoroutineScope(Dispatchers.Unconfined).launch {
+        states.collect { if (it.status == FIRST_FRAME_STATUS) shown = true }
+    }
+
+    fun close() = job.cancel()
+}
+
+/** What the app knows of a torrent on the streaming server while it loads. */
+data class TorrentProgress(val peers: Int, val downloadedBytes: Long)
+
 /** Real playback: Milestone 1's [VelvetPlayerController], SurfaceView under the UI. */
 class ControllerEngine(
     private val deps: PlaybackDeps,
@@ -203,6 +229,7 @@ class ControllerEngine(
     // and would build the player after its own release.)
     private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows()))
     private val controller = controllers(store)
+    private val picture = FirstFrameLatch(controller.uiState)
     private val contentKey = resumeKey(titleKey, stream, deps.serverConfig())
 
     /** What the viewer wants. The player is brought in line once it is ready. */
@@ -226,8 +253,7 @@ class ControllerEngine(
     private var anchorClockMs = SystemClock.elapsedRealtime()
     private var ready = false
     private var actuallyPlaying = true
-    override var hasPlayed = false
-        private set
+    override val hasPlayed: Boolean get() = picture.shown
     override val endsOnStop: Boolean = true
     private var stopped = false
     private val chosenStart = CompletableDeferred<Long>()
@@ -282,9 +308,10 @@ class ControllerEngine(
                 if (ui.positionMs > 0L || ready) anchorPositionMs = ui.positionMs
                 anchorClockMs = SystemClock.elapsedRealtime()
                 ready = ui.playbackState == Player.STATE_READY
-                if (pictureShown(hasPlayed, ui.status, ready, ui.positionMs, start)) hasPlayed = true
-                buffering = !ready && ui.status != "ENDED" && ui.status != "ERROR"
-                if (ui.status == "ERROR") error = ui.lastError ?: "Playback failed"
+                // A failure stays in the state as its message; the status that announced it is
+                // replaced at once by the player going idle. So the message is what is read.
+                if (ui.status == "ERROR" || ui.lastError != null) error = ui.lastError ?: "Playback failed"
+                buffering = !ready && ui.status != "ENDED" && error == null
                 if (ui.status == "ENDED") {
                     ended = true
                     playing = false
@@ -356,6 +383,7 @@ class ControllerEngine(
         job.cancel()
         chosenStart.cancel()
         startTimeout.cancel()
+        picture.close()
         // The controller's own last write is cancelled along with it, so the place the
         // viewer stopped at is written here.
         if (hasPlayed) {

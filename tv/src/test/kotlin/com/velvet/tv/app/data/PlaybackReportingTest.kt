@@ -417,4 +417,36 @@ class PlaybackReportingTest {
         assertEquals(emptyList<String>(), f.library.calls)
         assertEquals(emptyList<String>(), f.scrobbles)
     }
+
+
+    @Test
+    fun aStopWhileAReplacementSourceStillLoadsSettlesThePlayWithTheLengthItHad() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        val nearTheEnd = film * 95 / 100
+        send.report(report(PlaybackMoment.Started, 0L))
+        send.report(report(PlaybackMoment.Progress, nearTheEnd, seeked = true))
+        f.library.calls.clear()
+        f.scrobbles.clear()
+
+        // Another source is chosen at 95 percent. Its stream has not been read, and the addon
+        // gave the title no runtime: the reports now carry no length. The viewer backs out.
+        send.report(report(PlaybackMoment.Progress, nearTheEnd, seeked = true).copy(durationMs = 0L))
+        send.report(report(PlaybackMoment.Stopped, nearTheEnd).copy(durationMs = 0L))
+
+        // The play is settled where it stood, against the length it was known to have.
+        assertEquals("finish pos=$nearTheEnd", f.library.calls.last())
+        assertEquals(listOf("STOP at 95%"), f.scrobbles)
+    }
+
+    @Test
+    fun aPlayWhoseLengthWasNeverLearnedWritesNothingItCannotMeasure() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        send.report(report(PlaybackMoment.Started, 0L).copy(durationMs = 0L))
+        send.report(report(PlaybackMoment.Progress, 20_000L).copy(durationMs = 0L))
+        send.report(report(PlaybackMoment.Stopped, 30_000L).copy(durationMs = 0L))
+        assertEquals(emptyList<String>(), f.library.calls)
+        assertEquals(emptyList<String>(), f.scrobbles)
+    }
 }

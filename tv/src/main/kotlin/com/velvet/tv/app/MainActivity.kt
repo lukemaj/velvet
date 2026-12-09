@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import com.velvet.fake.FakeCatalog
 import com.velvet.tv.app.data.ContentKey
+import com.velvet.tv.app.data.readTorrentProgress
 import com.velvet.feature.account.AboutScreen
 import com.velvet.feature.account.AboutState
 import com.velvet.feature.account.AddonsScreen
@@ -100,6 +101,7 @@ class MainActivity : ComponentActivity() {
                     // Positions are the signed-in account's; the graph decides which table an engine may use.
                     resumeRows = graph::resumeRowsForEngine,
                     serverConfig = { real.serverConfig }, background = graph.background,
+                    torrentProgress = { torrent -> readTorrentProgress(real.serverConfig, torrent) },
                 ),
                 activityJob, knowsTitle = { ContentKey.parse(it) != null },
                 account = graph.client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
