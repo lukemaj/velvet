@@ -209,7 +209,14 @@ class FakeVelvetDataClient(
             var lastPositionMs: Long? = null,
             var newPlayPending: Boolean = handle.isNewPlay,
             var closed: Boolean = false,
+            /** Watch time when this play started; completion needs this play to cross 70 %. */
+            var startTimeWatchedMs: Long? = null,
         )
+
+        private fun FakePlay.startTimeWatched(existing: StremioLibraryItem?): Long =
+            startTimeWatchedMs ?: (
+                if (newPlayPending || existing?.state?.videoId != videoId) 0L else existing.state.timeWatchedMs
+                ).also { startTimeWatchedMs = it }
 
         private val fakePlays = mutableMapOf<Long, FakePlay>()
         private var nextFakePlayId = 0L
@@ -261,6 +268,7 @@ class FakeVelvetDataClient(
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
             val orderedIds = metaById[item.id]?.videos?.map { it.id }.orEmpty()
+            val playStart = play.startTimeWatched(existing)
             val result = LibraryProgressCalculator.applyProgress(
                 prevState = existing?.state ?: LibraryItemState(),
                 previousPlaybackPositionMs = play.lastPositionMs,
@@ -271,6 +279,7 @@ class FakeVelvetDataClient(
                 orderedVideoIds = orderedIds,
                 isSeek = isSeek,
                 isNewPlaySession = play.newPlayPending,
+                playStartTimeWatchedMs = playStart,
             )
             play.newPlayPending = false
             play.lastPositionMs = result.lastPlaybackPositionMs
@@ -283,10 +292,15 @@ class FakeVelvetDataClient(
                 temp = true,
                 ctimeEpochMs = now,
                 mtimeEpochMs = now,
-            )).copy(
-                mtimeEpochMs = now,
-                state = result.state,
-            )
+            )).let { row ->
+                // As the real client and Stremio: playing a non-library title with a resume point
+                // makes it a temp row, so it shows in Continue Watching.
+                row.copy(
+                    mtimeEpochMs = now,
+                    temp = row.temp || (row.removed && result.state.timeOffsetMs > 0L),
+                    state = result.state,
+                )
+            }
             fakeLibrary.value = current
             return LibraryWriteResult.Saved
         }
@@ -318,8 +332,13 @@ class FakeVelvetDataClient(
                 explicitlyMarkedWatchedInPlay = explicitMark,
                 videoId = videoId,
                 isNewPlaySession = play.newPlayPending,
+                playStartTimeWatchedMs = play.startTimeWatched(existing),
             )
-            current[item.id] = existing.copy(mtimeEpochMs = now, state = ended)
+            current[item.id] = existing.copy(
+                mtimeEpochMs = now,
+                temp = existing.temp || (existing.removed && ended.timeOffsetMs > 0L),
+                state = ended,
+            )
             fakeLibrary.value = current
             play.closed = true
             return LibraryWriteResult.Saved

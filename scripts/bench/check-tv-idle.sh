@@ -34,6 +34,18 @@ if [[ -n "$ACTIVE_PLAYING" ]]; then
   exit 1
 fi
 
+# An HDMI device that is the CEC active source means someone is watching an input.
+ACTIVE_SOURCE="$(echo "$HDMI_OUT" | grep -oE 'mActiveSource: \(0x[0-9a-fA-F]+, 0x[0-9a-fA-F]+\)' | head -n 1 || true)"
+if [[ -n "$ACTIVE_SOURCE" ]]; then
+  ACTIVE_LOGICAL="$(echo "$ACTIVE_SOURCE" | sed -E 's/.*\((0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+)\)/\1/')"
+  ACTIVE_PHYSICAL="$(echo "$ACTIVE_SOURCE" | sed -E 's/.*\((0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+)\)/\2/')"
+  if [[ "$ACTIVE_LOGICAL" != "0x00" && "$ACTIVE_LOGICAL" != "0x0f" && "$ACTIVE_LOGICAL" != "0xff" \
+        && "$ACTIVE_PHYSICAL" != "0x0000" && "$ACTIVE_PHYSICAL" != "0xffff" ]]; then
+    echo "BUSY: HDMI-CEC active source is an external device (${ACTIVE_SOURCE})." >&2
+    exit 1
+  fi
+fi
+
 # If TV is asleep/dozing and nothing is playing, TV is idle.
 if [[ "$WAKEFULNESS" == "mWakefulness=Asleep" || "$WAKEFULNESS" == "mWakefulness=Dozing" ]]; then
   echo "IDLE: TV is asleep/dozing with no active media playback."
@@ -43,6 +55,11 @@ fi
 # TV is Awake: check if an HDMI input or non-launcher user app is focused.
 if echo "$CURRENT_FOCUS" | grep -qE 'com\.tcl\.tv/com\.tcl\.tv\.TVActivity'; then
   echo "BUSY: TV is awake on live TV / HDMI input." >&2
+  exit 1
+fi
+
+if [[ -z "$CURRENT_FOCUS" ]]; then
+  echo "BUSY: TV is awake but the focused window could not be read; refusing without evidence." >&2
   exit 1
 fi
 

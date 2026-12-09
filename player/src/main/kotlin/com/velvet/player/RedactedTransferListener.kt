@@ -22,6 +22,17 @@ class RedactedTransferListener(
     private var maxBackwardJumpBytes: Long = 0L
     private var totalBytesTransferred: Long = 0L
     private var lastEndOffsetBytes: Long = -1L
+    private val opensPerSeek = mutableListOf<Int>()
+
+    /** Starts counting network opens for a new seek or track switch (spec: <= 1 per seek/switch). */
+    @Synchronized
+    internal fun onSeekOrSwitchStarted() {
+        opensPerSeek.add(0)
+    }
+
+    /** Network opens made during each seek/switch exclusion window, in seek order. */
+    @Synchronized
+    internal fun opensPerSeek(): List<Int> = opensPerSeek.toList()
 
     @Synchronized
     override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
@@ -31,14 +42,22 @@ class RedactedTransferListener(
     @Synchronized
     override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
         if (!isNetwork) return
-        val excluded = isExcludedWindow()
+        recordOpen(isExcludedWindow(), dataSpec.position)
+    }
+
+    /** Counts one network open at byte [position]; [excluded] is true inside a seek/switch exclusion. */
+    @Synchronized
+    internal fun recordOpen(excluded: Boolean, position: Long) {
         totalOpens++
+        // Opens inside a seek/switch exclusion belong to that seek; steady opens are counted separately.
+        if (excluded && opensPerSeek.isNotEmpty()) {
+            opensPerSeek[opensPerSeek.lastIndex] = opensPerSeek.last() + 1
+        }
         if (excluded) {
             excludedOpens++
         } else {
             steadyStateOpens++
         }
-        val position = dataSpec.position
         if (!excluded && lastEndOffsetBytes > 0L && position < lastEndOffsetBytes) {
             val delta = lastEndOffsetBytes - position
             backwardJumps++

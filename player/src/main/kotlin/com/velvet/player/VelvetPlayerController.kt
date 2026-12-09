@@ -1,6 +1,8 @@
 package com.velvet.player
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -138,7 +140,19 @@ class VelvetPlayerController(
     private var pcmFallbackActive: Boolean = false
     private var expiredUrlRecoveries: Int = 0
     private var selfCheckGapInjected: Boolean = false
+    private var selfCheckInjectedAtNs: Long = -1L
+    private val startupGate = StartupVideoGate()
+    private val sessionGuard = PlaybackSessionGuard()
+    @Volatile private var firstRenderNs: Long = -1L
+    @Volatile private var secondRenderNs: Long = -1L
+    private var audioPlayoutStartNs: Long = -1L
+    private var revealTimeoutRunnable: Runnable? = null
+    private var startupTimelineLogged: Boolean = false
+    private var coveredAfterFirstFrameMs: Double = -1.0
+    private var revealReason: StartupVideoGate.Reason? = null
     private var windowClosed: Boolean = false
+    private var windowStartMonoMs: Long = -1L
+    private var windowClosedMonoMs: Long = -1L
     private var tailCompleted: Boolean = false
     private var lastSubtitleTrackAutoSelected: Boolean = false
     private var lastAudioTrackAutoSelected: Boolean = false
@@ -154,6 +168,41 @@ class VelvetPlayerController(
         this.surfaceView = surfaceView
         this.subtitleView = subtitleView
         player?.setVideoSurfaceView(surfaceView)
+        applyStartupCover()
+    }
+
+    /** Covers the video plane with black while the startup gate is closed. */
+    private fun applyStartupCover() {
+        surfaceView?.foreground = if (startupGate.revealed) null else ColorDrawable(Color.BLACK)
+    }
+
+    private fun restartStartupCover() {
+        startupGate.reset()
+        firstRenderNs = -1L
+        secondRenderNs = -1L
+        audioPlayoutStartNs = -1L
+        startupTimelineLogged = false
+        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        revealTimeoutRunnable = null
+        applyStartupCover()
+    }
+
+    private fun revealVideo(reason: StartupVideoGate.Reason?) {
+        if (reason == null) return
+        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        revealTimeoutRunnable = null
+        applyStartupCover()
+        val revealNs = System.nanoTime()
+        val counters = readCounters()
+        metricsTracker.onVideoRevealed(revealNs, counters.first, counters.second)
+        val heldMs = if (firstRenderNs >= 0L) (revealNs - firstRenderNs) / 1_000_000.0 else -1.0
+        coveredAfterFirstFrameMs = heldMs
+        revealReason = reason
+        val positionMs = player?.currentPosition ?: -1L
+        logRedacted(
+            "VIDEO_REVEALED fixture=${currentRequest?.fixtureId} reason=$reason " +
+                "coveredAfterFirstFrameMs=${"%.1f".format(heldMs)} positionMs=$positionMs",
+        )
     }
 
     fun detachViews() {
@@ -170,6 +219,7 @@ class VelvetPlayerController(
         val sanitizedRequest = request.copy(fixtureId = safeFixtureId)
         currentRequest = sanitizedRequest
         pendingSeekCountRemaining = sanitizedRequest.seekScheduleSec.size
+        metricsTracker.setScoringArmed(!sanitizedRequest.windowStartsAfterLastSeek || sanitizedRequest.seekScheduleSec.isEmpty())
 
         _uiState.value = PlayerUiState(
             fixtureId = safeFixtureId,
@@ -177,37 +227,45 @@ class VelvetPlayerController(
             subtitlesEnabled = sanitizedRequest.subtitlesEnabled,
         )
 
-        scope.launch {
-            val savedRecord = if (sanitizedRequest.resumeFromSaved) {
-                runCatching { resumeStore.get(sanitizedRequest.contentKey) }.getOrNull()
-            } else {
-                null
-            }
-            val startPosMs = savedRecord?.positionMs ?: 0L
-
-            val initialUrl = try {
+        val sessionToken = sessionGuard.begin()
+        val flow = StartFlow(
+            guard = sessionGuard,
+            lookupResume = {
+                if (sanitizedRequest.resumeFromSaved) {
+                    runCatching { resumeStore.get(sanitizedRequest.contentKey) }.getOrNull()
+                } else {
+                    null
+                }
+            },
+            resolveUrl = { savedRecord ->
                 when {
                     !sanitizedRequest.simulateExpiredUrl.isNullOrBlank() -> sanitizedRequest.simulateExpiredUrl
                     savedRecord?.lastResolvedUrl != null && sanitizedRequest.source is StreamSource.RemoteTorrent ->
                         savedRecord.lastResolvedUrl!!
                     else -> resolveFreshStreamUrl(sanitizedRequest)
                 }
+            },
+            build = { url, savedRecord ->
+                currentResolvedUrl = url
+                buildAndStartExoPlayer(
+                    request = sanitizedRequest,
+                    streamUrl = url,
+                    startPositionMs = savedRecord?.positionMs ?: 0L,
+                    forcePcm = false,
+                )
+            },
+        )
+        scope.launch {
+            try {
+                flow.run(sessionToken)
             } catch (e: Exception) {
+                if (!sessionGuard.isCurrent(sessionToken)) return@launch
                 val redacted = TelemetryRedactor.redactText(e.message ?: e.javaClass.simpleName)
                 playerErrors.add("resolve_failed:$redacted")
                 logRedacted("ERROR fixture=$safeFixtureId resolve_failed=$redacted")
                 _uiState.value = _uiState.value.copy(status = "ERROR", lastError = redacted)
                 writeTelemetryReport()
-                return@launch
             }
-
-            currentResolvedUrl = initialUrl
-            buildAndStartExoPlayer(
-                request = sanitizedRequest,
-                streamUrl = initialUrl,
-                startPositionMs = startPosMs,
-                forcePcm = false,
-            )
         }
     }
 
@@ -239,7 +297,7 @@ class VelvetPlayerController(
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
             .setDataSourceFactory(httpFactory)
             .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
 
@@ -250,6 +308,7 @@ class VelvetPlayerController(
             },
             selfCheckInjectGapMs = if (forcePcm) 0 else request.selfCheckInjectGapMs,
             onSelfCheckGapInjected = {
+                selfCheckInjectedAtNs = System.nanoTime()
                 selfCheckGapInjected = true
                 logRedacted("SELF_CHECK_GAP_INJECTED fixture=${request.fixtureId} gapMs=${request.selfCheckInjectGapMs}")
             },
@@ -325,6 +384,7 @@ class VelvetPlayerController(
             recordSeekLatency = true,
         )
         cancelPendingCooldown()
+        transferListener?.onSeekOrSwitchStarted()
         exo.seekTo(positionMs.coerceAtLeast(0L))
         logRedacted("SEEK fixture=${currentRequest?.fixtureId} targetMs=$positionMs")
     }
@@ -340,12 +400,17 @@ class VelvetPlayerController(
             recordSeekLatency = false,
         )
         cancelPendingCooldown()
+        transferListener?.onSeekOrSwitchStarted()
         currentRequest = currentRequest?.copy(subtitlesEnabled = enabled)
         lastSubtitleTrackAutoSelected = false
         selector.parameters = selector.buildUponParameters()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
+        // A text-track switch usually keeps STATE_READY, so no READY transition would follow.
+        if (player?.playbackState == Player.STATE_READY) {
+            metricsTracker.onPlayerReady(System.nanoTime())
+        }
         if (!enabled) {
             subtitleView?.setCues(emptyList())
         }
@@ -370,6 +435,7 @@ class VelvetPlayerController(
             val counters = readCounters()
             metricsTracker.onScoredWindowClosed(System.nanoTime(), counters.first, counters.second)
             windowClosed = true
+            windowClosedMonoMs = SystemClock.elapsedRealtime()
             logRedacted("WINDOW_CLOSED fixture=${currentRequest?.fixtureId}")
         }
         val report = writeTelemetryReport()
@@ -378,13 +444,17 @@ class VelvetPlayerController(
     }
 
     fun onStop() {
+        sessionGuard.end()
         val counters = readCounters()
         metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
-        persistResumePositionNow()
+        persistResumePositionNow()?.let { savedMs ->
+            logRedacted("RESUME_SAVED fixture=${currentRequest?.fixtureId} positionMs=$savedMs")
+        }
         releasePlayerInternal(saveResume = false)
     }
 
     fun release() {
+        sessionGuard.end()
         persistResumePositionNow()
         releasePlayerInternal(saveResume = false)
         scope.cancel()
@@ -394,7 +464,7 @@ class VelvetPlayerController(
         val req = currentRequest
         val snap = metricsTracker.snapshot()
         val http = transferListener?.snapshot() ?: com.velvet.core.model.HttpTransferSummary()
-        val selfCheckDetected = (req?.selfCheckInjectGapMs ?: 0) > 0 && selfCheckGapInjected && snap.freezeCount > 0
+        val selfCheckDetected = isInjectedGapDetected(req?.selfCheckInjectGapMs ?: 0, snap.freezes)
         return PlaybackTelemetryReport(
             fixtureId = req?.fixtureId ?: "idle",
             windowSec = req?.windowSec ?: 0,
@@ -428,31 +498,102 @@ class VelvetPlayerController(
         )
     }
 
+    /**
+     * The injected gap counts as detected only when a recorded freeze covers the moment the
+     * delayed frame was released and lasts at least the injected duration, so an unrelated
+     * freeze elsewhere in the run cannot satisfy the self-check.
+     */
+    private fun isInjectedGapDetected(injectedGapMs: Int, freezes: List<com.velvet.core.model.FreezeEvent>): Boolean {
+        val injectedAtNs = selfCheckInjectedAtNs
+        if (injectedGapMs <= 0 || !selfCheckGapInjected || injectedAtNs < 0L) return false
+        val gapNs = injectedGapMs * 1_000_000L
+        return freezes.any { freeze ->
+            freeze.durationMs >= injectedGapMs &&
+                freeze.startNs <= injectedAtNs - gapNs + SELF_CHECK_MATCH_SLACK_NS &&
+                freeze.endNs >= injectedAtNs - SELF_CHECK_MATCH_SLACK_NS
+        }
+    }
+
     private fun onHardwareFrameRendered(renderTimeNs: Long) {
+        val callbackNowNs = System.nanoTime()
+        if (firstRenderNs < 0L) {
+            firstRenderNs = renderTimeNs
+            mainHandler.post { onStartupFrame(first = true) }
+        } else if (secondRenderNs < 0L) {
+            secondRenderNs = renderTimeNs
+            mainHandler.post { onStartupFrame(first = false) }
+        }
         val counters = readCounters()
-        val wasExcluded = metricsTracker.isExcluded()
-        metricsTracker.onFrameRendered(
+        metricsTracker.onFrameRenderedWithClock(
             renderTimeNs = renderTimeNs,
+            callbackNowNs = callbackNowNs,
             nowMonoMs = SystemClock.elapsedRealtime(),
             countersRendered = counters.first,
             countersDropped = counters.second,
         )
-        // If we just transitioned from WAIT_FIRST_FRAME_AFTER_READY into 2s cooldown, schedule exact boundary check.
-        if (wasExcluded && metricsTracker.isExcluded() && pendingCooldownRunnable == null && !windowClosed) {
-            val boundaryNs = renderTimeNs + EligibleIntervalMetricsTracker.DEFAULT_POST_READY_COOLDOWN_NS
-            val runnable = Runnable {
-                pendingCooldownRunnable = null
-                val c = readCounters()
-                metricsTracker.onCooldownBoundaryReached(boundaryNs, c.first, c.second)
-                maybeStartPostSeekWindowIfReady()
-            }
-            pendingCooldownRunnable = runnable
-            mainHandler.postDelayed(runnable, 2_000L)
+        if (windowClosed) return
+        if (metricsTracker.isEligible()) {
+            maybeStartPostSeekWindowIfReady()
+            return
         }
+        // Schedule the counter snapshot at the tracker's own cooldown boundary (first frame after
+        // STATE_READY + 2 s), not at callback delivery time, so drops are snapshotted on time.
+        val cooldownEndNs = metricsTracker.pendingCooldownEndNs() ?: return
+        if (pendingCooldownRunnable != null) return
+        scheduleCooldownBoundary(cooldownEndNs)
+    }
+
+    /** Snapshots DecoderCounters at the cooldown boundary; a timer that fires early re-arms itself. */
+    private fun scheduleCooldownBoundary(cooldownEndNs: Long) {
+        val runnable = Runnable {
+            pendingCooldownRunnable = null
+            val nowNs = System.nanoTime()
+            val c = readCounters()
+            metricsTracker.onCooldownBoundaryReached(nowNs, c.first, c.second)
+            if (metricsTracker.isEligible()) {
+                maybeStartPostSeekWindowIfReady()
+            } else if (nowNs < cooldownEndNs && metricsTracker.pendingCooldownEndNs() == cooldownEndNs) {
+                scheduleCooldownBoundary(cooldownEndNs)
+            }
+        }
+        pendingCooldownRunnable = runnable
+        val delayMs = ((cooldownEndNs - System.nanoTime() + 999_999L) / 1_000_000L).coerceAtLeast(0L)
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun onStartupFrame(first: Boolean) {
+        if (startupGate.revealed) {
+            if (!first) logStartupTimeline()
+            return
+        }
+        if (first) {
+            val timeout = Runnable { revealVideo(startupGate.onTimeout()) }
+            revealTimeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, StartupVideoGate.REVEAL_TIMEOUT_MS)
+        }
+        revealVideo(startupGate.onFrameRendered())
+        if (!first) logStartupTimeline()
+    }
+
+    /** Diagnostic: first frame, audio playout start and second frame on one clock. */
+    private fun logStartupTimeline() {
+        val f1 = firstRenderNs
+        val f2 = secondRenderNs
+        if (f1 < 0L || f2 < 0L || startupTimelineLogged) return
+        if (audioPlayoutStartNs < 0L && !startupGate.revealed) return
+        startupTimelineLogged = true
+        val audio = audioPlayoutStartNs
+        val audioMs = if (audio >= 0L) "%.1f".format((audio - f1) / 1_000_000.0) else "none"
+        val f2AfterAudio = if (audio >= 0L) "%.1f".format((f2 - audio) / 1_000_000.0) else "none"
+        logRedacted(
+            "STARTUP_TIMELINE fixture=${currentRequest?.fixtureId} frame2AfterFrame1Ms=${"%.1f".format((f2 - f1) / 1_000_000.0)} " +
+                "audioPlayoutAfterFrame1Ms=$audioMs frame2AfterAudioPlayoutMs=$f2AfterAudio audio=${audioState.mimeType}",
+        )
     }
 
     private fun maybeStartPostSeekWindowIfReady() {
         val req = currentRequest ?: return
+        if (!metricsTracker.isEligible()) return
         if (req.windowStartsAfterLastSeek && pendingSeekCountRemaining <= 0 && windowTimerJob == null && req.windowSec > 0) {
             startScoredWindowTimer(req)
         }
@@ -475,6 +616,9 @@ class VelvetPlayerController(
                     if (dur > 0L) defaultJump.coerceAtMost((dur - 30_000L).coerceAtLeast(0L)) else defaultJump
                 }
                 pendingSeekCountRemaining = (pendingSeekCountRemaining - 1).coerceAtLeast(0)
+                if (request.windowStartsAfterLastSeek && pendingSeekCountRemaining == 0) {
+                    metricsTracker.setScoringArmed(true)
+                }
                 seekTo(targetMs)
             }
         }
@@ -483,6 +627,7 @@ class VelvetPlayerController(
     private fun startScoredWindowTimer(request: PlaybackRequest) {
         if (request.windowSec <= 0 || windowTimerJob != null) return
         windowTimerJob = scope.launch {
+            windowStartMonoMs = SystemClock.elapsedRealtime()
             logRedacted("WINDOW_START fixture=${request.fixtureId} windowSec=${request.windowSec} tailSec=${request.tailSec}")
             delay(request.windowSec * 1_000L)
             closeScoredWindowNow()
@@ -492,8 +637,14 @@ class VelvetPlayerController(
             }
             tailCompleted = true
             writeTelemetryReport()
-            logRedacted("BENCH_COMPLETE fixture=${request.fixtureId}")
-            updateUiSnapshot("BENCH_COMPLETE")
+            val coveredMs = if (windowStartMonoMs >= 0L && windowClosedMonoMs >= 0L) windowClosedMonoMs - windowStartMonoMs else -1L
+            if (ScoredWindowCoverage.isComplete(coveredMs, request.windowSec)) {
+                logRedacted("BENCH_COMPLETE fixture=${request.fixtureId} windowCoveredMs=$coveredMs")
+                updateUiSnapshot("BENCH_COMPLETE")
+            } else {
+                logRedacted("BENCH_INCOMPLETE fixture=${request.fixtureId} windowCoveredMs=$coveredMs windowSec=${request.windowSec}")
+                updateUiSnapshot("BENCH_INCOMPLETE")
+            }
         }
     }
 
@@ -508,12 +659,12 @@ class VelvetPlayerController(
         }
     }
 
-    private fun persistResumePositionNow() {
-        val req = currentRequest ?: return
-        val exo = player ?: return
+    private fun persistResumePositionNow(): Long? {
+        val req = currentRequest ?: return null
+        val exo = player ?: return null
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val dur = exo.duration.coerceAtLeast(0L)
-        if (pos <= 0L) return
+        if (pos <= 0L) return null
         val record = PlaybackResumeRecord(
             contentKey = req.contentKey,
             source = req.source,
@@ -525,6 +676,7 @@ class VelvetPlayerController(
         scope.launch(Dispatchers.IO) {
             runCatching { resumeStore.save(record) }
         }
+        return pos
     }
 
     private fun handleExpiredUrlRecoveryIfApplicable(error: PlaybackException): Boolean {
@@ -536,40 +688,61 @@ class VelvetPlayerController(
         if (expiredUrlRecoveries >= 2) return false
 
         expiredUrlRecoveries++
-        val savedPos = player?.currentPosition?.takeIf { it > 0L }
+        val recoveringPlayer = player
+        val savedPos = recoveringPlayer?.currentPosition?.takeIf { it > 0L }
         logRedacted("EXPIRED_URL_HTTP_$code fixture=${req.fixtureId} recovering=true")
         updateUiSnapshot("RECOVERING_EXPIRED_URL")
 
+        val sessionToken = sessionGuard.current()
+        val flow = ExpiredUrlRecoveryFlow(
+            guard = sessionGuard,
+            savedPosition = {
+                savedPos ?: runCatching { resumeStore.get(req.contentKey)?.positionMs }.getOrNull() ?: 0L
+            },
+            resolveUrl = { resolveFreshStreamUrl(req) },
+            persist = { freshUrl, resumePos ->
+                currentResolvedUrl = freshUrl
+                runCatching {
+                    resumeStore.save(
+                        PlaybackResumeRecord(
+                            contentKey = req.contentKey,
+                            source = req.source,
+                            positionMs = resumePos,
+                            durationMs = recoveringPlayer?.duration?.coerceAtLeast(0L) ?: 0L,
+                            updatedAtMs = System.currentTimeMillis(),
+                            lastResolvedUrl = freshUrl,
+                        ),
+                    )
+                }
+            },
+            apply = { freshUrl, resumePos ->
+                val existingPlayer = recoveringPlayer
+                if (existingPlayer != null && player === existingPlayer) {
+                    currentRequest = req.copy(simulateExpiredUrl = null)
+                    prepareStartMonoMs = SystemClock.elapsedRealtime()
+                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
+                    existingPlayer.playWhenReady = true
+                    existingPlayer.prepare()
+                    logRedacted(
+                        "PREPARE fixture=${req.fixtureId} subs=${req.subtitlesEnabled} " +
+                            "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
+                    )
+                    updateUiSnapshot("PREPARING")
+                }
+            },
+        )
         scope.launch {
-            val resumePos = savedPos ?: runCatching { resumeStore.get(req.contentKey)?.positionMs }.getOrNull() ?: 0L
-            val freshUrl = try {
-                resolveFreshStreamUrl(req)
+            val applied = try {
+                flow.run(sessionToken)
             } catch (e: Exception) {
+                if (!sessionGuard.isCurrent(sessionToken)) return@launch
                 val redacted = TelemetryRedactor.redactText(e.message ?: e.javaClass.simpleName)
                 playerErrors.add("expired_recovery_failed:$redacted")
                 updateUiSnapshot("ERROR", redacted)
                 writeTelemetryReport()
                 return@launch
             }
-            currentResolvedUrl = freshUrl
-            runCatching {
-                resumeStore.save(
-                    PlaybackResumeRecord(
-                        contentKey = req.contentKey,
-                        source = req.source,
-                        positionMs = resumePos,
-                        durationMs = player?.duration?.coerceAtLeast(0L) ?: 0L,
-                        updatedAtMs = System.currentTimeMillis(),
-                        lastResolvedUrl = freshUrl,
-                    ),
-                )
-            }
-            buildAndStartExoPlayer(
-                request = req.copy(simulateExpiredUrl = null),
-                streamUrl = freshUrl,
-                startPositionMs = resumePos,
-                forcePcm = pcmFallbackActive,
-            )
+            if (!applied) logRedacted("EXPIRED_URL_RECOVERY_ABANDONED fixture=${req.fixtureId} reason=superseded")
         }
         return true
     }
@@ -592,6 +765,18 @@ class VelvetPlayerController(
         )
         logRedacted("PCM_ONE_SHOT_RETRY fixture=${req.fixtureId} posMs=$exactPosMs reason=$reason")
         updateUiSnapshot("PCM_RETRY")
+        // The rebuilt player starts like a new startup: cover the video until audio playout
+        // starts again and exclude the restart from scoring like a track switch.
+        val counters = readCounters()
+        metricsTracker.onSeekOrTrackSwitchStarted(
+            nowNs = System.nanoTime(),
+            nowMonoMs = SystemClock.elapsedRealtime(),
+            countersRendered = counters.first,
+            countersDropped = counters.second,
+            recordSeekLatency = false,
+        )
+        cancelPendingCooldown()
+        restartStartupCover()
 
         buildAndStartExoPlayer(
             request = req,
@@ -684,7 +869,11 @@ class VelvetPlayerController(
                         "callbacks=${report.onFrameRenderedCallbacks} countersRendered=${report.decoderCountersTotalRendered} " +
                         "eligRendered=${report.eligibleRenderedFrames} eligDropped=${report.eligibleDroppedFrames} " +
                         "dropPct=${"%.4f".format(report.eligibleDropRatePct)} freezes=${report.freezeCount} " +
-                        "maxFreezeMs=${"%.1f".format(report.maxFreezeMs)} httpSteady=${report.httpSummary.steadyStateOpens} " +
+                        "maxFreezeMs=${"%.1f".format(report.maxFreezeMs)} startupGapMs=${"%.1f".format(metricsTracker.startupTransitionGapMs())} " +
+                        "coveredMs=${"%.1f".format(coveredAfterFirstFrameMs)} reveal=$revealReason " +
+                        "seekOpens=${transferListener?.opensPerSeek()?.joinToString(",").orEmpty()} " +
+                        "cbLagMs=${"%.1f".format(metricsTracker.estimatedCallbackLagMs())} " +
+                        "httpSteady=${report.httpSummary.steadyStateOpens} " +
                         "httpBack=${report.httpSummary.backwardJumps} cues=${report.subtitleCuesObserved} " +
                         "ttffMs=${report.ttffMs} expiredRec=${report.expiredUrlRecoveries} pcmRetry=${report.pcmRetryCount} " +
                         "selfCheckDetected=${report.selfCheckDetected}",
@@ -736,12 +925,26 @@ class VelvetPlayerController(
         pcmFallbackActive = false
         expiredUrlRecoveries = 0
         selfCheckGapInjected = false
+        selfCheckInjectedAtNs = -1L
         windowClosed = false
+        windowStartMonoMs = -1L
+        windowClosedMonoMs = -1L
         tailCompleted = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
         playerErrors.clear()
         cancelPendingCooldown()
+        startupGate.reset()
+        metricsTracker.setAwaitingReveal(true)
+        firstRenderNs = -1L
+        secondRenderNs = -1L
+        audioPlayoutStartNs = -1L
+        startupTimelineLogged = false
+        coveredAfterFirstFrameMs = -1.0
+        revealReason = null
+        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        revealTimeoutRunnable = null
+        applyStartupCover()
     }
 
     private fun cancelPendingCooldown() {
@@ -834,6 +1037,9 @@ class VelvetPlayerController(
         override fun onTracksChanged(tracks: Tracks) {
             ensureSubtitleTrackSelectedIfEnabled(tracks)
             ensurePreferredAudioTrackSelected(tracks)
+            if (!tracks.isEmpty) {
+                revealVideo(startupGate.onAudioTrackSelected(tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)))
+            }
         }
 
         override fun onCues(cueGroup: CueGroup) {
@@ -859,6 +1065,15 @@ class VelvetPlayerController(
     }
 
     private val analyticsListener = object : AnalyticsListener {
+        override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+            if (audioPlayoutStartNs < 0L) {
+                val nowNs = System.nanoTime()
+                audioPlayoutStartNs = nowNs - (System.currentTimeMillis() - playoutStartSystemTimeMs) * 1_000_000L
+                if (secondRenderNs >= 0L) logStartupTimeline()
+            }
+            revealVideo(startupGate.onAudioPositionAdvancing())
+        }
+
         override fun onVideoEnabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {
             videoDecoderCounters = decoderCounters
         }
@@ -936,6 +1151,13 @@ class VelvetPlayerController(
 
     companion object {
         const val TELEMETRY_TAG = "VelvetTelemetry"
+        private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
+
+        init {
+            // Media3 and OkHttp put stream URLs and server addresses into exception messages
+            // that Media3 logs on its own; route those through the redactor too.
+            RedactingMedia3Logger.install()
+        }
     }
 }
 

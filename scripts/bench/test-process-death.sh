@@ -68,21 +68,31 @@ if [[ "$POST_KILL_PID" == "$OLD_PID" ]]; then
 fi
 
 # 3. Relaunch with expired prior URL forced; Velvet must hit 404/410, re-resolve fresh URL, and resume from Room.
+SAVED_MS="$(adb -s "$TV_ADB" logcat -d -s VelvetTelemetry:I 2>/dev/null | grep -oE "RESUME_SAVED fixture=${FIXTURE_ID} positionMs=[0-9]+" | tail -n 1 | grep -oE '[0-9]+$' || true)"
+echo "RESUME_SAVED positionMs=${SAVED_MS:-none}"
+
+# Re-check that nobody started using the TV during the kill step.
+"$SCRIPT_DIR/check-tv-idle.sh"
+
 adb -s "$TV_ADB" logcat -c
-RELAUNCH_START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+# Stream the app's lines to a file: during 4K playback the TV's main log buffer wraps within
+# seconds, so a later `logcat -d` can no longer see the relaunch, PREPARE or 404 lines.
+RELAUNCH_LOG="$(mktemp)"
+adb -s "$TV_ADB" logcat -v monotonic -s VelvetTelemetry:I VelvetBench:I > "$RELAUNCH_LOG" 2>/dev/null &
+RELAUNCH_LOG_PID=$!
+trap 'kill "$RELAUNCH_LOG_PID" 2>/dev/null || true; rm -f "$RELAUNCH_LOG"' EXIT
+sleep 1
+# Mark the relaunch on the TV's own log clock so the resume time needs no host/TV clock sync.
+adb -s "$TV_ADB" shell log -t VelvetBench "RELAUNCH_START fixture=${FIXTURE_ID}"
 adb -s "$TV_ADB" shell am start -W --activity-clear-task -n "$ACTIVITY" \
   --es fixture_id "${FIXTURE_ID}_relaunch" \
   --es simulate_expired_url "$EXPIRED_URL" \
   --ez telemetry_enabled true >/dev/null
 
 RESUMED=0
-for _ in $(seq 1 20); do
-  LOGS="$(adb -s "$TV_ADB" logcat -d -s VelvetTelemetry:I 2>/dev/null || true)"
-  if echo "$LOGS" | grep -q "FIRST_FRAME fixture=${FIXTURE_ID}_relaunch"; then
-    RELAUNCH_END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-    RESUME_WALL_MS="$((RELAUNCH_END_MS - RELAUNCH_START_MS))"
-    echo "RELAUNCH_RESUMED wall_ms=${RESUME_WALL_MS}"
-    echo "$LOGS" | grep -E "PREPARE|EXPIRED_URL|FIRST_FRAME|SUMMARY" || true
+for _ in $(seq 1 40); do
+  LOGS="$(cat "$RELAUNCH_LOG" 2>/dev/null || true)"
+  if echo "$LOGS" | grep -q "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch"; then
     RESUMED=1
     break
   fi
@@ -93,4 +103,38 @@ NEW_PID="$(adb -s "$TV_ADB" shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' || tru
 echo "RELAUNCH_PID new_pid=${NEW_PID} (old_pid=${OLD_PID})"
 adb -s "$TV_ADB" shell am force-stop "$PKG" || true
 
-[[ "$RESUMED" -eq 1 && "$NEW_PID" != "$OLD_PID" ]]
+FAIL=0
+if [[ "$RESUMED" -ne 1 ]]; then
+  echo "FAIL: playback was not revealed within 20 s after relaunch." >&2
+  exit 1
+fi
+echo "$LOGS" | grep -E "RELAUNCH_START|PREPARE|EXPIRED_URL|FIRST_FRAME|VIDEO_REVEALED" || true
+
+# The app itself must have observed the expired URL (HTTP 404/410) and recovered from it.
+if ! echo "$LOGS" | grep -qE "EXPIRED_URL_HTTP_(404|410) fixture=${FIXTURE_ID}_relaunch"; then
+  echo "FAIL: app did not report an HTTP 404/410 on the expired URL." >&2
+  FAIL=1
+fi
+
+# The playback position observed when video became visible must match the saved Room position (+-3 s).
+RESUME_POS_MS="$(echo "$LOGS" | grep -E "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | grep -oE 'positionMs=-?[0-9]+' | grep -oE -- '-?[0-9]+$' || echo -1)"
+echo "RESUME_POSITION saved_ms=${SAVED_MS:-none} observed_ms=${RESUME_POS_MS}"
+if [[ -z "${SAVED_MS:-}" || "$RESUME_POS_MS" -le 0 ]]; then
+  echo "FAIL: no saved or observed resume position." >&2
+  FAIL=1
+elif (( RESUME_POS_MS - SAVED_MS > 3000 || SAVED_MS - RESUME_POS_MS > 3000 )); then
+  echo "FAIL: observed position differs from the saved position by more than 3 s." >&2
+  FAIL=1
+fi
+
+# Time to resumed, visible playback: relaunch marker to VIDEO_REVEALED on the TV clock (gate: <= 3 s).
+T_START="$(echo "$LOGS" | grep "RELAUNCH_START fixture=${FIXTURE_ID}" | tail -n 1 | awk '{print $1}' || true)"
+T_REVEAL="$(echo "$LOGS" | grep "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | awk '{print $1}' || true)"
+RESUME_MS="$(python3 -c "print(int(round((float('${T_REVEAL}') - float('${T_START}')) * 1000)))" 2>/dev/null || echo -1)"
+echo "RESUME_TIME relaunch_to_reveal_ms=${RESUME_MS} gate_ms=3000"
+if [[ "$RESUME_MS" -lt 0 || "$RESUME_MS" -gt 3000 ]]; then
+  echo "FAIL: resume took longer than 3 s (or could not be measured)." >&2
+  FAIL=1
+fi
+
+[[ "$FAIL" -eq 0 && "$NEW_PID" != "$OLD_PID" ]]

@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.2.0] - 2026-12-09
+
+### Added
+
+- Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
+
+## [0.1.5] - 2026-12-09
+
+### Changed
+
+- Process-death proof streams the relaunch log so the TV's wrapping log buffer cannot hide the 404, PREPARE and relaunch marker lines
+
+## [0.1.4] - 2026-12-09
+
+### Changed
+
+- Review round 2 fixes: session token for start and expired-URL recovery, boundary-accurate cold-seek scoring, failed runs on early end of stream, per-seek GET counts, non-finalizing snapshots, reveal-time startup scoring, paused reveal, PCM retry re-cover, resume proof on reveal
+
+## [0.1.3] - 2026-12-09
+
+### Changed
+
+- Startup video gate: keep the first frame covered until passthrough audio playout starts so playback appears already moving; post-window media.metrics cross-check
+
+## [0.1.2] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review fixes: spec freeze scoring with late-callback interval close, AudioSink default-method forwarding incl. release, recovery race, injection-anchored self-check, redacted Media3 logs, stricter bench scripts
+
+## [0.1.1] - 2026-12-09
+
+### Changed
+
+- Milestone 1 on-TV proof fixes: MKV E-AC-3 JOC detection, speaker DTS-HD to FFmpeg PCM, expired-URL recovery reuse, startup and callback-lag aligned scoring, bench script hardening
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

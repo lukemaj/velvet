@@ -194,10 +194,15 @@ object LibraryProgressCalculator {
      * context (pure calculator use): only the current watch time counts.
      */
     fun crossesWatchedThresholdInThisPlay(playStartTimeWatchedMs: Long?, timeWatchedMs: Long, durationMs: Long): Boolean {
-        val threshold = durationMs.toDouble() * WATCHED_THRESHOLD_COEF
-        if (timeWatchedMs.toDouble() <= threshold) return false
-        return playStartTimeWatchedMs == null || playStartTimeWatchedMs.toDouble() <= threshold
+        if (!isPastWatchedThreshold(timeWatchedMs, durationMs)) return false
+        return playStartTimeWatchedMs == null || !isPastWatchedThreshold(playStartTimeWatchedMs, durationMs)
     }
+
+    /** Strictly more than 70 % of [durationMs], compared exactly in integer milliseconds. */
+    fun isPastWatchedThreshold(timeMs: Long, durationMs: Long): Boolean = timeMs * 10L > durationMs * 7L
+
+    /** Strictly more than 90 % of [durationMs] (credits), compared exactly in integer milliseconds. */
+    fun isPastCreditsThreshold(offsetMs: Long, durationMs: Long): Boolean = offsetMs * 10L > durationMs * 9L
 
     fun applyProgress(
         prevState: LibraryItemState,
@@ -355,7 +360,7 @@ object LibraryProgressCalculator {
 
         val effectiveOffset = if (resetPlay || hasPendingSeek) clampedPos else maxOf(prevState.timeOffsetMs, clampedPos)
         val pastCredits = clampedDur > 0L &&
-            effectiveOffset.toDouble() > clampedDur.toDouble() * CREDITS_THRESHOLD_COEF
+            isPastCreditsThreshold(effectiveOffset, clampedDur)
         val shouldClearContinueWatching = explicitlyMarkedWatchedInPlay || pastCredits
         return prevState.copy(
             lastWatchedEpochMs = nowEpochMs,
