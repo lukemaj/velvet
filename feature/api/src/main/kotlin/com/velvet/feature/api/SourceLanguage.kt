@@ -198,24 +198,19 @@ fun parseSourceLanguages(vararg fields: String?): Set<String> {
 fun parseSourceLanguages(text: String): Set<String> {
     if (text.isBlank()) return emptySet()
     val found = LinkedHashSet<String>()
-    if (SUBTITLE_MARKER.containsMatchIn(text)) {
-        for (header in AUDIO_SECTION_HEADER.findAll(text)) {
-            scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
-        }
-        for (header in EXPLICIT_AUDIO_LIST_HEADER.findAll(text)) {
-            scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
-        }
-        for (header in MULTI_LIST_HEADER.findAll(text)) {
-            val delimited = text[header.range.last] in ":="
-            scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = delimited, into = found)
-        }
-        return found
-    }
-
     for (header in AUDIO_SECTION_HEADER.findAll(text)) {
         scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
     }
-    scanSegment(text, found, allowTwoLetter = false)
+    for (header in EXPLICIT_AUDIO_LIST_HEADER.findAll(text)) {
+        scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = true, into = found)
+    }
+    for (header in MULTI_LIST_HEADER.findAll(text)) {
+        val delimited = text[header.range.last] in ":="
+        scanExplicitAudioList(text, header.range.last + 1, allowTwoLetter = delimited, into = found)
+    }
+    if (!SUBTITLE_MARKER.containsMatchIn(text)) {
+        scanSegment(text, found, allowTwoLetter = false)
+    }
     return found
 }
 
@@ -256,23 +251,28 @@ private fun scanExplicitAudioList(
     val n = text.length
     var pos = startIndex
     var count = 0
+    var lastWasFlag = false
     while (pos < n) {
         val sepStart = pos
         while (pos < n && text[pos] in AUDIO_LIST_SEPARATORS) pos++
-        if (pos == sepStart && count > 0) break
+        val hasSeparator = pos > sepStart
         if (pos >= n) break
 
-        // Check for a flag emoji (4 UTF-16 code units).
+        // Check for a flag emoji (4 UTF-16 code units). Adjacent flags without a separator
+        // (`🇷🇺🇯🇵`) are valid inside an explicit audio list.
         if (pos + 4 <= n) {
             val flagLang = FLAG_TO_LANGUAGE[text.substring(pos, pos + 4)]
             if (flagLang != null) {
+                if (!hasSeparator && count > 0 && !lastWasFlag) break
                 pos += 4
-                if (nextTokenIsQualifyingSubtitleMarker(text, pos)) break
+                if (nextTokenIsQualifyingSubtitleMarker(text, pos, allowAdjacent = true)) break
                 into += flagLang
                 count++
+                lastWasFlag = true
                 continue
             }
         }
+        if (!hasSeparator && count > 0) break
 
         // Read the entire maximal alphanumeric word so compound tokens (`JPNSUB`, `JapaneseSub`)
         // are never split in half.
@@ -281,17 +281,22 @@ private fun scanExplicitAudioList(
         while (pos < n && text[pos].isLetterOrDigit()) pos++
         val word = text.substring(wordStart, pos)
         val lang = lookupWord(word, allowTwoLetter = allowTwoLetter) ?: break
-        if (nextTokenIsQualifyingSubtitleMarker(text, pos)) break
+        if (nextTokenIsQualifyingSubtitleMarker(text, pos, allowAdjacent = false)) break
         into += lang
         count++
+        lastWasFlag = false
     }
 }
 
-private fun nextTokenIsQualifyingSubtitleMarker(text: String, fromIndex: Int): Boolean {
+private fun nextTokenIsQualifyingSubtitleMarker(
+    text: String,
+    fromIndex: Int,
+    allowAdjacent: Boolean,
+): Boolean {
     val n = text.length
     var i = fromIndex
     while (i < n && text[i] in SUB_QUALIFIER_SEPARATORS) i++
-    if (i == fromIndex || i >= n || !text[i].isLetter()) return false
+    if ((!allowAdjacent && i == fromIndex) || i >= n || !text[i].isLetter()) return false
     val start = i
     while (i < n && text[i].isLetterOrDigit()) i++
     val word = text.substring(start, i)

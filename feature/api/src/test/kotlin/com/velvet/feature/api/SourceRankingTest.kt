@@ -476,6 +476,13 @@ class SourceRankingTest {
             Case("HardSub.ENG", listOf("HardSub.ENG"), emptySet()),
             Case("SoftSub.ENG", listOf("SoftSub.ENG"), emptySet()),
             Case("RUS.HardSub.JPN", listOf("RUS.HardSub.JPN"), emptySet()),
+            // Round 5: explicit audio list scanner runs in no-marker fields too + adjacent/glued flags
+            Case("no-marker Dual.Audio.EN.JA", listOf("Film.2160p.WEB-DL.Dual.Audio.EN.JA"), setOf("en", "ja")),
+            Case("no-marker Dual-Audio.EN.JP.mkv", listOf("Dual-Audio.EN.JP.mkv"), setOf("en", "ja")),
+            Case("no-marker MULTi: EN, JA", listOf("MULTi: EN, JA"), setOf("en", "ja")),
+            Case("no-marker Dual-Audio.ENG.JP.mkv", listOf("Dual-Audio.ENG.JP.mkv"), setOf("en", "ja")),
+            Case("adjacent flags without separator", listOf("Audio: 🇷🇺🇯🇵 | Subs: EN"), setOf("ru", "ja")),
+            Case("flag glued to subtitle marker", listOf("Audio: RUS, 🇯🇵Subs"), setOf("ru")),
         )
         for (case in cases) {
             assertEquals(case.label, case.expected, parseSourceLanguages(*case.fields.toTypedArray()))
