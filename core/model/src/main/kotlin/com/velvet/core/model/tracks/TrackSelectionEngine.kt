@@ -14,7 +14,9 @@ package com.velvet.core.model.tracks
  * - Within that language: passthrough Atmos (E-AC-3 JOC or TrueHD) first, then the most channels,
  *   then passthrough before decoding to PCM, the default flag and track order. Commentary and
  *   audio-description tracks (flag or label) are never picked automatically while the file has any
- *   other track; when they are all it has, the best of them plays, since silence is worse.
+ *   other track; when they are all it has, the best of them plays, since silence is worse. A
+ *   remembered commentary or description pick the file lacks falls back to standard tracks only,
+ *   never to the other of those roles; with no standard track the choice is left to the player.
  * - Subtitles, when the audio is in a spoken language (or its language is unknown): off, except a
  *   forced track in the audio's language (signs, foreign dialogue). Forced means the flag or the
  *   whole word in the label ("non-forced" is not); a commentary track is never the forced one.
@@ -71,9 +73,13 @@ object TrackSelectionEngine {
         memory: TitleTrackMemory?,
     ): AudioTrackCandidate? {
         memory?.audio?.let { remembered -> rememberedAudio(tracks, remembered)?.let { return it } }
-        if (tracks.isEmpty()) return null
+        // A remembered commentary or description pick this file lacks falls back to the normal
+        // rules, never to the other of the two roles.
+        val rememberedRole = memory?.audio?.role?.takeIf { it != AudioRole.STANDARD }
+        val playable = if (rememberedRole == null) tracks else tracks.filter { it.role() == AudioRole.STANDARD }
+        if (playable.isEmpty()) return null
         // Commentary and audio description only when the file has nothing else: sound beats silence.
-        val eligible = tracks.filter { it.isStandard() }.ifEmpty { tracks }
+        val eligible = playable.filter { it.isStandard() }.ifEmpty { playable }
         val languages = listOfNotNull(memory?.audio?.language) + preferences.audioLanguages
         for (language in languages) {
             val pool = eligible.filter { LanguageCodes.same(it.language, language) }

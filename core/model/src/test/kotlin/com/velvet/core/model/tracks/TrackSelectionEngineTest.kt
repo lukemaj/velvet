@@ -113,6 +113,18 @@ class TrackSelectionEngineTest {
             pick(1),
         ),
         AudioCase(
+            "a remembered description pick the file lacks falls back to a standard track, not commentary",
+            listOf(audio(0, "en", channels = 2, codec = AC3, commentary = true), audio(1, "pl", channels = 2, codec = AC3)),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, null, role = AudioRole.DESCRIPTION, ordinal = 0)),
+        ),
+        AudioCase(
+            "a remembered commentary pick with only description left: never description, the player decides",
+            listOf(audio(0, "en", channels = 2, codec = AC3, describesVideo = true)),
+            AudioChoice.PlayerDefault,
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", role = AudioRole.COMMENTARY, ordinal = 0)),
+        ),
+        AudioCase(
             "a remembered audio-description pick restores description, not commentary, when positions swap",
             listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", channels = 2, codec = AC3, commentary = true), audio(2, "en", channels = 2, codec = AC3, describesVideo = true)),
             pick(2),
