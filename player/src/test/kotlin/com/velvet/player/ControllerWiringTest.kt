@@ -299,4 +299,118 @@ class ControllerWiringTest {
         controller.playerListenerForTest.onCues(cues())
         assertEquals("scanned inside the window", before + 1, TvCues.pixelScans.get())
     }
+
+    @Test
+    fun aPcmRetryClearsVideoDecoderCountersBeforeRebuild() {
+        started(request())
+        val oldCounters = androidx.media3.exoplayer.DecoderCounters().apply {
+            renderedOutputBufferCount = 120
+            droppedBufferCount = 4
+        }
+        controller.analyticsListenerForTest.onVideoEnabled(eventTime(), oldCounters)
+        assertEquals(oldCounters, controller.videoDecoderCountersForTest)
+
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+
+        assertEquals("old player counters cleared before rebuilt player reports its own", null, controller.videoDecoderCountersForTest)
+    }
+
+    @Test
+    fun aSourceSwitchResetsVideoAspectAndVideoSizeChangeReplacesDisplayedBitmapCues() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val surface = android.view.SurfaceView(context)
+        val subView = androidx.media3.ui.SubtitleView(context).apply {
+            layout(0, 0, 1920, 1080) // 16:9 viewport
+        }
+        controller.attachViews(surface, subView)
+        val shown = mutableListOf<List<Cue>>()
+        controller.cueDisplay = { shown += it }
+
+        // First stream is 2.4:1 letterboxed.
+        started(request(id = "wide", subtitles = true))
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+
+        // Switch to a second stream; before onVideoSizeChanged arrives, a bitmap cue authored on a
+        // 1920x800 (2.4:1) canvas must NOT use the previous stream's 2.4:1 aspect ratio.
+        started(request(id = "next", subtitles = true))
+        val bitmap = android.graphics.Bitmap.createBitmap(240, 80, android.graphics.Bitmap.Config.ARGB_8888)
+        val rawCue = Cue.Builder()
+            .setBitmap(bitmap)
+            .setPosition(0.1f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setSize(240f / 1920f)
+            .setLine(0.85f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .setBitmapHeight(80f / 800f)
+            .build()
+        controller.playerListenerForTest.onCues(CueGroup(listOf(rawCue), 0L))
+        val beforeAspect = shown.last().single()
+        assertEquals("stale aspect from previous stream was reset", 0.85f, beforeAspect.line, 1e-4f)
+        val observedBeforeResize = controller.subtitleCuesObservedForTest
+
+        // Now stream 2 reports 2.4:1: the currently displayed bitmap cue is re-placed into the
+        // letterboxed video plane without double-counting observed cues.
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        val afterAspect = shown.last().single()
+        assertTrue(
+            "bitmap cue re-placed into letterboxed video plane (line ${afterAspect.line} < ${beforeAspect.line})",
+            afterAspect.line < beforeAspect.line - 0.05f,
+        )
+        assertEquals("re-placing does not double-count cues", observedBeforeResize, controller.subtitleCuesObservedForTest)
+    }
+
+    @Test
+    fun onHardwareFrameRenderedPostsControllerAndMetricsWorkToMainThread() {
+        started(request(windowSec = 60))
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        val gen = controller.playerGenerationForTest
+        val renderNs = System.nanoTime() + 1_000_000_000L
+
+        val worker = Thread { controller.onHardwareFrameRendered(gen, renderNs) }
+        worker.start()
+        worker.join()
+
+        // Before the main looper runs, none of the main-thread controller/metrics state is mutated.
+        assertEquals("firstRenderNs deferred to main thread", -1L, controller.firstRenderNsForTest)
+        assertEquals("window start deferred to main thread", -1L, controller.scoredWindowStartNsForTest)
+        assertEquals("metrics callback deferred to main thread", 0L, controller.buildTelemetryReport().onFrameRenderedCallbacks)
+
+        idle()
+        assertEquals(renderNs, controller.firstRenderNsForTest)
+        assertEquals(renderNs, controller.scoredWindowStartNsForTest)
+        assertEquals(1L, controller.buildTelemetryReport().onFrameRenderedCallbacks)
+    }
+
+    @Test
+    fun pausingBehindTheStartupCoverRevealsAtTheFirstFrameWhileKeepingScoringPaused() {
+        started(request())
+        assertFalse("starts behind cover", controller.startupRevealedForTest)
+
+        // Viewer pauses while still behind the startup cover, before the first frame arrives.
+        controller.togglePlayPause()
+        assertFalse(controller.playerForTest!!.playWhenReady)
+        assertFalse("still covered before any frame", controller.startupRevealedForTest)
+
+        // First frame renders: no audio will play while paused, so the cover lifts at once without
+        // waiting for the 3 s reveal timeout, and scoring stays paused.
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        assertTrue("revealed at first frame when paused behind cover", controller.startupRevealedForTest)
+        assertFalse("scoring stays paused", controller.scoringEligibleForTest)
+    }
+
+    @Test
+    fun consecutivePlayersShareOneBaseOkHttpConnectionPoolAndDispatcher() {
+        started(request(id = "first"))
+        val firstClient = controller.callFactoryForTest!!.clientForTest
+
+        started(request(id = "second"))
+        val secondClient = controller.callFactoryForTest!!.clientForTest
+
+        assertTrue("shared ConnectionPool across players", firstClient.connectionPool === secondClient.connectionPool)
+        assertTrue("shared Dispatcher across players", firstClient.dispatcher === secondClient.dispatcher)
+    }
 }

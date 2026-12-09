@@ -16,10 +16,11 @@ import okio.buffer
  * (never logged) and tracks active calls so close/seek/switch can abort them cleanly.
  */
 class AbortableCallFactory(
-    baseClient: OkHttpClient = defaultHttp11Client(),
+    baseClient: OkHttpClient = sharedHttp11Client,
     @Volatile private var requestHeaders: Map<String, String> = emptyMap(),
     networkInterceptors: List<Interceptor> = emptyList(),
 ) : Call.Factory {
+    internal val clientForTest: OkHttpClient get() = client
     private val client: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
         .apply { networkInterceptors.forEach { addNetworkInterceptor(it) } }
@@ -140,6 +141,9 @@ class AbortableCallFactory(
     }
 
     companion object {
+        /** Shared HTTP/1.1 client so rebuilt/switched players reuse one ConnectionPool and Dispatcher. */
+        private val sharedHttp11Client: OkHttpClient by lazy { defaultHttp11Client() }
+
         fun defaultHttp11Client(): OkHttpClient =
             OkHttpClient.Builder()
                 .protocols(listOf(Protocol.HTTP_1_1))

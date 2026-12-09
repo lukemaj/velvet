@@ -34,6 +34,22 @@ class AbortableCallFactoryTest {
         }
         assertNull("abortAll threw ${failure.get()}", failure.get())
     }
+
+    @Test
+    fun defaultCallFactoriesShareOneConnectionPoolAndDispatcher() {
+        val first = AbortableCallFactory()
+        val second = AbortableCallFactory()
+        org.junit.Assert.assertSame(
+            "shared ConnectionPool across players",
+            first.clientForTest.connectionPool,
+            second.clientForTest.connectionPool,
+        )
+        org.junit.Assert.assertSame(
+            "shared Dispatcher across players",
+            first.clientForTest.dispatcher,
+            second.clientForTest.dispatcher,
+        )
+    }
 }
 
 class AbortableCallFactoryTrackingTest {

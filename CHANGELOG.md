@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.29] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 17 Gemini follow-ups: clear counters and counterHistory on restart, reset video aspect and re-place bitmap cues on resize, post onHardwareFrameRendered work to main handler, reveal paused startup behind cover, share base OkHttpClient across players, and reset E-AC-3 sniffLength on seek
+
 ## [0.1.28] - 2026-12-09
 
 ### Changed

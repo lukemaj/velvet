@@ -156,4 +156,28 @@ class EligibleIntervalMetricsTrackerTest {
         assertEquals(0L, snap.eligibleDroppedFrames)
         assertEquals(listOf(1_100L), snap.seekLatenciesMs)
     }
+
+    @Test
+    fun onRestartClearsCounterHistorySoNewPlayerCountersAreNotSeededFromOldPlayer() {
+        val tracker = EligibleIntervalMetricsTracker()
+        tracker.setAwaitingReveal(true)
+        // Old player runs and builds high counter totals before a PCM retry restart.
+        tracker.onVideoRevealed(1_000 * ms, countersRendered = 0, countersDropped = 0)
+        tracker.onFrameRenderedWithClock(1_000 * ms, 1_010 * ms, 1_010L, countersRendered = 1, countersDropped = 0)
+        tracker.onFrameRenderedWithClock(1_500 * ms, 1_510 * ms, 1_510L, countersRendered = 500, countersDropped = 10)
+
+        // PCM retry rebuilds the player: its DecoderCounters start fresh from 0.
+        tracker.onRestart(2_000 * ms, countersRendered = 500, countersDropped = 10)
+        tracker.setAwaitingReveal(false)
+        // First visible frame callback arrives slightly after renderTimeNs (2_080 ms > 2_050 ms),
+        // so openAt(2_050 ms) searches counterHistory for the latest sample <= 2_050 ms. Without
+        // clearing counterHistory on restart, the old player's (2_000 ms, 500, 10) sample seeds
+        // intervalStartRendered=500 and intervalStartDropped=10 and hides the new player's drops.
+        tracker.onFrameRenderedWithClock(2_050 * ms, 2_080 * ms, 2_080L, countersRendered = 1, countersDropped = 0)
+        tracker.onScoredWindowClosed(3_000 * ms, countersRendered = 20, countersDropped = 3)
+
+        val snap = tracker.snapshot()
+        assertEquals("new player's 19 rendered frames counted after 500 from old player", 519L, snap.eligibleRenderedFrames)
+        assertEquals("new player's 3 drops counted after 10 from old player", 13L, snap.eligibleDroppedFrames)
+    }
 }

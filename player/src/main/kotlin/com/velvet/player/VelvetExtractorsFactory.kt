@@ -191,6 +191,9 @@ internal class Eac3JocAndFormatGuardTrackOutput(
         if (lastFormat != null) {
             formatNeedsReemit = true
         }
+        // Discard any partial syncframe bytes buffered before the seek or read error so the next
+        // sample starts sniffing at byte 0.
+        sniffLength = 0
     }
 
     override fun format(format: Format) {

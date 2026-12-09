@@ -568,6 +568,7 @@ class VelvetPlayerController(
         if (exo.playWhenReady) {
             val counters = readCounters()
             metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
+            if (!startup.revealed) startup.onPausedStartup(System.nanoTime())
             exo.pause()
             persistResumePositionNow()
         } else {
@@ -678,29 +679,40 @@ class VelvetPlayerController(
         }
     }
 
-    /** Codec callback thread. A frame from an older player generation (or a post that lands after a rebuild) is ignored. */
+    /**
+     * Codec callback thread: captures delivery timestamps immediately, then posts all controller
+     * and timer work to [mainHandler] so player counters, cooldowns, and window state stay
+     * single-threaded. Frames from an older player generation are ignored.
+     */
     internal fun onHardwareFrameRendered(generation: Int, renderTimeNs: Long) {
         if (generation != playerGeneration) return
         val callbackNowNs = System.nanoTime()
+        val callbackMonoMs = SystemClock.elapsedRealtime()
+        mainHandler.post {
+            handleHardwareFrameRenderedOnMain(generation, renderTimeNs, callbackNowNs, callbackMonoMs)
+        }
+    }
+
+    private fun handleHardwareFrameRenderedOnMain(
+        generation: Int,
+        renderTimeNs: Long,
+        callbackNowNs: Long,
+        callbackMonoMs: Long,
+    ) {
+        if (generation != playerGeneration) return
         if (firstRenderNs < 0L) {
             firstRenderNs = renderTimeNs
-            mainHandler.post {
-                if (generation == playerGeneration) startup.onFrameRendered(renderTimeNs, System.nanoTime())
-            }
+            startup.onFrameRendered(renderTimeNs, System.nanoTime())
         } else if (secondRenderNs < 0L) {
             secondRenderNs = renderTimeNs
-            mainHandler.post {
-                if (generation == playerGeneration) {
-                    startup.onFrameRendered(renderTimeNs, System.nanoTime())
-                    logStartupTimeline()
-                }
-            }
+            startup.onFrameRendered(renderTimeNs, System.nanoTime())
+            logStartupTimeline()
         }
         val counters = readCounters()
         metricsTracker.onFrameRenderedWithClock(
             renderTimeNs = renderTimeNs,
             callbackNowNs = callbackNowNs,
-            nowMonoMs = SystemClock.elapsedRealtime(),
+            nowMonoMs = callbackMonoMs,
             countersRendered = counters.first,
             countersDropped = counters.second,
         )
@@ -1090,6 +1102,9 @@ class VelvetPlayerController(
         videoWidth = 0
         videoHeight = 0
         videoColorInfo = null
+        videoAspectRatio = 0f
+        videoStorageAspect = 0f
+        currentRawCues = emptyList()
         audioState = AudioPlaybackState()
         firstFrameRendered = false
         ttffMs = null
@@ -1139,8 +1154,10 @@ class VelvetPlayerController(
 
     private fun releasePlayerOnly() {
         playerGeneration++
-        // The old source's cues must not stay on screen over the next source.
+        // The old source's cues and counters must not carry into a rebuilt or next player.
+        currentRawCues = emptyList()
         cueDisplay(emptyList())
+        videoDecoderCounters = null
         callFactory?.abortAll()
         callFactory = null
         player?.let { exo ->
@@ -1187,6 +1204,8 @@ class VelvetPlayerController(
     internal val totalBytesTransferredForTest: Long get() = transferListener?.snapshot()?.totalBytesTransferred ?: 0L
     internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
+    internal val videoDecoderCountersForTest: DecoderCounters? get() = videoDecoderCounters
+    internal val callFactoryForTest: AbortableCallFactory? get() = callFactory
 
     private fun subtitleViewAspect(): Float {
         val view = subtitleView ?: return 0f
@@ -1206,6 +1225,9 @@ class VelvetPlayerController(
     /** Last known display aspect ratio of the playing stream (0 = unknown). */
     private var videoAspectRatio: Float = 0f
 
+    /** Last raw cues delivered by the player, retained so bitmap cues can be re-placed on aspect change. */
+    private var currentRawCues: List<androidx.media3.common.text.Cue> = emptyList()
+
     /**
      * Keeps the video plane at the stream's display aspect ratio. The surface's parent, when it is an
      * [androidx.media3.ui.AspectRatioFrameLayout], letterboxes or pillarboxes it inside the screen.
@@ -1222,6 +1244,9 @@ class VelvetPlayerController(
                 videoAspectRatio = ratio
                 videoStorageAspect = videoSize.width.toFloat() / videoSize.height
                 applyVideoAspect()
+                if (currentRawCues.any { it.bitmap != null }) {
+                    cueDisplay(TvCues.forDisplay(currentRawCues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect))
+                }
             }
         }
 
@@ -1271,6 +1296,7 @@ class VelvetPlayerController(
         }
 
         override fun onCues(cueGroup: CueGroup) {
+            currentRawCues = cueGroup.cues
             val shown = TvCues.forDisplay(cueGroup.cues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect)
             cueDisplay(shown)
             // Counted from what is drawn (after cleaning), so an invisible cue cannot pass the gate.
