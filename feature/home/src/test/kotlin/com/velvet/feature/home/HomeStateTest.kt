@@ -327,4 +327,52 @@ class HomeStateTest {
         assertEquals(2, firstCalls)
         assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
     }
+
+    @Test
+    fun heroRatingsExpiresFromOriginalFetchTimeNotHomeReadTime() = runTest {
+        val hourMs = 60L * 60L * 1000L
+        val originalFetchAt = 1_000_000L
+        // Home opens at hour 23 and reads a 23-hour-old cached Trakt 7.0 (fetchedAtMs = originalFetchAt).
+        var nowMs = originalFetchAt + 23L * hourMs
+        var calls = 0
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(first, second))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+                    if (titleId != first.id) return null
+                    calls++
+                    return if (nowMs - originalFetchAt < HomeState.HERO_RATINGS_TTL_MS) {
+                        com.velvet.feature.api.TitleRatings(trakt = "7.0", traktVotes = 500, fetchedAtMs = originalFetchAt)
+                    } else {
+                        com.velvet.feature.api.TitleRatings(trakt = "8.9", traktVotes = 900, fetchedAtMs = nowMs)
+                    }
+                }
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(
+            customData,
+            nav,
+            backgroundScope,
+            heroRatingsDebounceMs = 0L,
+            clockMs = { nowMs },
+        )
+        runCurrent()
+        assertEquals(1, calls)
+        assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
+
+        // At hour 25 (only 2 hours after Home read it, but 25 hours after original fetch), revisit slide 0.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        nowMs = originalFetchAt + 25L * hourMs
+        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        runCurrent()
+        assertEquals("must re-request at hour 25 based on original fetch time", 2, calls)
+        assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
+    }
 }

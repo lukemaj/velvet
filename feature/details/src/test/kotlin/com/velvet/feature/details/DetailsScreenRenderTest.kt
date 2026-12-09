@@ -129,6 +129,23 @@ class DetailsScreenRenderTest {
     }
 
     @Test
+    fun shortTwoLineCondensedTitleWithRatingsStaysAboveBottomRowAt1080p() {
+        val shortCondensedTwoLine = Title(
+            id = "series:short2-cond",
+            name = "Blade\nRunner",
+            kind = TitleKind.Series,
+            year = "1982",
+            genres = listOf("Sci-Fi", "Noir"),
+            ageRating = "R",
+            synopsis = multiLineSynopsis,
+            ratings = allFiveRatings,
+            logoUrl = null,
+            logoStyle = LogoStyle.Condensed,
+        )
+        assertDetailsLayoutNoOverlap(shortCondensedTwoLine, "short 2-line condensed <=16-char title")
+    }
+
+    @Test
     fun mediumTwoLineTextFallbackTitleWithRatingsStaysAboveBottomRowAt1080p() {
         val mediumSeries = Title(
             id = "series:medium",

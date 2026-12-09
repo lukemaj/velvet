@@ -723,6 +723,7 @@ class RealData(
             // MDBList IMDb when configured/present, else fall back to Cinemeta's imdbRating.
             val imdb = com.velvet.feature.api.formatImdbRating(mdbRatings?.imdb) ?: cinemetaImdb
             val metacritic = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.metacritic)
+            val fetchedAtMs = listOfNotNull(traktRating?.fetchedAtMs, mdbRatings?.fetchedAtMs).minOrNull()
             val result = com.velvet.feature.api.TitleRatings(
                 trakt = trakt,
                 traktVotes = votes,
@@ -730,6 +731,7 @@ class RealData(
                 rtAudience = rtAudience,
                 imdb = imdb,
                 metacritic = metacritic,
+                fetchedAtMs = fetchedAtMs,
             )
             return result.takeIf { it.chips().isNotEmpty() }
         }

@@ -1582,7 +1582,7 @@ class DefaultVelvetDataClient private constructor(
             }
             val mem = traktRatingsMemoryCache[memKey]
             if (mem != null && (now - mem.first) <= ratingsCacheTtlMs) {
-                return@runActor RatingPlan(session, mem.second, null, now)
+                return@runActor RatingPlan(session, mem.second.copy(fetchedAtMs = mem.first), null, now)
             }
             val row = database.metaCacheDao().get(cacheKey)
                 ?: if (normalizedType != type) database.metaCacheDao().get("$normalizedType|$cleanId") else null
@@ -1599,7 +1599,7 @@ class DefaultVelvetDataClient private constructor(
                 traktVotesVal != null &&
                 traktVotesVal > 0
             ) {
-                TraktRating(traktRatingVal, traktVotesVal)
+                TraktRating(traktRatingVal, traktVotesVal, fetchedAtMs = cachedAt)
             } else {
                 null
             }
@@ -1624,12 +1624,13 @@ class DefaultVelvetDataClient private constructor(
             null
         } ?: return null
 
+        val stamped = fetched.copy(fetchedAtMs = plan.now)
         val persisted = runActor {
             val current = readStremioSessionInActor()
             if (current.isUnreadable || current.key != plan.startSession.key) {
                 return@runActor false
             }
-            traktRatingsMemoryCache[memKey] = plan.now to fetched
+            traktRatingsMemoryCache[memKey] = plan.now to stamped
             val existing = database.metaCacheDao().get(cacheKey)
                 ?: if (normalizedType != type) database.metaCacheDao().get("$normalizedType|$cleanId") else null
             val parsed = existing?.let {
@@ -1637,8 +1638,8 @@ class DefaultVelvetDataClient private constructor(
             }
             if (existing != null && parsed != null) {
                 val updated = parsed.copy(
-                    traktRating = fetched.rating,
-                    traktVotes = fetched.votes,
+                    traktRating = stamped.rating,
+                    traktVotes = stamped.votes,
                     traktRatingFetchedAtMs = plan.now,
                 )
                 database.metaCacheDao().upsert(
@@ -1647,7 +1648,7 @@ class DefaultVelvetDataClient private constructor(
             }
             true
         }
-        return if (persisted) fetched else null
+        return if (persisted) stamped else null
     }
 
     /**
@@ -1677,7 +1678,7 @@ class DefaultVelvetDataClient private constructor(
             }
             val mem = mdbListRatingsMemoryCache[memKey]
             if (mem != null && (now - mem.first) <= ratingsCacheTtlMs) {
-                return@runActor MdbPlan(session, mem.second, null, now)
+                return@runActor MdbPlan(session, mem.second.copy(fetchedAtMs = mem.first), null, now)
             }
             val row = database.metaCacheDao().get(cacheKey)
                 ?: if (normalizedType != type) database.metaCacheDao().get("$normalizedType|$cleanId") else null
@@ -1692,7 +1693,7 @@ class DefaultVelvetDataClient private constructor(
                 ratingsVal != null &&
                 !ratingsVal.isEmpty
             ) {
-                ratingsVal
+                ratingsVal.copy(fetchedAtMs = cachedAt)
             } else {
                 null
             }
@@ -1715,12 +1716,13 @@ class DefaultVelvetDataClient private constructor(
             null
         } ?: return null
 
+        val stamped = fetched.copy(fetchedAtMs = plan.now)
         val persisted = runActor {
             val current = readStremioSessionInActor()
             if (current.isUnreadable || current.key != plan.startSession.key) {
                 return@runActor false
             }
-            mdbListRatingsMemoryCache[memKey] = plan.now to fetched
+            mdbListRatingsMemoryCache[memKey] = plan.now to stamped
             val existing = database.metaCacheDao().get(cacheKey)
                 ?: if (normalizedType != type) database.metaCacheDao().get("$normalizedType|$cleanId") else null
             val parsed = existing?.let {
@@ -1728,7 +1730,7 @@ class DefaultVelvetDataClient private constructor(
             }
             if (existing != null && parsed != null) {
                 val updated = parsed.copy(
-                    mdbListRatings = fetched,
+                    mdbListRatings = stamped,
                     mdbListFetchedAtMs = plan.now,
                 )
                 database.metaCacheDao().upsert(
@@ -1737,7 +1739,7 @@ class DefaultVelvetDataClient private constructor(
             }
             true
         }
-        return if (persisted) fetched else null
+        return if (persisted) stamped else null
     }
 
     /**

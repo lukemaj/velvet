@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import com.velvet.feature.api.LogoStyle
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.formatRuntime
@@ -64,11 +65,15 @@ internal const val DETAILS_RATINGS_TEST_TAG = "details_ratings"
 internal const val DETAILS_BUTTONS_TEST_TAG = "details_buttons"
 internal const val DETAILS_BOTTOM_ROW_TEST_TAG = "details_bottom_row"
 
-internal fun detailsLogoSize(title: Title): Float = when {
-    title.name.length <= 16 -> 120f
-    title.name.length <= 28 -> 96f
-    title.name.length <= 44 -> 78f
-    else -> 64f
+internal fun detailsLogoSize(title: Title): Float {
+    val base = when {
+        title.name.length <= 16 -> 120f
+        title.name.length <= 28 -> 96f
+        title.name.length <= 44 -> 78f
+        else -> 64f
+    }
+    // Condensed scales optically by 1.2x, so cap it so even 2-line <=16-char Condensed titles clear BottomRow.
+    return if (title.logoStyle == LogoStyle.Condensed) minOf(base, 96f) else base
 }
 
 private fun Modifier.detailsScrim(): Modifier = drawWithContent {

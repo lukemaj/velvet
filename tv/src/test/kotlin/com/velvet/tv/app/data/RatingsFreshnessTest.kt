@@ -24,8 +24,8 @@ class RatingsFreshnessTest {
         val fixture = adapter(backgroundScope, dispatcher)
         var traktCalls = 0
         var mdbCalls = 0
-        var currentTrakt = TraktRating(rating = 8.0, votes = 1000)
-        var currentMdb = MdbListRatings(rtCritics = 80, rtAudience = 75, imdb = 8.1, metacritic = 70)
+        var currentTrakt = TraktRating(rating = 8.0, votes = 1000, fetchedAtMs = 1_000L)
+        var currentMdb = MdbListRatings(rtCritics = 80, rtAudience = 75, imdb = 8.1, metacritic = 70, fetchedAtMs = 5_000L)
 
         fixture.traktRatingProvider = { _, _ ->
             traktCalls++
@@ -47,6 +47,7 @@ class RatingsFreshnessTest {
             listOf("Trakt 8.0", "Tomatometer 80%", "Popcornmeter 75%", "IMDb 8.1", "Metacritic 70"),
             first!!.chips(),
         )
+        assertEquals("earliest original fetch timestamp must be propagated", 1_000L, first.fetchedAtMs)
         assertEquals(1, traktCalls)
         assertEquals(1, mdbCalls)
 

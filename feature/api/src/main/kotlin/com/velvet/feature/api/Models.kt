@@ -20,6 +20,8 @@ data class TitleRatings(
     val imdb: String? = null,
     /** Metacritic Metascore (0..100), or null when missing. */
     val metacritic: Int? = null,
+    /** Earliest original fetch timestamp (epoch ms) among the returned remote ratings, when known. */
+    val fetchedAtMs: Long? = null,
 ) {
     /**
      * Quiet chip labels in user-preferred order:
@@ -45,6 +47,7 @@ data class TitleRatings(
             rtAudience = other.rtAudience ?: rtAudience,
             imdb = other.imdb ?: imdb,
             metacritic = other.metacritic ?: metacritic,
+            fetchedAtMs = other.fetchedAtMs ?: fetchedAtMs,
         )
     }
 }

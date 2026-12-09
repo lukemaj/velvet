@@ -102,6 +102,8 @@ data class AddonDescriptor(
 data class TraktRating(
     val rating: Double,
     val votes: Int,
+    /** Epoch ms when this rating was originally fetched from Trakt, when known. */
+    val fetchedAtMs: Long? = null,
 )
 
 @Serializable
@@ -110,14 +112,16 @@ data class MdbListRatings(
     val trakt: Double? = null,
     /** Trakt community vote count reported by MDBList, if present. */
     val traktVotes: Int? = null,
-    /** Rotten Tomatoes critics Tomatometer percentage (1..100). */
+    /** Rotten Tomatoes critics Tomatometer percentage (0..100). */
     val rtCritics: Int? = null,
-    /** Rotten Tomatoes audience Popcornmeter percentage (1..100). */
+    /** Rotten Tomatoes audience Popcornmeter percentage (0..100). */
     val rtAudience: Int? = null,
     /** IMDb score out of 10 (e.g. 8.4). */
     val imdb: Double? = null,
-    /** Metacritic Metascore (1..100). */
+    /** Metacritic Metascore (0..100). */
     val metacritic: Int? = null,
+    /** Epoch ms when these ratings were originally fetched from MDBList, when known. */
+    val fetchedAtMs: Long? = null,
 ) {
     val isEmpty: Boolean
         get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null

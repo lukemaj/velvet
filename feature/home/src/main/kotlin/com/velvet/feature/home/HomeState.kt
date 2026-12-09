@@ -128,7 +128,7 @@ class HomeState(
                     } catch (_: Throwable) {
                         null
                     }
-                    requestedRatingsAtMs[id] = clockMs()
+                    requestedRatingsAtMs[id] = loaded?.fetchedAtMs ?: clockMs()
                     heroRatings = if (loaded != null) heroRatings + (id to loaded) else heroRatings - id
                 }
             }

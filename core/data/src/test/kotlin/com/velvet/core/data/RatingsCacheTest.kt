@@ -179,8 +179,12 @@ class RatingsCacheTest {
         assertEquals("refreshed meta preserves cached Trakt rating", 8.74, refreshedMeta?.traktRating ?: 0.0, 0.0001)
         assertEquals("refreshed meta preserves cached MDBList ratings", 94, refreshedMeta?.mdbListRatings?.rtCritics)
 
-        assertEquals(trakt, secondClient.meta.getTraktRating("movie", "tt1234567"))
-        assertEquals(mdb, secondClient.meta.getMdbListRatings("movie", "tt1234567"))
+        val secondTrakt = secondClient.meta.getTraktRating("movie", "tt1234567")
+        val secondMdb = secondClient.meta.getMdbListRatings("movie", "tt1234567")
+        assertEquals(trakt, secondTrakt)
+        assertEquals(mdb, secondMdb)
+        assertEquals("cached Trakt retains original fetch timestamp", 1_760_000_000_000L, secondTrakt?.fetchedAtMs)
+        assertEquals("cached MDBList retains original fetch timestamp", 1_760_000_000_000L, secondMdb?.fetchedAtMs)
         assertEquals("no Trakt refetch inside 24h cache window", 1, traktServer.requestCount)
         assertEquals("no MDBList refetch inside 24h cache window", 1, mdbServer.requestCount)
 
@@ -193,6 +197,8 @@ class RatingsCacheTest {
         val updatedMdb = secondClient.meta.getMdbListRatings("movie", "tt1234567")
         assertEquals(8.81, updatedTrakt!!.rating, 0.0001)
         assertEquals(95, updatedMdb!!.rtCritics)
+        assertEquals(clock.get(), updatedTrakt.fetchedAtMs)
+        assertEquals(clock.get(), updatedMdb.fetchedAtMs)
         assertEquals(2, traktServer.requestCount)
         assertEquals(2, mdbServer.requestCount)
     }
