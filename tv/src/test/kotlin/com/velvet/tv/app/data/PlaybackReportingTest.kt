@@ -232,4 +232,16 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Stopped, 60_000L))
         assertEquals(listOf("record pos=0 seek=false new=true video=null", "finish pos=60000 video=null"), f.library.calls)
     }
+
+    @Test
+    fun aWriteKeptWithoutTheEpisodeMarksIsNotTriedAgain() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.library.answers += LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable")
+        val send = f.real.data.playback
+        send.report(report(PlaybackMoment.Started, 0L, season = 1, episode = 2))
+        // Ten seconds on. The opening write was kept, so this is not due yet.
+        send.report(report(PlaybackMoment.Progress, 10_000L, season = 1, episode = 2))
+
+        assertEquals(1, f.library.calls.size)
+    }
 }

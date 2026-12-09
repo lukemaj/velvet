@@ -116,9 +116,16 @@ internal fun StremioLibraryItem.toContinueItem(): ContinueItem = ContinueItem(to
 fun episodeOfVideo(videos: List<VideoEpisode>, videoId: String): EpisodeRef? =
     videos.firstOrNull { it.id == videoId }?.let { v -> if (v.season != null && v.episode != null) EpisodeRef(v.season!!, v.episode!!) else null }
 
+/**
+ * Whether a library write was kept. Progress saved without the per-episode
+ * watched marks (the title's episode order could not be had) is kept all the
+ * same: position and watched state are on the account.
+ */
+val LibraryWriteResult.kept: Boolean get() = this == LibraryWriteResult.Saved || this is LibraryWriteResult.SavedWithoutEpisodeBitfield
+
 /** How the data layer answered a change to the library, as the screens put it. */
 fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
-    LibraryWriteResult.Saved -> WriteOutcome.Saved
+    LibraryWriteResult.Saved, is LibraryWriteResult.SavedWithoutEpisodeBitfield -> WriteOutcome.Saved
     LibraryWriteResult.Offline -> WriteOutcome.NotSaved
     // Refused for a reason other than the network: another account took over, or the write was held back.
     LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged, is LibraryWriteResult.NotSaved -> WriteOutcome.Refused

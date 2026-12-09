@@ -160,6 +160,8 @@ class MappingTest {
     @Test
     fun libraryAnswersBecomeWhatTheScreenSays() {
         assertEquals(WriteOutcome.Saved, libraryOutcome(LibraryWriteResult.Saved))
+        // Kept without the per-episode marks is kept: nothing to tell the viewer.
+        assertNull(libraryOutcome(LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable")).notice)
         // Turned down for a reason that is not the network: no claim about the connection.
         assertEquals("Not saved", libraryOutcome(LibraryWriteResult.NotSaved("credentials")).notice)
         assertEquals(WriteOutcome.NotSaved, libraryOutcome(LibraryWriteResult.Offline))

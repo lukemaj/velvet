@@ -585,7 +585,7 @@ class RealData(
                 // told "new" a second time it would throw away the time watched in between.
                 isSeek = r.seeked, isNewPlaySession = r.moment == PlaybackMoment.Started,
             )
-            if (result == LibraryWriteResult.Saved) {
+            if (result.kept) {
                 session.wroteLibrary = true
                 session.lastLibraryWritePositionMs = r.positionMs
             }
