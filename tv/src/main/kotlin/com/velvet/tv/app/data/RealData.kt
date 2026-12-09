@@ -342,9 +342,14 @@ class RealData(
      * A flow of something that belongs to the account, as the screens may see
      * it. While no account is known it is [nothing]. The flow is built for one
      * account session and is given that session's number.
+     *
+     * For a signed-in account its first value is the real one, not a placeholder:
+     * a section made of several of these shows all its rows at once, in order,
+     * instead of each as it arrives with focus landing on whichever came first.
+     * Between two accounts there is always a stretch with none, which empties it.
      */
     private fun <T> owned(nothing: T, ofAccount: (Int) -> Flow<T>): Flow<T> = session.filterNotNull().flatMapLatest { now ->
-        if (!now.signedIn) flowOf(nothing) else ofAccount(now.number).onStart { emit(nothing) }
+        if (!now.signedIn) flowOf(nothing) else ofAccount(now.number)
     }
 
     /** Remembers a title a screen is about to show, if the account is still the one it was loaded for. */

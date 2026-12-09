@@ -695,6 +695,23 @@ class AccountSessionTest {
     }
 
     @Test
+    fun aSectionOfTheAccountsOwnRowsComesUpWholeNotRowByRow() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        f.continueWatchingHeldStill()
+        val shown = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Library).collect { shown += it } }
+        runCurrent()
+
+        val withRows = shown.filter { it.isNotEmpty() }
+        assertTrue("Library has Continue Watching, the watchlist and the library rows", withRows.last().size >= 3)
+        // The screen puts focus on the first row of the first rows it is given. Rows arriving
+        // one at a time would leave focus on whichever came first, with the others above it.
+        assertEquals("the first rows shown are all of them, top row first", withRows.last(), withRows.first())
+        assertTrue(withRows.first().first() is HomeRow.ContinueWatching)
+    }
+
+    @Test
     fun whileNoAccountIsKnownEveryBrowsingSectionIsEmpty() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val f = Fixture(backgroundScope, dispatcher)
