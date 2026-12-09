@@ -174,20 +174,13 @@ class DefaultVelvetDataClient private constructor(
         data object Closed : PlaySession
     }
 
-    private data class UnackedLibraryWrite(
-        val mtimeEpochMs: Long,
-        val applySessionEffectInActor: () -> Unit,
-    )
-
     // Actor-owned state (accessed EXCLUSIVELY inside `runActor` / `runActorNonCancellable`):
     private var startupValidated: Boolean = false
     private var stremioSessionGen: Long = 0L
     private var traktSessionGen: Long = 0L
     private var watchlistMutationEpoch: Long = 0L
-    private var lastAssignedLibraryMtimeMs: Long = 0L
     private val recentWatchlistMutations = mutableMapOf<String, Long>()
     private val playSessions = mutableMapOf<String, PlaySession>()
-    private val unackedLibraryWritesByItem = mutableMapOf<String, MutableList<UnackedLibraryWrite>>()
     private val lastActiveVideoIdByItem = mutableMapOf<String, String>()
     private val lastProgressPushAttemptMs = mutableMapOf<String, Long>()
     private val lastProgressAttemptFailed = mutableMapOf<String, Boolean>()
@@ -425,7 +418,6 @@ class DefaultVelvetDataClient private constructor(
     private data class OnlineLibraryTransformOutcome(
         val updatedItem: StremioLibraryItem,
         val mirror: MirrorMetadata,
-        val onSessionEffectInActor: (() -> Unit)? = null,
         val onCommitInActor: (suspend () -> Unit)? = null,
     )
 
@@ -587,8 +579,6 @@ class DefaultVelvetDataClient private constructor(
 
     private suspend fun clearStremioLocalDataInActor() {
         playSessions.clear()
-        unackedLibraryWritesByItem.clear()
-        lastAssignedLibraryMtimeMs = 0L
         lastActiveVideoIdByItem.clear()
         lastProgressPushAttemptMs.clear()
         lastProgressAttemptFailed.clear()
@@ -668,12 +658,6 @@ class DefaultVelvetDataClient private constructor(
                     attemptTimestampsEpochMs = listOf(req.occurredAtEpochMs),
                 )
             }.getOrNull()
-
-    private fun nextUniqueLibraryMtimeInActor(now: Long, baseItem: StremioLibraryItem?): Long {
-        val candidate = maxOf(now, (baseItem?.mtimeEpochMs ?: 0L) + 1L, lastAssignedLibraryMtimeMs + 1L)
-        lastAssignedLibraryMtimeMs = candidate
-        return candidate
-    }
 
     /**
      * Online-only Stremio library write executor serialized per `itemId` via [inFlightLibraryWrites]:
@@ -785,35 +769,8 @@ class DefaultVelvetDataClient private constructor(
                 } else {
                     liveExisting?.toDomain()
                 }
-                // Reconcile any previously unacknowledged PUT for this item via exact `_mtime`
-                // write identity: if the remote `_mtime` equals a recorded attempted `_mtime`,
-                // that write landed on the server and its session effect commits before transform.
-                if (current is StremioSessionState.SignedIn) {
-                    val pendingWrites = unackedLibraryWritesByItem.remove(itemId)
-                    if (pendingWrites != null && baseItem != null) {
-                        val landed = pendingWrites.firstOrNull { it.mtimeEpochMs == baseItem.mtimeEpochMs }
-                        landed?.applySessionEffectInActor?.invoke()
-                    }
-                }
                 val now = clockMs()
-                val transformResult = transform(current, liveExisting, baseItem, now)
-                if (transformResult is OnlineLibraryTransformResult.Write) {
-                    val uniqueMtime = nextUniqueLibraryMtimeInActor(now, baseItem)
-                    val stamped = transformResult.outcome.copy(
-                        updatedItem = transformResult.outcome.updatedItem.copy(mtimeEpochMs = uniqueMtime),
-                    )
-                    if (current is StremioSessionState.SignedIn && stamped.onSessionEffectInActor != null) {
-                        unackedLibraryWritesByItem.getOrPut(itemId) { mutableListOf() }.add(
-                            UnackedLibraryWrite(
-                                mtimeEpochMs = uniqueMtime,
-                                applySessionEffectInActor = stamped.onSessionEffectInActor,
-                            ),
-                        )
-                    }
-                    OnlineLibraryTransformResult.Write(stamped)
-                } else {
-                    transformResult
-                }
+                transform(current, liveExisting, baseItem, now)
             }
             val outcome = when (planned) {
                 is OnlineLibraryTransformResult.Abort -> return planned.result
@@ -856,7 +813,6 @@ class DefaultVelvetDataClient private constructor(
                 if (current.key != activeKey) {
                     return@runActorNonCancellable LibraryWriteResult.SessionChanged
                 }
-                unackedLibraryWritesByItem.remove(itemId)
                 database.withTransaction {
                     database.libraryItemDao().upsert(
                         outcome.updatedItem.toEntity(
@@ -865,7 +821,6 @@ class DefaultVelvetDataClient private constructor(
                             mirrorMatchedIdsJson = outcome.mirror.matchedIdsJson,
                         ),
                     )
-                    outcome.onSessionEffectInActor?.invoke()
                     outcome.onCommitInActor?.invoke()
                 }
                 LibraryWriteResult.Saved
@@ -1564,10 +1519,12 @@ class DefaultVelvetDataClient private constructor(
                 is PlaySession.Established -> existing.videoId
                 PlaySession.Closed -> return
             }
-            val wasNewPlayNotEstablished = existing is PlaySession.NotEstablished && existing.isNewPlay
+            val wasUncommittedNewPlay =
+                (existing is PlaySession.NotEstablished && existing.isNewPlay) ||
+                    (existing is PlaySession.Established && existing.resetPendingCommit)
             val committedForThisVideo = committedItem.state.videoId == videoId
             playSessions[posKey] = if (watched) {
-                val baseTimeWatched = if (committedForThisVideo && !wasNewPlayNotEstablished) {
+                val baseTimeWatched = if (committedForThisVideo && !wasUncommittedNewPlay) {
                     committedItem.state.timeWatchedMs
                 } else {
                     0L
@@ -1581,7 +1538,7 @@ class DefaultVelvetDataClient private constructor(
                     lastPositionMs = prevLastPos,
                     completedInThisSession = true,
                     explicitlyMarkedWatched = true,
-                    resetPendingCommit = !committedForThisVideo || wasNewPlayNotEstablished,
+                    resetPendingCommit = !committedForThisVideo || wasUncommittedNewPlay,
                 )
             } else {
                 PlaySession.Established(
@@ -1789,7 +1746,7 @@ class DefaultVelvetDataClient private constructor(
                             traktAccountScope = existingEntity?.mirrorTraktAccountScope,
                             matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                         ),
-                        onSessionEffectInActor = {
+                        onCommitInActor = {
                             established.resetPendingCommit = false
                             if (progressResult.newlyCompleted) {
                                 established.completedInThisSession = true
@@ -1862,19 +1819,7 @@ class DefaultVelvetDataClient private constructor(
                 val targetVideoId = videoId ?: baseItem?.state?.videoId ?: item.id
                 val posKey = "${item.id}|$targetVideoId"
                 if (playSessions[posKey] is PlaySession.Closed) {
-                    return@executeOnlineStremioLibraryWrite if (baseItem != null) {
-                        OnlineLibraryTransformResult.LocalOnlyCommit {
-                            database.libraryItemDao().upsert(
-                                baseItem.toEntity(
-                                    velvetAddedMirror = existingEntity?.velvetAddedMirror ?: false,
-                                    mirrorTraktAccountScope = existingEntity?.mirrorTraktAccountScope,
-                                    mirrorMatchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
-                                ),
-                            )
-                        }
-                    } else {
-                        OnlineLibraryTransformResult.NoOp
-                    }
+                    return@executeOnlineStremioLibraryWrite OnlineLibraryTransformResult.NoOp
                 }
                 val orderedVideoIds = if (item.type == "series") {
                     getOrderedVideoIdsFromCacheInActor(item.type, item.id)
@@ -1939,7 +1884,7 @@ class DefaultVelvetDataClient private constructor(
                             traktAccountScope = existingEntity?.mirrorTraktAccountScope,
                             matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                         ),
-                        onSessionEffectInActor = {
+                        onCommitInActor = {
                             playSessions[posKey] = PlaySession.Closed
                             if (stateKey != posKey) playSessions.remove(stateKey)
                             if (lastActiveVideoIdByItem[item.id] == targetVideoId) {
@@ -2014,7 +1959,7 @@ class DefaultVelvetDataClient private constructor(
                             traktAccountScope = existingEntity?.mirrorTraktAccountScope,
                             matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                         ),
-                        onSessionEffectInActor = {
+                        onCommitInActor = {
                             if (videoId == null) {
                                 val prefix = "${item.id}|"
                                 val matchingKeys = playSessions.keys.filter { it.startsWith(prefix) }
@@ -2160,7 +2105,7 @@ class DefaultVelvetDataClient private constructor(
                             traktAccountScope = existingEntity?.mirrorTraktAccountScope,
                             matchedIdsJson = existingEntity?.mirrorMatchedIdsJson,
                         ),
-                        onSessionEffectInActor = {
+                        onCommitInActor = {
                             // Re-establish ONLY an open session on this exact episode; marks of
                             // other episodes leave the currently playing video's session untouched.
                             reestablishOpenSessionAfterExplicitMarkInActor(posKey, updated, watched)
@@ -2175,7 +2120,6 @@ class DefaultVelvetDataClient private constructor(
                 val clearItemState: () -> Unit = {
                     val prefix = "$itemId|"
                     playSessions.keys.removeAll { it.startsWith(prefix) }
-                    unackedLibraryWritesByItem.remove(itemId)
                     lastActiveVideoIdByItem.remove(itemId)
                     lastProgressAttemptFailed.remove(itemId)
                 }
