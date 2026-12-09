@@ -51,6 +51,11 @@ class ShiftedTextRendererTest {
         /** Samples starting after this are not loaded yet (the player buffers ahead, not to the end). */
         var bufferedUntilUs = Long.MAX_VALUE
 
+        /** As a container seek lands on a later keyframe: delivery restarts at the first cue at or after it. */
+        fun seekToFirstStartingAtOrAfter(positionUs: Long) {
+            next = samples.indexOfFirst { it.startMs * 1000 >= positionUs }.let { if (it < 0) samples.size else it }
+        }
+
         fun seekTo(positionUs: Long) {
             next = samples.indexOfFirst { s -> s.durationMs == null || (s.startMs + s.durationMs) * 1000 > positionUs }
                 .let { if (it < 0) samples.size else it }
@@ -191,6 +196,7 @@ class ShiftedTextRendererTest {
     }
 
     private val period = MediaSource.MediaPeriodId(Any())
+    private val MAX_CAP = Long.MAX_VALUE
 
     private fun cuesFormat(behavior: Int, id: String = "1", source: String = MimeTypes.APPLICATION_SUBRIP) = Format.Builder()
         .setId(id)
@@ -335,6 +341,60 @@ class ShiftedTextRendererTest {
         renderer.render(105_500_000, 0)
         assertEquals(listOf("S105"), shown())
         assertTrue("after the seek ${renderer.heldBytes} over the cap", renderer.heldBytes <= cap)
+    }
+
+    @Test
+    fun aRetainedBitmapCueWhoseClearWasNotReadIsNotShownAfterASeek() {
+        // PGS: A at 5 s, its clear at 5.7 s, B at 20 s; only A is read before the seek to 18 s.
+        val pgsCues = listOf(Sample("A", 5_000, null), Sample("", 5_700, null), Sample("B", 20_000, null))
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS)
+        val stream = CuesStream(format, pgsCues).apply { bufferedUntilUs = 5_500_000 }
+        val output = RecordingOutput()
+        val renderer = started(format, stream, cap = MAX_CAP, output = output)
+        renderer.render(5_200_000, 0)
+        assertEquals(listOf("A"), output.onScreen)
+
+        stream.seekToFirstStartingAtOrAfter(18_000_000)
+        stream.bufferedUntilUs = Long.MAX_VALUE
+        renderer.resetPosition(18_000_000, false)
+        renderer.render(18_000_000, 0)
+        assertEquals("A must not come back at 18 s", emptyList<String>(), output.onScreen)
+        renderer.render(20_500_000, 0)
+        assertEquals(listOf("B"), output.onScreen)
+
+        // A fresh start: A read, its clear not; a seek to 5.4 s where the source delivers A again
+        // restores A (cut at 5.4 s by the seek, then delivered again) until its clear.
+        val again = CuesStream(format, pgsCues).apply { bufferedUntilUs = 5_500_000 }
+        val output2 = RecordingOutput()
+        val renderer2 = started(format, again, cap = MAX_CAP, output = output2)
+        renderer2.render(5_200_000, 0)
+        again.seekTo(5_400_000)
+        again.bufferedUntilUs = 5_500_000
+        renderer2.resetPosition(5_400_000, false)
+        renderer2.render(5_450_000, 0)
+        assertEquals("A delivered again runs on", listOf("A"), output2.onScreen)
+        again.bufferedUntilUs = Long.MAX_VALUE
+        renderer2.render(6_000_000, 0)
+        assertEquals(emptyList<String>(), output2.onScreen)
+    }
+
+    @Test
+    fun evictionRunsInBatchesAndDropsTheCuesFurthestBehindFirst() {
+        val payload = "x".repeat(4_000)
+        val long = (0 until 1_200).map { Sample("S$it $payload", it * 1_000L, 1_000) }
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS)
+        val cap = 256L * 1024
+        val stream = CuesStream(format, long)
+        val renderer = started(format, stream, cap = cap)
+        for (second in 0 until 600) {
+            stream.bufferedUntilUs = second * 1_000_000L + 10_500_000 // ten seconds buffered ahead
+            renderer.render(second * 1_000_000L + 500_000, 0)
+        }
+        // About 8 KB a cue: one pass down to 90 % frees three or more, so far fewer passes than cues.
+        assertTrue("${renderer.evictionPasses} passes for about 570 evicted cues", renderer.evictionPasses <= 300)
+        // What is kept behind the playhead is the most recent (about 40 s fit): nothing from long ago.
+        val oldest = renderer.heldCueStartsUs.min() / 1_000_000
+        assertTrue("oldest cue kept starts at $oldest s", oldest >= 540)
     }
 
     @Test

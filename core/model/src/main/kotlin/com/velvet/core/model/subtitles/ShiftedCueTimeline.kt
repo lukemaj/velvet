@@ -34,13 +34,21 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
 
     val size: Int get() = entries.size
 
+    /** Start times of the entries held, in order. */
+    val startsUs: List<Long> get() = entries.map { it.startUs }
+
     /**
      * Adds one sample. A sample already held (same span and cues, as a source delivers again after a
      * seek) is ignored, so the timeline can be kept across seeks. Returns whether it was added.
      */
     fun add(startUs: Long, durationUs: Long?, cues: List<T>): Boolean {
         val entry = Entry(startUs, durationUs?.let { startUs + it }, cues)
-        if (entries.any { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }) return false
+        val held = entries.firstOrNull { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }
+        if (held != null) {
+            // Delivered again (the source read past it after a seek): it runs on as read, not cut.
+            held.cutUs = null
+            return false
+        }
         // Samples arrive in start order; keep that order if one arrives late.
         var index = entries.size
         while (index > 0 && entries[index - 1].startUs > startUs) index--
@@ -81,15 +89,23 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
 
     /**
      * Entries that ended at or before [positionUs] with [offsetUs] applied, so off screen and behind
-     * the playhead, wherever they are in the timeline; furthest behind first. A long-running entry
-     * does not shield later ones that already ended.
+     * the playhead, wherever they are in the timeline, earliest first (one linear pass, no sort). A
+     * long-running entry does not shield later ones that already ended.
      */
     fun endedBy(positionUs: Long, offsetUs: Long): List<Entry<T>> {
         val t = positionUs - offsetUs
-        return entries.indices
-            .mapNotNull { i -> endOf(i)?.takeIf { it <= t }?.let { end -> end to entries[i] } }
-            .sortedBy { it.first }
-            .map { it.second }
+        return entries.indices.filter { i -> endOf(i)?.let { it <= t } == true }.map { entries[it] }
+    }
+
+    /**
+     * After a seek to [timeUs] (renderer time): entries whose end is still unknown (the next sample,
+     * which ends them, was not read) end there, so a retained bitmap cue is not shown again across
+     * the jump. An entry the source delivers again is restored.
+     */
+    fun endOpenEntriesAt(timeUs: Long) {
+        for (i in entries.indices) {
+            if (entries[i].startUs < timeUs && endOf(i) == null) entries[i].cutUs = timeUs
+        }
     }
 
     /** Entries starting after [timeUs] (renderer time, no offset), latest first. */

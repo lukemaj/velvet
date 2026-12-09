@@ -137,10 +137,11 @@ class ShiftedTextRenderer(
 
     // Seeks keep the timeline: cues read before a seek stay available to any offset, and the
     // source does not deliver again a cue that ended before the seek position. Re-delivered cues
-    // are ignored.
+    // are not added twice. A cue whose end was not read yet ends at the seek point.
     override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
         inputEnded = false
         current?.readUntilUs = positionUs
+        current?.timeline?.endOpenEntriesAt(positionUs)
         lastPositionUs = positionUs
         output(emptyList(), positionUs)
     }
@@ -230,14 +231,23 @@ class ShiftedTextRenderer(
     /** Encoded bytes of cue history held for all tracks. */
     internal val heldBytes: Long get() = timelines.values.sumOf { it.bytes }
 
+    /** Start times of the current track's cues held. */
+    internal val heldCueStartsUs: List<Long> get() = current?.timeline?.startsUs.orEmpty()
+
     /** Keys of the tracks with history held, least recently used first. */
     internal val heldTracks: List<String> get() = timelines.keys.toList()
 
     /** Drops history until [extraBytes] more fit under the cap, in the order the class describes. */
+    /** Times eviction ran; each run frees down to 90 % of the cap, so it runs rarely. */
+    internal var evictionPasses = 0
+        private set
+
     private fun enforceBudget(positionUs: Long, extraBytes: Long = 0, keepTextMinute: Boolean = true) {
-        val limit = cueHistoryBytes - extraBytes
         var total = heldBytes
-        if (total <= limit) return
+        if (total <= cueHistoryBytes - extraBytes) return
+        evictionPasses++
+        // One pass down to 90 % of the cap, so the next samples fit without another sort.
+        val limit = cueHistoryBytes * 9 / 10 - extraBytes
         val iterator = timelines.values.iterator()
         while (total > limit && iterator.hasNext()) {
             val track = iterator.next()
@@ -258,7 +268,7 @@ class ShiftedTextRenderer(
                 if (track.timeline.remove(entry)) drop(entry)
             }
         }
-        // Then every cue that ended behind the (shifted) playhead, furthest first, wherever it is:
+        // Then every cue that ended behind the (shifted) playhead, earliest first, wherever it is:
         // a long-running sign does not shield later dialogue. Text keeps at least the last minute.
         val keepBehindUs = if (track.bitmap || !keepTextMinute) 0L else TEXT_HISTORY_KEPT_US
         for (entry in track.timeline.endedBy(positionUs - keepBehindUs, offsetUs)) {
