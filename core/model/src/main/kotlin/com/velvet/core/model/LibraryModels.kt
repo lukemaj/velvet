@@ -199,6 +199,7 @@ object LibraryProgressCalculator {
         explicitElapsedMs: Long? = null,
         sessionTimeWatchedTargetMs: Long? = null,
         sessionOverallTimeWatchedTargetMs: Long? = null,
+        alreadyCompletedInSession: Boolean = false,
     ): ProgressUpdateResult {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -208,7 +209,8 @@ object LibraryProgressCalculator {
 
         val baseTimeWatched = if (resetPlay) 0L else prevState.timeWatchedMs
         val baseOverallTimeWatched = prevState.overallTimeWatchedMs
-        var flaggedWatched = if (resetPlay) 0 else prevState.flaggedWatched
+        val alreadyFlagged = alreadyCompletedInSession || (!resetPlay && prevState.flaggedWatched != 0)
+        var flaggedWatched = if (alreadyFlagged) 1 else 0
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield
 
@@ -240,7 +242,7 @@ object LibraryProgressCalculator {
         }
 
         val newlyCompleted = clampedDur > 0L &&
-            flaggedWatched == 0 &&
+            !alreadyFlagged &&
             timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
         if (newlyCompleted) {
             flaggedWatched = 1
@@ -290,8 +292,10 @@ object LibraryProgressCalculator {
         videoId: String? = null,
         additionalElapsedMs: Long = 0L,
         orderedVideoIds: List<String> = emptyList(),
+        isNewPlaySession: Boolean = false,
         sessionTimeWatchedTargetMs: Long? = null,
         sessionOverallTimeWatchedTargetMs: Long? = null,
+        alreadyCompletedInSession: Boolean = false,
     ): LibraryItemState {
         val clampedPos = positionMs.coerceAtLeast(0L)
         val clampedDur = if (durationMs > 0L) durationMs else prevState.durationMs
@@ -299,8 +303,9 @@ object LibraryProgressCalculator {
         val switchedVideo = prevState.videoId != null &&
             resolvedVideoId != null &&
             prevState.videoId != resolvedVideoId
+        val resetPlay = switchedVideo || isNewPlaySession
 
-        val baseTimeWatched = if (switchedVideo) 0L else prevState.timeWatchedMs
+        val baseTimeWatched = if (resetPlay) 0L else prevState.timeWatchedMs
         val baseOverallTimeWatched = prevState.overallTimeWatchedMs
         val deltaMs = additionalElapsedMs.coerceAtLeast(0L)
         val timeWatched = if (sessionTimeWatchedTargetMs != null) {
@@ -313,12 +318,13 @@ object LibraryProgressCalculator {
         } else {
             baseOverallTimeWatched + deltaMs
         }
-        var flaggedWatched = if (switchedVideo) 0 else prevState.flaggedWatched
+        val alreadyFlagged = alreadyCompletedInSession || (!resetPlay && prevState.flaggedWatched != 0)
+        var flaggedWatched = if (alreadyFlagged) 1 else 0
         var timesWatched = prevState.timesWatched
         var watchedBitfield = prevState.watchedBitfield
 
         val newlyCompleted = clampedDur > 0L &&
-            flaggedWatched == 0 &&
+            !alreadyFlagged &&
             timeWatched.toDouble() > clampedDur.toDouble() * WATCHED_THRESHOLD_COEF
         if (newlyCompleted) {
             flaggedWatched = 1
@@ -331,7 +337,7 @@ object LibraryProgressCalculator {
             }
         }
 
-        val effectiveOffset = if (switchedVideo) clampedPos else maxOf(prevState.timeOffsetMs, clampedPos)
+        val effectiveOffset = if (resetPlay) clampedPos else maxOf(prevState.timeOffsetMs, clampedPos)
         val pastCredits = clampedDur > 0L &&
             effectiveOffset.toDouble() > clampedDur.toDouble() * CREDITS_THRESHOLD_COEF
         val shouldClearContinueWatching = explicitlyMarkedWatchedInPlay || pastCredits

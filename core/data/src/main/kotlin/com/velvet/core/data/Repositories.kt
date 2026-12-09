@@ -118,6 +118,17 @@ interface LibraryRepository {
     fun observeContinueWatching(): Flow<List<StremioLibraryItem>>
     fun observeItem(id: String): Flow<StremioLibraryItem?>
     suspend fun syncWithRemote(): LibrarySyncOutcome
+    /**
+     * Records live playback progress for [item].
+     *
+     * Player contract:
+     * - Pass `isNewPlaySession = true` on the opening tick of a fresh play/rewatch so prior play
+     *   state (`timeWatched`, `flaggedWatched`, `timeOffset`) resets cleanly for the new session
+     *   (persisted across opening network failures until the first write succeeds).
+     * - Pass `isSeek = true` on EVERY user seek (especially backward jumps/rewinds): a backward
+     *   position jump without `isSeek = true` keeps the previous higher `timeOffsetMs` resume
+     *   offset to preserve monotonic progress across normal ticks and unload.
+     */
     suspend fun recordPlaybackProgress(
         item: MetaPreview,
         positionMs: Long,
@@ -126,6 +137,10 @@ interface LibraryRepository {
         isSeek: Boolean = false,
         isNewPlaySession: Boolean = false,
     ): LibraryWriteResult
+    /**
+     * Finalizes the active playback session on player unload/stop (idempotent per play session).
+     * Applies any pending new-session reset if no earlier progress write succeeded.
+     */
     suspend fun finishPlaybackSession(
         item: MetaPreview,
         positionMs: Long,
