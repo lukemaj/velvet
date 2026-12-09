@@ -8,6 +8,7 @@ import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
+import com.velvet.core.model.WatchlistKey
 import com.velvet.feature.api.ContinueItem
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
@@ -141,13 +142,18 @@ val LibraryWriteResult.isTypeConflict: Boolean get() = this is LibraryWriteResul
 private const val TYPE_CONFLICT_REASON = "type_conflict"
 
 /**
- * The id the data layer knows a play's video by: the movie's own id, or the
- * episode's. Null for a series with no episode named: that is no video.
+ * The id the data layer knows a play's video by, or null when the play names no video it would
+ * take. A movie's is always its own id. A series' (addons also call it a "show") is the
+ * episode's, which is never the series' own id. Other kinds have no rule: the episode's id when
+ * one is named, otherwise their own.
  */
-internal fun playVideoId(meta: MetaItem?, key: ContentKey, season: Int?, episode: Int?): String? = when {
-    season != null && episode != null -> videoIdOf(meta, key, season, episode)
-    key.type == "series" -> null
-    else -> key.id
+internal fun playVideoId(meta: MetaItem?, key: ContentKey, season: Int?, episode: Int?): String? {
+    val episodeNamed = season != null && episode != null
+    return when (WatchlistKey.normalizeType(key.type)) {
+        "movie" -> key.id
+        "series" -> if (episodeNamed) videoIdOf(meta, key, season, episode).takeIf { it != key.id } else null
+        else -> if (episodeNamed) videoIdOf(meta, key, season, episode) else key.id
+    }
 }
 
 /** How the data layer answered a change to the library, as the screens put it. */

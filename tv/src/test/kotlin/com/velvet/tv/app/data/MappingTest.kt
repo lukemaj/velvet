@@ -1,6 +1,7 @@
 package com.velvet.tv.app.data
 
 import com.velvet.core.model.LibraryItemState
+import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioWatchedBitfield
@@ -156,6 +157,28 @@ class MappingTest {
         )
         assertEquals(EpisodeRef(1, 12), episodeOfVideo(videos, "kitsu:55:12"))
         assertNull(episodeOfVideo(videos, "kitsu:55:99"))
+    }
+
+    @Test
+    fun aPlaysVideoIsTheMovieItselfOrTheEpisodeNeverTheSeries() {
+        val movie = ContentKey("movie", "tt1")
+        assertEquals("tt1", playVideoId(null, movie, null, null))
+        // The data layer takes only the movie's own id for a movie, whatever else is said.
+        assertEquals("tt1", playVideoId(null, movie, 1, 2))
+
+        val series = ContentKey("series", "tt2")
+        assertEquals("tt2:1:2", playVideoId(null, series, 1, 2))
+        assertNull(playVideoId(null, series, null, null))
+        // Addons also type a series "show"; the data layer holds it to the same rule.
+        assertNull(playVideoId(null, ContentKey("show", "tt2"), null, null))
+        assertEquals("tt2:1:2", playVideoId(null, ContentKey("Show", "tt2"), 1, 2))
+
+        // An addon that lists an episode under the series' own id names no episode.
+        val listed = MetaItem(id = "tt2", type = "series", name = "S", videos = listOf(VideoEpisode(id = "tt2", season = 1, episode = 1)))
+        assertNull(playVideoId(listed, series, 1, 1))
+
+        // A kind the data layer has no rule for keeps its own id.
+        assertEquals("ch1", playVideoId(null, ContentKey("channel", "ch1"), null, null))
     }
 
     @Test
