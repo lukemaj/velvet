@@ -84,6 +84,12 @@ class FakeVelvetDataClient(
     private var fakeRemoteServerConfig: RemoteServerConfig? = null
     /** Mirrors the real client's account-session generation: sign-in or sign-out kills open handles. */
     private var fakeSessionGeneration: Long = 0L
+
+    /** D-3, exactly as the real client: a same-id library row of another type is another title. */
+    private fun typeConflict(item: MetaPreview): Boolean {
+        val existing = fakeLibrary.value[item.id] ?: return false
+        return WatchlistKey.normalizeType(existing.type) != WatchlistKey.normalizeType(item.type)
+    }
     private val devicePollAttempts = mutableMapOf<String, Int>()
 
     private val fakeAccountState = MutableStateFlow(
@@ -220,7 +226,12 @@ class FakeVelvetDataClient(
             videoId: String,
             isNewPlay: Boolean,
         ): PlaySessionHandle {
+            // D-4, exactly as the real client.
             require(videoId.isNotBlank()) { "videoId is required" }
+            when (WatchlistKey.normalizeType(item.type)) {
+                "series" -> require(videoId != item.id) { "a series play must name the episode" }
+                "movie" -> require(videoId == item.id) { "a movie play's videoId is the movie id" }
+            }
             val resolvedVideoId = videoId
             fakePlays.entries.removeAll { it.value.handle.item.id == item.id }
             val handle = PlaySessionHandle(
@@ -245,6 +256,7 @@ class FakeVelvetDataClient(
             if (play == null) return refused!!
             if (play.closed) return LibraryWriteResult.NotSaved("play_session_closed")
             val item = handle.item
+            if (typeConflict(item)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
@@ -288,6 +300,7 @@ class FakeVelvetDataClient(
             if (play == null) return refused!!
             if (play.closed) return LibraryWriteResult.Saved
             val item = handle.item
+            if (typeConflict(item)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id] ?: run {
                 play.closed = true
@@ -313,6 +326,7 @@ class FakeVelvetDataClient(
         }
 
         override suspend fun markWatched(item: MetaPreview, watched: Boolean, videoId: String?): LibraryWriteResult {
+            if (typeConflict(item)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             if (videoId != null && videoId != item.id) {
                 return markEpisodeWatched(
                     item = item,
@@ -356,6 +370,7 @@ class FakeVelvetDataClient(
             orderedVideoIds: List<String>,
             watched: Boolean,
         ): LibraryWriteResult {
+            if (typeConflict(item)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
@@ -420,6 +435,7 @@ class FakeVelvetDataClient(
             add: Boolean,
             explicitIds: TraktMediaIds?,
         ): WatchlistToggleResult {
+            if (typeConflict(item)) return WatchlistToggleResult.NotSaved(TYPE_CONFLICT)
             val key = WatchlistKey.of(item.type, item.id)
             val stored = fakeWatchlist.value.firstOrNull { it.key == key }
             val ids = (if (!add) stored?.ids?.takeIf { it.hasAnyTraktMappableId() } else null)
@@ -808,3 +824,5 @@ class FakeVelvetDataClient(
         )
     }
 }
+
+private const val TYPE_CONFLICT = "type_conflict"

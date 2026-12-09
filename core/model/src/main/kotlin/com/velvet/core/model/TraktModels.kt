@@ -310,9 +310,8 @@ data class TraktWatchlistMutation(
     /** Display data to restore the watchlist row if Trakt refuses a removal for good. */
     val title: String? = null,
     val poster: String? = null,
-    /** The removed Stremio bookmark was a Velvet-added mirror; restore it as one on rollback. */
-    val restoreAsMirror: Boolean = false,
-    val restoreMirrorMatchedIdsJson: String? = null,
+    /** D-6: Stremio user the intent was created under; a flush under another account drops it. */
+    val stremioUserId: String? = null,
 )
 
 data class ExternalTraktReconciliation(
@@ -360,7 +359,10 @@ object WatchlistSyncEngine {
                 name = item.name.ifBlank { existingLibraryItem.name },
                 poster = item.poster ?: existingLibraryItem.poster,
                 removed = !addToWatchlist,
-                temp = false,
+                // Removing a bookmark leaves Continue Watching alone: a row with a resume point goes
+                // back to a temp row (how an in-progress title outside the library is stored), so
+                // it stays in Continue Watching; a row without one is simply removed.
+                temp = !addToWatchlist && existingLibraryItem.state.timeOffsetMs > 0L,
                 mtimeEpochMs = maxOf(nowEpochMs, existingLibraryItem.mtimeEpochMs + 1L),
             )
         } else {
