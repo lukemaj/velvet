@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.9] - 2026-12-09
+
+### Changed
+
+- Review round 4: remove MP4 track pruning (A1 GET gate is report-only); subtitles-on selects a text track immediately; scored window starts at the first visible frame; Locale.ROOT telemetry numbers and strict resume-proof parsing; startup coordinator
+
 ## [0.1.8] - 2026-12-09
 
 ### Changed

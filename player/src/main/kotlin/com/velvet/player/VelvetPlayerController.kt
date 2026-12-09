@@ -141,14 +141,14 @@ class VelvetPlayerController(
     private var expiredUrlRecoveries: Int = 0
     private var selfCheckGapInjected: Boolean = false
     private var selfCheckInjectedAtNs: Long = -1L
-    private val startupGate = StartupVideoGate()
     private val sessionGuard = PlaybackSessionGuard()
+    private val startup = StartupCoordinator(StartupEffects())
     private val pcmRetry = OneShotPcmRetry(
-        gate = startupGate,
         tracker = { metricsTracker },
-        cover = {
+        restartStartup = {
             cancelPendingCooldown()
-            restartStartupCover()
+            resetStartupDiagnostics()
+            startup.reset()
         },
         rebuild = { positionMs ->
             val req = currentRequest
@@ -158,23 +158,18 @@ class VelvetPlayerController(
             }
         },
     )
-    /** Media3's selection for the item being prepared; a new gate per prepare. */
-    @Volatile private var mp4Gate: Mp4SelectionGate? = null
-    private var mp4Pruned: Boolean = false
     @Volatile private var firstRenderNs: Long = -1L
     @Volatile private var secondRenderNs: Long = -1L
     private var audioPlayoutStartNs: Long = -1L
     private var revealTimeoutRunnable: Runnable? = null
+    private var windowStartNs: Long = -1L
+    private var windowClosedNs: Long = -1L
     private var startupTimelineLogged: Boolean = false
     private var coveredAfterFirstFrameMs: Double = -1.0
-    /** Reveal time while waiting for the first rendered frame (audio started before video). */
-    @Volatile private var visibleRevealNs: Long = -1L
     /** Startup phase timestamps (elapsedRealtime ms), logged once at the reveal. */
     private val startupMarks = LinkedHashMap<String, Long>()
     private var revealReason: StartupVideoGate.Reason? = null
     private var windowClosed: Boolean = false
-    private var windowStartMonoMs: Long = -1L
-    private var windowClosedMonoMs: Long = -1L
     private var tailCompleted: Boolean = false
     private var lastSubtitleTrackAutoSelected: Boolean = false
     private var lastAudioTrackAutoSelected: Boolean = false
@@ -190,80 +185,59 @@ class VelvetPlayerController(
         this.surfaceView = surfaceView
         this.subtitleView = subtitleView
         player?.setVideoSurfaceView(surfaceView)
-        applyStartupCover()
+        surfaceView.foreground = if (startup.revealed) null else ColorDrawable(Color.BLACK)
     }
 
-    /** Covers the video plane with black while the startup gate is closed. */
-    private fun applyStartupCover() {
-        surfaceView?.foreground = if (startupGate.revealed) null else ColorDrawable(Color.BLACK)
+    /** Performs what [StartupCoordinator] decides (main thread). */
+    private inner class StartupEffects : StartupCoordinator.Effects {
+        override fun setCovered(covered: Boolean) {
+            surfaceView?.foreground = if (covered) ColorDrawable(Color.BLACK) else null
+        }
+
+        override fun scheduleRevealTimeout(delayMs: Long) {
+            cancelRevealTimeout()
+            val timeout = Runnable { startup.onRevealTimeout(System.nanoTime()) }
+            revealTimeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, delayMs)
+        }
+
+        override fun cancelRevealTimeout() {
+            revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            revealTimeoutRunnable = null
+        }
+
+        override fun revealed(revealNs: Long, reason: StartupVideoGate.Reason, coveredAfterFirstFrameMs: Double) {
+            markStartup("reveal")
+            logStartupPhases()
+            val counters = readCounters()
+            metricsTracker.onVideoRevealed(revealNs, counters.first, counters.second)
+            this@VelvetPlayerController.coveredAfterFirstFrameMs = coveredAfterFirstFrameMs
+            revealReason = reason
+            logRedacted(
+                "VIDEO_REVEALED fixture=${currentRequest?.fixtureId} reason=$reason " +
+                    "coveredAfterFirstFrameMs=${TelemetryNumbers.fixed(coveredAfterFirstFrameMs, 1)} positionMs=${player?.currentPosition ?: -1L}",
+            )
+        }
+
+        override fun videoVisible(visibleNs: Long) {
+            // First moment video is on screen after the reveal (monotonic clock, as logcat -v monotonic).
+            logRedacted(
+                "VIDEO_VISIBLE fixture=${currentRequest?.fixtureId} visibleMonoS=${TelemetryNumbers.fixed(visibleNs / 1e9, 3)} " +
+                    "positionMs=${player?.currentPosition ?: -1L}",
+            )
+            // The scored window starts where the viewer first sees video, so it covers its full duration.
+            currentRequest?.let { req ->
+                if (!req.windowStartsAfterLastSeek && req.windowSec > 0) startScoredWindowTimer(req, visibleNs)
+            }
+        }
     }
 
-    /** First moment video is on screen after the reveal (monotonic clock, as logcat -v monotonic). */
-    private fun logVideoVisible(visibleNs: Long) {
-        visibleRevealNs = -1L
-        val positionMs = player?.currentPosition ?: -1L
-        logRedacted(
-            "VIDEO_VISIBLE fixture=${currentRequest?.fixtureId} visibleMonoS=${"%.3f".format(visibleNs / 1e9)} positionMs=$positionMs",
-        )
-    }
-
-    private fun restartStartupCover() {
-        visibleRevealNs = -1L
-        startupGate.reset()
+    /** Clears the startup timeline diagnostics for a new startup. */
+    private fun resetStartupDiagnostics() {
         firstRenderNs = -1L
         secondRenderNs = -1L
         audioPlayoutStartNs = -1L
         startupTimelineLogged = false
-        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        revealTimeoutRunnable = null
-        applyStartupCover()
-    }
-
-    private fun newMp4Gate() {
-        mp4Gate = Mp4SelectionGate()
-        mp4Pruned = false
-    }
-
-    private fun selectedFormatIds(tracks: Tracks): Set<String> =
-        tracks.groups.flatMap { group ->
-            (0 until group.length).filter { group.isTrackSelected(it) }.mapNotNull { group.getTrackFormat(it).id }
-        }.toSet()
-
-    /**
-     * Media3 has settled its selection. The first one goes to the MP4 pruner of the current item;
-     * a later change re-prepares at the current position, but only if that item was pruned
-     * (MKV and unpruned MP4 already have every track and never reload on a toggle).
-     */
-    private fun onSelectionSettled(tracks: Tracks) {
-        val gate = mp4Gate ?: return
-        val selected = selectedFormatIds(tracks)
-        if (selected.isEmpty()) return
-        if (gate.selectedIds == null) {
-            gate.offer(selected)
-            return
-        }
-        val kept = gate.keptIds ?: return
-        if (mp4Pruned && selected != kept) reprepareForSelection(selected)
-    }
-
-    private fun reprepareForSelection(selected: Set<String>) {
-        val exo = player ?: return
-        val url = currentResolvedUrl ?: return
-        val counters = readCounters()
-        metricsTracker.onSeekOrTrackSwitchStarted(
-            nowNs = System.nanoTime(),
-            nowMonoMs = SystemClock.elapsedRealtime(),
-            countersRendered = counters.first,
-            countersDropped = counters.second,
-            recordSeekLatency = false,
-        )
-        cancelPendingCooldown()
-        transferListener?.onSeekOrSwitchStarted()
-        val positionMs = exo.currentPosition.coerceAtLeast(0L)
-        newMp4Gate()
-        exo.setMediaItem(MediaItem.fromUri(url), positionMs)
-        exo.prepare()
-        logRedacted("MP4_REPREPARE_FOR_SELECTION fixture=${currentRequest?.fixtureId} tracks=${selected.size} positionMs=$positionMs")
     }
 
     private fun markStartup(phase: String) {
@@ -275,32 +249,6 @@ class VelvetPlayerController(
         val processStart = android.os.Process.getStartElapsedRealtime()
         val phases = startupMarks.entries.joinToString(" ") { (k, v) -> "$k=${v - processStart}" }
         logRedacted("STARTUP_PHASES fixture=${currentRequest?.fixtureId} msSinceProcessStart: $phases")
-    }
-
-    private fun revealVideo(reason: StartupVideoGate.Reason?) {
-        if (reason == null) return
-        markStartup("reveal")
-        logStartupPhases()
-        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        revealTimeoutRunnable = null
-        applyStartupCover()
-        val revealNs = System.nanoTime()
-        val counters = readCounters()
-        metricsTracker.onVideoRevealed(revealNs, counters.first, counters.second)
-        // The scored window starts when the viewer can see video, so it covers its full duration.
-        currentRequest?.let { req ->
-            if (!req.windowStartsAfterLastSeek && req.windowSec > 0) startScoredWindowTimer(req)
-        }
-        val firstNs = firstRenderNs
-        if (firstNs >= 0L) logVideoVisible(VideoVisibleClock.visibleAtNs(revealNs, firstNs)) else visibleRevealNs = revealNs
-        val heldMs = if (firstRenderNs >= 0L) (revealNs - firstRenderNs) / 1_000_000.0 else -1.0
-        coveredAfterFirstFrameMs = heldMs
-        revealReason = reason
-        val positionMs = player?.currentPosition ?: -1L
-        logRedacted(
-            "VIDEO_REVEALED fixture=${currentRequest?.fixtureId} reason=$reason " +
-                "coveredAfterFirstFrameMs=${"%.1f".format(heldMs)} positionMs=$positionMs",
-        )
     }
 
     fun detachViews() {
@@ -400,19 +348,7 @@ class VelvetPlayerController(
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val extractorsFactory = VelvetExtractorsFactory(
-            mp4Gate = { mp4Gate },
-            onMp4Pruned = { keptIds, droppedTrackIds ->
-                mainHandler.post {
-                    mp4Pruned = true
-                    logRedacted(
-                        "MP4_TRACKS_PRUNED fixture=${currentRequest?.fixtureId} kept=${keptIds.size} dropped=${droppedTrackIds.size}",
-                    )
-                }
-            },
-        )
-        newMp4Gate()
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, extractorsFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
             .setDataSourceFactory(httpFactory)
             .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
 
@@ -506,7 +442,7 @@ class VelvetPlayerController(
     }
 
     fun setSubtitlesEnabled(enabled: Boolean) {
-        val selector = trackSelector ?: return
+        if (trackSelector == null) return
         val counters = readCounters()
         metricsTracker.onSeekOrTrackSwitchStarted(
             nowNs = System.nanoTime(),
@@ -519,12 +455,8 @@ class VelvetPlayerController(
         transferListener?.onSeekOrSwitchStarted()
         currentRequest = currentRequest?.copy(subtitlesEnabled = enabled)
         lastSubtitleTrackAutoSelected = false
-        selector.parameters = selector.buildUponParameters()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
-            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .build()
+        subtitleToggle.set(enabled, currentRequest?.preferredSubtitleLanguage)
         // A text-track switch usually keeps STATE_READY, so no READY transition would follow.
-        // (A pruned MP4 re-prepares from onSelectionSettled when the new selection needs it.)
         if (player?.playbackState == Player.STATE_READY) {
             metricsTracker.onPlayerReady(System.nanoTime())
         }
@@ -552,7 +484,7 @@ class VelvetPlayerController(
             val counters = readCounters()
             metricsTracker.onScoredWindowClosed(System.nanoTime(), counters.first, counters.second)
             windowClosed = true
-            windowClosedMonoMs = SystemClock.elapsedRealtime()
+            windowClosedNs = System.nanoTime()
             logRedacted("WINDOW_CLOSED fixture=${currentRequest?.fixtureId}")
         }
         val report = writeTelemetryReport()
@@ -635,12 +567,13 @@ class VelvetPlayerController(
         val callbackNowNs = System.nanoTime()
         if (firstRenderNs < 0L) {
             firstRenderNs = renderTimeNs
-            val pendingRevealNs = visibleRevealNs
-            if (pendingRevealNs >= 0L) mainHandler.post { logVideoVisible(VideoVisibleClock.visibleAtNs(pendingRevealNs, renderTimeNs)) }
-            mainHandler.post { onStartupFrame(first = true) }
+            mainHandler.post { startup.onFrameRendered(renderTimeNs) }
         } else if (secondRenderNs < 0L) {
             secondRenderNs = renderTimeNs
-            mainHandler.post { onStartupFrame(first = false) }
+            mainHandler.post {
+                startup.onFrameRendered(renderTimeNs)
+                logStartupTimeline()
+            }
         }
         val counters = readCounters()
         metricsTracker.onFrameRenderedWithClock(
@@ -680,32 +613,18 @@ class VelvetPlayerController(
         mainHandler.postDelayed(runnable, delayMs)
     }
 
-    private fun onStartupFrame(first: Boolean) {
-        if (startupGate.revealed) {
-            if (!first) logStartupTimeline()
-            return
-        }
-        if (first) {
-            val timeout = Runnable { revealVideo(startupGate.onTimeout()) }
-            revealTimeoutRunnable = timeout
-            mainHandler.postDelayed(timeout, StartupVideoGate.REVEAL_TIMEOUT_MS)
-        }
-        revealVideo(startupGate.onFrameRendered())
-        if (!first) logStartupTimeline()
-    }
-
     /** Diagnostic: first frame, audio playout start and second frame on one clock. */
     private fun logStartupTimeline() {
         val f1 = firstRenderNs
         val f2 = secondRenderNs
         if (f1 < 0L || f2 < 0L || startupTimelineLogged) return
-        if (audioPlayoutStartNs < 0L && !startupGate.revealed) return
+        if (audioPlayoutStartNs < 0L && !startup.revealed) return
         startupTimelineLogged = true
         val audio = audioPlayoutStartNs
-        val audioMs = if (audio >= 0L) "%.1f".format((audio - f1) / 1_000_000.0) else "none"
-        val f2AfterAudio = if (audio >= 0L) "%.1f".format((f2 - audio) / 1_000_000.0) else "none"
+        val audioMs = if (audio >= 0L) TelemetryNumbers.fixed((audio - f1) / 1_000_000.0, 1) else "none"
+        val f2AfterAudio = if (audio >= 0L) TelemetryNumbers.fixed((f2 - audio) / 1_000_000.0, 1) else "none"
         logRedacted(
-            "STARTUP_TIMELINE fixture=${currentRequest?.fixtureId} frame2AfterFrame1Ms=${"%.1f".format((f2 - f1) / 1_000_000.0)} " +
+            "STARTUP_TIMELINE fixture=${currentRequest?.fixtureId} frame2AfterFrame1Ms=${TelemetryNumbers.fixed((f2 - f1) / 1_000_000.0, 1)} " +
                 "audioPlayoutAfterFrame1Ms=$audioMs frame2AfterAudioPlayoutMs=$f2AfterAudio audio=${audioState.mimeType}",
         )
     }
@@ -714,7 +633,7 @@ class VelvetPlayerController(
         val req = currentRequest ?: return
         if (!metricsTracker.isEligible()) return
         if (req.windowStartsAfterLastSeek && pendingSeekCountRemaining <= 0 && windowTimerJob == null && req.windowSec > 0) {
-            startScoredWindowTimer(req)
+            startScoredWindowTimer(req, System.nanoTime())
         }
     }
 
@@ -743,10 +662,11 @@ class VelvetPlayerController(
         }
     }
 
-    private fun startScoredWindowTimer(request: PlaybackRequest) {
+    /** Starts the scored window at [startNs] (System.nanoTime clock); completion is judged from there. */
+    private fun startScoredWindowTimer(request: PlaybackRequest, startNs: Long) {
         if (request.windowSec <= 0 || windowTimerJob != null) return
+        windowStartNs = startNs
         windowTimerJob = scope.launch {
-            windowStartMonoMs = SystemClock.elapsedRealtime()
             logRedacted("WINDOW_START fixture=${request.fixtureId} windowSec=${request.windowSec} tailSec=${request.tailSec}")
             delay(request.windowSec * 1_000L)
             closeScoredWindowNow()
@@ -756,7 +676,7 @@ class VelvetPlayerController(
             }
             tailCompleted = true
             writeTelemetryReport()
-            val coveredMs = if (windowStartMonoMs >= 0L && windowClosedMonoMs >= 0L) windowClosedMonoMs - windowStartMonoMs else -1L
+            val coveredMs = if (windowStartNs >= 0L && windowClosedNs >= 0L) (windowClosedNs - windowStartNs) / 1_000_000L else -1L
             if (ScoredWindowCoverage.isComplete(coveredMs, request.windowSec)) {
                 logRedacted("BENCH_COMPLETE fixture=${request.fixtureId} windowCoveredMs=$coveredMs")
                 updateUiSnapshot("BENCH_COMPLETE")
@@ -836,13 +756,9 @@ class VelvetPlayerController(
                 }
             },
             apply = { freshUrl, resumePos ->
-                val existingPlayer = recoveringPlayer
-                if (existingPlayer == null || player !== existingPlayer) {
-                    false
-                } else {
+                RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existingPlayer ->
                     currentRequest = req.copy(simulateExpiredUrl = null)
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
-                    newMp4Gate()
                     existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
                     existingPlayer.playWhenReady = true
                     existingPlayer.prepare()
@@ -852,7 +768,6 @@ class VelvetPlayerController(
                             "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
                     )
                     updateUiSnapshot("PREPARING")
-                    true
                 }
             },
         )
@@ -901,36 +816,41 @@ class VelvetPlayerController(
     private fun ensureSubtitleTrackSelectedIfEnabled(tracks: Tracks) {
         val req = currentRequest ?: return
         if (!req.subtitlesEnabled || lastSubtitleTrackAutoSelected) return
-        val selector = trackSelector ?: return
-
         val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
         if (textGroups.isEmpty()) return
         if (textGroups.any { it.isSelected }) {
             lastSubtitleTrackAutoSelected = true
             return
         }
+        val choice = SubtitleToggle.choose(textTrackOptions(tracks), req.preferredSubtitleLanguage) ?: return
+        applySubtitleSelection(enabled = true, choice = choice, tracks = tracks)
+    }
 
-        val preferredLang = req.preferredSubtitleLanguage?.lowercase()
-        val chosenGroup = textGroups.firstOrNull { group ->
-            preferredLang != null && (0 until group.length).any { idx ->
-                group.isTrackSupported(idx) &&
-                    group.getTrackFormat(idx).language?.lowercase()?.startsWith(preferredLang) == true
+    private val subtitleToggle = SubtitleToggle(
+        currentTextTracks = { textTrackOptions(player?.currentTracks) },
+        apply = { enabled, choice -> applySubtitleSelection(enabled, choice, player?.currentTracks) },
+    )
+
+    private fun textTrackOptions(tracks: Tracks?): List<TextTrackOption> =
+        tracks?.groups.orEmpty().withIndex().filter { it.value.type == C.TRACK_TYPE_TEXT }.flatMap { (groupIndex, group) ->
+            (0 until group.length).map { i ->
+                TextTrackOption(groupIndex, i, group.getTrackFormat(i).language, group.isTrackSupported(i))
             }
-        } ?: textGroups.firstOrNull { group ->
-            (0 until group.length).any { idx -> group.isTrackSupported(idx) }
-        } ?: return
+        }
 
-        val trackIndex = (0 until chosenGroup.length).firstOrNull { idx ->
-            chosenGroup.isTrackSupported(idx) &&
-                (preferredLang == null || chosenGroup.getTrackFormat(idx).language?.lowercase()?.startsWith(preferredLang) == true)
-        } ?: (0 until chosenGroup.length).firstOrNull { chosenGroup.isTrackSupported(it) } ?: return
-
-        lastSubtitleTrackAutoSelected = true
-        selector.parameters = selector.buildUponParameters()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .addOverride(TrackSelectionOverride(chosenGroup.mediaTrackGroup, listOf(trackIndex)))
-            .build()
-        logRedacted("SUBTITLE_AUTO_SELECTED fixture=${req.fixtureId} mime=${chosenGroup.getTrackFormat(trackIndex).sampleMimeType}")
+    /** Enables or disables text and, when a track was chosen, selects it as an override in the same update. */
+    private fun applySubtitleSelection(enabled: Boolean, choice: TextTrackOption?, tracks: Tracks?) {
+        val selector = trackSelector ?: return
+        val builder = selector.buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        val group = choice?.let { tracks?.groups?.getOrNull(it.groupIndex) }
+        if (choice != null && group != null) {
+            builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(choice.trackIndex)))
+            lastSubtitleTrackAutoSelected = true
+            logRedacted("SUBTITLE_SELECTED fixture=${currentRequest?.fixtureId} language=${choice.language}")
+        }
+        selector.parameters = builder.build()
     }
 
     private fun ensurePreferredAudioTrackSelected(tracks: Tracks) {
@@ -979,11 +899,11 @@ class VelvetPlayerController(
                         "audio=${report.audioState.mode}(enc=${report.audioState.encoding},badge=${report.audioState.showPcmBadge}) " +
                         "callbacks=${report.onFrameRenderedCallbacks} countersRendered=${report.decoderCountersTotalRendered} " +
                         "eligRendered=${report.eligibleRenderedFrames} eligDropped=${report.eligibleDroppedFrames} " +
-                        "dropPct=${"%.4f".format(report.eligibleDropRatePct)} freezes=${report.freezeCount} " +
-                        "maxFreezeMs=${"%.1f".format(report.maxFreezeMs)} startupGapMs=${"%.1f".format(metricsTracker.startupTransitionGapMs())} " +
-                        "coveredMs=${"%.1f".format(coveredAfterFirstFrameMs)} reveal=$revealReason " +
+                        "dropPct=${TelemetryNumbers.fixed(report.eligibleDropRatePct, 4)} freezes=${report.freezeCount} " +
+                        "maxFreezeMs=${TelemetryNumbers.fixed(report.maxFreezeMs, 1)} startupGapMs=${TelemetryNumbers.fixed(metricsTracker.startupTransitionGapMs(), 1)} " +
+                        "coveredMs=${TelemetryNumbers.fixed(coveredAfterFirstFrameMs, 1)} reveal=$revealReason " +
                         "seekOpens=${transferListener?.opensPerSeek()?.joinToString(",").orEmpty()} " +
-                        "cbLagMs=${"%.1f".format(metricsTracker.estimatedCallbackLagMs())} " +
+                        "cbLagMs=${TelemetryNumbers.fixed(metricsTracker.estimatedCallbackLagMs(), 1)} " +
                         "httpSteady=${report.httpSummary.steadyStateOpens} " +
                         "httpBack=${report.httpSummary.backwardJumps} cues=${report.subtitleCuesObserved} " +
                         "ttffMs=${report.ttffMs} expiredRec=${report.expiredUrlRecoveries} pcmRetry=${report.pcmRetryCount} " +
@@ -1038,26 +958,19 @@ class VelvetPlayerController(
         selfCheckGapInjected = false
         selfCheckInjectedAtNs = -1L
         windowClosed = false
-        windowStartMonoMs = -1L
-        windowClosedMonoMs = -1L
+        windowStartNs = -1L
+        windowClosedNs = -1L
         tailCompleted = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
         playerErrors.clear()
         cancelPendingCooldown()
-        startupGate.reset()
         pcmRetry.reset()
         metricsTracker.setAwaitingReveal(true)
-        firstRenderNs = -1L
-        secondRenderNs = -1L
-        audioPlayoutStartNs = -1L
-        startupTimelineLogged = false
+        resetStartupDiagnostics()
         coveredAfterFirstFrameMs = -1.0
-        visibleRevealNs = -1L
         revealReason = null
-        revealTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        revealTimeoutRunnable = null
-        applyStartupCover()
+        startup.reset()
     }
 
     private fun cancelPendingCooldown() {
@@ -1148,13 +1061,10 @@ class VelvetPlayerController(
 
         override fun onTracksChanged(tracks: Tracks) {
             if (!tracks.isEmpty) markStartup("tracks")
-            val before = trackSelector?.parameters
             ensureSubtitleTrackSelectedIfEnabled(tracks)
             ensurePreferredAudioTrackSelected(tracks)
-            // Hand Media3's selection to the MP4 pruner only once our own preferences have settled.
-            if (!tracks.isEmpty && trackSelector?.parameters == before) onSelectionSettled(tracks)
             if (!tracks.isEmpty) {
-                revealVideo(startupGate.onAudioTrackSelected(tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)))
+                startup.onAudioTrackSelected(tracks.isTypeSelected(C.TRACK_TYPE_AUDIO), System.nanoTime())
             }
         }
 
@@ -1188,7 +1098,7 @@ class VelvetPlayerController(
                 audioPlayoutStartNs = nowNs - (System.currentTimeMillis() - playoutStartSystemTimeMs) * 1_000_000L
                 if (secondRenderNs >= 0L) logStartupTimeline()
             }
-            revealVideo(startupGate.onAudioPositionAdvancing())
+            startup.onAudioPlayoutStarted(System.nanoTime())
         }
 
         override fun onVideoEnabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {

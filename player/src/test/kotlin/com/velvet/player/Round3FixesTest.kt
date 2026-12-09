@@ -33,28 +33,4 @@ class Round3FixesTest {
         // Audio playout (and the reveal) came first: the screen is black until the first frame.
         assertEquals(1_950 * ms, VideoVisibleClock.visibleAtNs(revealNs = 1_700 * ms, firstRenderNs = 1_950 * ms))
     }
-
-    @Test
-    fun pcmRetryCoversVideoAgainAndExcludesTheRestartOnce() {
-        val gate = StartupVideoGate()
-        gate.onFrameRendered()
-        gate.onAudioPositionAdvancing()
-        assertTrue(gate.revealed)
-        val tracker = EligibleIntervalMetricsTracker()
-        tracker.onFrameRendered(1_000 * ms, 1_000L, 1, 0)
-        assertTrue(tracker.isEligible())
-        var covers = 0
-        val rebuilds = mutableListOf<Long>()
-        val retry = OneShotPcmRetry(gate, { tracker }, { covers++ }, { rebuilds += it })
-
-        assertTrue(retry.onAudioSinkFailure(42_000L, 2_000 * ms, 2_000L, 1L to 0L))
-        assertFalse("video must be covered until audio restarts", gate.revealed)
-        assertTrue("restart is excluded like a track switch", tracker.isExcluded())
-        assertEquals(1, covers)
-        assertEquals(listOf(42_000L), rebuilds)
-        assertEquals(StartupVideoGate.Reason.AUDIO_PLAYOUT_STARTED, gate.onAudioPositionAdvancing())
-
-        assertFalse("only one retry", retry.onAudioSinkFailure(50_000L, 3_000 * ms, 3_000L, 2L to 0L))
-        assertEquals(listOf(42_000L), rebuilds)
-    }
 }

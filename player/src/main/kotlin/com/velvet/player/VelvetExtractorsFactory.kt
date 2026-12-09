@@ -19,7 +19,6 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mkv.MatroskaExtractor
-import androidx.media3.extractor.mp4.Mp4Extractor
 import java.io.IOException
 
 /**
@@ -34,9 +33,6 @@ import java.io.IOException
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
     private val delegate: ExtractorsFactory = DefaultExtractorsFactory(),
-    /** Media3's selection for the item being prepared; null reads MP4 files unpruned. */
-    private val mp4Gate: () -> Mp4SelectionGate? = { null },
-    private val onMp4Pruned: (keptIds: Set<String>, droppedTrackIds: List<Int>) -> Unit = { _, _ -> },
 ) : ExtractorsFactory {
 
     override fun createExtractors(): Array<Extractor> =
@@ -48,23 +44,13 @@ internal class VelvetExtractorsFactory(
     ): Array<Extractor> =
         wrapExtractors(delegate.createExtractors(uri, responseHeaders))
 
-    /** A second `Mp4Extractor` configured exactly like the delegate factory's. */
-    private fun freshMp4Extractor(): Extractor = delegate.createExtractors().first { it is Mp4Extractor }
-
     private fun wrapExtractors(extractors: Array<Extractor>): Array<Extractor> =
         Array(extractors.size) { idx ->
             val extractor = extractors[idx]
-            when (extractor) {
-                is MatroskaExtractor -> MatroskaJocAndFormatGuardExtractor(extractor)
-                is Mp4Extractor -> {
-                    var first: Extractor? = extractor
-                    Mp4TrackPruningExtractor(
-                        newDelegate = { first?.also { first = null } ?: freshMp4Extractor() },
-                        gate = mp4Gate,
-                        onPruned = onMp4Pruned,
-                    )
-                }
-                else -> extractor
+            if (extractor is MatroskaExtractor) {
+                MatroskaJocAndFormatGuardExtractor(extractor)
+            } else {
+                extractor
             }
         }
 }

@@ -2,13 +2,12 @@ package com.velvet.player
 
 /**
  * One-shot PCM fallback after an AudioSink failure. The rebuilt player starts like a new
- * startup: the video is covered again until audio playout restarts, and the restart is excluded
- * from scoring like a track switch.
+ * startup: [restartStartup] covers the video again until audio playout restarts, and the
+ * restart is excluded from scoring like a track switch.
  */
 internal class OneShotPcmRetry(
-    private val gate: StartupVideoGate,
     private val tracker: () -> EligibleIntervalMetricsTracker,
-    private val cover: () -> Unit,
+    private val restartStartup: () -> Unit,
     private val rebuild: (positionMs: Long) -> Unit,
 ) {
     var used: Boolean = false
@@ -29,8 +28,7 @@ internal class OneShotPcmRetry(
             countersDropped = counters.second,
             recordSeekLatency = false,
         )
-        gate.reset()
-        cover()
+        restartStartup()
         rebuild(positionMs)
         return true
     }
