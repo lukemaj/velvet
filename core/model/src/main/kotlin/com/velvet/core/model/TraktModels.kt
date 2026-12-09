@@ -359,7 +359,10 @@ object WatchlistSyncEngine {
                 name = item.name.ifBlank { existingLibraryItem.name },
                 poster = item.poster ?: existingLibraryItem.poster,
                 removed = !addToWatchlist,
-                temp = false,
+                // Removing a bookmark leaves Continue Watching alone: a row with a resume point goes
+                // back to a temp row (how an in-progress title outside the library is stored), so
+                // it stays in Continue Watching; a row without one is simply removed.
+                temp = !addToWatchlist && existingLibraryItem.state.timeOffsetMs > 0L,
                 mtimeEpochMs = maxOf(nowEpochMs, existingLibraryItem.mtimeEpochMs + 1L),
             )
         } else {

@@ -182,8 +182,10 @@ class DefaultVelvetDataClient private constructor(
     private class PlaySessionSlot(
         val itemId: String,
         val videoId: String,
-        /** This play already made its one episode-order metadata request (successful or not). */
-        var episodeOrderRefetched: Boolean = false,
+        /** This play already got its one fresh episode-order metadata answer. */
+        var episodeOrderFetched: Boolean = false,
+        /** Device time of this play's last failed episode-order metadata attempt. */
+        var lastEpisodeOrderFailureMs: Long? = null,
         var state: PlaySession,
         var lastPushAttemptMs: Long? = null,
         var lastAttemptFailed: Boolean = false,
@@ -1497,6 +1499,7 @@ class DefaultVelvetDataClient private constructor(
         id: String,
         forceRefresh: Boolean,
         expectedKey: StremioSessionKey?,
+        reportFresh: (Boolean) -> Unit = {},
     ): MetaItem? {
         val cacheKey = "$type|$id"
 
@@ -1527,6 +1530,7 @@ class DefaultVelvetDataClient private constructor(
         }
         if (plan.startSession.isUnreadable) return null
         if (plan.freshCached != null) {
+            reportFresh(true)
             return plan.freshCached
         }
 
@@ -1548,6 +1552,7 @@ class DefaultVelvetDataClient private constructor(
                 )
                 true
             }
+            reportFresh(cachedOk)
             return if (cachedOk) fresh else null
         }
         val stillValid = runActor {
@@ -1843,10 +1848,12 @@ class DefaultVelvetDataClient private constructor(
             val hasCacheRow = database.metaCacheDao().get("${item.type}|${item.id}") != null
             val cachedIds = getOrderedVideoIdsFromCacheInActor(item.type, item.id)
             if (cachedIds.contains(targetVideoId)) return EpisodeOrderNeed.NONE
-            // At most one metadata request per play (a play has one video), counted when it is
-            // attempted, so an unreachable addon is not asked again on every progress tick.
-            if (slot.episodeOrderRefetched) return EpisodeOrderNeed.NONE
-            slot.episodeOrderRefetched = true
+            // At most one successful metadata fetch per play (a play has one video); after a failed
+            // attempt, at most one retry per EPISODE_ORDER_RETRY_SPACING_MS, so an unreachable addon
+            // is not asked on every tick but the bit is still repaired within the play.
+            if (slot.episodeOrderFetched) return EpisodeOrderNeed.NONE
+            val lastFailure = slot.lastEpisodeOrderFailureMs
+            if (lastFailure != null && clockMs() - lastFailure < EPISODE_ORDER_RETRY_SPACING_MS) return EpisodeOrderNeed.NONE
             // No cache row: a normal fetch. A cached order that is empty or lacks this episode is
             // known to be incomplete: bypass the cache.
             return if (!hasCacheRow) EpisodeOrderNeed.FETCH else EpisodeOrderNeed.REFRESH
@@ -1900,16 +1907,31 @@ class DefaultVelvetDataClient private constructor(
             return state.copy(watchedBitfield = bitfield.serialize()) to LibraryWriteResult.Saved
         }
 
+        /**
+         * Fetches the episode order for a play and records the outcome on its slot: a fresh answer
+         * (network or fresh cache) uses up the play's one fetch; anything else starts the retry
+         * spacing. Returns the metadata (possibly a stale fallback) and whether the fetch failed.
+         */
         private suspend fun fetchEpisodeOrderMeta(
+            handleId: Long,
             item: MetaPreview,
             sessionKey: StremioSessionKey?,
             forceRefresh: Boolean,
-        ): Pair<MetaItem?, Boolean> = try {
-            fetchMetaForSession(item.type, item.id, forceRefresh = forceRefresh, expectedKey = sessionKey) to false
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null to true
+        ): Pair<MetaItem?, Boolean> {
+            var fresh = false
+            val result = try {
+                fetchMetaForSession(item.type, item.id, forceRefresh = forceRefresh, expectedKey = sessionKey) { fresh = it } to false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null to true
+            }
+            runActorNonCancellable {
+                playSessions[handleId]?.let { slot ->
+                    if (fresh) slot.episodeOrderFetched = true else slot.lastEpisodeOrderFailureMs = clockMs()
+                }
+            }
+            return result
         }
 
         override suspend fun recordPlaybackProgress(
@@ -2021,6 +2043,7 @@ class DefaultVelvetDataClient private constructor(
                             onEpisodeOrderFetchDecidedForTesting?.invoke()
                             metaFetchAttempted = true
                             val (fetched, failed) = fetchEpisodeOrderMeta(
+                                handleId = handle.id,
                                 item = item,
                                 sessionKey = session.key,
                                 forceRefresh = need == EpisodeOrderNeed.REFRESH,
@@ -2172,6 +2195,7 @@ class DefaultVelvetDataClient private constructor(
                             onEpisodeOrderFetchDecidedForTesting?.invoke()
                             metaFetchAttempted = true
                             val (fetched, failed) = fetchEpisodeOrderMeta(
+                                handleId = handle.id,
                                 item = item,
                                 sessionKey = session.key,
                                 forceRefresh = need == EpisodeOrderNeed.REFRESH,
@@ -4236,6 +4260,7 @@ class DefaultVelvetDataClient private constructor(
         private const val DEFAULT_CONFLICT_PARK_DURATION_MS = 24L * 60L * 60L * 1000L
         private const val PLAY_SESSION_CLOSED = "play_session_closed"
         private const val TYPE_CONFLICT = "type_conflict"
+        private const val EPISODE_ORDER_RETRY_SPACING_MS = 60_000L
         private const val DROPPED_OTHER_ACCOUNT_REASON = "stremio_account_changed"
         private const val KEY_LAST_SYNC_MS = "stremio_last_sync_ms"
         private const val KEY_STREMIO_DATA_OWNER = "stremio_data_owner"

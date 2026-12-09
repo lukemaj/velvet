@@ -5243,23 +5243,18 @@ class VelvetDataIntegrationTest {
             assertEquals(1L, stored.num("flaggedWatched"))
             assertEquals("null", stored["watched"].toString())
 
-            // Metadata and Stremio recover. This play already made its one metadata request (round-18
-            // cap), so it saves and reports the missing bit; the next play of the episode sets it.
+            // Metadata and Stremio recover: a later write of the same play (past the 60 s retry
+            // spacing after the failed attempt) sees the flagged episode and sets its bit.
             remote.putMode.set("ok")
             metaOnline.set(true)
-            clock.addAndGet(31_000L)
-            assertEquals(
-                LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable"),
-                client.library.recordPlaybackProgress(play, 85_000L, dur),
-            )
-            val nextPlay = client.library.openPlaySession(show, videoId = "tt_r15_bit:1:2", isNewPlay = false)
-            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(nextPlay, 85_000L, dur))
+            clock.addAndGet(61_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(play, 85_000L, dur))
             val repaired = remote.state("auth_u1", show.id)!!
             assertEquals(1L, repaired.num("flaggedWatched"))
             val bits = StremioWatchedBitfield.constructAndResize(repaired["watched"].toString().trim('"'), order)
             assertTrue("Episode bit must be set once metadata is available", bits.getVideo("tt_r15_bit:1:2"))
             assertFalse(bits.getVideo("tt_r15_bit:1:1"))
-            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(nextPlay, 86_000L, dur))
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(play, 86_000L, dur))
             val local = client.library.observeItem(show.id).first()!!
             assertTrue(StremioWatchedBitfield.constructAndResize(local.state.watchedBitfield, order).getVideo("tt_r15_bit:1:2"))
         } finally {
@@ -5303,18 +5298,14 @@ class VelvetDataIntegrationTest {
 
             remote.putMode.set("ok")
             metaOnline.set(true)
-            // The play's one metadata request was spent while metadata was down (round-18 cap).
-            assertEquals(
-                LibraryWriteResult.SavedWithoutEpisodeBitfield("episode_order_unavailable"),
-                client.library.finishPlaybackSession(play, 81_000L, dur),
-            )
-            val nextPlay = client.library.openPlaySession(show, videoId = "tt_r15_fin:1:1", isNewPlay = false)
-            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(nextPlay, 81_000L, dur))
+            // Past the 60 s retry spacing, the finish of the same play repairs the bit.
+            clock.addAndGet(61_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(play, 81_000L, dur))
             val bits = StremioWatchedBitfield.constructAndResize(
                 remote.state("auth_u1", show.id)!!["watched"].toString().trim('"'),
                 order,
             )
-            assertTrue("The next play after a lost-ack completion must set the episode bit", bits.getVideo("tt_r15_fin:1:1"))
+            assertTrue("Finish after a lost-ack completion must set the episode bit", bits.getVideo("tt_r15_fin:1:1"))
         } finally {
             metaServer.shutdown()
         }
@@ -6274,7 +6265,7 @@ class VelvetDataIntegrationTest {
     }
 
     @Test
-    fun round18_oneMetadataRequestPerPlayEvenWhenTheAddonIsDown() = runTest {
+    fun round18_failedMetadataAttemptsAreRetriedAtMostOncePer60SecondsWithinAPlay() = runTest {
         credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
         installR15StremioRemote()
         val metaServer = MockWebServer().apply { start() }
@@ -6297,12 +6288,14 @@ class VelvetDataIntegrationTest {
                 LibraryWriteResult.SavedWithoutEpisodeBitfield("meta_unreachable"),
                 client.library.recordPlaybackProgress(play, 80_000L, 100_000L),
             )
-            for (tick in 1..3) {
+            assertEquals(1, metaServer.requestCount)
+            // Ticks every 31 s: a retry only once 60 s passed since the last failed attempt.
+            val expected = listOf(1, 2, 2, 3) // +31 s, +62 s, +93 s, +124 s
+            for ((tick, requests) in expected.withIndex()) {
                 clock.addAndGet(31_000L)
-                client.library.recordPlaybackProgress(play, 80_000L + tick * 1_000L, 100_000L)
+                client.library.recordPlaybackProgress(play, 81_000L + tick * 1_000L, 100_000L)
+                assertEquals("after tick ${tick + 1}", requests, metaServer.requestCount)
             }
-            client.library.finishPlaybackSession(play, 90_000L, 100_000L)
-            assertEquals("One metadata request for the play, not one per write", 1, metaServer.requestCount)
         } finally {
             metaServer.shutdown()
         }
@@ -6324,5 +6317,34 @@ class VelvetDataIntegrationTest {
         assertEquals(LibraryWriteResult.NotSaved("type_conflict"), fakeClient.library.markEpisodeWatched(asSeries, videoId = "${movie.id}:1:1", watched = true))
         assertEquals(WatchlistToggleResult.NotSaved("type_conflict"), fakeClient.watchlist.toggleWatchlist(asSeries, add = true))
         assertEquals("movie", fakeClient.library.observeItem(movie.id).first()!!.type)
+    }
+
+    @Test
+    fun round18_bookmarkAddThenRemoveKeepsAnInProgressTitleInContinueWatching() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remote = installR15StremioRemote()
+        // An in-progress title outside the library: a temp row with a resume point.
+        remote.rows("auth_u1")["tt_r18_cw"] =
+            """{"_id":"tt_r18_cw","name":"In Progress","type":"movie","removed":true,"temp":true,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"timeOffset":1200000,"duration":7200000,"timeWatched":1200000}}"""
+        client.library.syncWithRemote()
+        assertTrue(client.library.observeContinueWatching().first().any { it.id == "tt_r18_cw" })
+        val title = MetaPreview("tt_r18_cw", "movie", "In Progress")
+
+        assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(title, add = true))
+        assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(title, add = false))
+        val row = json.parseToJsonElement(remote.rows("auth_u1")["tt_r18_cw"]!!).jsonObject
+        assertEquals("true", row["removed"].toString())
+        assertEquals("Back to a temp row", "true", row["temp"].toString())
+        assertEquals(1_200_000L, row["state"]!!.jsonObject.num("timeOffset"))
+        assertTrue("Still in Continue Watching", client.library.observeContinueWatching().first().any { it.id == "tt_r18_cw" })
+
+        // A title that had no row: add then remove leaves a plain removed row.
+        val fresh = MetaPreview("tt_r18_new", "movie", "Fresh")
+        client.watchlist.toggleWatchlist(fresh, add = true)
+        client.watchlist.toggleWatchlist(fresh, add = false)
+        val freshRow = json.parseToJsonElement(remote.rows("auth_u1")["tt_r18_new"]!!).jsonObject
+        assertEquals("true", freshRow["removed"].toString())
+        assertEquals("false", freshRow["temp"].toString())
+        assertFalse(client.library.observeContinueWatching().first().any { it.id == "tt_r18_new" })
     }
 }
