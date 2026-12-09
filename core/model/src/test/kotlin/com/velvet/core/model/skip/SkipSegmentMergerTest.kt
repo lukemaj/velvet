@@ -119,6 +119,24 @@ class SkipSegmentMergerTest {
             100_000,
             listOf(out(CREDITS, 90_000, 100_000, INTRO_DB)),
         ),
+        Case(
+            "a source whose spans are all unusable does not hide the next source",
+            listOf(seg(THE_INTRO_DB, CREDITS, 110_000, 120_000), seg(INTRO_DB, CREDITS, 90_000, 100_000)),
+            100_000,
+            listOf(out(CREDITS, 90_000, 100_000, INTRO_DB)),
+        ),
+        Case(
+            "a span swallowed by a scene does not hide the next source",
+            listOf(seg(CHAPTERS, CREDITS, 150_000, 160_000), scene(INTRO_DB, 140_000, null), seg(INTRO_DB, CREDITS, 100_000, 150_000)),
+            200_000,
+            listOf(out(CREDITS, 100_000, 140_000, INTRO_DB)),
+        ),
+        Case(
+            "a duration of zero or less is unknown",
+            listOf(seg(THE_INTRO_DB, CREDITS, 1_332_115, null)),
+            Long.MIN_VALUE + 1,
+            listOf(out(CREDITS, 1_332_115, null, THE_INTRO_DB)),
+        ),
         Case("no evidence", emptyList(), 100_000, emptyList()),
     )
 
@@ -156,6 +174,35 @@ class SkipSegmentMergerTest {
         assertEquals(
             listOf(seg(CHAPTERS, INTRO, 0, null)),
             SkipSegmentMerger.chapterEvidence(listOf(ContainerChapter("OP", 0)), null),
+        )
+    }
+
+    @Test
+    fun storyChaptersThatMerelyContainASkipWordSayNothing() {
+        val chapters = listOf(
+            ContainerChapter("Chapter 1", 0),
+            ContainerChapter("Alternate Ending", 80_000),
+            ContainerChapter("A Happy Ending", 85_000),
+            ContainerChapter("Next Time, Gadget", 88_000),
+            ContainerChapter("Previously Unseen Footage", 90_000),
+            ContainerChapter("The Opening Night", 93_000),
+            ContainerChapter("End Credits.", 98_000),
+        )
+        assertEquals(
+            listOf(seg(CHAPTERS, CREDITS, 98_000, 100_000)),
+            SkipSegmentMerger.chapterEvidence(chapters, 100_000),
+        )
+    }
+
+    @Test
+    fun creditsChaptersAroundTheFilmDoNotMakeItAProtectedScene() {
+        // Two "Credits" chapters with the film between them: chapters name their scenes, so the
+        // gap rule (for database sources) does not turn the film into a scene.
+        val chapters = listOf(ContainerChapter("Credits", 0), ContainerChapter("Story", 60_000), ContainerChapter("Credits", 5_000_000))
+        val evidence = SkipSegmentMerger.chapterEvidence(chapters, 5_400_000) + seg(INTRO_DB, RECAP, 70_000, 100_000)
+        assertEquals(
+            listOf(out(CREDITS, 0, 60_000, CHAPTERS), out(RECAP, 70_000, 100_000, INTRO_DB), out(CREDITS, 5_000_000, 5_400_000, CHAPTERS)),
+            SkipSegmentMerger.merge(evidence, 5_400_000),
         )
     }
 

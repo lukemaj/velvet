@@ -25,10 +25,10 @@ class SkipSegmentRepository(
         val results = sources.map { source ->
             async { source.source to fetchOrNull(source, query) }
         }.awaitAll()
-        val evidence = SkipSegmentMerger.chapterEvidence(chapters, query.durationMs) +
+        val evidence = SkipSegmentMerger.chapterEvidence(chapters, query.knownDurationMs) +
             results.flatMap { (_, found) -> found.orEmpty() }
         SkipSegments(
-            segments = SkipSegmentMerger.merge(evidence, query.durationMs),
+            segments = SkipSegmentMerger.merge(evidence, query.knownDurationMs),
             failedSources = results.filter { (_, found) -> found == null }.map { it.first }.toSet(),
         )
     }

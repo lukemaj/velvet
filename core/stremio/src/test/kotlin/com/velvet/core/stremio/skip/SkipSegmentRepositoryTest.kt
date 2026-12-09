@@ -96,6 +96,15 @@ class SkipSegmentRepositoryTest {
         )
     }
 
+    @Test
+    fun noCreditsMarkerNeverSkipsTheWholeTitle() = runBlocking {
+        // TheIntroDB's "no credits" value (start 0, end null) once became credits over the title.
+        theIntroDb.enqueue(MockResponse().setBody("""{"tvdb_id":3,"type":"movie","credits":[{"start_ms":0,"end_ms":null}]}"""))
+        introDb.respond(200, "introdb-untimed.json")
+        val result = repository().load(SkipQuery("tt0000003", durationMs = 120_000))
+        assertEquals(SkipSegments(emptyList()), result)
+    }
+
     private class GatedSource(
         override val source: SkipSource,
         private val started: MutableList<SkipSource>,

@@ -70,7 +70,11 @@ class IntroDbSource(
         val root = body.parseObject()
         val segments = listOf("intro" to SkipSegmentType.INTRO, "recap" to SkipSegmentType.RECAP, "outro" to SkipSegmentType.CREDITS)
             .mapNotNull { (key, type) ->
-                root.objectOrNull(key)?.let { SkipEvidence.Segment(source, type, it.long("start_ms"), it.long("end_ms")) }
+                // Both ends are required by the schema; a span missing one is ignored.
+                val span = root.objectOrNull(key) ?: return@mapNotNull null
+                val start = span.long("start_ms") ?: return@mapNotNull null
+                val end = span.long("end_ms") ?: return@mapNotNull null
+                SkipEvidence.Segment(source, type, start, end)
             }
         val scene = root.objectOrNull("post_credits")?.let { obj ->
             obj.long("start_ms")?.let { SkipEvidence.ProtectedScene(source, it, obj.long("end_ms")) }
@@ -82,10 +86,17 @@ class IntroDbSource(
 /**
  * TheIntroDB `GET /v4/media` (`api.theintrodb.org`, OpenAPI 4.0.0). `/v4` is the current version;
  * `/v2` and `/v3` are frozen compatibility endpoints. Reads need no key; an optional key only adds
- * the caller's own submissions, so Velvet sends none. Each type holds a list of spans with a null
- * `start_ms` meaning the start and a null `end_ms` the end; a gap between two `credits` spans is a
- * mid- or post-credits scene, which [com.velvet.core.model.skip.SkipSegmentMerger] protects.
- * `duration_ms` selects the release cut. A 404 means nothing is known.
+ * the caller's own submissions, so Velvet sends none. Each type holds a list of spans, read per the
+ * spec's `Timestamp` schema: intro and recap need an end (a null or 0 start is the beginning),
+ * credits and preview need a start (a null end is the end of the media), and a 0 end for intro or
+ * recap, a 0 start for credits or preview, or both 0 means "no segment". A gap between two
+ * `credits` spans is a mid- or post-credits scene, which
+ * [com.velvet.core.model.skip.SkipSegmentMerger] protects.
+ *
+ * `duration_ms` asks for the closest release cut, but when none is within 5 minutes the service
+ * answers for its most submitted cut instead. With `details=true` the answer carries
+ * `group_duration_ms`; an answer for a cut more than [CUT_TOLERANCE_MS] away from this file is
+ * dropped. A 404 means nothing is known.
  */
 class TheIntroDbSource(
     private val http: OkHttpClient,
@@ -104,12 +115,16 @@ class TheIntroDbSource(
                     addQueryParameter("season", episode.season.toString())
                     addQueryParameter("episode", episode.episode.toString())
                 }
-                query.durationMs?.let { addQueryParameter("duration_ms", it.toString()) }
+                query.knownDurationMs?.let { addQueryParameter("duration_ms", it.toString()) }
+                addQueryParameter("details", "true")
             }.build()
         val (code, body) = http.getText(url)
         if (code == 404) return emptyList()
         if (code != 200) throw SkipSourceException("theintrodb http_$code")
         val root = body.parseObject()
+        val cutMs = root.long("group_duration_ms")?.takeIf { it > 0 }
+        val fileMs = query.knownDurationMs
+        if (cutMs != null && fileMs != null && kotlin.math.abs(cutMs - fileMs) > CUT_TOLERANCE_MS) return emptyList()
         return listOf(
             "intro" to SkipSegmentType.INTRO,
             "recap" to SkipSegmentType.RECAP,
@@ -117,9 +132,21 @@ class TheIntroDbSource(
             "preview" to SkipSegmentType.PREVIEW,
         ).flatMap { (key, type) ->
             (root[key] as? JsonArray).orEmpty().mapNotNull { element ->
-                (element as? JsonObject)?.let { SkipEvidence.Segment(source, type, it.long("start_ms"), it.long("end_ms")) }
+                (element as? JsonObject)?.let { span(type, it.long("start_ms"), it.long("end_ms")) }
             }
         }
+    }
+
+    private fun span(type: SkipSegmentType, start: Long?, end: Long?): SkipEvidence.Segment? = when (type) {
+        SkipSegmentType.INTRO, SkipSegmentType.RECAP ->
+            if (end == null || end == 0L) null else SkipEvidence.Segment(source, type, start?.takeIf { it > 0 }, end)
+        SkipSegmentType.CREDITS, SkipSegmentType.PREVIEW ->
+            if (start == null || start == 0L || end == 0L) null else SkipEvidence.Segment(source, type, start, end)
+    }
+
+    companion object {
+        /** Encodes of one cut differ by seconds; a larger gap means another cut or frame rate. */
+        const val CUT_TOLERANCE_MS = 30_000L
     }
 }
 
@@ -143,7 +170,7 @@ class AniSkipSource(
             .addQueryParameter("types", "op")
             .addQueryParameter("types", "ed")
             .addQueryParameter("types", "recap")
-            .addQueryParameter("episodeLength", ((query.durationMs ?: 0L) / 1000).toString())
+            .addQueryParameter("episodeLength", ((query.knownDurationMs ?: 0L) / 1000).toString())
             .build()
         val (code, body) = http.getText(url)
         if (code == 404) return emptyList()
@@ -159,7 +186,11 @@ class AniSkipSource(
                 else -> return@mapNotNull null
             }
             val interval = result.objectOrNull("interval") ?: return@mapNotNull null
-            SkipEvidence.Segment(source, type, interval.seconds("startTime"), interval.seconds("endTime"))
+            // Both ends are required by the schema; a malformed result is dropped, not the lookup.
+            val start = interval.seconds("startTime") ?: return@mapNotNull null
+            val end = interval.seconds("endTime") ?: return@mapNotNull null
+            if (start < 0 || end <= start) return@mapNotNull null
+            SkipEvidence.Segment(source, type, start, end)
         }
     }
 }
@@ -176,7 +207,7 @@ private fun JsonObject.objectOrNull(key: String): JsonObject? = this[key] as? Js
 private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
 
 private fun JsonObject.seconds(key: String): Long? =
-    (this[key] as? JsonPrimitive)?.doubleOrNull?.let { (it * 1000).roundToLong() }
+    (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it.isFinite() }?.let { (it * 1000).roundToLong() }
 
 /** GET that cancels the call when the coroutine is cancelled (the repository times sources out). */
 private suspend fun OkHttpClient.getText(url: HttpUrl): Pair<Int, String> = withContext(Dispatchers.IO) {

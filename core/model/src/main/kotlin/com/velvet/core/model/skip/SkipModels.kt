@@ -56,6 +56,9 @@ data class SkipQuery(
     /** Length of this release, used to pick the matching cut and to resolve "to the end". */
     val durationMs: Long? = null,
 ) {
+    /** [durationMs] when positive; Media3 reports `C.TIME_UNSET` (negative) before it knows. */
+    val knownDurationMs: Long? get() = durationMs?.takeIf { it > 0 }
+
     data class Episode(val season: Int, val episode: Int)
 
     data class AnimeEpisode(val malId: Long, val episode: Int)
