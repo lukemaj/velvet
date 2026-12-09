@@ -11,9 +11,11 @@ import androidx.room.migration.Migration
  * personal lists, offline write queue, completed scrobbles, and sync timestamps).
  * Kept separate from Milestone 1's frozen `VelvetDatabase` (`velvet.db`).
  *
- * Schema versioning policy: pre-release v1 uses [RoomDatabase.Builder.fallbackToDestructiveMigration]
- * because Room holds only caches and queues (credentials live in [SecureCredentialsStore]). Real
- * explicit [Migration] entries in [MIGRATIONS] start at the first public release, and Room schema
+ * Schema versioning policy: pre-release versions without a path in [MIGRATIONS] fall back to
+ * [RoomDatabase.Builder.fallbackToDestructiveMigration], because those tables hold only caches and
+ * queues (credentials live in [SecureCredentialsStore]). Version 3 adds the per-series track memory,
+ * which is the viewer's own choices, so it arrives through [MIGRATION_2_3] and every later change to
+ * it needs an explicit [Migration] too, and Room schema
  * export (`ksp { arg("room.schemaLocation", ...) }`) will be enabled in `:core:storage/build.gradle.kts`
  * once Milestone 1 unfreezes existing build files.
  */
@@ -30,8 +32,9 @@ import androidx.room.migration.Migration
         CompletedScrobbleEntity::class,
         ConsumedTraktHistoryEntity::class,
         SyncMetadataEntity::class,
+        SeriesTrackMemoryEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class VelvetDataDatabase : RoomDatabase() {
@@ -45,10 +48,11 @@ abstract class VelvetDataDatabase : RoomDatabase() {
     abstract fun completedScrobbleDao(): CompletedScrobbleDao
     abstract fun consumedTraktHistoryDao(): ConsumedTraktHistoryDao
     abstract fun syncMetadataDao(): SyncMetadataDao
+    abstract fun seriesTrackMemoryDao(): SeriesTrackMemoryDao
 
     companion object {
         const val DB_NAME = "velvet_data.db"
-        val MIGRATIONS: Array<Migration> = emptyArray()
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_2_3)
 
         fun create(context: Context): VelvetDataDatabase =
             Room.databaseBuilder(

@@ -128,14 +128,14 @@ class VelvetDataStorageTest {
         val upgraded = VelvetDataDatabase.create(context)
         try {
             withContext(Dispatchers.IO) {
-                // Pre-release destructive migration resets v1 tables and recreates current v2 schema cleanly.
+                // Pre-release destructive migration resets v1 tables and recreates the current schema cleanly.
                 assertEquals(null, upgraded.syncMetadataDao().get("legacy_v1_key"))
                 upgraded.syncMetadataDao().upsert(SyncMetadataEntity("upgrade_check", "ok", 1234L))
                 assertEquals("ok", upgraded.syncMetadataDao().get("upgrade_check")?.value)
                 assertTrue(upgraded.libraryItemDao().getAll().isEmpty())
                 assertTrue(upgraded.offlineMutationDao().getAllPending().isEmpty())
             }
-            assertEquals(2, upgraded.openHelper.readableDatabase.version)
+            assertEquals(3, upgraded.openHelper.readableDatabase.version)
         } finally {
             upgraded.close()
             context.deleteDatabase(VelvetDataDatabase.DB_NAME)
