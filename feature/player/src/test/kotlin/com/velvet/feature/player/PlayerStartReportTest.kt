@@ -56,11 +56,12 @@ class PlayerStartReportTest {
         /** Where playback has got to, once it is past the place it started. */
         var nowMs: Long? = null
         var released = false
-        override val playing = true
+        override var playing = true
         override var ended = false
         override val durationMs = 7_200_000L
         override val decodingToPcm: Boolean? = null
-        override val buffering = false
+        // As the real engine: loading until its first picture.
+        override val buffering get() = !pictureShown
         override val hasPlayed get() = pictureShown
         override val endsOnStop = true
         override val error: String? = null
@@ -68,7 +69,9 @@ class PlayerStartReportTest {
         override suspend fun awaitStart(): Long = decided.await()
         override fun bufferedMs(): Long? = null
         override fun positionMs(): Long = nowMs ?: if (decided.isCompleted) decided.getCompleted() else askedMs
-        override fun togglePlay() = Unit
+        override fun togglePlay() {
+            playing = !playing
+        }
         override fun seekTo(positionMs: Long) = Unit
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
         override fun onStop() = Unit
@@ -626,5 +629,59 @@ class PlayerStartReportTest {
         // Once told, it is not told again at every look.
         state.refresh()
         assertEquals(2, reports.size)
+    }
+
+
+    @Test
+    fun aPausePressedWhileASourceLoadsHoldsForTheSourceTriedNext() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        advanceTimeBy(5_000L)
+        // Still loading; the viewer presses Pause.
+        state.onRemoteKey(RemoteKey.Pause)
+        assertEquals(false, engines.single().playing)
+
+        advanceTimeBy(NO_PICTURE_MS)
+        assertEquals(listOf("a@0", "b@0"), started)
+        assertEquals("the next source does not start playing against the viewer's Pause", false, engines.last().playing)
+    }
+
+    @Test
+    fun aSourceTriedNextPlaysWhenNobodyPaused() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        player(mutableListOf(), engines, mutableListOf(), backgroundScope)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(true, engines.last().playing)
+    }
+
+    @Test
+    fun aSourcePickedAfterEveryTryFailedHidesItsControlsOnceItsPictureIsUp() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        advanceTimeBy(2 * NO_PICTURE_MS + 2)
+        assertNull("both were tried and given up", state.engine)
+        assertTrue(state.menu.isOpen)
+
+        // The viewer picks the first one again, and this time it starts.
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("a@0", "b@0", "a@0"), started)
+
+        // While it loads the controls stay up.
+        advanceTimeBy(HUD_HIDE_MS + 1)
+        assertTrue(state.hudVisible)
+        // With its picture up they fade, as after any start.
+        engines.last().decided.complete(0L)
+        engines.last().pictureShown = true
+        advanceTimeBy(HUD_HIDE_MS + 1)
+        assertEquals(false, state.hudVisible)
     }
 }

@@ -153,6 +153,36 @@ class PlaybackDeps(
     val background: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 )
 
+/**
+ * What [ControllerEngine] asks of the player underneath it. Milestone 1's
+ * [VelvetPlayerController] is the one the app uses; a test stands in its own
+ * and says what state the player is in.
+ */
+interface StreamController {
+    val uiState: kotlinx.coroutines.flow.StateFlow<com.velvet.player.PlayerUiState>
+    fun start(request: PlaybackRequest)
+    fun togglePlayPause()
+    fun seekTo(positionMs: Long)
+    fun setSubtitlesEnabled(enabled: Boolean)
+    fun attachViews(surface: SurfaceView, subtitles: SubtitleView)
+    fun detachViews()
+    fun release()
+}
+
+private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): StreamController {
+    val controller = VelvetPlayerController(context = deps.context, resumeStore = store, supportedDisplayModesCount = displayModeCount(deps.context))
+    return object : StreamController {
+        override val uiState = controller.uiState
+        override fun start(request: PlaybackRequest) = controller.start(request)
+        override fun togglePlayPause() = controller.togglePlayPause()
+        override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
+        override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
+        override fun attachViews(surface: SurfaceView, subtitles: SubtitleView) = controller.attachViews(surface, subtitles)
+        override fun detachViews() = controller.detachViews()
+        override fun release() = controller.release()
+    }
+}
+
 /** Real playback: Milestone 1's [VelvetPlayerController], SurfaceView under the UI. */
 class ControllerEngine(
     private val deps: PlaybackDeps,
@@ -163,6 +193,8 @@ class ControllerEngine(
     scope: CoroutineScope,
     /** A position from outside this TV's store: the account's, or where the viewer is when switching source. */
     private val requested: SavedPosition? = null,
+    /** Builds the player underneath. The app's is Milestone 1's controller. */
+    controllers: (PlaybackResumeStore) -> StreamController = { velvetController(deps, it) },
 ) : PlayerEngine, VideoOutput {
     // What this engine writes it can read back without waiting. The controller reads its
     // start position first thing in start(); answered from memory, that read never
@@ -170,11 +202,7 @@ class ControllerEngine(
     // and the player being built. (The controller swallows the cancellation of that read
     // and would build the player after its own release.)
     private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows()))
-    private val controller = VelvetPlayerController(
-        context = deps.context,
-        resumeStore = store,
-        supportedDisplayModesCount = displayModeCount(deps.context),
-    )
+    private val controller = controllers(store)
     private val contentKey = resumeKey(titleKey, stream, deps.serverConfig())
 
     /** What the viewer wants. The player is brought in line once it is ready. */

@@ -1,5 +1,6 @@
 package com.velvet.tv.app
 
+import com.velvet.feature.player.PlayerState
 import kotlinx.coroutines.CompletableDeferred
 import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SignInState
@@ -221,5 +222,19 @@ class AppNavigatorTest {
         f.metaGate!!.complete(Unit)
         runCurrent()
         assertEquals("the player is on top of Home", 2, nav.stack.size)
+    }
+
+
+    @Test
+    fun aSourcePickedOnTheTitleScreenReachesThePlayerAsTheViewersOwn() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        nav.play("movie:tt9000001", null, null, 0, sourceChosen = true)
+        assertTrue((nav.top!!.state as PlayerState).keepsToViewersSource)
+
+        // The same source handed over without the viewer having picked it is not.
+        nav.close(nav.top!!.state)
+        nav.play("movie:tt9000001", null, null, 0)
+        assertEquals(false, (nav.top!!.state as PlayerState).keepsToViewersSource)
     }
 }

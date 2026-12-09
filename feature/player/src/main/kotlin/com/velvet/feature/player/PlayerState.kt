@@ -285,6 +285,9 @@ class PlayerState(
     private var viewerChose = sourceChosenByViewer
     private var pictureJob: Job? = null
 
+    /** True once the source playing is the viewer's own pick, which the player then keeps to. */
+    val keepsToViewersSource: Boolean get() = viewerChose
+
     // For a player that continues a binge: the group its sources must share. Null otherwise.
     private var bingeGroup: String? = null
 
@@ -340,10 +343,14 @@ class PlayerState(
         nav.message("Trying another source")
         // Not remembered as the viewer's choice: it is not one.
         val from = carried()
+        // A viewer who pressed Pause while the source was loading wants it paused. The source
+        // changed without their doing; what they asked for did not.
+        val paused = engine?.playing == false
         sourceIndex = next
         audioIndex = 0
         startEngine(loaded, from)
         if (problem != null) return
+        if (paused && engine?.playing == true) engine?.togglePlay()
         engine?.let(::announce)
         watchForPicture()
         refresh()
@@ -512,6 +519,9 @@ class PlayerState(
         startEngine(loaded, from)
         if (problem == null) engine?.let(::announce)
         refresh()
+        // The controls fade once this source's picture is up, as after any start. A pick made
+        // from the failure screen comes here with nothing else left to start that.
+        armHide()
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
