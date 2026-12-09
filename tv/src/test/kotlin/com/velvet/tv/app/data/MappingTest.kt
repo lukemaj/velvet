@@ -413,10 +413,10 @@ class MappingTest {
         )
 
         val option = stream.toSourceOption(0)
-        assertEquals(1, option.subtitles.size)
-        assertEquals("stream.addon", option.subtitles.single().addonId)
+        assertEquals(1, option.externalSubtitles.size)
+        assertEquals("stream.addon", option.externalSubtitles.single().addonId)
 
-        val merged = com.velvet.feature.api.mergeExternalSubtitles(option.subtitles, listOf(duplicateUrlSub, addonSub))
+        val merged = com.velvet.feature.api.mergeExternalSubtitles(option.externalSubtitles, listOf(duplicateUrlSub, addonSub))
         assertEquals(listOf("https://stream.invalid/en.srt", "https://addon.invalid/pl.srt"), merged.map { it.url })
         assertEquals("stream subtitle keeps priority over duplicate URL", "stream.addon", merged[0].addonId)
         assertEquals("same id from another URL is preserved", "subs.addon", merged[1].addonId)
@@ -638,17 +638,59 @@ class MappingTest {
 
         assertEquals(v1.refreshKey, v2Reordered.refreshKey)
         assertEquals(false, v1.refreshKey == differentRelease.refreshKey)
+    }
 
-        // Two rows sharing the exact same stream and labels but differing in subtitles get distinct refreshKeys.
-        val withSub = AddonStream(
+    @Test
+    fun duplicateStreamRowsMergeIntoOneOptionWithDeduplicatedSubtitleUnion() {
+        val sharedSource = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v1")
+        val subEn = com.velvet.core.model.ExternalSubtitle("sub-en", "eng", "https://subs.invalid/en.srt", label = "English", addonId = "a1")
+        val subEnDup = com.velvet.core.model.ExternalSubtitle("sub-en-2", "eng", "https://subs.invalid/en.srt", label = "English Copy", addonId = "a2")
+        val subPl = com.velvet.core.model.ExternalSubtitle("sub-pl", "pol", "https://subs.invalid/pl.vtt", label = "Polish", addonId = "a2")
+        val row0 = AddonStream(
             addonId = "harbor",
             addonName = "Harbor",
             name = "1080p",
             description = "Release A",
-            source = StreamSource.DirectHttp("https://cdn.invalid/file.mp4?token=expired"),
-            subtitles = listOf(com.velvet.core.model.ExternalSubtitle("sub1", "pol", "https://subs.invalid/pl.srt", label = "Polish")),
+            source = sharedSource,
+            subtitles = listOf(subEn),
             behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
-        ).toSourceOption(1)
-        assertEquals(false, v1.refreshKey == withSub.refreshKey)
+        )
+        val row1 = AddonStream(
+            addonId = "harbor-subs",
+            addonName = "Harbor",
+            name = "1080p",
+            description = "Release A",
+            source = sharedSource,
+            subtitles = listOf(subEnDup, subPl),
+            behaviorHints = StreamBehaviorHints(filename = "movie.1080p.mkv", videoSize = 4_000_000_000L),
+        )
+        val other = AddonStream(
+            addonId = "other",
+            addonName = "Other",
+            name = "720p",
+            source = StreamSource.DirectHttp("https://cdn.invalid/other.mp4"),
+        )
+
+        val options = listOf(row0, row1, other).toSourceOptions()
+        assertEquals("two rows sharing one stream merge into one option", 2, options.size)
+        assertEquals(listOf("s0", "s1"), options.map { it.id })
+        assertEquals(
+            "union of subtitles deduplicated by URL keeping order",
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            options[0].externalSubtitles.map { it.url },
+        )
+
+        // Rotated URL of the merged row still carries the same refreshKey.
+        val rotated = listOf(
+            other,
+            row0.copy(source = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v2")),
+            row1.copy(source = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4?token=v2")),
+        ).toSourceOptions()
+        assertEquals(2, rotated.size)
+        assertEquals(1, com.velvet.feature.api.matchRefreshedSourceIndex(options[0], rotated, runtimeMs = 0L))
+        assertEquals(
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            rotated[1].externalSubtitles.map { it.url },
+        )
     }
 }
