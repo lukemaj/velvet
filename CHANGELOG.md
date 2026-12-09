@@ -12,6 +12,24 @@
 
 - Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
 
+## [0.1.16] - 2026-12-09
+
+### Changed
+
+- Round 8 second-review follow-ups: stop writing the unread lastResolvedUrl; a PCM retry while paused shows the first frame at once and keeps scoring paused
+
+## [0.1.15] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 8: a recreated activity keeps its own source, a seek during expired-URL recovery wins, resume-proof-eval matches fixture ids exactly
+
+## [0.1.14] - 2026-12-09
+
+### Changed
+
+- Fix a race in AbortableCallFactory.abortAll that threw NoSuchElementException when a call finished during abort (release/source switch); make the resolving-subtitle wiring test deterministic
+
 ## [0.1.13] - 2026-12-09
 
 ### Changed

@@ -48,6 +48,8 @@ class ResumeAndRecoveryTest {
     private val clip = javaClass.getResourceAsStream("/media/black-16x16-60s.mp4")!!.readBytes()
     private val hash = "a".repeat(40)
     private lateinit var server: MockWebServer
+    /** While set, torrent resolution (POST /create) is held open: a recovery stays pending. */
+    @Volatile private var createGate: java.util.concurrent.CountDownLatch? = null
     private lateinit var db: VelvetDatabase
     private lateinit var store: PlaybackResumeStore
     private lateinit var controller: VelvetPlayerController
@@ -57,6 +59,10 @@ class ResumeAndRecoveryTest {
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path.orEmpty().substringBefore('?').endsWith("/create")) {
+                    createGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    return MockResponse().setBody("{}")
+                }
                 val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
                 val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
                 val to = range?.getOrNull(1)?.toLongOrNull() ?: (clip.size - 1L)
@@ -104,6 +110,28 @@ class ResumeAndRecoveryTest {
         serverConfig = RemoteServerConfig.parse(server.url("/").toString().trimEnd('/')).getOrThrow(),
         resumeFromSaved = resume, telemetryEnabled = false,
     )
+
+    /** A torrent with sources: resolution goes through POST /create, which [createGate] can hold open. */
+    private fun gatedTorrent() = torrent().copy(source = StreamSource.RemoteTorrent(infoHash = hash, fileIdx = 0, sources = listOf("dht:$hash")))
+
+    /**
+     * Triggers an expired-URL recovery held open at URL resolution; returns the release action.
+     * The recovery is applied when the player's media item is replaced (status text is not a
+     * reliable signal: the player's own state events overwrite it).
+     */
+    private fun pendingRecovery(): () -> Unit {
+        val before = controller.playerForTest!!.currentMediaItem
+        val gate = java.util.concurrent.CountDownLatch(1)
+        createGate = gate
+        controller.playerListenerForTest.onPlayerError(expired404())
+        idle()
+        assertTrue("recovery still pending", controller.playerForTest!!.currentMediaItem === before)
+        return {
+            gate.countDown()
+            waitUntil("recovery applied") { controller.playerForTest!!.currentMediaItem !== before }
+            createGate = null
+        }
+    }
 
     private fun startAndLoad(request: PlaybackRequest) {
         controller.start(request)
@@ -155,6 +183,7 @@ class ResumeAndRecoveryTest {
         assertEquals(10_000L, saved.positionMs)
         assertEquals(60_000L, saved.durationMs)
         assertTrue("stamped now", saved.updatedAtMs >= before)
+        assertEquals("the stream URL is not stored", null, saved.lastResolvedUrl)
     }
 
     @Test
@@ -176,9 +205,8 @@ class ResumeAndRecoveryTest {
     @Test
     fun anExpiredUrlRecoveryBeforeTheFirstFrameWritesNothing() {
         runBlocking { store.save(seeded) }
-        startAndLoad(torrent())
-        controller.playerListenerForTest.onPlayerError(expired404())
-        waitUntil("recovery applied") { controller.uiState.value.status == "PREPARING" }
+        startAndLoad(gatedTorrent())
+        pendingRecovery()()
         Thread.sleep(200); idle()
         assertEquals("no write before a frame, never duration 0", seeded, record())
     }
@@ -198,13 +226,13 @@ class ResumeAndRecoveryTest {
 
     @Test
     fun recoveryAndALaterPcmRetryKeepTheViewersPauseAndSubtitles() {
-        startAndLoad(torrent())
+        startAndLoad(gatedTorrent())
         controller.togglePlayPause()
         assertFalse(controller.playerForTest!!.playWhenReady)
 
-        controller.playerListenerForTest.onPlayerError(expired404())
+        val release = pendingRecovery()
         controller.setSubtitlesEnabled(true) // while recovery is pending
-        waitUntil("recovery applied") { controller.uiState.value.status == "PREPARING" }
+        release()
         assertFalse("still paused", controller.playerForTest!!.playWhenReady)
         assertTrue("subtitles still on", controller.uiState.value.subtitlesEnabled)
 
@@ -233,5 +261,15 @@ class ResumeAndRecoveryTest {
         controller.onStop()
         Thread.sleep(200); idle()
         assertEquals("no record with durationMs=0", seeded, record())
+    }
+
+    @Test
+    fun aSeekWhileRecoveryResolvesWinsOverThePositionAtThe404() {
+        startAndLoad(gatedTorrent())
+        controller.seekTo(5_000L)
+        val release = pendingRecovery() // recovery captures 5 s, then resolves
+        controller.seekTo(30_000L) // the viewer seeks while the fresh URL resolves
+        release()
+        assertEquals(30_000L, controller.playerForTest!!.currentPosition)
     }
 }

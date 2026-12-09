@@ -52,6 +52,13 @@ class MainActivity : AppCompatActivity() {
 
     private var hudVisible: Boolean = true
 
+    /**
+     * Launch extras of the stream this activity is playing (explicit launch or manual entry), kept
+     * across recreation so a recreated activity plays its own source, not another source's Room row.
+     * Null when playback came from a Room relaunch (the Room row is then its own source).
+     */
+    private var playingExtras: Bundle? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -77,11 +84,20 @@ class MainActivity : AppCompatActivity() {
         // its original launch intent; replaying it would restart at 0 with the launch defaults.
         // Treat it as a relaunch: resume from Room with the content's saved subtitle choice. With
         // no Room row yet (nothing was shown before the recreate), start the launch intent again.
-        if (savedInstanceState != null) {
-            relaunchFromSaved(extras = null, none = { handleLaunchIntent(intent, keepSavedSubtitles = true) })
-        } else {
-            handleLaunchIntent(intent)
+        // A recreated activity keeps the source it was playing; Room supplies only position and the
+        // saved subtitle choice. Without a known source it resumes the Room row, else the launch intent.
+        val playing = savedInstanceState?.getBundle(STATE_PLAYING_EXTRAS)
+        when {
+            playing != null -> startFromExtras(playing, recreated = true)
+            savedInstanceState != null ->
+                relaunchFromSaved(extras = null, none = { handleLaunchIntent(intent, keepSavedSubtitles = true) })
+            else -> handleLaunchIntent(intent)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        playingExtras?.let { outState.putBundle(STATE_PLAYING_EXTRAS, it) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -142,24 +158,35 @@ class MainActivity : AppCompatActivity() {
     /** [keepSavedSubtitles]: a recreated activity keeps the viewer's saved subtitle choice over the intent's. */
     private fun handleLaunchIntent(intent: Intent?, keepSavedSubtitles: Boolean = false) {
         val extras = intent?.extras
-        if (extras != null && hasPlaybackExtras(extras)) {
-            val parsed = parsePlaybackRequest(extras)
-            val saved = parsed?.let { debugConfigStore.getSubtitleChoice(it.contentKey) }
-            val request = if (parsed != null && keepSavedSubtitles && saved != null) {
-                parsed.copy(subtitlesEnabled = saved.enabled, preferredSubtitleLanguage = saved.language)
-            } else {
-                parsed
-            }
-            if (request != null) {
-                manualInputContainer.visibility = View.GONE
-                request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
-                debugConfigStore.saveLastContentKey(request.contentKey)
-                debugConfigStore.saveSubtitleChoice(request.contentKey, request.subtitlesEnabled, request.preferredSubtitleLanguage)
-                launchSequence.startNow { controller.start(request) }
-                return
-            }
-        }
+        if (extras != null && hasPlaybackExtras(extras) && startFromExtras(extras, recreated = keepSavedSubtitles)) return
         relaunchFromSaved(extras, none = { showManualInput() })
+    }
+
+    /**
+     * Starts the stream described by launch [extras]. A [recreated] activity keeps that source but
+     * takes the position from Room (the controller's resume lookup) and the saved subtitle choice.
+     * Returns false when the extras do not describe a playable stream.
+     */
+    private fun startFromExtras(extras: Bundle, recreated: Boolean): Boolean {
+        val parsed = parsePlaybackRequest(extras) ?: return false
+        val saved = debugConfigStore.getSubtitleChoice(parsed.contentKey)
+        val request = if (recreated) {
+            parsed.copy(
+                subtitlesEnabled = saved?.enabled ?: parsed.subtitlesEnabled,
+                preferredSubtitleLanguage = if (saved != null) saved.language else parsed.preferredSubtitleLanguage,
+                resumeFromSaved = true,
+                simulateExpiredUrl = null,
+            )
+        } else {
+            parsed
+        }
+        playingExtras = Bundle(extras)
+        manualInputContainer.visibility = View.GONE
+        request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
+        debugConfigStore.saveLastContentKey(request.contentKey)
+        debugConfigStore.saveSubtitleChoice(request.contentKey, request.subtitlesEnabled, request.preferredSubtitleLanguage)
+        launchSequence.startNow { controller.start(request) }
+        return true
     }
 
     /**
@@ -181,6 +208,7 @@ class MainActivity : AppCompatActivity() {
                         debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG),
                     ) ?: debugConfigStore.isDeveloperTelemetryEnabled(BuildConfig.DEBUG)
                     manualInputContainer.visibility = View.GONE
+                    playingExtras = null // the Room row is this playback's own source
                     // An explicit extra wins; otherwise the relaunch restores the content's last subtitle choice.
                     val savedSubtitles = debugConfigStore.getSubtitleChoice(lastKey)
                     controller.start(
@@ -412,22 +440,15 @@ class MainActivity : AppCompatActivity() {
                 val cfg = RemoteServerConfig.parse(rawServer).getOrNull()
                 if (cfg != null) debugConfigStore.saveServerConfig(cfg)
                 val rawUrl = streamUrlInput.text?.toString().orEmpty().trim()
-                val src = runCatching { StreamSource.DirectHttp(url = rawUrl) }.getOrNull() ?: return@setOnClickListener
-                manualInputContainer.visibility = View.GONE
-                debugConfigStore.saveLastContentKey("manual_debug")
-                launchSequence.startNow {
-                    controller.start(
-                        PlaybackRequest(
-                            fixtureId = "manual_debug",
-                            contentKey = "manual_debug",
-                            source = src,
-                            serverConfig = cfg,
-                            subtitlesEnabled = false,
-                            resumeFromSaved = false,
-                            telemetryEnabled = true,
-                        ),
-                    )
+                runCatching { StreamSource.DirectHttp(url = rawUrl) }.getOrNull() ?: return@setOnClickListener
+                val manual = Bundle().apply {
+                    putString(EXTRA_STREAM_URL, rawUrl)
+                    putString(EXTRA_FIXTURE_ID, "manual_debug")
+                    putString(EXTRA_CONTENT_KEY, "manual_debug")
+                    if (cfg != null) putString(EXTRA_SERVER_URL, cfg.baseUrl)
+                    putBoolean(EXTRA_TELEMETRY_ENABLED, true)
                 }
+                startFromExtras(manual, recreated = false)
             }
         }
         manualInputContainer.addView(heading)
@@ -459,6 +480,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val STATE_PLAYING_EXTRAS = "velvet_playing_extras"
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SOURCE_TYPE = "source_type"
         const val EXTRA_STREAM_URL = "stream_url"

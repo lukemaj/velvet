@@ -123,4 +123,27 @@ class SubtitleRelaunchTest {
         assertTrue(prepare, prepare.contains("subs=false subLang=pl"))
         assertTrue(prepare, prepare.contains("startPosMs=0"))
     }
+
+    @Test
+    fun aRecreatedActivityKeepsItsOwnSourceNotAnotherSourcesRoomRow() {
+        val intent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_STREAM_URL, "http://127.0.0.1:9/a.mp4")
+            .putExtra(MainActivity.EXTRA_CONTENT_KEY, "fx")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, intent).setup()
+        waitFor { prepareLine() != null }
+        // Meanwhile the content's Room row belongs to another source (B) at 20 s.
+        val resume = PlaybackResumeStore.create(context)
+        runBlocking {
+            resume.save(PlaybackResumeRecord("fx", StreamSource.DirectHttp("http://127.0.0.1:9/b.mp4"), 20_000L, 60_000L, 1L))
+        }
+        resume.close()
+        ShadowLog.clear()
+
+        launched.recreate()
+        waitFor { prepareLine() != null }
+
+        val prepare = prepareLine().orEmpty()
+        assertTrue(prepare, prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/a.mp4")))
+        assertTrue("position from Room: $prepare", prepare.contains("startPosMs=20000"))
+    }
 }

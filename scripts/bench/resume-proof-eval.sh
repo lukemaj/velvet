@@ -13,6 +13,8 @@ FAIL=0
 fail() { echo "FAIL: $*" >&2; FAIL=1; }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 is_decimal() { [[ "$1" =~ ^[0-9]+\.[0-9]+$ ]]; }
+# Exact fixture-id field matching (a "-retry" or prefixed fixture never satisfies this one).
+lines() { "$(dirname "$0")/fixture-lines.sh" "$LOG" "$1" "$2"; }
 
 echo "RELAUNCH_PID old_pid=${OLD_PID:-none} new_pid=${NEW_PID:-none}"
 if ! is_uint "$OLD_PID" || ! is_uint "$NEW_PID"; then
@@ -21,17 +23,17 @@ elif [[ "$NEW_PID" == "$OLD_PID" ]]; then
   fail "the relaunched process has the killed PID."
 fi
 
-if ! grep -qE "EXPIRED_URL_HTTP_(404|410) fixture=${FIXTURE_ID}_relaunch" "$LOG"; then
+if [[ -z "$(lines EXPIRED_URL_HTTP_404 "${FIXTURE_ID}_relaunch")$(lines EXPIRED_URL_HTTP_410 "${FIXTURE_ID}_relaunch")" ]]; then
   fail "app did not report an HTTP 404/410 on the expired URL."
 fi
 
-VISIBLE_LINE="$(grep -E "VIDEO_VISIBLE fixture=${FIXTURE_ID}_relaunch " "$LOG" | tail -n 1 || true)"
+VISIBLE_LINE="$(lines VIDEO_VISIBLE "${FIXTURE_ID}_relaunch" | tail -n 1 || true)"
 if [[ -z "$VISIBLE_LINE" ]]; then
   fail "no VIDEO_VISIBLE line for the relaunch."
 fi
 RESUME_POS_MS="$(echo "$VISIBLE_LINE" | sed -nE 's/.* positionMs=([^ ]+).*/\1/p')"
 T_VISIBLE="$(echo "$VISIBLE_LINE" | sed -nE 's/.* visibleMonoS=([^ ]+).*/\1/p')"
-T_START="$(grep -E "RELAUNCH_START fixture=${FIXTURE_ID}( |$)" "$LOG" | tail -n 1 | awk '{print $1}' || true)"
+T_START="$(lines RELAUNCH_START "$FIXTURE_ID" | tail -n 1 | awk '{print $1}' || true)"
 
 echo "RESUME_POSITION saved_ms=${SAVED_MS:-none} observed_ms=${RESUME_POS_MS:-none}"
 if ! is_uint "${SAVED_MS:-}" || ! is_uint "${RESUME_POS_MS:-}" || (( RESUME_POS_MS <= 0 )); then

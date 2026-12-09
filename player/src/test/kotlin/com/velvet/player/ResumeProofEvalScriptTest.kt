@@ -74,4 +74,15 @@ class ResumeProofEvalScriptTest {
         assertEquals(1, run(log("102.950"), "20196", oldPid = "4100", newPid = "4100").first)
         assertEquals(1, run(log("102.950"), "20196", oldPid = "").first)
     }
+
+    @Test
+    fun aRetryFixturesRejectionDoesNotCountForThisFixture() {
+        // Only "fx_relaunch-retry" saw the 404; this fixture's own relaunch never reported one.
+        val log = log("102.950").lines().joinToString("\n") {
+            if ("EXPIRED_URL" in it) it.replace("fixture=fx_relaunch", "fixture=fx_relaunch-retry") else it
+        }
+        val (code, out) = run(log, "20196")
+        assertEquals(out, 1, code)
+        assertTrue(out, out.contains("404/410"))
+    }
 }

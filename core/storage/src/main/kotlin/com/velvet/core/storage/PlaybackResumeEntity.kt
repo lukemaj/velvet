@@ -11,5 +11,6 @@ data class PlaybackResumeEntity(
     val positionMs: Long,
     val durationMs: Long,
     val updatedAtMs: Long,
+    /** Legacy column kept to avoid a migration; the player no longer writes it (null for new rows). */
     val lastResolvedUrl: String?,
 )

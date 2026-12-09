@@ -454,10 +454,18 @@ class VelvetPlayerController(
         exo.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
         exo.playWhenReady = viewer.playWhenReady
         exo.prepare()
+        if (!viewer.playWhenReady) {
+            // Rebuilt while the viewer is paused: no audio will start, so the first frame is shown at
+            // once (not after the reveal timeout), and scoring stays paused until the viewer resumes.
+            val counters = readCounters()
+            metricsTracker.onPausedOrStopped(System.nanoTime(), counters.first, counters.second)
+            startup.onPausedStartup(System.nanoTime())
+        }
 
         markStartup("prepare")
         logRedacted(
             "PREPARE fixture=${request.fixtureId} subs=${request.subtitlesEnabled} subLang=${request.preferredSubtitleLanguage} " +
+                "stream=${TelemetryRedactor.redactUrl(streamUrl)} " +
                 "forcePcm=$forcePcm startPosMs=$startPositionMs modes=$supportedDisplayModesCount",
         )
         updateUiSnapshot("PREPARING")
@@ -776,7 +784,7 @@ class VelvetPlayerController(
             positionMs = pos,
             durationMs = dur,
             updatedAtMs = System.currentTimeMillis(),
-            lastResolvedUrl = currentResolvedUrl,
+            // No lastResolvedUrl: the stream URL always comes from the requested source.
         )
         scope.launch(Dispatchers.IO) {
             runCatching { resumeStore.save(record) }
@@ -808,7 +816,7 @@ class VelvetPlayerController(
             resolveUrl = { resolveFreshStreamUrl(req) },
             persist = { freshUrl, resumePos ->
                 currentResolvedUrl = freshUrl
-                saveResume(resumePos, recoveringPlayer?.duration ?: C.TIME_UNSET)
+                saveResume(latestViewerPosition(recoveringPlayer, resumePos), recoveringPlayer?.duration ?: C.TIME_UNSET)
             },
             apply = { freshUrl, resumePos ->
                 RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existingPlayer ->
@@ -816,12 +824,14 @@ class VelvetPlayerController(
                     val now = (currentRequest ?: req).copy(simulateExpiredUrl = null)
                     currentRequest = now
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
-                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), resumePos.coerceAtLeast(0L))
+                    // A seek made while the fresh URL was resolving wins over the position at the 404/410.
+                    val startPos = latestViewerPosition(existingPlayer, resumePos)
+                    existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
                     logRedacted(
                         "PREPARE fixture=${now.fixtureId} subs=${now.subtitlesEnabled} " +
-                            "forcePcm=$pcmFallbackActive startPosMs=$resumePos modes=$supportedDisplayModesCount reusedPlayer=true",
+                            "forcePcm=$pcmFallbackActive startPosMs=$startPos modes=$supportedDisplayModesCount reusedPlayer=true",
                     )
                     updateUiSnapshot("PREPARING")
                 }
@@ -842,6 +852,10 @@ class VelvetPlayerController(
         }
         return true
     }
+
+    /** The player's current position (it follows viewer seeks even after an error), else [fallbackMs]. */
+    private fun latestViewerPosition(player: ExoPlayer?, fallbackMs: Long): Long =
+        player?.currentPosition?.takeIf { it > 0L } ?: fallbackMs.coerceAtLeast(0L)
 
     private fun handleOneShotPcmRetryIfApplicable(error: PlaybackException): Boolean {
         if (pcmFallbackActive) return false
@@ -1094,6 +1108,7 @@ class VelvetPlayerController(
     internal val startupRevealedForTest: Boolean get() = startup.revealed
     internal val scoredWindowStartNsForTest: Long get() = windowStartNs
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
+    internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
