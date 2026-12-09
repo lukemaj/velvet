@@ -381,7 +381,12 @@ class VelvetPlayerController(
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
+        loadStartPositionMs = startPositionMs.coerceAtLeast(0L)
+        // A resume never delays the track announcement to sniff Atmos from the file's start.
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            appContext,
+            VelvetExtractorsFactory(loadStartsAtBeginning = { loadStartPositionMs == 0L }),
+        )
             .setDataSourceFactory(httpFactory)
             .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
 
@@ -826,6 +831,7 @@ class VelvetPlayerController(
                     prepareStartMonoMs = SystemClock.elapsedRealtime()
                     // A seek made while the fresh URL was resolving wins over the position at the 404/410.
                     val startPos = latestViewerPosition(existingPlayer, resumePos)
+                    loadStartPositionMs = startPos.coerceAtLeast(0L)
                     existingPlayer.setMediaItem(MediaItem.fromUri(freshUrl), startPos)
                     existingPlayer.prepare()
                     markStartup("freshPrepare")
@@ -1102,6 +1108,11 @@ class VelvetPlayerController(
     internal val playerListenerForTest: Player.Listener get() = playerListener
     internal val analyticsListenerForTest: AnalyticsListener get() = analyticsListener
     internal val playerForTest: ExoPlayer? get() = player
+
+    /** Where the current load starts; read by the extractor factory on the loading thread. */
+    @Volatile private var loadStartPositionMs = 0L
+
+    internal val loadStartsAtBeginningForTest: Boolean get() = loadStartPositionMs == 0L
     internal val trackSelectorForTest: DefaultTrackSelector? get() = trackSelector
     internal val playerGenerationForTest: Int get() = playerGeneration
     internal val firstRenderNsForTest: Long get() = firstRenderNs

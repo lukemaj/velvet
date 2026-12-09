@@ -189,6 +189,7 @@ class ResumeAndRecoveryTest {
     @Test
     fun aSourceSwitchDisarmsSavingUntilTheNewSourceShowsAFrame() {
         startAndLoad(direct("a"))
+        assertTrue("a fresh start may probe Atmos", controller.loadStartsAtBeginningForTest)
         showFirstFrame()
         controller.seekTo(44_000L)
         controller.togglePlayPause() // pause saves A at 44 s
@@ -222,6 +223,8 @@ class ResumeAndRecoveryTest {
         val exo = controller.playerForTest!!
         assertEquals("/$hash/0", exo.currentMediaItem!!.localConfiguration!!.uri.path)
         assertEquals(30_000L, exo.currentPosition)
+        // The extractor factory sees a resume: no Atmos probe from the file's start.
+        assertFalse(controller.loadStartsAtBeginningForTest)
     }
 
     @Test

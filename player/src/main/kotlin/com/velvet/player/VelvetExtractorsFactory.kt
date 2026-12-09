@@ -37,12 +37,19 @@ import java.io.IOException
  *    track choice sees a flagged commentary or audio-description track.
  * 4. TrueHD carries no Atmos MIME type; the first major sync's "16-channel presentation" bit marks
  *    the format with [TrueHdAtmos] metadata.
- * Both sniffs finish before the tracks are announced (`endTracks` is held until then), so the track
- * list Media3 exposes, and the automatic track choice made from it, already carries the Atmos fact.
+ * On a load from the beginning both sniffs finish before the tracks are announced (`endTracks` is
+ * held for at most [ATMOS_PROBE_BUDGET_BYTES] of the file), so the track list Media3 exposes, and the
+ * automatic track choice made from it, already carries the Atmos fact.
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
     private val delegate: ExtractorsFactory = DefaultExtractorsFactory(),
+    /**
+     * Whether the coming load starts at the beginning of the media. Only then may the Matroska
+     * wrapper read a little ahead of announcing the tracks to sniff Atmos; a resume never does.
+     */
+    private val loadStartsAtBeginning: () -> Boolean = { true },
+    private val atmosProbeBudgetBytes: Long = ATMOS_PROBE_BUDGET_BYTES,
 ) : ExtractorsFactory {
 
     override fun createExtractors(): Array<Extractor> =
@@ -61,27 +68,42 @@ internal class VelvetExtractorsFactory(
                 // Same configuration DefaultExtractorsFactory uses by default (this factory never
                 // forwards subtitle settings to it): parsed subtitles, no extra Matroska flags.
                 val withFlags = TrackFlagsMatroskaExtractor()
-                MatroskaJocAndFormatGuardExtractor(withFlags) { trackNumber -> withFlags.roleFlags(trackNumber) }
+                MatroskaJocAndFormatGuardExtractor(
+                    withFlags,
+                    roleFlagsFor = { trackNumber -> withFlags.roleFlags(trackNumber) },
+                    atmosProbeBudgetBytes = if (loadStartsAtBeginning()) atmosProbeBudgetBytes else 0L,
+                )
             } else {
                 extractor
             }
         }
+
+    companion object {
+        /** File bytes read past the track headers, at most, before the tracks are announced. */
+        const val ATMOS_PROBE_BUDGET_BYTES = 2L * 1024 * 1024
+    }
 }
 
 @OptIn(UnstableApi::class)
 internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
     private val roleFlagsFor: (trackNumber: Int) -> Int = { 0 },
+    /** Zero: announce the tracks at once (a resume, or a load not starting at the beginning). */
+    private val atmosProbeBudgetBytes: Long = 0L,
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
     private var downstream: ExtractorOutput? = null
 
-    // endTracks() is held back until every E-AC-3 and TrueHD track's first frame has been sniffed,
-    // so the player's track list (and the automatic track choice) already carries the Atmos fact.
-    // Samples keep flowing meanwhile; a track whose first frame does not come within
-    // MAX_SAMPLES_BEFORE_END_TRACKS samples, or the end of input, releases the hold.
+    // On a load from the beginning, endTracks() is held back until every E-AC-3 and TrueHD track's
+    // first frame has been sniffed, so the track list (and the automatic choice made from it)
+    // carries the Atmos fact. The hold reads at most atmosProbeBudgetBytes of the file after it
+    // began; a track whose first frame is not within that budget is announced at
+    // once with its container format, and falls back to label and channel rules. A seek before the
+    // tracks are announced (a load not starting at the beginning) never holds.
     private var endTracksHeld = false
-    private var samplesWhileHeld = 0
+    private var heldBytesRead = 0L
+    private var seekedBeforeTracks = false
+    private var tracksAnnounced = false
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
@@ -101,11 +123,11 @@ internal class MatroskaJocAndFormatGuardExtractor(
                 }
 
                 override fun endTracks() {
-                    if (trackedOutputs.any { it.awaitingSniff }) {
+                    if (atmosProbeBudgetBytes > 0 && !seekedBeforeTracks && trackedOutputs.any { it.awaitingSniff }) {
                         endTracksHeld = true
-                        samplesWhileHeld = 0
+                        heldBytesRead = 0L
                     } else {
-                        output.endTracks()
+                        announceTracks()
                     }
                 }
 
@@ -115,20 +137,30 @@ internal class MatroskaJocAndFormatGuardExtractor(
     }
 
     private fun onSampleCommitted() {
-        if (!endTracksHeld) return
-        samplesWhileHeld++
-        if (trackedOutputs.none { it.awaitingSniff } || samplesWhileHeld > MAX_SAMPLES_BEFORE_END_TRACKS) releaseEndTracks()
+        if (endTracksHeld && trackedOutputs.none { it.awaitingSniff }) releaseEndTracks()
+    }
+
+    private fun announceTracks() {
+        tracksAnnounced = true
+        downstream?.endTracks()
     }
 
     private fun releaseEndTracks() {
         if (!endTracksHeld) return
         endTracksHeld = false
-        downstream?.endTracks()
+        announceTracks()
     }
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         try {
-            delegate.read(input, seekPosition).also { if (it == Extractor.RESULT_END_OF_INPUT) releaseEndTracks() }
+            val before = input.position
+            delegate.read(input, seekPosition).also { result ->
+                // Bytes consumed, not position: the Matroska reader may jump to the Cues and back.
+                if (endTracksHeld) heldBytesRead += (input.position - before).coerceAtLeast(0)
+                if (endTracksHeld && (result == Extractor.RESULT_END_OF_INPUT || heldBytesRead > atmosProbeBudgetBytes)) {
+                    releaseEndTracks()
+                }
+            }
         } catch (e: IOException) {
             for (track in trackedOutputs) {
                 track.onExtractorSeek()
@@ -137,6 +169,11 @@ internal class MatroskaJocAndFormatGuardExtractor(
         }
 
     override fun seek(position: Long, timeUs: Long) {
+        // A jump away from the beginning before the tracks are announced: no probing from here on.
+        if (!tracksAnnounced && position > 0) {
+            seekedBeforeTracks = true
+            releaseEndTracks()
+        }
         for (track in trackedOutputs) {
             track.onExtractorSeek()
         }
@@ -148,9 +185,6 @@ internal class MatroskaJocAndFormatGuardExtractor(
         delegate.release()
     }
 
-    private companion object {
-        const val MAX_SAMPLES_BEFORE_END_TRACKS = 2_000
-    }
 }
 
 @OptIn(UnstableApi::class)
