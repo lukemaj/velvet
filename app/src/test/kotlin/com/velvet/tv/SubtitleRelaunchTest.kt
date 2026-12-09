@@ -180,4 +180,14 @@ class SubtitleRelaunchTest {
         val prepare = prepareLine().orEmpty()
         assertTrue(prepare, prepare.contains("stream=" + com.velvet.core.model.TelemetryRedactor.redactUrl("http://127.0.0.1:9/manual.mp4")))
     }
+
+    @Test
+    fun theVideoPlaneSitsInAnAspectRatioFrame() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java, Intent(context, MainActivity::class.java)).setup().get()
+        fun find(view: android.view.View): android.view.SurfaceView? =
+            view as? android.view.SurfaceView ?: (view as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { find(g.getChildAt(it)) } }
+        val surface = find(activity.window.decorView)!!
+        val frame = surface.parent as androidx.media3.ui.AspectRatioFrameLayout
+        org.junit.Assert.assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT, frame.resizeMode)
+    }
 }

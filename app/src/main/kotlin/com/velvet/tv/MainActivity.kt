@@ -351,9 +351,18 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
+        // The video plane keeps the stream's aspect ratio (set by the controller) and is letterboxed
+        // or pillarboxed on the black root, never stretched to the screen.
         surfaceView = SurfaceView(this)
+        val videoFrame = androidx.media3.ui.AspectRatioFrameLayout(this).apply {
+            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+            addView(
+                surfaceView,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+            )
+        }
         root.addView(
-            surfaceView,
+            videoFrame,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,

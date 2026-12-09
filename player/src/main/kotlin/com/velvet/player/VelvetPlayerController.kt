@@ -215,6 +215,8 @@ class VelvetPlayerController(
     fun attachViews(surfaceView: SurfaceView, subtitleView: SubtitleView) {
         this.surfaceView = surfaceView
         this.subtitleView = subtitleView
+        VideoPresentation.styleSubtitles(subtitleView)
+        applyVideoAspect()
         player?.setVideoSurfaceView(surfaceView)
         surfaceView.foreground = if (startup.revealed) null else ColorDrawable(Color.BLACK)
     }
@@ -1125,7 +1127,27 @@ class VelvetPlayerController(
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 
+    /** Last known display aspect ratio of the playing stream (0 = unknown). */
+    private var videoAspectRatio: Float = 0f
+
+    /**
+     * Keeps the video plane at the stream's display aspect ratio. The surface's parent, when it is an
+     * [androidx.media3.ui.AspectRatioFrameLayout], letterboxes or pillarboxes it inside the screen.
+     */
+    private fun applyVideoAspect() {
+        if (videoAspectRatio <= 0f) return
+        (surfaceView?.parent as? androidx.media3.ui.AspectRatioFrameLayout)?.setAspectRatio(videoAspectRatio)
+    }
+
     private val playerListener = object : Player.Listener {
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            val ratio = VideoPresentation.displayAspectRatio(videoSize)
+            if (ratio > 0f) {
+                videoAspectRatio = ratio
+                applyVideoAspect()
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> {

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.19] - 2026-12-09
+
+### Changed
+
+- Video keeps the stream's display aspect ratio (letterboxed, never stretched); subtitles are outlined white text with no background box, ignoring embedded styles
+
 ## [0.1.18] - 2026-12-09
 
 ### Changed
