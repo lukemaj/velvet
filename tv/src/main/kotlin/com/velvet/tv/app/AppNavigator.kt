@@ -113,8 +113,6 @@ class AppNavigator(
         if (gate == RealData.Gate.Starting || root == rootShown) return
         val first = rootShown == null
         rootShown = root
-        // The account found at start is synced here; one that appears later, by the adapter.
-        if (first && gate == RealData.Gate.SignedIn) real?.sync()
         val initialLink = if (first && gate == RealData.Gate.SignedIn) pendingLink else null
         resetTo { scope ->
             when (gate) {

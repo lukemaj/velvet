@@ -436,10 +436,10 @@ class RealData(
     /** Pulls the account's addons, library and watchlist. Safe to call on every start and after sign-in. */
     fun sync() {
         scope.launch(io) {
-            serverConfig = runCatching { client.account.getRemoteServerConfig() }.getOrNull()
             if (!client.account.observeAccountState().first().stremioSignedIn) return@launch
             // The account this sync is for, once this class has taken note of it.
             val startedIn = session.filterNotNull().first { it.signedIn }.number
+            serverConfig = runCatching { client.account.getRemoteServerConfig() }.getOrNull()
             runCatching { client.account.refreshAddons() }
             runCatching { client.library.syncWithRemote() }
             runCatching { client.watchlist.syncWatchlistAndLists() }
@@ -1170,8 +1170,9 @@ class RealData(
                 current = now
                 session.value = AccountSession(epoch, signedIn = true)
             }
-            // An account that appears while the app runs is synced here, whoever signed it in.
-            if (!atStart) sync()
+            // Every admitted account session (initial or later, direct or after a pending
+            // boundary) is synced once here by the adapter right after admission.
+            sync()
         }
     }
 

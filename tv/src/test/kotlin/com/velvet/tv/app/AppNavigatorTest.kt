@@ -558,4 +558,187 @@ class AppNavigatorTest {
         assertTrue(legacyNav.root is HomeState)
         assertTrue(nonLegacyNav.root is HomeState)
     }
+
+    @Test
+    fun signedInColdStartWithBlockingBoundarySyncsOnceAfterAdmissionAndPassesSavedServerToPlayback() = runTest(main) {
+        val savedServer = com.velvet.core.model.RemoteServerConfig.parse("https://stream.invalid:11470").getOrThrow()
+        val savedServer2 = com.velvet.core.model.RemoteServerConfig.parse("https://stream2.invalid:11470").getOrThrow()
+        val torrentOption = com.velvet.feature.api.SourceOption(
+            "s-torrent",
+            "1080p",
+            "",
+            "AAC",
+            1_500_000_000L,
+            "Harbor",
+            stream = com.velvet.core.model.StreamSource.RemoteTorrent(
+                infoHash = "0123456789abcdef0123456789abcdef01234567",
+                fileIdx = 0,
+            ),
+        )
+
+        class ServerAndSyncProbe(
+            val fixture: Fixture,
+            var currentServer: com.velvet.core.model.RemoteServerConfig?,
+        ) {
+            var serverReads = 0
+            var addonRefreshes = 0
+            var librarySyncs = 0
+            val wrappedClient: com.velvet.core.data.VelvetDataClient = object : com.velvet.core.data.VelvetDataClient by fixture.client {
+                override val account = object : com.velvet.core.data.AccountRepository by fixture.client.account {
+                    override suspend fun getRemoteServerConfig(): com.velvet.core.model.RemoteServerConfig? {
+                        serverReads++
+                        return currentServer
+                    }
+
+                    override suspend fun refreshAddons(): List<com.velvet.core.model.AddonDescriptor> {
+                        addonRefreshes++
+                        return fixture.client.account.refreshAddons()
+                    }
+                }
+                override val library = object : com.velvet.core.data.LibraryRepository by fixture.client.library {
+                    override suspend fun syncWithRemote(): com.velvet.core.data.LibrarySyncOutcome {
+                        librarySyncs++
+                        return fixture.client.library.syncWithRemote()
+                    }
+                }
+            }
+        }
+
+        val noOpResume = object : com.velvet.core.storage.PlaybackResumeDao {
+            override suspend fun getByContentKey(contentKey: String): com.velvet.core.storage.PlaybackResumeEntity? = null
+            override suspend fun getMostRecent(): com.velvet.core.storage.PlaybackResumeEntity? = null
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) = Unit
+            override suspend fun deleteByContentKey(contentKey: String) = Unit
+        }
+
+        suspend fun verifyColdStartBlockingCase(label: String, owner: com.velvet.tv.app.data.AccountOwner) {
+            val deferredIo = StandardTestDispatcher(scheduler)
+            val traktGate = CompletableDeferred<Unit>()
+            val base = Fixture(backgroundScope, deferredIo, owner = com.velvet.tv.app.data.InMemoryAccountOwner(), startAs = signedInAs("user-a"))
+            base.traktGate = traktGate
+            val probe = ServerAndSyncProbe(base, savedServer)
+            val real = RealData(
+                probe.wrappedClient,
+                backgroundScope,
+                io = deferredIo,
+                work = deferredIo,
+                local = com.velvet.tv.app.data.LocalData { true },
+                owner = owner,
+            )
+            val observedServers = mutableListOf<com.velvet.core.model.RemoteServerConfig?>()
+            val deps = com.velvet.feature.player.PlaybackDeps(
+                org.robolectric.RuntimeEnvironment.getApplication(),
+                resumeRows = { noOpResume },
+                serverConfig = { real.serverConfig.also { observedServers += it } },
+                background = backgroundScope,
+            )
+            val nav = AppNavigator(
+                real.data,
+                playbackDeps = deps,
+                parentJob = backgroundScope.coroutineContext[Job]!!,
+                account = probe.wrappedClient.account,
+                real = real,
+                version = "test",
+            )
+            try {
+                // Frame 1 (before any scheduler advance): FinishingSignOut with zero premature data access.
+                assertEquals("$label: initial root", RealData.Root(RealData.Gate.FinishingSignOut, 0), real.root.value)
+                assertTrue("$label: frame 1 shows FinishingSignOutState", nav.root is FinishingSignOutState)
+                assertEquals("$label: no premature server read", 0, probe.serverReads)
+                assertEquals("$label: no premature addon refresh", 0, probe.addonRefreshes)
+                assertEquals("$label: no premature library sync", 0, probe.librarySyncs)
+                assertEquals("$label: serverConfig stays null before admission", null, real.serverConfig)
+
+                // While Trakt disconnect is in flight, still no premature data access.
+                runCurrent()
+                assertTrue("$label: stays on FinishingSignOutState during settle", nav.root is FinishingSignOutState)
+                assertEquals("$label: still no premature server read", 0, probe.serverReads)
+                assertEquals("$label: still no premature library sync", 0, probe.librarySyncs)
+
+                // Complete Trakt disconnect -> user is admitted, Home appears, and post-admission sync loads saved server once.
+                traktGate.complete(Unit)
+                advanceTimeBy(1_000L)
+                runCurrent()
+                assertTrue("$label: transitions to HomeState after settle", nav.root is HomeState)
+                assertTrue("$label: account admitted", real.accountKnown)
+                assertEquals("$label: saved server loaded after admission", savedServer, real.serverConfig)
+                assertEquals("$label: sync ran once on admission", 1, probe.librarySyncs)
+                assertEquals("$label: addon refresh ran once on admission", 1, probe.addonRefreshes)
+
+                // Playing a remote torrent source receives the configured server and does not fail with missing-server error.
+                nav.play("movie:tt9000001", null, null, torrentOption, sourceChosen = true, previousSources = listOf(torrentOption))
+                runCurrent()
+                val player = nav.top!!.state as PlayerState
+                assertTrue("$label: playback queried serverConfig", observedServers.isNotEmpty())
+                assertEquals("$label: playback received configured server", savedServer, observedServers.first())
+                assertEquals("$label: torrent playback must not fail with missing server", null, player.problem)
+            } finally {
+                nav.dispose()
+            }
+        }
+
+        // 1. Signed-in cold start with TRAKT_DUE.
+        verifyColdStartBlockingCase(
+            "TRAKT_DUE",
+            com.velvet.tv.app.data.InMemoryAccountOwner().apply {
+                scope = com.velvet.tv.app.data.AccountOwner.TRAKT_DUE
+            },
+        )
+
+        // 2. Signed-in cold start with legacy WIPE_DUE (WipeViewer.Unknown).
+        verifyColdStartBlockingCase(
+            "legacy WIPE_DUE",
+            com.velvet.tv.app.data.InMemoryAccountOwner().apply {
+                scope = com.velvet.tv.app.data.AccountOwner.WIPE_DUE
+                wipeViewer = com.velvet.tv.app.data.AccountOwner.WipeViewer.Unknown
+            },
+        )
+
+        // 3. Clean signed-in cold start syncs once (no duplicate from AppNavigator), and a later session also syncs.
+        val deferredIo = StandardTestDispatcher(scheduler)
+        val cleanBase = Fixture(backgroundScope, deferredIo, owner = com.velvet.tv.app.data.InMemoryAccountOwner(), startAs = signedInAs("user-a"))
+        val cleanProbe = ServerAndSyncProbe(cleanBase, savedServer)
+        val cleanReal = RealData(
+            cleanProbe.wrappedClient,
+            backgroundScope,
+            io = deferredIo,
+            work = deferredIo,
+            local = com.velvet.tv.app.data.LocalData { true },
+            owner = com.velvet.tv.app.data.InMemoryAccountOwner(),
+        )
+        val cleanNav = AppNavigator(
+            cleanReal.data,
+            playbackDeps = null,
+            parentJob = backgroundScope.coroutineContext[Job]!!,
+            account = cleanProbe.wrappedClient.account,
+            real = cleanReal,
+            version = "test",
+        )
+        try {
+            assertEquals(RealData.Root(RealData.Gate.Starting, 0), cleanReal.root.value)
+            assertEquals(0, cleanNav.stack.size)
+            assertEquals(0, cleanProbe.librarySyncs)
+
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertTrue(cleanNav.root is HomeState)
+            assertEquals(savedServer, cleanReal.serverConfig)
+            assertEquals("clean cold start syncs exactly once", 1, cleanProbe.librarySyncs)
+
+            // Later session after sign-out and sign-in as another user also syncs and loads updated server.
+            cleanNav.signOut()
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertTrue(cleanNav.root is SignInState)
+            cleanProbe.currentServer = savedServer2
+            cleanBase.account.value = signedInAs("user-b")
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertTrue(cleanNav.root is HomeState)
+            assertEquals(savedServer2, cleanReal.serverConfig)
+            assertEquals("later session syncs once more", 2, cleanProbe.librarySyncs)
+        } finally {
+            cleanNav.dispose()
+        }
+    }
 }
