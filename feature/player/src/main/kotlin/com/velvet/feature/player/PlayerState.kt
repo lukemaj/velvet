@@ -371,10 +371,13 @@ class PlayerState(
                 nav.message("This title is no longer available")
                 return@launch nav.close(this@PlayerState)
             }
+            item = withLatestOriginalLanguage(loaded)
+            skipSegments = loaded.skipSegments
+            currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
+            // Re-read the cached original language after the suspending track-memory lookup so
+            // metadata that arrived in flight informs the initial automatic source ranking.
             val resolvedLoaded = withLatestOriginalLanguage(loaded)
             item = resolvedLoaded
-            skipSegments = resolvedLoaded.skipSegments
-            currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             // No source handed in: the viewer's remembered choice for this title, else the best one.
             sourceIndex = (
                 initialSourceIndex ?: chooseSource(
