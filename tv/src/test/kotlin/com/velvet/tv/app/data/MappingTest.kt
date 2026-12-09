@@ -298,4 +298,14 @@ class MappingTest {
         val direct = torrent.copy(source = StreamSource.DirectHttp(url = "https://example.invalid/file"))
         assertNull("the same words on a directly served file count for nothing", direct.toSourceOption(0).seeders)
     }
+
+
+    @Test
+    fun aSeriesHasOneKeyWhateverItsAddonCallsIt() {
+        assertEquals("series:tt2", ContentKey.of("show", "tt2").titleId)
+        assertEquals(ContentKey.of("series", "tt2"), ContentKey.parse("show:tt2"))
+        assertEquals("the title a screen shows and the bookmark the account holds are the same title",
+            MetaPreview(id = "tt2", type = "show", name = "S").toTitle().id, ContentKey.of("series", "tt2").titleId)
+        assertEquals("movie:tt1", ContentKey.of("movie", "tt1").titleId)
+    }
 }

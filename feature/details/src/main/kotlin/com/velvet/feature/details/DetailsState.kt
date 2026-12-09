@@ -30,8 +30,12 @@ import kotlinx.coroutines.launch
 interface DetailsNavigator {
     fun openDetails(titleId: String)
 
-    /** [season] and [episode] are null for a movie. A null [sourceIndex] lets the player choose. */
-    fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?)
+    /**
+     * [season] and [episode] are null for a movie. A null [sourceIndex] lets the
+     * player choose. [sourceChosen] says the viewer picked that source on this
+     * screen just now; the player then keeps to it.
+     */
+    fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean = false)
 
     /** Removes that screen from the stack, wherever it sits by now. */
     fun close(screen: KeyTarget)
@@ -100,7 +104,7 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded })
+                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded }, sourceChosen = sourcesLoaded && pickedHere)
                         1 -> openSheet()
                         // The buttons show what the data layer holds, so a change that was not
                         // kept leaves them as they were; the viewer is told why.
@@ -128,6 +132,7 @@ class DetailsState(
             ),
             Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
                 sourceIndex = i
+                pickedHere = true
                 sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
                 closeSheet()
             }),
@@ -137,11 +142,16 @@ class DetailsState(
 
     private var sourcesJob: Job? = null
 
+    // The source shown was picked in this screen's sheet, for the sources now loaded. Not one
+    // remembered from before, and not one the ranking chose.
+    private var pickedHere = false
+
     // Loads the sources of the episode Play starts (or of the movie). They come from every
     // addon and can take seconds; the page does not wait for them.
     private fun loadSources() {
         sourcesJob?.cancel()
         sourcesLoaded = false
+        pickedHere = false
         val cur = current
         sourcesJob = scope.launch {
             val found = data.titles.sources(titleId, cur?.first, cur?.second)

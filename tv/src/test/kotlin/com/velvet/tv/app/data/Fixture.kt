@@ -1,5 +1,8 @@
 package com.velvet.tv.app.data
 
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import com.velvet.core.model.CatalogPage
 import com.velvet.core.data.AccountRepository
 import com.velvet.core.data.CatalogRepository
 import com.velvet.core.data.CredentialsNotPersistedException
@@ -63,6 +66,16 @@ internal class RecordingLibrary(private val real: LibraryRepository) : LibraryRe
     var markAnswer: LibraryWriteResult? = null
 
     override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> = continuing
+
+    /** False while the library is still being read: a new reader waits and is given nothing yet. */
+    val arrives = MutableStateFlow(true)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeLibrary(): Flow<List<StremioLibraryItem>> =
+        arrives.flatMapLatest { arrived -> if (arrived) real.observeLibrary().combine(alsoInLibrary) { rows, more -> rows + more } else flow { awaitCancellation() } }
+
+    /** Rows the account's library holds besides the fake's own, as they came from the account. */
+    val alsoInLibrary = MutableStateFlow<List<StremioLibraryItem>>(emptyList())
 
     override suspend fun syncWithRemote(): LibrarySyncOutcome {
         syncGates.removeFirstOrNull()?.await()
@@ -173,6 +186,14 @@ internal class Fixture(
     /** Added to every title name the addons answer with, as another account's addons may describe a title differently. */
     var metaVariant = ""
 
+    /** When set, the account also has this catalog, from an addon that calls a series a "show". */
+    var showCatalog: CatalogRef? = null
+    val showCatalogItems = listOf(MetaPreview(id = "tt7700001", type = "show", name = "Fixture Show"))
+
+    /** The types the addons were asked with: for a title's details, and for its streams. */
+    val metaAskedWith = mutableListOf<String>()
+    val streamsAskedWith = mutableListOf<String>()
+
     /** False while the list of catalogs is still on its way. */
     val catalogsArrived = MutableStateFlow(true)
 
@@ -210,6 +231,7 @@ internal class Fixture(
         }
         override val meta: MetaRepository = object : MetaRepository {
             override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? {
+                metaAskedWith += type
                 if (noDetails) return null
                 val variant = metaVariant
                 metaGate?.await()
@@ -227,13 +249,19 @@ internal class Fixture(
             override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
                 // The question goes out as the account is now; the answer may come much later.
                 val asked = id + streamsVariant
+                streamsAskedWith += type
                 streamsGate?.await()
                 return fake.streams.getStreams(type, asked)
             }
         }
         override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
             override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
-                catalogsArrived.flatMapLatest { arrived -> if (arrived) fake.catalogs.observeHomeCatalogs() else flow { awaitCancellation() } }
+                catalogsArrived.flatMapLatest { arrived ->
+                    if (arrived) fake.catalogs.observeHomeCatalogs().map { refs -> refs + listOfNotNull(showCatalog) } else flow { awaitCancellation() }
+                }
+
+            override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage =
+                if (ref == showCatalog) CatalogPage(ref, showCatalogItems) else fake.catalogs.loadCatalogPage(ref, extra, forceRefresh)
         }
     }
 

@@ -53,6 +53,7 @@ const val NO_PICTURE_MS = 20_000L
 
 /** How many sources the player tries by itself before it hands the choice to the viewer. */
 const val SOURCE_TRIES = 3
+private const val MENU_RECHECK_MS = 500L
 private const val SEEK_STEP_MS = 10_000L
 
 /** The player as state: an engine, the HUD's visibility, and focus inside the HUD. */
@@ -74,6 +75,14 @@ class PlayerState(
     private val engines: EngineFactory = engineFactory(deps),
     /** True when sources that play through the streaming server cannot, because none is set. */
     private val serverMissing: () -> Boolean = { deps != null && deps.serverConfig() == null },
+    /** The source handed in was picked by the viewer just now, on the title screen. It is theirs: nothing is tried in its place. */
+    sourceChosenByViewer: Boolean = false,
+    /**
+     * This player continues the episode before it by itself. Whatever it tries
+     * stays in the release that episode played, its binge group; when that has
+     * nothing left the viewer chooses.
+     */
+    private val continuesBinge: Boolean = false,
 ) : KeyTarget {
     private var season: Int? = season
     private var episode: Int? = episode
@@ -200,8 +209,12 @@ class PlayerState(
     private fun announce(started: PlayerEngine) {
         announceJob?.cancel()
         announceJob = scope.launch {
-            started.awaitStart()
+            val chosen = started.awaitStart()
             if (engine !== started) return@launch
+            // Where this engine really starts, which may be a newer spot this TV holds than the
+            // account's. An engine that replaces it before any picture starts there too, not
+            // back at the older one.
+            handedIn = SavedPosition(chosen, System.currentTimeMillis())
             if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
         }
     }
@@ -209,9 +222,14 @@ class PlayerState(
     /** Why nothing is playing, whichever side it came from: the data, the server setting, or the player. */
     val failure: String? get() = problem ?: engine?.error?.let { "This source could not be played.\n$it" }
 
-    /** Progress goes out every [PROGRESS_REPORT_MS] of playback, from whichever poll is running. */
+    /**
+     * Progress goes out every [PROGRESS_REPORT_MS] of playback, from whichever
+     * poll is running, and at once when the play's first picture is seen: until
+     * that report the data layer keeps the play to itself.
+     */
     private fun reportProgressIfDue(positionMs: Long) {
-        if (kotlin.math.abs(positionMs - lastProgressReportMs) >= PROGRESS_REPORT_MS) report(PlaybackMoment.Progress)
+        val firstPicture = sessionOpen && !shownInThisPlay && engine?.hasPlayed == true
+        if (firstPicture || kotlin.math.abs(positionMs - lastProgressReportMs) >= PROGRESS_REPORT_MS) report(PlaybackMoment.Progress)
     }
 
     init {
@@ -236,6 +254,7 @@ class PlayerState(
                 .coerceIn(0, maxOf(0, loaded.sources.size - 1))
             problem = loaded.problem
             if (problem != null) return@launch
+            if (continuesBinge) bingeGroup = loaded.sources.getOrNull(sourceIndex)?.bingeGroup
             val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs)
             handedIn = from
             if (!started) {
@@ -261,9 +280,13 @@ class PlayerState(
     // The sources this player has started by itself, in the order it tried them.
     private val triedByItself = mutableListOf<Int>()
 
-    // Once the viewer picks a source in the list, the choice is theirs: nothing is tried in its place.
-    private var viewerChose = false
+    // A source the viewer picked, on the title screen or in the list here, is theirs: nothing
+    // is tried in its place. A choice remembered from another day is only where to begin.
+    private var viewerChose = sourceChosenByViewer
     private var pictureJob: Job? = null
+
+    // For a player that continues a binge: the group its sources must share. Null otherwise.
+    private var bingeGroup: String? = null
 
     /**
      * A torrent nobody is sharing just now never shows a picture. While the
@@ -279,17 +302,26 @@ class PlayerState(
         if (viewerChose || source?.stream !is StreamSource.RemoteTorrent) return
         pictureJob = scope.launch {
             delay(NO_PICTURE_MS)
-            // Away from the screen nothing is tried; coming back starts the stream and this watch again.
-            // Nor once the viewer has the source list open: the choice is in their hands.
-            if (engine !== watched || watched.hasPlayed || !started || menu.isOpen) return@launch
+            while (true) {
+                // Away from the screen nothing is tried; coming back starts the stream and this watch again.
+                if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
+                // With a menu open nothing changes under the viewer's hands. It is looked at
+                // again once the menu is closed; a source picked there ends this watch.
+                if (!menu.isOpen) break
+                delay(MENU_RECHECK_MS)
+            }
             tryNextSource()
         }
     }
 
+    // The sources the player may still try by itself, best first.
+    private fun untried(loaded: PlaybackItem, withinGroup: Boolean): List<Int> =
+        rankedSourceIndices(loaded.sources).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
+
     private fun tryNextSource() {
         val loaded = item ?: return
         if (sourceIndex !in triedByItself) triedByItself += sourceIndex
-        val next = rankedSourceIndices(loaded.sources).firstOrNull { it !in triedByItself }
+        val next = untried(loaded, withinGroup = true).firstOrNull()
         if (next == null || triedByItself.size >= SOURCE_TRIES) {
             // The play that was open ends here, as it does for any source that cannot start.
             if (sessionOpen) report(PlaybackMoment.Stopped)
@@ -299,7 +331,10 @@ class PlayerState(
             problem = if (triedByItself.size > 1) "None of the ${triedByItself.size} sources tried would start. Choose another one." else "This source would not start."
             hudVisible = true
             hideJob?.cancel()
-            if (canChooseSource) openOption(2)
+            // The list, on the source to try next: the best one not tried yet, from any
+            // release now that the viewer chooses. With nothing else left it is on the source
+            // that failed, which OK starts again.
+            if (loaded.sources.isNotEmpty()) openSourceList(untried(loaded, withinGroup = false).firstOrNull() ?: sourceIndex)
             return
         }
         nav.message("Trying another source")
@@ -447,21 +482,30 @@ class PlayerState(
                 subtitleIndex = it
                 engine?.setSubtitlesEnabled(it > 0)
             })
-            2 -> menu.open(MenuModel("Source", loaded.sources.map { s ->
-                MenuItem(joined(s.quality, s.dynamicRange), joined(s.audio, s.sizeLabel, s.addonName), if (s.decodesToPcm) pcmBadge(s).first else null)
-            }, sourceIndex) { pickSource(it) })
+            2 -> openSourceList(sourceIndex)
             else -> nav.notAvailable("Cast")
         }
     }
 
-    private fun pickSource(i: Int) {
-        if (i == sourceIndex) return
+    private fun openSourceList(highlighted: Int) {
         val loaded = item ?: return
+        menu.open(MenuModel("Source", loaded.sources.map { s ->
+            MenuItem(joined(s.quality, s.dynamicRange), joined(s.audio, s.sizeLabel, s.addonName), if (s.decodesToPcm) pcmBadge(s).first else null)
+        }, highlighted) { pickSource(it) })
+    }
+
+    private fun pickSource(i: Int) {
+        val loaded = item ?: return
+        // Confirming a source in the list makes it the viewer's, the one already playing or
+        // loading included: from here on nothing is tried in its place.
+        viewerChose = true
+        pictureJob?.cancel()
+        // The same source again, while it is playing or still loading, changes nothing else.
+        // One that has failed or was given up is started afresh.
+        if (i == sourceIndex && engine != null && failure == null) return
         // The spot the viewer is at now is newer than anything stored for the other source.
         // A source that never started has no such spot: the saved position still stands.
         val from = carried()
-        viewerChose = true
-        pictureJob?.cancel()
         sourceIndex = i
         loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
         audioIndex = 0
@@ -480,7 +524,7 @@ class PlayerState(
                 return true
             }
             if (menu.isOpen) return focus.handle(key)
-            if (key == RemoteKey.Enter && canChooseSource) openOption(2)
+            if (key == RemoteKey.Enter && canChooseSource) openSourceList(sourceIndex)
             return true
         }
         // Play only plays and Pause only pauses; the combined key toggles.
@@ -516,8 +560,11 @@ class PlayerState(
         return focus.handle(key)
     }
 
-    /** Whether the failure screen can offer another source. */
-    val canChooseSource: Boolean get() = (item?.sources?.size ?: 0) > 1
+    /** Whether the failure screen can offer the source list: to choose another one, or to try the only one again. */
+    val canChooseSource: Boolean get() = (item?.sources?.size ?: 0) > 0
+
+    /** What the failure screen's one button says. */
+    val chooseSourceLabel: String get() = if ((item?.sources?.size ?: 0) > 1) "Choose another source" else "Try this source again"
 
     private var stoppedAt: SavedPosition? = null
 

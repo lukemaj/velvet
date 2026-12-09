@@ -1,5 +1,7 @@
 package com.velvet.tv.app.data
 
+import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.LibraryItemState
 import com.velvet.core.data.LibraryWriteResult
@@ -1007,21 +1009,77 @@ class AccountSessionTest {
         runCurrent()
         assertTrue(f.real.accountKnown)
         assertEquals(WriteOutcome.Saved, f.real.data.watchState.setOnWatchlist("movie:tt7654324", true))
-        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setWatched("movie:tt7654324", true))
+        // And marks a film of the library watched.
+        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setWatched("movie:tt9000001", true))
         runCurrent()
         assertTrue("movie:tt7654324" in f.real.data.watchState.watchlist.value)
+        assertTrue("movie:tt9000001" in f.real.data.watchState.watched.value)
 
-        // C takes B's place with no stretch of nobody in between, and C's list is still being read.
+        // C takes B's place with no stretch of nobody in between, and C's list and library are still being read.
         f.watchlist.arrives.value = false
+        f.library.arrives.value = false
         f.account.value = signedInAs("user-c")
         runCurrent()
 
         assertTrue(f.real.accountKnown)
         assertEquals("B's bookmarks are not shown as C's", emptySet<String>(), f.real.data.watchState.watchlist.value)
+        assertEquals("nor B's watched marks", emptySet<String>(), f.real.data.watchState.watched.value)
 
         // Once C's own list has been read it is shown.
         f.watchlist.arrives.value = true
         runCurrent()
         assertTrue(f.real.data.watchState.watchlist.value.isNotEmpty())
+    }
+
+
+    @Test
+    fun aSeriesAnAddonCallsAShowIsOneTitleInEveryRowAndCanBeBookmarkedAndTakenOffAgain() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        f.showCatalog = CatalogRef("fixture.shows", "Fixture Shows", "https://example.invalid/shows/manifest.json", type = "show", catalogId = "top", name = "Shows")
+        val seriesTab = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Series).collect { seriesTab += it } }
+        val library = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Library).collect { library += it } }
+        runCurrent()
+
+        // The Series tab has the addon's catalog, and the title in it is known as a series.
+        val shown = seriesTab.last().filterIsInstance<HomeRow.Posters>().flatMap { it.items }.single { it.name == "Fixture Show" }
+        assertEquals("series:tt7700001", shown.id)
+        assertEquals(com.velvet.feature.api.TitleKind.Series, shown.kind)
+
+        // Bookmarked from that row, it is on the watchlist under the id the screen holds...
+        val watch = f.real.data.watchState
+        assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(shown.id, true))
+        runCurrent()
+        assertTrue(shown.id in watch.watchlist.value)
+        // ...and a library row that carries the addon's word is in the library's Series row.
+        f.library.alsoInLibrary.value = listOf(StremioLibraryItem(id = "tt7700001", name = "Fixture Show", type = "show", mtimeEpochMs = 9L))
+        runCurrent()
+        assertTrue(library.last().filterIsInstance<HomeRow.Posters>().single { it.id == "library:series" }.items.any { it.id == shown.id })
+
+        // So the button, which adds when the id is not on the list, now removes.
+        assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(shown.id, shown.id !in watch.watchlist.value))
+        runCurrent()
+        assertFalse(shown.id in watch.watchlist.value)
+
+        // The addon is still asked in its own word, or it would not answer.
+        f.real.data.titles.details(shown.id)
+        f.real.data.titles.sources(shown.id, 1, 1)
+        assertEquals("show", f.metaAskedWith.last())
+        assertEquals("show", f.streamsAskedWith.last())
+    }
+
+    @Test
+    fun aFilmInProgressDoesNotMakeTheSeriesWithTheSameIdResume() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // The account holds a film, 45 minutes in. A series has the same id.
+        val titles = f.real.data.titles
+        assertEquals(2_700_000L, titles.playback("movie:tt9000001", null, null)!!.startPositionMs)
+        assertTrue(titles.details("movie:tt9000001")!!.progress != null)
+
+        assertNull("the series has nothing to resume", titles.details("series:tt9000001")!!.progress)
+        assertEquals("and its first episode plays from the start", 0L, titles.playback("series:tt9000001", 1, 1)!!.startPositionMs)
     }
 }

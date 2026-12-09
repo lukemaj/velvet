@@ -312,7 +312,7 @@ class PlaybackReportingTest {
     }
 
     @Test
-    fun aPlayThatNeverShowedAPictureIsPutOnHoldAtTraktNotStopped() = runTest {
+    fun aPlayThatNeverShowedAPictureReachesNeitherTheLibraryNorTrakt() = runTest {
         val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
         val send = f.real.data.playback
         val nearTheEnd = film * 85 / 100
@@ -320,12 +320,12 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Started, nearTheEnd).copy(played = false))
         send.report(report(PlaybackMoment.Stopped, nearTheEnd).copy(played = false))
 
-        // A stop at 85 percent would count the title as watched. Nothing was watched.
-        assertEquals(listOf("START at 85%", "PAUSE at 85%"), f.scrobbles)
-        // The library is not asked to settle the title either: from the place it would only
-        // have resumed at, that would mark it watched and take it off Continue Watching.
-        assertEquals(listOf("record pos=$nearTheEnd seek=false"), f.library.calls)
-        f.library.calls.clear()
+        // Nothing was watched, so the account hears nothing: Trakt no start it would later have
+        // to take back, the library no write and not even a play opened. The title keeps the
+        // episode to resume, its position and its place in Continue Watching.
+        assertEquals(emptyList<String>(), f.scrobbles)
+        assertEquals(emptyList<String>(), f.library.calls)
+        assertEquals(emptyList<String>(), f.library.opensAskedFor)
 
         // The same after a picture was shown is a real stop.
         f.scrobbles.clear()
@@ -378,9 +378,16 @@ class PlaybackReportingTest {
         val send = f.real.data.playback
         // As the player reports it: the start is known before the first frame is on screen.
         send.report(report(PlaybackMoment.Started, 0L).copy(played = false))
+        assertEquals("nothing yet", emptyList<String>(), f.library.opensAskedFor + f.scrobbles)
+        // The first frame is on screen two seconds in, and the player says so at once.
+        send.report(report(PlaybackMoment.Progress, 2_000L))
         send.report(report(PlaybackMoment.Progress, 40_000L))
         send.report(report(PlaybackMoment.Stopped, 50_000L))
-        assertEquals(listOf("record pos=0 seek=false", "record pos=40000 seek=false", "finish pos=50000"), f.library.calls)
+        // The play is opened with the first picture, as the new play it is, and written from there.
+        assertEquals(listOf("new=true video=tt0000001"), f.library.opens)
+        assertEquals(listOf("record pos=2000 seek=false", "record pos=40000 seek=false", "finish pos=50000"), f.library.calls)
+        // Trakt hears the start with the first picture too, and then the stop.
+        assertEquals(listOf("START at 0%", "STOP at 0%"), f.scrobbles)
     }
 
     @Test
@@ -392,5 +399,22 @@ class PlaybackReportingTest {
         f.library.answers += LibraryWriteResult.NotSaved("type_conflict")
         send.report(report(PlaybackMoment.Stopped, film * 95 / 100))
         assertEquals(listOf("START at 0%"), f.scrobbles)
+    }
+
+
+    @Test
+    fun sourcesThatNeverStartLeaveTheEpisodeToResumeAlone() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        // Episode 2 is opened; three sources are tried and none shows a picture; the viewer backs out.
+        send.report(report(PlaybackMoment.Started, 0L, season = 1, episode = 2).copy(played = false))
+        send.report(report(PlaybackMoment.Progress, 0L, seeked = true, season = 1, episode = 2).copy(played = false))
+        send.report(report(PlaybackMoment.Progress, 0L, seeked = true, season = 1, episode = 2).copy(played = false))
+        send.report(report(PlaybackMoment.Paused, 0L, season = 1, episode = 2).copy(played = false))
+        send.report(report(PlaybackMoment.Stopped, 0L, season = 1, episode = 2).copy(played = false))
+        // Nothing names episode 2 to the account: episode 1 at its saved position is still the one to resume.
+        assertEquals(emptyList<String>(), f.library.opensAskedFor)
+        assertEquals(emptyList<String>(), f.library.calls)
+        assertEquals(emptyList<String>(), f.scrobbles)
     }
 }

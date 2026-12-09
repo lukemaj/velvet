@@ -163,8 +163,14 @@ class SourceRankingTest {
         val few = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "20 GB").copy(seeders = 6)
         val many = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "8 GB").copy(seeders = 60)
         val unsaid = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "30 GB")
-        // More seeders beat the larger file and the addon's order; a count beats none stated.
+        // More seeders beat the larger file and the addon's order.
         assertEquals(1, defaultSourceIndex(listOf(few, many, unsaid)))
+        // An unstated count stands for exactly the least that is enough: it loses to six, and
+        // against five it is a tie that the larger file settles, either way round.
+        val five = few.copy(seeders = 5)
+        assertEquals(0, defaultSourceIndex(listOf(few, unsaid)))
+        assertEquals("unsaid, 30 GB, over five seeders, 20 GB", 0, defaultSourceIndex(listOf(unsaid, five)))
+        assertEquals("five seeders, 40 GB, over unsaid, 30 GB", 1, defaultSourceIndex(listOf(unsaid, five.copy(sizeLabel = "40 GB"))))
         assertEquals(listOf(1, 0, 2), rankedSourceIndices(listOf(few, many, unsaid)))
         // Seeders decide among equals only: the better picture with enough of them still wins.
         val lesser = torrent("1080p", "", "E-AC-3 5.1", "4 GB").copy(seeders = 900)

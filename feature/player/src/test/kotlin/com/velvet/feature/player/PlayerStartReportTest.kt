@@ -386,6 +386,7 @@ class PlayerStartReportTest {
         assertNull(state.engine)
         assertTrue(state.failure?.contains("3 sources") == true)
         assertTrue("the source list is in front of the viewer", state.menu.isOpen)
+        assertEquals("on the best source not tried yet", 1, state.focus.index)
 
         // And nothing more happens by itself.
         advanceTimeBy(5 * NO_PICTURE_MS)
@@ -454,5 +455,176 @@ class PlayerStartReportTest {
         runCurrent()
         advanceTimeBy(10 * NO_PICTURE_MS)
         assertEquals(1, engines.size)
+    }
+
+    private fun grouped(id: String, seeders: Int, group: String) = torrent(id, seeders).copy(bingeGroup = group)
+
+    private fun player(reports: MutableList<PlaybackReport>, engines: MutableList<SlowToDecideEngine>, started: MutableList<String>, scope: kotlinx.coroutines.CoroutineScope,
+        accountPositionMs: Long = 0L, sourceIndex: Int? = null, chosen: Boolean = false, binge: Boolean = false) = PlayerState(
+        film.id, null, null, sourceIndex, data(reports, accountPositionMs), nav, scope, deps = null,
+        engines = { _, stream, _, from, _, _ ->
+            started += (stream as StreamSource.RemoteTorrent).infoHash.take(1) + "@" + from.positionMs
+            SlowToDecideEngine(from.positionMs).also { engines += it }
+        },
+        serverMissing = { false }, sourceChosenByViewer = chosen, continuesBinge = binge,
+    )
+
+    @Test
+    fun everyTryStartsWhereTheFirstOneChoseNotBackAtTheAccountsOlderPosition() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40), torrent("c", 20))
+        // The account says 10 s; this TV holds a newer record at 90 s, which the first engine finds.
+        player(mutableListOf(), engines, started, backgroundScope, accountPositionMs = 10_000L)
+        runCurrent()
+        engines.single().decided.complete(90_000L)
+        runCurrent()
+
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        engines.last().decided.complete(90_000L)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals("no try goes back to the account's older position", listOf("a@10000", "b@90000", "c@90000"), started)
+    }
+
+    @Test
+    fun aPlayerContinuingABingeTriesOnlyThatReleaseThenLetsTheViewerChoose() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        // The episode before played release "one". Release "two" is better seeded.
+        offered = listOf(grouped("a", 40, "one"), grouped("b", 90, "two"), grouped("c", 30, "one"), grouped("d", 80, "two"))
+        val state = player(mutableListOf(), engines, started, backgroundScope, sourceIndex = 0, binge = true)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals("the other source of the same release, not the better seeded one of another", listOf("a@0", "c@0"), started)
+
+        // That release has nothing left: no switch to another one, the viewer chooses.
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(2, started.size)
+        assertTrue(state.menu.isOpen)
+        assertEquals("the list is on the best source not tried, of any release", 1, state.focus.index)
+    }
+
+    @Test
+    fun aSourceChosenOnTheTitleScreenIsNotReplaced() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 40), torrent("b", 90))
+        player(mutableListOf(), engines, started, backgroundScope, sourceIndex = 0, chosen = true)
+        runCurrent()
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals(listOf("a@0"), started)
+        assertEquals(emptyList<String>(), said)
+
+        // The same source handed in without the viewer having picked it is only a place to begin.
+        started.clear()
+        player(mutableListOf(), engines, started, backgroundScope, sourceIndex = 0)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(listOf("a@0", "b@0"), started)
+    }
+
+    // With the HUD up: up to the option buttons, across to Source, open the list.
+    private fun openSourceList(state: PlayerState) = listOf(RemoteKey.Up, RemoteKey.Right, RemoteKey.Right, RemoteKey.Enter).forEach { state.onRemoteKey(it) }
+
+    @Test
+    fun confirmingTheSourceThatIsLoadingMakesItTheViewersOwn() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        // The list opens on the source that is loading; the viewer presses OK on it.
+        openSourceList(state)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("it is not started a second time", 1, engines.size)
+
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals("and nothing is tried in its place", listOf("a@0"), started)
+    }
+
+    @Test
+    fun withAMenuOpenNothingIsSwitchedUntilItIsClosed() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        openSourceList(state)
+        assertTrue(state.menu.isOpen)
+
+        advanceTimeBy(3 * NO_PICTURE_MS)
+        assertEquals("the list is not pulled from under the viewer's hands", listOf("a@0"), started)
+
+        // Closed without a choice: the source still shows nothing, so the next one is tried now.
+        state.onRemoteKey(RemoteKey.Back)
+        advanceTimeBy(1_000L)
+        assertEquals(listOf("a@0", "b@0"), started)
+    }
+
+    @Test
+    fun awayFromTheScreenNothingIsTriedAndComingBackStartsTheWatchAgain() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS - 1_000L)
+        state.onStop()
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals("nothing is started behind the launcher", listOf("a@0"), started)
+        assertEquals(emptyList<String>(), said)
+
+        // Back in the app the same source is started over and given its full time again.
+        state.onStart()
+        assertEquals(listOf("a@0", "a@0"), started)
+        advanceTimeBy(NO_PICTURE_MS - 1)
+        assertEquals(2, started.size)
+        advanceTimeBy(2)
+        assertEquals(listOf("a@0", "a@0", "b@0"), started)
+    }
+
+    @Test
+    fun theOnlySourceIsOfferedAgainAndOkStartsItAfresh() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertNull(state.engine)
+        assertEquals("This source would not start.", state.failure)
+        assertEquals("Try this source again", state.chooseSourceLabel)
+        assertTrue("the list is shown, with the one source to try again", state.menu.isOpen)
+        assertEquals(0, state.focus.index)
+
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("a@0", "a@0"), started)
+        assertNull(state.failure)
+        // Asked for by the viewer, it is left to start or fail by itself.
+        advanceTimeBy(10 * NO_PICTURE_MS)
+        assertEquals(2, started.size)
+    }
+
+    @Test
+    fun theFirstPictureIsReportedAtOnceNotWithTheNextTenSeconds() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started to false), reports.map { it.moment to it.played })
+
+        // The first frame is on screen; the HUD's next look at playback tells the data layer.
+        engines.single().pictureShown = true
+        state.refresh()
+        assertEquals(listOf(PlaybackMoment.Started to false, PlaybackMoment.Progress to true), reports.map { it.moment to it.played })
+        // Once told, it is not told again at every look.
+        state.refresh()
+        assertEquals(2, reports.size)
     }
 }

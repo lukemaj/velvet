@@ -363,7 +363,11 @@ class RealData(
     }
 
     private fun previewFor(titleId: String): MetaPreview? =
-        previews[titleId] ?: ContentKey.parse(titleId)?.let { MetaPreview(id = it.id, type = it.type, name = "") }
+        ContentKey.parse(titleId)?.let { key -> previews[key.titleId] ?: MetaPreview(id = key.id, type = key.type, name = "") }
+
+    // The type to ask the addons with. A title's key names a series "series" whatever its addon
+    // calls it; the addon is still asked in its own word, which the row it came from holds.
+    private fun addonType(key: ContentKey): String = previews[key.titleId]?.type ?: key.type
 
     /** Pulls the account's addons, library and watchlist. Safe to call on every start and after sign-in. */
     fun sync() {
@@ -539,13 +543,13 @@ class RealData(
 
     private val watchState = object : WatchStateRepository {
         override val watchlist: StateFlow<Set<String>> = owned(emptySet<String>()) {
-            client.watchlist.observeWatchlist().map { items -> items.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
+            client.watchlist.observeWatchlist().map { items -> items.mapTo(HashSet()) { ContentKey.of(it.type, it.id).titleId } as Set<String> }
                 // Empty at every account change, until this account's own list has been read.
                 .onStart { emit(emptySet()) }
         }.flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
         override val watched: StateFlow<Set<String>> = owned(emptySet<String>()) {
-            client.library.observeLibrary().map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey(it.type, it.id).titleId } as Set<String> }
+            client.library.observeLibrary().map { items -> items.filter { it.isWatched }.mapTo(HashSet()) { ContentKey.of(it.type, it.id).titleId } as Set<String> }
                 .onStart { emit(emptySet()) }
         }.flowOn(io).stateIn(scope, SharingStarted.Eagerly, emptySet())
 
@@ -574,7 +578,7 @@ class RealData(
         metas[key.titleId]?.let { return it }
         val startedIn = epoch
         return withContext(io) {
-            runCatching { client.meta.getMeta(key.type, key.id) }.getOrNull()?.also {
+            runCatching { client.meta.getMeta(addonType(key), key.id) }.getOrNull()?.also {
                 commit(startedIn) {
                     metas[key.titleId] = it
                     previews[key.titleId] = it.toPreview()
@@ -597,7 +601,7 @@ class RealData(
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
             // An addon that cannot describe the title still leaves what the row showed.
-            val title = meta?.toTitle() ?: previews[titleId]?.toTitle() ?: return null
+            val title = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val progress = libraryItem(key)?.takeIf { it.isInContinueWatching }?.toProgress(meta?.videos)
             return TitleDetails(title = title, seasons = seasonsOf(meta?.videos.orEmpty()), progress = progress, related = emptyList())
         }
@@ -624,7 +628,7 @@ class RealData(
             // The lookup and the reading of its answer take a while. If the account changes
             // meanwhile, what comes back belongs to the earlier one and is not kept.
             val startedIn = epoch
-            val streams = withContext(io) { runCatching { client.streams.getStreams(key.type, videoId).items }.getOrNull().orEmpty() }
+            val streams = withContext(io) { runCatching { client.streams.getStreams(addonType(key), videoId).items }.getOrNull().orEmpty() }
             // Reading a long source list is text work; it stays off the main thread.
             val found = withContext(work) { streams.mapIndexed { i, stream -> stream.toSourceOption(i) } }
             if (found.isNotEmpty()) commit(startedIn) { sourceCache[cacheKey] = found }
@@ -634,7 +638,7 @@ class RealData(
         override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? {
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
-            val title = meta?.toTitle() ?: previews[titleId]?.toTitle() ?: return null
+            val title = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val videoId = videoIdOf(meta, key, season, episode)
             val found = sources(titleId, season, episode)
             val item = libraryItem(key)
@@ -692,6 +696,9 @@ class RealData(
         // The data layer says this play is over: it was finished, or another play of the title took its place.
         var over = false
 
+        // A picture of this play has been shown. Until then nothing of it reaches the account.
+        var shown = false
+
         // The library refuses this play: the title's id is taken by another title of another
         // kind. The viewer was told when this was found, and Trakt hears nothing of the play.
         var conflict = false
@@ -716,13 +723,20 @@ class RealData(
         val preview = previewFor(r.titleId) ?: return
         // The video this play is of: the movie itself, or the episode. A series without an
         // episode names no video, and nothing can be written for it.
-        val videoId = playVideoId(metas[r.titleId], key, r.season, r.episode)
+        val videoId = playVideoId(metas[key.titleId], key, r.season, r.episode)
         val sessionKey = "${r.titleId}|${r.season}|${r.episode}"
         val ending = r.moment == PlaybackMoment.Stopped || r.moment == PlaybackMoment.Finished
         val session = if (r.moment == PlaybackMoment.Started) Session(UUID.randomUUID().toString(), r.positionMs).also { sessions[sessionKey] = it }
         else sessions[sessionKey] ?: return
         if (ending) sessions.remove(sessionKey)
         if (r.durationMs <= 0L) return
+        // Nothing of a play reaches the account before its first picture: no library write, no
+        // play opened with the data layer, nothing to Trakt. A source that never starts, or a
+        // viewer who backs out while it loads, leaves the title exactly as it was: the episode
+        // to resume, its position, its place in Continue Watching.
+        val firstPicture = r.played && !session.shown
+        if (r.played) session.shown = true
+        if (!session.shown) return
 
         // Opens the play with the data layer, once. It is a new play when it starts at the very
         // beginning, a first watch or a rewatch, and a resumed one otherwise, so the time
@@ -761,8 +775,8 @@ class RealData(
         }
 
         when (r.moment) {
-            // Written at once, at the position playback starts from, so the title and episode
-            // being watched are known from the first second and a short play still counts.
+            // Written with the first picture, at the position playback starts from, so the title
+            // and episode being watched are known from the first second and a short play counts.
             PlaybackMoment.Started -> record()
             PlaybackMoment.Paused, PlaybackMoment.Progress -> {
                 // A write every LIBRARY_WRITE_MS of playback, at once after a jump (to the very
@@ -770,10 +784,7 @@ class RealData(
                 val due = kotlin.math.abs(r.positionMs - session.lastLibraryWritePositionMs) >= LIBRARY_WRITE_MS
                 if (!session.wroteLibrary || r.seeked || due || (r.moment == PlaybackMoment.Paused && r.positionMs > 0L)) record()
             }
-            // A play that never showed a picture watched nothing, so its end writes nothing:
-            // settling a title from the saved position it would only have resumed at could
-            // mark it watched and take it off Continue Watching.
-            PlaybackMoment.Stopped, PlaybackMoment.Finished -> if (r.played) {
+            PlaybackMoment.Stopped, PlaybackMoment.Finished -> {
                 // The data layer must know which episode this was before it settles it.
                 if (!session.wroteLibrary) record()
                 if (stale()) return
@@ -797,15 +808,14 @@ class RealData(
             PlaybackMoment.Resumed -> Unit
         }
 
-        // Trakt: start, pause and stop only. The data layer decides whether to send.
+        // Trakt: start, pause and stop only. The data layer decides whether to send. The start
+        // goes out with the first picture, whichever report brings the news of it.
         val action = when (r.moment) {
             PlaybackMoment.Started, PlaybackMoment.Resumed -> TraktScrobbleAction.START
             PlaybackMoment.Paused -> TraktScrobbleAction.PAUSE
             // A stop tells Trakt how far the title was watched, and far enough counts as watched.
-            // A play that never showed a picture watched nothing: it is only put on hold, which
-            // can never count, wherever the saved position it would have resumed from is.
-            PlaybackMoment.Stopped, PlaybackMoment.Finished -> if (r.played) TraktScrobbleAction.STOP else TraktScrobbleAction.PAUSE
-            PlaybackMoment.Progress -> null
+            PlaybackMoment.Stopped, PlaybackMoment.Finished -> TraktScrobbleAction.STOP
+            PlaybackMoment.Progress -> if (firstPicture) TraktScrobbleAction.START else null
         }
         // A play the library refused as another title is not Trakt's to hear of either.
         if (action != null && !session.conflict && !stale()) {

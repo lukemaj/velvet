@@ -163,13 +163,14 @@ class AppNavigator(
         PlayerState(title.id, null, null, null, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series)
     }
 
-    override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?) =
-        push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps) }
+    override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) =
+        push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps, sourceChosenByViewer = sourceChosen) }
 
     override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
         // Swap the finished episode's player for the next one's; Back still leads to Details.
         if (top?.state is PlayerState) dispose(stack.removeAt(stack.lastIndex))
-        play(titleId, season, episode, sourceIndex)
+        // It goes on in the release the finished episode played, and stays in it.
+        push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps, continuesBinge = true) }
     }
 
     /** Tabs are top-level: each one replaces whatever sits above Home. */

@@ -109,9 +109,9 @@ private fun Failure(state: PlayerState, title: String, text: String) {
             if (state.canChooseSource) {
                 Row(Modifier.padding(top = 36.px)) {
                     // The one action here, so it always shows as focused.
-                    GlassButton(focused = !state.menu.isOpen, modifier = Modifier.zoneItem(state.focus, OPTIONS, 2, "Choose another source")) { ink ->
+                    GlassButton(focused = !state.menu.isOpen, modifier = Modifier.zoneItem(state.focus, OPTIONS, 2, state.chooseSourceLabel)) { ink ->
                         VelvetIcon(VIcon.Source, 32, tint = ink)
-                        VText("Choose another source", 26, weight = 600, color = ink, maxLines = 1)
+                        VText(state.chooseSourceLabel, 26, weight = 600, color = ink, maxLines = 1)
                     }
                 }
             }

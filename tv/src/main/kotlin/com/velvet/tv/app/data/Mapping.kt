@@ -35,8 +35,14 @@ data class ContentKey(val type: String, val id: String) {
         fun parse(titleId: String): ContentKey? {
             val cut = titleId.indexOf(':')
             if (cut <= 0 || cut == titleId.length - 1) return null
-            return ContentKey(titleId.substring(0, cut), titleId.substring(cut + 1))
+            return of(titleId.substring(0, cut), titleId.substring(cut + 1))
         }
+
+        /**
+         * The key of a title as every screen and every read and write here knows it. Addons
+         * call a series "series" or "show"; it is one title, so it gets one key.
+         */
+        fun of(type: String, id: String): ContentKey = ContentKey(WatchlistKey.normalizeType(type), id)
     }
 }
 
@@ -63,7 +69,7 @@ internal fun artFallback(kind: String, id: String): String? =
 internal fun MetaPreview.toTitle(): Title {
     val wide = background ?: artFallback("background", id)
     return Title(
-        id = ContentKey(type, id).titleId,
+        id = ContentKey.of(type, id).titleId,
         name = name,
         kind = kindOf(type),
         year = releaseInfo?.takeIf { it.isNotBlank() },

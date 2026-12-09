@@ -254,7 +254,7 @@ class ControllerEngine(
                 if (ui.positionMs > 0L || ready) anchorPositionMs = ui.positionMs
                 anchorClockMs = SystemClock.elapsedRealtime()
                 ready = ui.playbackState == Player.STATE_READY
-                if (ready) hasPlayed = true
+                if (pictureShown(hasPlayed, ui.status, ready, ui.positionMs, start)) hasPlayed = true
                 buffering = !ready && ui.status != "ENDED" && ui.status != "ERROR"
                 if (ui.status == "ERROR") error = ui.lastError ?: "Playback failed"
                 if (ui.status == "ENDED") {

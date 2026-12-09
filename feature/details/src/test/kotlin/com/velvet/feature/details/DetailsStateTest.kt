@@ -86,9 +86,11 @@ class DetailsStateTest {
         val startedWith = mutableListOf<Int?>()
         val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
         override fun openDetails(titleId: String) = Unit
-        override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?) {
+        val chosen = mutableListOf<Boolean>()
+        override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) {
             startedWith += sourceIndex
             episodesStarted += season to episode
+            chosen += sourceChosen
         }
         override fun close(screen: KeyTarget) = Unit
         override fun message(text: String) = Unit
@@ -176,5 +178,31 @@ class DetailsStateTest {
         pressWatched()
         assertEquals(listOf(true, false), watchedCalls)
         assertEquals(false, state.watch.watched)
+    }
+
+
+    @Test
+    fun onlyASourcePickedOnThisScreenIsHandedOverAsTheViewersChoice() = runTest {
+        val nav = Plays()
+        val state = DetailsState(film.id, data, nav, backgroundScope)
+        runCurrent()
+        // Play with the source the ranking chose: the player may try another if it will not start.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false), nav.chosen)
+
+        // A source remembered from another day is not a choice made now either.
+        data.sourcePicks.remember(film.id, offered[1].pick)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false, false), nav.chosen)
+
+        // The viewer opens the Source sheet and picks one: that source is theirs.
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.Left)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false, false, true), nav.chosen)
     }
 }

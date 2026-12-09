@@ -19,7 +19,7 @@ import java.security.MessageDigest
  * 4. a source served directly over HTTP, such as a home library, before one
  *    that has to be fetched;
  * 5. seeders: of torrents equal in picture and sound, the one more peers
- *    hold, then one whose addon does not say;
+ *    hold; one whose addon does not say counts as having [MIN_SEEDERS];
  * 6. size: among files of a sane size the larger one, which has the higher
  *    bitrate; then files of unstated size; last, files over [OVERSIZE_GB],
  *    so a full-disc remux does not beat an equal web release;
@@ -42,7 +42,9 @@ fun rankedSourceIndices(sources: List<SourceOption>): List<Int> =
     sources.indices.sortedWith(
         compareBy<Int>({ if (sources[it].poorlySeeded) 0 else 1 }, { resolutionRank(sources[it].quality) }, { dynamicRangeRank(sources[it].dynamicRange) }, { audioRank(sources[it].audio) })
             .thenBy { if (sources[it].stream is StreamSource.DirectHttp) 1 else 0 }
-            .thenBy { sources[it].seeders ?: -1 }
+            // A count the addon does not state is taken as just enough: it neither loses to every
+            // stated count nor beats one that is known to be good.
+            .thenBy { sources[it].seeders ?: MIN_SEEDERS }
             .thenBy { sizeRank(sizeGb(sources[it].sizeLabel)) }
             .thenBy { -it }
             .reversed(),
