@@ -14,8 +14,8 @@ import org.junit.Test
 
 class SkipSegmentMergerTest {
 
-    private fun seg(source: SkipSource, type: SkipSegmentType, start: Long?, end: Long?, inferred: Boolean = false) =
-        SkipEvidence.Segment(source, type, start, end, endInferredFromNextChapter = inferred)
+    private fun seg(source: SkipSource, type: SkipSegmentType, start: Long?, end: Long?) =
+        SkipEvidence.Segment(source, type, start, end)
 
     private fun scene(source: SkipSource, start: Long, end: Long?) = SkipEvidence.ProtectedScene(source, start, end)
 
@@ -80,7 +80,7 @@ class SkipSegmentMergerTest {
             listOf(out(CREDITS, 100_000, 150_000, THE_INTRO_DB)),
         ),
         Case(
-            "per type the most trusted source wins whole; others fill missing types",
+            "per type the most trusted remote source wins whole; overlapping chapters intersect conservatively",
             listOf(
                 seg(INTRO_DB, INTRO, 10_000, 70_000),
                 seg(THE_INTRO_DB, INTRO, 12_000, 60_000),
@@ -92,7 +92,7 @@ class SkipSegmentMergerTest {
             1_400_000,
             listOf(
                 out(RECAP, 0, 9_000, ANI_SKIP),
-                out(INTRO, 11_000, 61_000, CHAPTERS),
+                out(INTRO, 12_000, 60_000, CHAPTERS),
                 out(CREDITS, 1_300_000, 1_400_000, INTRO_DB),
             ),
         ),
@@ -187,11 +187,11 @@ class SkipSegmentMergerTest {
             ContainerChapter("Preview", 1_390_000),
         )
         val expected = listOf(
-            seg(CHAPTERS, RECAP, 0, 30_000, inferred = true),
-            seg(CHAPTERS, INTRO, 30_000, 90_000, inferred = true),
-            seg(CHAPTERS, CREDITS, 1_200_000, 1_300_000, inferred = true),
+            seg(CHAPTERS, RECAP, 0, 30_000),
+            seg(CHAPTERS, INTRO, 30_000, 90_000),
+            seg(CHAPTERS, CREDITS, 1_200_000, 1_300_000),
             scene(CHAPTERS, 1_300_000, 1_330_000),
-            seg(CHAPTERS, CREDITS, 1_330_000, 1_390_000, inferred = true),
+            seg(CHAPTERS, CREDITS, 1_330_000, 1_390_000),
             seg(CHAPTERS, PREVIEW, 1_390_000, 1_400_000),
         )
         assertEquals(expected, SkipSegmentMerger.chapterEvidence(chapters.shuffled(java.util.Random(7)), 1_400_000))
@@ -320,48 +320,108 @@ class SkipSegmentMergerTest {
     }
 
     @Test
-    fun boundedRemoteSourceBeatsInferredChapterEndWhenEndsDisagreeByMoreThanAFewSeconds() {
-        // MP4 chpl chapters missing an intermediate "Episode" chapter: "Opening" at 0 runs up to
-        // "End Credits" at 21:00 (1_260_000 ms) only because end was inferred from nextStart.
-        // AniSkip provides explicit 0..90s bounds -> AniSkip must win for INTRO while CHAPTERS
-        // still supplies CREDITS.
-        val missingMiddleChapters = listOf(
+    fun overlappingChapterAndRemoteUseConservativeIntersectionAndNeverSkipIntoContent() {
+        // Gemini's INTRO case: chapters Opening 0..90s + Episode 90s vs remote INTRO 10..100s ->
+        // conservative intersection starts at max(0, 10s) and ends at min(90s, 100s) = 90s, NEVER 100s.
+        val introChapters = listOf(
             ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("End Credits", startMs = 1_260_000),
-        )
-        val evidence = SkipSegmentMerger.chapterEvidence(missingMiddleChapters, 1_440_000) +
-            seg(ANI_SKIP, INTRO, 0, 90_000)
-        assertEquals(
-            listOf(
-                out(INTRO, 0, 90_000, ANI_SKIP),
-                out(CREDITS, 1_260_000, 1_440_000, CHAPTERS),
-            ),
-            SkipSegmentMerger.merge(evidence, 1_440_000),
-        )
-
-        // When an inferred chapter end agrees with AniSkip within a few seconds (exact release
-        // timing), CHAPTERS still wins.
-        val accurateChapters = listOf(
-            ContainerChapter("Opening", startMs = 0),
-            ContainerChapter("Episode", startMs = 92_000),
+            ContainerChapter("Episode", startMs = 90_000),
         )
         assertEquals(
-            listOf(out(INTRO, 0, 92_000, CHAPTERS)),
+            listOf(out(INTRO, 10_000, 90_000, CHAPTERS)),
             SkipSegmentMerger.merge(
-                SkipSegmentMerger.chapterEvidence(accurateChapters, 1_440_000) + seg(ANI_SKIP, INTRO, 0, 90_000),
+                SkipSegmentMerger.chapterEvidence(introChapters, 1_440_000) + seg(ANI_SKIP, INTRO, 10_000, 100_000),
                 1_440_000,
             ),
         )
 
-        // When a chapter carries an explicit endMs (Matroska ChapterTimeEnd), CHAPTERS keeps priority.
-        val explicitMkvChapters = listOf(
-            ContainerChapter("Opening", startMs = 5_000, endMs = 95_000),
-            ContainerChapter("Episode", startMs = 95_000, endMs = 1_440_000),
+        // Gemini's CREDITS case: End Credits 21:00..22:30 -> Preview 22:30 vs remote 21:10..22:40 ->
+        // ends at 22:30 (never skips 10 s into Preview), starts at 21:10.
+        val creditsChapters = listOf(
+            ContainerChapter("Episode", startMs = 0),
+            ContainerChapter("End Credits", startMs = 1_260_000),
+            ContainerChapter("Preview", startMs = 1_350_000),
         )
         assertEquals(
-            listOf(out(INTRO, 5_000, 95_000, CHAPTERS)),
+            listOf(
+                out(CREDITS, 1_270_000, 1_350_000, CHAPTERS),
+                out(PREVIEW, 1_350_000, 1_440_000, CHAPTERS),
+            ),
             SkipSegmentMerger.merge(
-                SkipSegmentMerger.chapterEvidence(explicitMkvChapters, 1_440_000) + seg(INTRO_DB, INTRO, 0, 75_000),
+                SkipSegmentMerger.chapterEvidence(creditsChapters, 1_440_000) + seg(THE_INTRO_DB, CREDITS, 1_270_000, 1_360_000),
+                1_440_000,
+            ),
+        )
+
+        // When chapter end is later than remote end (e.g. chapter Opening 0..120s vs AniSkip 0..90s),
+        // conservative intersection still picks the earlier end (90s).
+        val wideIntroChapters = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("Episode", startMs = 120_000),
+        )
+        assertEquals(
+            listOf(out(INTRO, 0, 90_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(wideIntroChapters, 1_440_000) + seg(ANI_SKIP, INTRO, 0, 90_000),
+                1_440_000,
+            ),
+        )
+    }
+
+    @Test
+    fun inferredIntroOrRecapIsDroppedBeforeCreditsOrPreviewAndCappedAtThreeMinutes() {
+        // gpt's case: Opening at 0:00 followed directly by End Credits at 21:00 with NO remote
+        // source -> Opening must be dropped (not skip 21 minutes into the episode).
+        val openingThenCredits = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("End Credits", startMs = 1_260_000),
+        )
+        assertEquals(
+            listOf(out(CREDITS, 1_260_000, 1_440_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(openingThenCredits, 1_440_000), 1_440_000),
+        )
+
+        // Even under 3 minutes, an inferred INTRO/RECAP whose next chapter is CREDITS or PREVIEW is dropped.
+        val shortOpeningThenCredits = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("Credits", startMs = 90_000),
+        )
+        assertEquals(
+            listOf(out(CREDITS, 90_000, 120_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(shortOpeningThenCredits, 120_000), 120_000),
+        )
+        val shortRecapThenPreview = listOf(
+            ContainerChapter("Recap", startMs = 0),
+            ContainerChapter("Preview", startMs = 60_000),
+        )
+        assertEquals(
+            listOf(out(PREVIEW, 60_000, 120_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(shortRecapThenPreview, 120_000), 120_000),
+        )
+
+        // Any inferred INTRO/RECAP longer than 3 minutes (180_000 ms) is dropped; <= 3 minutes stays.
+        val tooLongInferredIntro = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("Episode", startMs = 180_001),
+        )
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(tooLongInferredIntro, 1_440_000), 1_440_000),
+        )
+        val exactlyThreeMinInferredIntro = listOf(
+            ContainerChapter("Opening", startMs = 0),
+            ContainerChapter("Episode", startMs = 180_000),
+        )
+        assertEquals(
+            listOf(out(INTRO, 0, 180_000, CHAPTERS)),
+            SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(exactlyThreeMinInferredIntro, 1_440_000), 1_440_000),
+        )
+
+        // With AniSkip present, dropping Opening->End Credits lets AniSkip supply the bounded intro.
+        assertEquals(
+            listOf(out(INTRO, 0, 90_000, ANI_SKIP), out(CREDITS, 1_260_000, 1_440_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(openingThenCredits, 1_440_000) + seg(ANI_SKIP, INTRO, 0, 90_000),
                 1_440_000,
             ),
         )

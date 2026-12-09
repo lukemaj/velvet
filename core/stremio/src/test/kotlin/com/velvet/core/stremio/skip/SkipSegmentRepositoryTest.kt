@@ -193,8 +193,8 @@ class SkipSegmentRepositoryTest {
         )
         assertEquals(0, theIntroDb.requestCount + introDb.requestCount + aniSkip.requestCount)
 
-        // When remote sources also answer, chapters win for types they define and their
-        // Post-Credits Scene protects remote credits too.
+        // When remote sources also answer, overlapping chapters intersect conservatively with the
+        // winning remote span (max start, min end) and their Post-Credits Scene protects remote credits.
         theIntroDb.respond(200, "theintrodb-episode.json")
         introDb.respond(200, "introdb-untimed.json")
         val merged = repository().load(
@@ -212,7 +212,7 @@ class SkipSegmentRepositoryTest {
         assertEquals(
             SkipSegments(
                 listOf(
-                    SkipSegment(INTRO, 5_000, 85_000, CHAPTERS),
+                    SkipSegment(INTRO, 5_000, 23_346, CHAPTERS),
                     SkipSegment(CREDITS, 1_332_115, 1_360_000, THE_INTRO_DB),
                 ),
             ),

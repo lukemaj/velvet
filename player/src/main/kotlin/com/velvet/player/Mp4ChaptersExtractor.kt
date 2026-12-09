@@ -189,7 +189,9 @@ private class Mp4UdtaChplObserver(
 internal fun parseNeroChplFromUdta(data: ByteArray, offset: Int, length: Int): List<ContainerChapter> {
     val limit = (offset + length).coerceAtMost(data.size)
     var pos = offset
-    while (pos + 8 <= limit) {
+    var visited = 0
+    while (pos + 8 <= limit && visited < MAX_UDTA_CHILD_BOXES) {
+        visited++
         val rawSize = readBeUInt32(data, pos)
         val type = readBeInt32(data, pos + 4)
         var headerBytes = 8
@@ -243,6 +245,7 @@ private fun parseNeroChplPayload(data: ByteArray, start: Int, end: Int): List<Co
 }
 
 private const val TYPE_CHPL = 0x6368706C // "chpl"
+private const val MAX_UDTA_CHILD_BOXES = 256
 
 private fun readBeInt32(data: ByteArray, offset: Int): Int =
     ((data[offset].toInt() and 0xFF) shl 24) or

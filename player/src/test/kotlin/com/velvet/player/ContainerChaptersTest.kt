@@ -514,6 +514,27 @@ class ContainerChaptersTest {
         )
     }
 
+    @Test
+    fun parseNeroChplBoundsChildBoxScanCountInLargePathologicalUdta() {
+        val chplPayload = ByteArrayOutputStream().apply {
+            write(0)
+            write(byteArrayOf(0, 0, 0))
+            write(1)
+            write(longToBeBytes(0L))
+            write(7)
+            write("Opening".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        val chplBox = mp4Box("chpl", chplPayload)
+        val tinyFree = mp4Box("free", ByteArray(0))
+
+        // Pathological udta with 300 tiny boxes before chpl exceeds the scan cap and stops early.
+        val out = ByteArrayOutputStream(300 * tinyFree.size + chplBox.size)
+        repeat(300) { out.write(tinyFree) }
+        out.write(chplBox)
+        val pathological = out.toByteArray()
+        assertEquals(emptyList<ContainerChapter>(), parseNeroChplFromUdta(pathological, 0, pathological.size))
+    }
+
     private fun extractMkvChaptersFromBytes(stream: ByteArray): List<ContainerChapter> {
         var captured: List<ContainerChapter> = emptyList()
         val extractor = TrackFlagsMatroskaExtractor(onChapters = { captured = it })
