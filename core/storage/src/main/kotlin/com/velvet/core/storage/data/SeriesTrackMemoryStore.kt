@@ -5,8 +5,6 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Transaction
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.velvet.core.model.tracks.SeriesTrackMemory
 import com.velvet.core.model.tracks.SubtitleMemory
 
@@ -29,19 +27,6 @@ data class SeriesTrackMemoryEntity(
     companion object {
         const val SUBTITLE_OFF = "off"
         const val SUBTITLE_TRACK = "track"
-    }
-}
-
-/** Adds [SeriesTrackMemoryEntity]'s table; every other table is untouched. */
-val MIGRATION_2_3: Migration = object : Migration(2, 3) {
-    override fun migrate(db: SupportSQLiteDatabase) {
-        db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `series_track_memory` (" +
-                "`seriesId` TEXT NOT NULL, `audioLanguage` TEXT, `subtitleState` TEXT, " +
-                "`subtitleLanguage` TEXT, `subtitleForced` INTEGER NOT NULL, " +
-                "`subtitleHearingImpaired` INTEGER NOT NULL, `subtitleLabel` TEXT, " +
-                "`updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`seriesId`))",
-        )
     }
 }
 

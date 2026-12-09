@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.tracks.SeriesTrackMemory
 import com.velvet.core.model.tracks.SubtitleMemory
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -19,6 +20,7 @@ import org.robolectric.RobolectricTestRunner
 class SeriesTrackMemoryStoreTest {
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val offsetKey = SubtitleOffsetKey("tt0000002", "tt0000002:1:1", "torrent:" + "0".repeat(64))
 
     @Test
     fun audioAndSubtitleChoicesAreRememberedIndependently() = runBlocking {
@@ -58,6 +60,34 @@ class SeriesTrackMemoryStoreTest {
     }
 
     @Test
+    fun subtitleOffsetsAreKeptPerTitleVideoAndSource() = runBlocking {
+        val db = VelvetDataDatabase.createInMemory(context)
+        try {
+            val store = SubtitleOffsetStore(db.subtitleOffsetDao()) { 1_000L }
+            val otherRelease = offsetKey.copy(sourceKey = "http:" + "1".repeat(64))
+            val otherEpisode = offsetKey.copy(videoId = "tt0000002:1:2")
+            val cases = listOf(
+                offsetKey to 250L,
+                otherRelease to -1_500L,
+                otherEpisode to 0L,
+            )
+            cases.forEach { (key, offset) -> store.set(key, offset) }
+            cases.forEach { (key, offset) -> assertEquals("offset for $key", offset, store.get(key)) }
+
+            store.set(offsetKey, 500)
+            assertEquals(500L, store.get(offsetKey))
+            assertEquals(-1_500L, store.get(otherRelease))
+
+            // Back to zero removes the row.
+            store.set(offsetKey, 0)
+            assertEquals(0L, store.get(offsetKey))
+            assertNull(db.subtitleOffsetDao().get(offsetKey.titleId, offsetKey.videoId, offsetKey.sourceKey))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun version2DatabaseMigratesKeepingItsRowsAndGainsTheMemoryTable() = runBlocking {
         val name = "velvet_data_migration_2_3_test.db"
         context.deleteDatabase(name)
@@ -70,6 +100,7 @@ class SeriesTrackMemoryStoreTest {
         }
         SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).apply {
             execSQL("DROP TABLE series_track_memory")
+            execSQL("DROP TABLE subtitle_offset")
             version = 2
             close()
         }
@@ -85,6 +116,9 @@ class SeriesTrackMemoryStoreTest {
                 val store = SeriesTrackMemoryStore(migrated.seriesTrackMemoryDao())
                 store.rememberAudio("tt0000002", "de")
                 assertEquals(SeriesTrackMemory(audioLanguage = "de"), store.get("tt0000002"))
+                val offsets = SubtitleOffsetStore(migrated.subtitleOffsetDao())
+                offsets.set(offsetKey, -750)
+                assertEquals(-750L, offsets.get(offsetKey))
             }
             assertEquals(3, migrated.openHelper.readableDatabase.version)
         } finally {

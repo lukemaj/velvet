@@ -13,9 +13,9 @@ import androidx.room.migration.Migration
  *
  * Schema versioning policy: pre-release versions without a path in [MIGRATIONS] fall back to
  * [RoomDatabase.Builder.fallbackToDestructiveMigration], because those tables hold only caches and
- * queues (credentials live in [SecureCredentialsStore]). Version 3 adds the per-series track memory,
- * which is the viewer's own choices, so it arrives through [MIGRATION_2_3] and every later change to
- * it needs an explicit [Migration] too, and Room schema
+ * queues (credentials live in [SecureCredentialsStore]). Version 3 adds the per-series track memory
+ * and per-stream subtitle offsets, which are the viewer's own choices, so they arrive through
+ * [MIGRATION_2_3] and every later change to them needs an explicit [Migration] too, and Room schema
  * export (`ksp { arg("room.schemaLocation", ...) }`) will be enabled in `:core:storage/build.gradle.kts`
  * once Milestone 1 unfreezes existing build files.
  */
@@ -33,6 +33,7 @@ import androidx.room.migration.Migration
         ConsumedTraktHistoryEntity::class,
         SyncMetadataEntity::class,
         SeriesTrackMemoryEntity::class,
+        SubtitleOffsetEntity::class,
     ],
     version = 3,
     exportSchema = false,
@@ -49,6 +50,7 @@ abstract class VelvetDataDatabase : RoomDatabase() {
     abstract fun consumedTraktHistoryDao(): ConsumedTraktHistoryDao
     abstract fun syncMetadataDao(): SyncMetadataDao
     abstract fun seriesTrackMemoryDao(): SeriesTrackMemoryDao
+    abstract fun subtitleOffsetDao(): SubtitleOffsetDao
 
     companion object {
         const val DB_NAME = "velvet_data.db"
