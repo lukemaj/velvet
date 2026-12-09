@@ -383,91 +383,83 @@ class AppNavigatorTest {
     }
 
     @Test
-    fun manuallyPickingSecondOfTwoIdenticalMetadataDirectStreamsStartsSecondUrl() = runTest(main) {
+    fun duplicateAddonRowsSharingOneStreamMergeSubtitlesAndSurviveDetailsRoundTrip() = runTest(main) {
         val f = Fixture(backgroundScope, main)
-        val mirror1 = com.velvet.feature.api.SourceOption(
-            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
-            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
-            refreshKey = "harbor-same",
-        )
-        val mirror2 = mirror1.copy(
-            id = "s1",
-            stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"),
-        )
-        val mirror1v2 = mirror1.copy(id = "s0", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v2"))
-        val mirror2v2 = mirror2.copy(id = "s1", stream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
-        var playbackSources = listOf(mirror1, mirror2)
-        val base = f.real.data
-        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
-            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(mirror1, mirror2)
-            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
-                base.titles.playback(titleId, season, episode)?.copy(sources = playbackSources)
+        val subEn = com.velvet.core.model.ExternalSubtitle("en1", "eng", "https://subs.invalid/en.srt", label = "English")
+        val subPl = com.velvet.core.model.ExternalSubtitle("pl1", "pol", "https://subs.invalid/pl.vtt", label = "Polish")
+        var token = "v1"
+        val customClient = object : com.velvet.core.data.VelvetDataClient by f.client {
+            override val streams = object : com.velvet.core.data.StreamRepository by f.client.streams {
+                override suspend fun getStreams(type: String, id: String) = com.velvet.core.stremio.AddonFanOutResult(
+                    listOf(
+                        com.velvet.core.model.AddonStream(
+                            addonId = "other",
+                            addonName = "Other",
+                            name = "720p",
+                            source = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/720.mp4"),
+                        ),
+                        com.velvet.core.model.AddonStream(
+                            addonId = "harbor",
+                            addonName = "Harbor",
+                            name = "1080p",
+                            source = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/shared.mp4?token=$token"),
+                            subtitles = listOf(subEn),
+                        ),
+                        com.velvet.core.model.AddonStream(
+                            addonId = "harbor-subs",
+                            addonName = "Harbor",
+                            name = "1080p",
+                            source = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/shared.mp4?token=$token"),
+                            subtitles = listOf(subPl),
+                        ),
+                    ),
+                )
+            }
         }
-        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
-        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
+        val real = RealData(customClient, backgroundScope, io = main, work = main, local = com.velvet.tv.app.data.LocalData { true }, owner = f.owner)
+        val nav = AppNavigator(real.data, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!, account = customClient.account, real = real)
+        runCurrent()
 
-        // Open Details -> Source sheet -> pick the second identical-metadata stream -> Play.
+        // Details sees 2 merged options (720p + merged 1080p carrying BOTH external subtitles).
         nav.openDetails("movie:tt9000001")
         runCurrent()
+        val details = nav.top!!.state as com.velvet.feature.details.DetailsState
+        assertEquals("duplicate stream rows merged into one option", 2, details.sources.size)
+        assertEquals(
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            details.sources[1].externalSubtitles.map { it.url },
+        )
+
+        // Pick the merged 1080p option in Source sheet and press Play.
         nav.onKey(RemoteKey.Right) // Source button
-        nav.onKey(RemoteKey.Enter) // open Source sheet
-        nav.onKey(RemoteKey.Down)  // focus second mirror
-        nav.onKey(RemoteKey.Enter) // select second mirror
-        nav.onKey(RemoteKey.Left)  // Play button
+        nav.onKey(RemoteKey.Enter) // open sheet (already on best-ranked index 1, the merged 1080p)
+        nav.onKey(RemoteKey.Enter) // pick it
+        nav.onKey(RemoteKey.Left)  // Play
         nav.onKey(RemoteKey.Enter) // Play
         runCurrent()
 
-        val exactPlayer = nav.top!!.state as PlayerState
+        val player1 = nav.top!!.state as PlayerState
         assertEquals(
-            "unchanged list starts the second mirror's exact URL instead of the first",
-            "https://cdn.invalid/mirror2.mp4?token=v1",
-            (exactPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+            "player receives both external subtitles from merged duplicate rows",
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            player1.source?.externalSubtitles?.map { it.url },
         )
 
-        // Back on Details; both URLs rotate -> Play still matches the second mirror by occurrence.
+        // Back on Details: remembered choice stays on the merged row; after URL rotates and cache invalidates, Play still picks it with both subtitles.
         nav.onKey(RemoteKey.Back)
-        playbackSources = listOf(mirror1v2, mirror2v2)
+        assertEquals(1, details.sourceIndex)
+        token = "v2"
+        real.data.titles.invalidateSources("movie:tt9000001", null, null)
         nav.onKey(RemoteKey.Enter)
         runCurrent()
-        val rotatedPlayer = nav.top!!.state as PlayerState
+        val player2 = nav.top!!.state as PlayerState
         assertEquals(
-            "rotated URLs still match the second mirror among equal refresh keys",
-            "https://cdn.invalid/mirror2.mp4?token=v2",
-            (rotatedPlayer.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
+            "https://cdn.invalid/shared.mp4?token=v2",
+            (player2.source?.stream as? com.velvet.core.model.StreamSource.DirectHttp)?.url,
         )
-    }
-
-    @Test
-    fun pickingSecondRowWithSharedStreamKeepsSecondRowInsteadOfFirst() = runTest(main) {
-        val f = Fixture(backgroundScope, main)
-        val sharedStream = com.velvet.core.model.StreamSource.DirectHttp("https://cdn.invalid/shared.mp4")
-        val row0NoSubs = com.velvet.feature.api.SourceOption(
-            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
-            stream = sharedStream,
-            refreshKey = "shared-same-key",
+        assertEquals(
+            listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
+            player2.source?.externalSubtitles?.map { it.url },
         )
-        val row1WithSubs = row0NoSubs.copy(id = "s1")
-        val base = f.real.data
-        val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
-            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(row0NoSubs, row1WithSubs)
-            override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
-                base.titles.playback(titleId, season, episode)?.copy(sources = listOf(row0NoSubs, row1WithSubs))
-        }
-        val wrapped = com.velvet.feature.api.VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
-        val nav = AppNavigator(wrapped, playbackDeps = null, parentJob = backgroundScope.coroutineContext[Job]!!)
-
-        // Open Details -> Source sheet -> pick second row sharing the exact same stream -> Play.
-        nav.openDetails("movie:tt9000001")
-        runCurrent()
-        nav.onKey(RemoteKey.Right) // Source button
-        nav.onKey(RemoteKey.Enter) // open sheet
-        nav.onKey(RemoteKey.Down)  // row 1 (with subtitles)
-        nav.onKey(RemoteKey.Enter) // pick row 1
-        nav.onKey(RemoteKey.Left)  // Play button
-        nav.onKey(RemoteKey.Enter) // Play
-        runCurrent()
-
-        val player = nav.top!!.state as PlayerState
-        assertEquals("must start row 1 (index 1), not clobber back to row 0", "s1", player.source?.id)
     }
 }
