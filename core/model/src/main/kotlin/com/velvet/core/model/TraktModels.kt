@@ -74,6 +74,17 @@ data class TraktMediaIds(
             ?: slug?.takeIf { it.isNotBlank() }
             ?: "unknown"
 
+    /**
+     * The single canonical Stremio content id for a Trakt row: the IMDb `tt` id when present,
+     * else `tmdb:<n>` (then `trakt:<n>`, `tvdb:<n>` for rows Trakt cannot map to either).
+     * Slugs are never identities.
+     */
+    fun canonicalContentId(): String? =
+        imdb?.trim()?.takeIf { it.isNotEmpty() }
+            ?: tmdb?.let { "tmdb:$it" }
+            ?: trakt?.let { "trakt:$it" }
+            ?: tvdb?.let { "tvdb:$it" }
+
     override fun toString(): String =
         "TraktMediaIds(primary=${TelemetryRedactor.hashToken(primaryContentId())})"
 
@@ -155,6 +166,8 @@ data class TraktScrobbleResult(
     val historyId: Long? = null,
     val conflictWatchedAtEpochMs: Long? = null,
     val conflictExpiresAtEpochMs: Long? = null,
+    /** Trakt server clock from the response `Date` header (second precision), when present. */
+    val serverDateEpochMs: Long? = null,
 )
 
 @Serializable
@@ -166,6 +179,33 @@ data class TraktLastActivities(
     val episodesWatchedAtIso: String? = null,
     val listsUpdatedAtIso: String? = null,
 )
+
+/**
+ * Exact identity of a watchlist entry: the normalized media type (`movie` or `series`) plus the
+ * canonical Stremio content id the UI and addons use for that title. Lookups, toggles, queued
+ * Trakt intents and sync all match on this key only; Trakt ids are send data, never aliases.
+ */
+@Serializable
+data class WatchlistKey(
+    val type: String,
+    val contentId: String,
+) {
+    /** Stable string form used for Room primary keys and queue dedupe keys. */
+    val storageKey: String
+        get() = "$type|$contentId"
+
+    override fun toString(): String = "WatchlistKey(type=$type, id=${TelemetryRedactor.hashToken(contentId)})"
+
+    companion object {
+        fun normalizeType(raw: String): String = when (val t = raw.trim().lowercase()) {
+            "show", "series" -> "series"
+            else -> t
+        }
+
+        fun of(type: String, contentId: String): WatchlistKey =
+            WatchlistKey(type = normalizeType(type), contentId = contentId.trim())
+    }
+}
 
 @Serializable
 enum class WatchlistSource {
@@ -184,23 +224,9 @@ data class WatchlistItem(
     val listedAtEpochMs: Long = 0L,
     val source: WatchlistSource = WatchlistSource.TRAKT,
 ) {
-    /**
-     * Matches [contentId] against the item's primary [id] and all known [TraktMediaIds] aliases
-     * (IMDb, TMDB, Trakt, TVDB, or slug) so bookmark lookups work across provider ID formats.
-     */
-    fun matchesContentId(contentId: String): Boolean {
-        val trimmed = contentId.trim()
-        if (trimmed.isEmpty()) return false
-        if (id.equals(trimmed, ignoreCase = true)) return true
-        val queryIds = TraktMediaIds.fromContentId(trimmed)
-        if (queryIds.hasAnyTraktMappableId()) {
-            if (ids.matches(queryIds)) return true
-            val itemParsedIds = TraktMediaIds.fromContentId(id)
-            if (itemParsedIds.hasAnyTraktMappableId() && itemParsedIds.matches(queryIds)) return true
-        }
-        if (!ids.slug.isNullOrBlank() && ids.slug.equals(trimmed, ignoreCase = true)) return true
-        return false
-    }
+    /** Exact watchlist identity: (normalized type, canonical Stremio content id). */
+    val key: WatchlistKey
+        get() = WatchlistKey.of(type, id)
 
     override fun toString(): String =
         "WatchlistItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, source=$source)"
@@ -355,37 +381,68 @@ object WatchlistSyncEngine {
         )
     }
 
+    /**
+     * Maps each Trakt watchlist row to exactly one canonical [WatchlistKey]:
+     * - By default the IMDb `tt` id, else `tmdb:<n>` (see [TraktMediaIds.canonicalContentId]), with the
+     *   row's own type, so a movie and a show sharing a TMDB number never collide.
+     * - A row instead keeps the id of a Velvet-known entry in [knownLocal] when exactly one entry of the
+     *   same type was sent to Trakt with ids naming that row (a title bookmarked under `tmdb:<n>` stays
+     *   bookmarked under that id after Trakt reports its IMDb id). This runs only here, at sync time,
+     *   to pick the row's single id; lookups and toggles never match across ids.
+     * The returned rows carry Trakt's full ids as send data for later removals. Rows without any
+     * canonical id are dropped; duplicate keys keep the first row.
+     */
+    fun canonicalizeTraktWatchlist(
+        traktRows: List<WatchlistItem>,
+        knownLocal: List<WatchlistItem>,
+    ): List<WatchlistItem> {
+        val result = LinkedHashMap<WatchlistKey, WatchlistItem>()
+        for (row in traktRows) {
+            val rowType = WatchlistKey.normalizeType(row.type)
+            val identified = knownLocal.filter { local ->
+                local.key.type == rowType &&
+                    local.ids.hasAnyTraktMappableId() &&
+                    local.ids.matches(row.ids)
+            }
+            val canonicalId = identified.singleOrNull()?.id
+                ?: row.ids.canonicalContentId()
+                ?: continue
+            val canonical = row.copy(id = canonicalId, type = rowType, source = WatchlistSource.TRAKT)
+            result.putIfAbsent(canonical.key, canonical)
+        }
+        return result.values.toList()
+    }
+
+    /**
+     * Decides which Velvet-added Stremio mirrors to tombstone after an external Trakt removal.
+     * [traktWatchlist] must already be canonicalized. A mirror stays when its own key is on Trakt,
+     * when it is [protectedKeys] (a pending or just-sent Velvet intent), or, conservatively, when a
+     * same-type Trakt row still carries the exact ids Velvet sent for it. Only unwatched mirrors are
+     * removed, so Stremio watch history is never deleted.
+     */
     fun reconcileExternalTraktWatchlist(
         traktWatchlist: List<WatchlistItem>,
         localLibrary: Map<String, StremioLibraryItem>,
         velvetAddedMirrorIds: Set<String>,
         nowEpochMs: Long,
-        pendingTraktAddIds: Set<String> = emptySet(),
+        protectedKeys: Set<WatchlistKey> = emptySet(),
         velvetMirrorMatchedIds: Map<String, TraktMediaIds> = emptyMap(),
     ): ExternalTraktReconciliation {
         val mirrorRemovals = mutableListOf<StremioLibraryItem>()
         val remainingMirrors = LinkedHashSet<String>()
-
-        fun isPresentInTraktWatchlist(mirrorId: String, libraryItem: StremioLibraryItem?): Boolean {
-            val storedIds = velvetMirrorMatchedIds[mirrorId]
-            val parsedIds = TraktMediaIds.fromContentId(mirrorId)
-            val mirrorType = normalizeMediaType(libraryItem?.type)
-            return traktWatchlist.any { traktItem ->
-                val sameType = mirrorType == null || mirrorType == normalizeMediaType(traktItem.type)
-                sameType && (
-                    traktItem.id == mirrorId ||
-                        (storedIds != null && storedIds.hasAnyTraktMappableId() && storedIds.matches(traktItem.ids)) ||
-                        (parsedIds.hasAnyTraktMappableId() && parsedIds.matches(traktItem.ids))
-                    )
-            }
-        }
+        val traktKeys = traktWatchlist.map { it.key }.toSet()
 
         for (mirrorId in velvetAddedMirrorIds) {
             val existing = localLibrary[mirrorId]
-            val isStillPendingAdd = mirrorId in pendingTraktAddIds
-            if (isStillPendingAdd || isPresentInTraktWatchlist(mirrorId, existing)) {
+            if (existing == null) continue
+            val mirrorKey = WatchlistKey.of(existing.type, mirrorId)
+            val sentIds = velvetMirrorMatchedIds[mirrorId]
+            val stillOnTrakt = mirrorKey in traktKeys ||
+                (sentIds != null && sentIds.hasAnyTraktMappableId() &&
+                    traktWatchlist.any { it.key.type == mirrorKey.type && sentIds.matches(it.ids) })
+            if (mirrorKey in protectedKeys || stillOnTrakt) {
                 remainingMirrors.add(mirrorId)
-            } else if (existing != null && !existing.removed && !existing.hasWatchProgressOrHistory) {
+            } else if (!existing.removed && !existing.hasWatchProgressOrHistory) {
                 mirrorRemovals.add(
                     existing.copy(
                         removed = true,
@@ -401,12 +458,6 @@ object WatchlistSyncEngine {
             stremioMirrorRemovals = mirrorRemovals,
             remainingVelvetMirrorIds = remainingMirrors,
         )
-    }
-
-    private fun normalizeMediaType(raw: String?): String? = when (raw?.trim()?.lowercase()) {
-        "movie" -> "movie"
-        "series", "show" -> "series"
-        else -> null
     }
 
     fun fallbackWatchlistFromStremioLibrary(

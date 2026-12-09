@@ -561,28 +561,52 @@ class M2DomainLogicTest {
     }
 
     @Test
-    fun round14_watchlistItemMatchesContentIdAcrossAllTraktAliases() {
-        val item = WatchlistItem(
-            id = "tt0137523",
+    fun round15_watchlistCanonicalKeyIsTypeAndOneIdAndTraktRowsMapToExactlyOneKey() {
+        // A movie and a show sharing TMDB number 550 are different keys.
+        assertFalse(WatchlistKey.of("movie", "tmdb:550") == WatchlistKey.of("series", "tmdb:550"))
+        assertEquals(WatchlistKey.of("series", "tt1"), WatchlistKey.of("show", "tt1"))
+
+        val movieRow = WatchlistItem(
+            id = "placeholder",
             type = "movie",
-            title = "Synthetic Alias Movie",
-            ids = TraktMediaIds(
-                imdb = "tt0137523",
-                tmdb = 550L,
-                trakt = 100L,
-                tvdb = 200L,
-                slug = "synthetic-alias-movie",
-            ),
-            source = WatchlistSource.TRAKT,
+            title = "Movie",
+            ids = TraktMediaIds(imdb = "tt0137523", tmdb = 550L, trakt = 100L, slug = "synthetic-movie"),
         )
-        assertTrue(item.matchesContentId("tt0137523"))
-        assertTrue(item.matchesContentId("TT0137523"))
-        assertTrue(item.matchesContentId("tmdb:550"))
-        assertTrue(item.matchesContentId("trakt:100"))
-        assertTrue(item.matchesContentId("tvdb:200"))
-        assertTrue(item.matchesContentId("synthetic-alias-movie"))
-        assertFalse(item.matchesContentId("tmdb:999"))
-        assertFalse(item.matchesContentId("tt9999999"))
-        assertFalse(item.matchesContentId(""))
+        val showRow = WatchlistItem(
+            id = "placeholder",
+            type = "series",
+            title = "Show",
+            ids = TraktMediaIds(tmdb = 550L, trakt = 200L, slug = "synthetic-show"),
+        )
+        val slugOnly = WatchlistItem(id = "x", type = "movie", title = "Slug", ids = TraktMediaIds(slug = "only-slug"))
+        val mapped = WatchlistSyncEngine.canonicalizeTraktWatchlist(
+            traktRows = listOf(movieRow, showRow, slugOnly),
+            knownLocal = emptyList(),
+        )
+        assertEquals(
+            listOf(WatchlistKey.of("movie", "tt0137523"), WatchlistKey.of("series", "tmdb:550")),
+            mapped.map { it.key },
+        )
+        // Trakt ids are kept as send data on the canonical row.
+        assertEquals(100L, mapped.first().ids.trakt)
+
+        // A Velvet-known entry bookmarked under tmdb:550 keeps that id when exactly one same-type
+        // local entry was sent with ids naming the Trakt row; the show is unaffected.
+        val localTmdbMovie = WatchlistItem(id = "tmdb:550", type = "movie", title = "Movie", ids = TraktMediaIds(tmdb = 550L))
+        val learned = WatchlistSyncEngine.canonicalizeTraktWatchlist(
+            traktRows = listOf(movieRow, showRow),
+            knownLocal = listOf(localTmdbMovie),
+        )
+        assertEquals(
+            listOf(WatchlistKey.of("movie", "tmdb:550"), WatchlistKey.of("series", "tmdb:550")),
+            learned.map { it.key },
+        )
+        // Two local entries naming the same row are ambiguous: the default IMDb id wins.
+        val localImdbMovie = WatchlistItem(id = "tt0137523", type = "movie", title = "Movie", ids = TraktMediaIds(imdb = "tt0137523"))
+        val ambiguous = WatchlistSyncEngine.canonicalizeTraktWatchlist(
+            traktRows = listOf(movieRow),
+            knownLocal = listOf(localTmdbMovie, localImdbMovie),
+        )
+        assertEquals(listOf(WatchlistKey.of("movie", "tt0137523")), ambiguous.map { it.key })
     }
 }

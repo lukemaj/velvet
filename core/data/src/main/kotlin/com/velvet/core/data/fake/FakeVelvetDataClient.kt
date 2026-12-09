@@ -7,6 +7,7 @@ import com.velvet.core.data.LibrarySyncOutcome
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.MetaRepository
 import com.velvet.core.data.OfflineQueueFlushResult
+import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.data.ScrobbleExecutionResult
 import com.velvet.core.data.SearchRepository
 import com.velvet.core.data.StreamRepository
@@ -54,6 +55,7 @@ import com.velvet.core.model.TraktScrobbleResult
 import com.velvet.core.model.TraktToken
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
+import com.velvet.core.model.WatchlistKey
 import com.velvet.core.model.WatchlistSource
 import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.core.stremio.ServerHealth
@@ -61,6 +63,7 @@ import com.velvet.core.stremio.TraktDevicePollResult
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 
 /**
@@ -79,6 +82,8 @@ class FakeVelvetDataClient(
     private val fakePersonalLists = MutableStateFlow(samplePersonalLists())
     private val fakePersonalListItems = MutableStateFlow(samplePersonalListItems())
     private var fakeRemoteServerConfig: RemoteServerConfig? = null
+    /** Mirrors the real client's account-session generation: sign-in or sign-out kills open handles. */
+    private var fakeSessionGeneration: Long = 0L
     private val devicePollAttempts = mutableMapOf<String, Int>()
 
     private val fakeAccountState = MutableStateFlow(
@@ -192,39 +197,69 @@ class FakeVelvetDataClient(
         override suspend fun syncWithRemote(): LibrarySyncOutcome =
             LibrarySyncOutcome(syncedRemoteCount = 0)
 
-        private val fakeLastPositions = mutableMapOf<String, Long>()
+        private inner class FakePlay(
+            val handle: PlaySessionHandle,
+            var lastPositionMs: Long? = null,
+            var newPlayPending: Boolean = handle.isNewPlay,
+            var closed: Boolean = false,
+        )
+
+        private val fakePlays = mutableMapOf<Long, FakePlay>()
+        private var nextFakePlayId = 0L
         private val fakeExplicitlyMarkedWatched = mutableSetOf<String>()
 
-        override suspend fun recordPlaybackProgress(
+        private fun liveFakePlay(handle: PlaySessionHandle): Pair<FakePlay?, LibraryWriteResult?> {
+            if (handle.accountSessionGeneration != fakeSessionGeneration) return null to LibraryWriteResult.SessionChanged
+            val play = fakePlays[handle.id] ?: return null to LibraryWriteResult.NotSaved("play_session_closed")
+            return play to null
+        }
+
+        override suspend fun openPlaySession(
             item: MetaPreview,
+            videoId: String?,
+            isNewPlay: Boolean,
+        ): PlaySessionHandle {
+            val resolvedVideoId = videoId ?: fakeLibrary.value[item.id]?.state?.videoId ?: item.id
+            fakePlays.entries.removeAll { it.value.handle.item.id == item.id }
+            val handle = PlaySessionHandle(
+                id = ++nextFakePlayId,
+                accountSessionGeneration = fakeSessionGeneration,
+                item = item,
+                videoId = resolvedVideoId,
+                isNewPlay = isNewPlay,
+            )
+            fakePlays[handle.id] = FakePlay(handle)
+            if (isNewPlay) fakeExplicitlyMarkedWatched.remove("${item.id}|$resolvedVideoId")
+            return handle
+        }
+
+        override suspend fun recordPlaybackProgress(
+            handle: PlaySessionHandle,
             positionMs: Long,
             durationMs: Long,
-            videoId: String?,
             isSeek: Boolean,
-            isNewPlaySession: Boolean,
         ): LibraryWriteResult {
+            val (play, refused) = liveFakePlay(handle)
+            if (play == null) return refused!!
+            if (play.closed) return LibraryWriteResult.NotSaved("play_session_closed")
+            val item = handle.item
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
-            val targetVideoId = videoId ?: existing?.state?.videoId ?: item.id
             val orderedIds = metaById[item.id]?.videos?.map { it.id }.orEmpty()
-            val posKey = "${item.id}|$targetVideoId"
-            if (isNewPlaySession || (existing?.state?.videoId != null && existing.state.videoId != targetVideoId)) {
-                fakeExplicitlyMarkedWatched.remove(posKey)
-            }
-            val prevPos = if (isNewPlaySession) null else fakeLastPositions[posKey]
             val result = LibraryProgressCalculator.applyProgress(
                 prevState = existing?.state ?: LibraryItemState(),
-                previousPlaybackPositionMs = prevPos,
+                previousPlaybackPositionMs = play.lastPositionMs,
                 positionMs = positionMs,
                 durationMs = durationMs,
-                videoId = targetVideoId,
+                videoId = handle.videoId,
                 nowEpochMs = now,
                 orderedVideoIds = orderedIds,
                 isSeek = isSeek,
-                isNewPlaySession = isNewPlaySession,
+                isNewPlaySession = play.newPlayPending,
             )
-            fakeLastPositions[posKey] = result.lastPlaybackPositionMs
+            play.newPlayPending = false
+            play.lastPositionMs = result.lastPlaybackPositionMs
             current[item.id] = (existing ?: StremioLibraryItem(
                 id = item.id,
                 name = item.name,
@@ -243,17 +278,21 @@ class FakeVelvetDataClient(
         }
 
         override suspend fun finishPlaybackSession(
-            item: MetaPreview,
+            handle: PlaySessionHandle,
             positionMs: Long,
             durationMs: Long,
-            videoId: String?,
         ): LibraryWriteResult {
+            val (play, refused) = liveFakePlay(handle)
+            if (play == null) return refused!!
+            if (play.closed) return LibraryWriteResult.Saved
+            val item = handle.item
             val current = fakeLibrary.value.toMutableMap()
-            val existing = current[item.id] ?: return LibraryWriteResult.Saved
+            val existing = current[item.id] ?: run {
+                play.closed = true
+                return LibraryWriteResult.Saved
+            }
             val now = existing.mtimeEpochMs + 1000L
-            val targetVideoId = videoId ?: existing.state.videoId ?: item.id
-            val posKey = "${item.id}|$targetVideoId"
-            fakeLastPositions.remove(posKey)
+            val posKey = "${item.id}|${handle.videoId}"
             val explicitMark = fakeExplicitlyMarkedWatched.remove(posKey)
             val ended = LibraryProgressCalculator.applyPlaybackEnded(
                 prevState = existing.state,
@@ -261,10 +300,12 @@ class FakeVelvetDataClient(
                 durationMs = durationMs,
                 nowEpochMs = now,
                 explicitlyMarkedWatchedInPlay = explicitMark,
-                videoId = targetVideoId,
+                videoId = handle.videoId,
+                isNewPlaySession = play.newPlayPending,
             )
             current[item.id] = existing.copy(mtimeEpochMs = now, state = ended)
             fakeLibrary.value = current
+            play.closed = true
             return LibraryWriteResult.Saved
         }
 
@@ -352,35 +393,46 @@ class FakeVelvetDataClient(
     override val watchlist: WatchlistRepository = object : WatchlistRepository {
         override fun observeWatchlist(): Flow<List<WatchlistItem>> = fakeWatchlist
 
-        override fun observeIsOnWatchlist(id: String): Flow<Boolean> =
-            fakeWatchlist.map { list -> list.any { it.matchesContentId(id) } }
+        override fun observeIsOnWatchlist(type: String, id: String): Flow<Boolean> {
+            val key = WatchlistKey.of(type, id)
+            return fakeWatchlist.map { list -> list.any { it.key == key } }
+        }
 
-        override fun observePersonalLists(): Flow<List<PersonalList>> = fakePersonalLists
+        // Personal lists come from Trakt: nothing is shown while Trakt is disconnected.
+        override fun observePersonalLists(): Flow<List<PersonalList>> =
+            combine(fakeAccountState, fakePersonalLists) { account, lists ->
+                if (account.traktConnected) lists else emptyList()
+            }
 
         override fun observeHomePersonalLists(): Flow<List<PersonalList>> =
-            fakePersonalLists.map { list -> list.filter { it.enabledOnHome } }
+            observePersonalLists().map { list -> list.filter { it.enabledOnHome } }
 
         override fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>> =
-            fakePersonalListItems.map { map -> map[listId].orEmpty() }
+            combine(fakeAccountState, fakePersonalListItems) { account, map ->
+                if (account.traktConnected) map[listId].orEmpty() else emptyList()
+            }
 
         override suspend fun toggleWatchlist(
             item: MetaPreview,
             add: Boolean,
             explicitIds: TraktMediaIds?,
         ): WatchlistToggleResult {
-            val ids = explicitIds?.takeIf { it.hasAnyTraktMappableId() }
+            val key = WatchlistKey.of(item.type, item.id)
+            val stored = fakeWatchlist.value.firstOrNull { it.key == key }
+            val ids = (if (!add) stored?.ids?.takeIf { it.hasAnyTraktMappableId() } else null)
+                ?: explicitIds?.takeIf { it.hasAnyTraktMappableId() }
                 ?: TraktMediaIds.fromContentId(item.id)
             if (fakeAccountState.value.traktConnected && !ids.hasAnyTraktMappableId()) {
                 return WatchlistToggleResult.UnmappedForTrakt(item.id)
             }
             val current = fakeWatchlist.value.toMutableList()
-            current.removeAll { it.matchesContentId(item.id) || (ids.hasAnyTraktMappableId() && it.ids.matches(ids)) }
+            current.removeAll { it.key == key }
             if (add) {
                 current.add(
                     0,
                     WatchlistItem(
-                        id = item.id,
-                        type = item.type,
+                        id = key.contentId,
+                        type = key.type,
                         title = item.name,
                         poster = item.poster,
                         ids = ids,
@@ -502,6 +554,7 @@ class FakeVelvetDataClient(
         )
 
         override suspend fun pollStremioQrLogin(code: String): Boolean {
+            fakeSessionGeneration++
             fakeAccountState.value = fakeAccountState.value.copy(
                 stremioSignedIn = true,
                 stremioUser = StremioUser(id = "user_demo", traktLinked = false),
@@ -511,11 +564,13 @@ class FakeVelvetDataClient(
 
         override suspend fun signInStremioWithPassword(email: String, password: String): StremioUser {
             val user = StremioUser(id = "user_demo", traktLinked = false)
+            fakeSessionGeneration++
             fakeAccountState.value = fakeAccountState.value.copy(stremioSignedIn = true, stremioUser = user)
             return user
         }
 
         override suspend fun signOutStremio() {
+            fakeSessionGeneration++
             fakeLibrary.value = emptyMap()
             fakeAccountState.value = fakeAccountState.value.copy(stremioSignedIn = false, stremioUser = null)
         }

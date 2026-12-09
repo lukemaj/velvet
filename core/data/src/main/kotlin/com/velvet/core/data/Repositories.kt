@@ -29,6 +29,28 @@ import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
 import kotlinx.coroutines.flow.Flow
 
+/**
+ * One play of one video, bound to the Stremio account session that was current when
+ * [LibraryRepository.openPlaySession] returned it. Opaque to callers; obtain a new handle for
+ * every play.
+ */
+class PlaySessionHandle internal constructor(
+    internal val id: Long,
+    internal val accountSessionGeneration: Long,
+    val item: MetaPreview,
+    val videoId: String,
+    val isNewPlay: Boolean,
+) {
+    override fun toString(): String = "PlaySessionHandle(id=$id, isNewPlay=$isNewPlay)"
+}
+
+/**
+ * A credential change could not be persisted to disk. Nothing changed: the previous account
+ * session stays active in memory and after a restart, so the UI can report the failure and retry.
+ */
+class CredentialsNotPersistedException(val operation: String) :
+    IllegalStateException("credentials_not_persisted:$operation")
+
 data class LibrarySyncOutcome(
     val syncedRemoteCount: Int,
 )
@@ -129,33 +151,49 @@ interface LibraryRepository {
     fun observeItem(id: String): Flow<StremioLibraryItem?>
     suspend fun syncWithRemote(): LibrarySyncOutcome
     /**
-     * Records live playback progress for [item].
+     * Opens one play of one video and binds it to the current Stremio account session.
      *
      * Player contract:
-     * - Pass `isNewPlaySession = true` on the opening tick of a fresh play/rewatch so prior play
-     *   state (`timeWatched`, `flaggedWatched`, `timeOffset`) resets cleanly for the new session
-     *   (persisted across opening network failures until the first write succeeds).
+     * - Call once per play (fresh play, rewatch, or resume) and pass the returned handle to every
+     *   [recordPlaybackProgress] and the final [finishPlaybackSession] of that play.
+     * - Pass `isNewPlay = true` for a fresh play or rewatch so prior play state (`timeWatched`,
+     *   `flaggedWatched`, `timeOffset`) resets at the play's first successful write; pass `false`
+     *   to resume.
+     * - [videoId] is the episode id for series; `null` resolves to the cached row's video, else
+     *   `item.id`. Switching episode means opening a new handle.
+     * - Opening a handle supersedes any earlier handle for the same `item.id`.
+     * - A handle opened before a sign-out or account switch is dead: its writes return
+     *   [LibraryWriteResult.SessionChanged] with no network call, and any metadata fetch or cache
+     *   write it started commits only while that account session is unchanged.
+     */
+    suspend fun openPlaySession(
+        item: MetaPreview,
+        videoId: String? = null,
+        isNewPlay: Boolean = false,
+    ): PlaySessionHandle
+    /**
+     * Records live playback progress for the play behind [handle].
+     *
      * - Pass `isSeek = true` on EVERY user seek (especially backward jumps/rewinds): a backward
      *   position jump without `isSeek = true` keeps the previous higher `timeOffsetMs` resume
      *   offset to preserve monotonic progress across normal ticks and unload.
+     * - Returns [LibraryWriteResult.NotSaved] `("play_session_closed")` for a finished or
+     *   superseded handle, without a network call.
      */
     suspend fun recordPlaybackProgress(
-        item: MetaPreview,
+        handle: PlaySessionHandle,
         positionMs: Long,
         durationMs: Long,
-        videoId: String? = null,
         isSeek: Boolean = false,
-        isNewPlaySession: Boolean = false,
     ): LibraryWriteResult
     /**
-     * Finalizes the active playback session on player unload/stop (idempotent per play session).
-     * Applies any pending new-session reset if no earlier progress write succeeded.
+     * Finalizes the play behind [handle] on player unload/stop. Idempotent: once a finish commits,
+     * later finishes on the same handle return [LibraryWriteResult.Saved] without a network call.
      */
     suspend fun finishPlaybackSession(
-        item: MetaPreview,
+        handle: PlaySessionHandle,
         positionMs: Long,
         durationMs: Long,
-        videoId: String? = null,
     ): LibraryWriteResult
     suspend fun markWatched(
         item: MetaPreview,
@@ -173,7 +211,8 @@ interface LibraryRepository {
 
 interface WatchlistRepository {
     fun observeWatchlist(): Flow<List<WatchlistItem>>
-    fun observeIsOnWatchlist(id: String): Flow<Boolean>
+    /** Exact membership of ([type], [id]); `show` and `series` are the same type. No id aliases. */
+    fun observeIsOnWatchlist(type: String, id: String): Flow<Boolean>
     fun observePersonalLists(): Flow<List<PersonalList>>
     fun observeHomePersonalLists(): Flow<List<PersonalList>>
     fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>>
@@ -221,11 +260,13 @@ interface AccountRepository {
     suspend fun startStremioQrLogin(): StremioQrLinkCode
     suspend fun pollStremioQrLogin(code: String): Boolean
     suspend fun signInStremioWithPassword(email: String, password: String): StremioUser
+    /** Throws [CredentialsNotPersistedException] (signed-in state unchanged) when the sign-out cannot be persisted. */
     suspend fun signOutStremio()
     suspend fun refreshAddons(): List<AddonDescriptor>
     suspend fun configureTraktCredentials(credentials: TraktClientCredentials)
     suspend fun startTraktDeviceAuth(): TraktDeviceCode
     suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult
+    /** Throws [CredentialsNotPersistedException] (still connected) when the token removal cannot be persisted. */
     suspend fun disconnectTrakt()
     suspend fun getRemoteServerConfig(): RemoteServerConfig?
     suspend fun setRemoteServerConfig(config: RemoteServerConfig)
