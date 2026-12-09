@@ -323,6 +323,8 @@ class ShiftedTextRendererTest {
             assertEquals("at $second s", listOf("S$second"), shown())
         }
         assertTrue("peak $peak over the $cap cap", peak <= cap)
+        assertEquals("the current track is never dropped", 1, renderer.heldTracks.size)
+        assertEquals("each cue decoded once, when shown, never while read ahead", 1_200, renderer.decodedSamples)
 
         // Seek back into the dropped range: here the stream delivers the cue spanning the seek
         // point again, so it shows once re-delivered (a container may not; see the class doc).
@@ -333,6 +335,22 @@ class ShiftedTextRendererTest {
         renderer.render(105_500_000, 0)
         assertEquals(listOf("S105"), shown())
         assertTrue("after the seek ${renderer.heldBytes} over the cap", renderer.heldBytes <= cap)
+    }
+
+    @Test
+    fun aLongRunningSignDoesNotBlockEvictionOrHideLaterDialogue() {
+        // ASS-like merging track: one sign on screen for ten minutes and a 1.15 KB line every second,
+        // everything buffered, a cap of about 85 lines.
+        val payload = "x".repeat(200)
+        val cues = listOf(Sample("sign", 0, 600_000)) + (1 until 600).map { Sample("D$it $payload", it * 1_000L, 1_000) }
+        val output = RecordingOutput()
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, source = MimeTypes.TEXT_SSA)
+        val renderer = started(format, CuesStream(format, cues), cap = 96L * 1024, output = output)
+        for (second in 1 until 400) {
+            renderer.render(second * 1_000_000L + 500_000, 0)
+            assertEquals("at $second s", listOf("sign", "D$second"), output.onScreen.map { it.substringBefore(' ') })
+            assertTrue(renderer.heldBytes <= 96L * 1024)
+        }
     }
 
     @Test

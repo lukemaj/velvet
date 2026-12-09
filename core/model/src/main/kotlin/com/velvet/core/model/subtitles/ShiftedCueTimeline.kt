@@ -25,7 +25,10 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
         /** Null when the source gave no end: the entry lasts until the next one starts. */
         val endUs: Long?,
         val cues: List<T>,
-    )
+    ) {
+        /** Where the entry ended when the next one, which ended it, was removed. */
+        internal var cutUs: Long? = null
+    }
 
     private val entries = ArrayList<Entry<T>>()
 
@@ -77,22 +80,32 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
     }
 
     /**
-     * Removes and returns the earliest entry when it ended at or before [positionUs] with [offsetUs]
-     * applied, so it is off screen and behind the playhead; null otherwise. Removing from the front
-     * never changes how later entries end.
+     * Entries that ended at or before [positionUs] with [offsetUs] applied, so off screen and behind
+     * the playhead, wherever they are in the timeline; furthest behind first. A long-running entry
+     * does not shield later ones that already ended.
      */
-    fun removeEarliestEndedBy(positionUs: Long, offsetUs: Long): Entry<T>? {
-        if (entries.isEmpty()) return null
-        val end = endOf(0) ?: return null
-        return if (end <= positionUs - offsetUs) entries.removeAt(0) else null
+    fun endedBy(positionUs: Long, offsetUs: Long): List<Entry<T>> {
+        val t = positionUs - offsetUs
+        return entries.indices
+            .mapNotNull { i -> endOf(i)?.takeIf { it <= t }?.let { end -> end to entries[i] } }
+            .sortedBy { it.first }
+            .map { it.second }
     }
 
+    /** Entries starting after [timeUs] (renderer time, no offset), latest first. */
+    fun startingAfter(timeUs: Long): List<Entry<T>> = entries.filter { it.startUs > timeUs }.asReversed()
+
     /**
-     * Removes and returns the latest entry when it starts after [timeUs] (renderer time, no offset);
-     * null otherwise. Used for entries read before a backward seek, which the source delivers again.
+     * Removes [entry]. The entry before it keeps the end it had, even when [entry] was what ended
+     * it, so removing never brings an earlier cue back on screen.
      */
-    fun removeLatestStartingAfter(timeUs: Long): Entry<T>? =
-        if (entries.isNotEmpty() && entries.last().startUs > timeUs) entries.removeAt(entries.lastIndex) else null
+    fun remove(entry: Entry<T>): Boolean {
+        val index = entries.indexOf(entry)
+        if (index < 0) return false
+        if (index > 0) entries[index - 1].let { previous -> previous.cutUs = endOf(index - 1) }
+        entries.removeAt(index)
+        return true
+    }
 
     fun clear() = entries.clear()
 
@@ -107,9 +120,10 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
     private fun endOf(index: Int): Long? {
         val entry = entries[index]
         val nextStart = entries.getOrNull(index + 1)?.startUs
-        return when (mode) {
+        val end = when (mode) {
             Mode.REPLACE -> listOfNotNull(entry.endUs, nextStart).minOrNull()
             Mode.MERGE -> entry.endUs ?: nextStart
         }
+        return listOfNotNull(end, entry.cutUs).minOrNull()
     }
 }

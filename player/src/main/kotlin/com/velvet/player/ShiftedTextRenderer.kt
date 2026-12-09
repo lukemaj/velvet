@@ -252,14 +252,28 @@ class ShiftedTextRenderer(
             total -= size
         }
         // Cues read before a seek back and not read again yet: reading on delivers them again.
-        while (total > limit && track.readUntilUs != C.TIME_UNSET) {
-            drop(track.timeline.removeLatestStartingAfter(track.readUntilUs) ?: break)
+        if (track.readUntilUs != C.TIME_UNSET) {
+            for (entry in track.timeline.startingAfter(track.readUntilUs)) {
+                if (total <= limit) break
+                if (track.timeline.remove(entry)) drop(entry)
+            }
         }
-        // Then the oldest behind the (shifted) playhead; text tracks keep at least the last minute.
+        // Then every cue that ended behind the (shifted) playhead, furthest first, wherever it is:
+        // a long-running sign does not shield later dialogue. Text keeps at least the last minute.
         val keepBehindUs = if (track.bitmap || !keepTextMinute) 0L else TEXT_HISTORY_KEPT_US
-        while (total > limit) {
-            drop(track.timeline.removeEarliestEndedBy(positionUs - keepBehindUs, offsetUs) ?: break)
+        for (entry in track.timeline.endedBy(positionUs - keepBehindUs, offsetUs)) {
+            if (total <= limit) break
+            if (track.timeline.remove(entry)) drop(entry)
         }
+    }
+
+    /** Samples decoded so far; each is decoded when it comes on screen, never while read ahead. */
+    internal var decodedSamples = 0
+        private set
+
+    private fun decodeCues(sample: EncodedCues): List<Cue> {
+        decodedSamples++
+        return cueDecoder.decode(sample.timeUs, sample.bytes, 0, sample.bytes.size).cues
     }
 
     /** The cue duration from an encoded sample, without decoding its cues (and bitmaps). */
@@ -281,7 +295,7 @@ class ShiftedTextRenderer(
         lastOutput = active
         val cues = active.flatMap { entry ->
             entry.cues.flatMap { sample ->
-                sample.decoded ?: cueDecoder.decode(sample.timeUs, sample.bytes, 0, sample.bytes.size).cues.also { sample.decoded = it }
+                sample.decoded ?: decodeCues(sample).also { sample.decoded = it }
             }
         }
         val group = CueGroup(cues, rendererTimeUs - streamOffsetUs)

@@ -105,6 +105,21 @@ class ShiftedCueTimelineTest {
         assertEquals(3, t.size)
     }
 
+    @Test
+    fun removingAnyExpiredEntryKeepsTheOthersEndsAndALongSignDoesNotShieldThem() {
+        val replace = timeline(REPLACE, listOf(Sample("A", 0, null), Sample("B", 10_000, null), Sample("C", 20_000, null)))
+        assertEquals(listOf("A", "B"), replace.endedBy(25_000_000, 0).flatMap { it.cues })
+        replace.remove(replace.endedBy(25_000_000, 0).last()) // B only
+        // A keeps ending at 10 s; without that it would run on until C.
+        assertEquals(emptyList<String>(), replace.activeAt(15_000_000, 0).flatMap { it.cues })
+        assertEquals(listOf("C"), replace.activeAt(21_000_000, 0).flatMap { it.cues })
+
+        val merge = timeline(MERGE, listOf(Sample("sign", 0, 600_000), Sample("D1", 1_000, 1_000), Sample("D2", 3_000, 1_000)))
+        assertEquals(listOf("D1", "D2"), merge.endedBy(5_000_000, 0).flatMap { it.cues })
+        assertEquals(listOf("D1"), merge.endedBy(5_000_000, 2_500_000).flatMap { it.cues })
+        assertEquals(listOf("D2"), merge.startingAfter(2_000_000).flatMap { it.cues })
+    }
+
     private data class Change(val name: String, val mode: ShiftedCueTimeline.Mode, val samples: List<Sample>, val positionMs: Long, val offsetMs: Long, val expectedMs: Long?)
 
     @Test
