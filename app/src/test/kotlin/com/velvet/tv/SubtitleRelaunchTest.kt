@@ -416,4 +416,38 @@ class SubtitleRelaunchTest {
         shadowOf(Looper.getMainLooper()).idle()
         org.junit.Assert.assertNull("idle manual-input activity must not start playback on return", prepareLine())
     }
+
+    @Test
+    fun roomBackedRestartAfterOnStopPreservesFixtureWindowTailAndTelemetryExtras() {
+        DebugConfigStore(context).saveLastContentKey("fx")
+        seedResume(20_000L)
+        val launchIntent = Intent(context, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_FIXTURE_ID, "bench_a1")
+            .putExtra(MainActivity.EXTRA_WINDOW_SEC, 180)
+            .putExtra(MainActivity.EXTRA_TAIL_SEC, 12)
+            .putExtra(MainActivity.EXTRA_TELEMETRY_ENABLED, true)
+            .putExtra(MainActivity.EXTRA_SUBTITLES_ENABLED, true)
+            .putExtra(MainActivity.EXTRA_SUBTITLE_LANG, "pl")
+        val launched = Robolectric.buildActivity(MainActivity::class.java, launchIntent).setup()
+        waitFor { prepareLine() != null }
+        // Viewer toggles subtitles off before Home; restart must keep fixture/window/tail/telemetry AND toggled subs.
+        launched.get().onKeyDown(KeyEvent.KEYCODE_DPAD_UP, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
+        launched.pause().stop()
+        seedResume(35_000L)
+        ShadowLog.clear()
+
+        launched.start().resume()
+        waitFor { prepareLine() != null }
+
+        val prepare = prepareLine().orEmpty()
+        assertTrue("Room-backed restart must keep fixtureId bench_a1: $prepare", prepare.contains("fixture=bench_a1"))
+        assertTrue("Room-backed restart must resume at 35s: $prepare", prepare.contains("startPosMs=35000"))
+        assertTrue("Room-backed restart must keep toggled subtitles off: $prepare", prepare.contains("subs=false subLang=pl"))
+        val reqField = launched.get().controller::class.java.getDeclaredField("currentRequest").apply { isAccessible = true }
+        val req = reqField.get(launched.get().controller) as com.velvet.player.PlaybackRequest
+        assertEquals("bench_a1", req.fixtureId)
+        assertEquals(180, req.windowSec)
+        assertEquals(12, req.tailSec)
+        assertTrue(req.telemetryEnabled)
+    }
 }

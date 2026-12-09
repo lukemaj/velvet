@@ -6793,6 +6793,57 @@ class VelvetDataIntegrationTest {
     }
 
     @Test
+    fun issue16_explicitSignInWithNoRoomOwnerMarkerDropsUnknownOwnerStop() = runTest {
+        val prefsName = "issue16_explicit_switch_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        // No prior healthy session ran against Room, so KEY_STREMIO_DATA_OWNER is absent.
+        // Corrupt Stremio user before startup so owner is unknown.
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+
+        val posted = java.util.concurrent.atomic.AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/scrobble/stop") {
+                    posted.incrementAndGet()
+                    return MockResponse().setResponseCode(201).setBody("""{"id":779,"action":"scrobble","progress":95.0}""")
+                }
+                return MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/login" -> MockResponse().setBody("""{"result":{"authKey":"auth_u2","user":{"_id":"u2","email":"u2@example.invalid"}}}""")
+                else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            val stop = TraktScrobbleRequest(
+                action = TraktScrobbleAction.STOP,
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt_issue16_no_marker"),
+                progressPercent = 95.0,
+                sessionId = "issue16_no_marker",
+                occurredAtEpochMs = clock.get(),
+            )
+            assertTrue(owned.scrobble.scrobble(stop) is ScrobbleExecutionResult.QueuedOffline)
+            // Explicit sign-in as u2 with no Room owner marker must NOT assign the pre-login unknown-owner STOP to u2.
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            val flush = owned.account.flushOfflineQueue()
+            assertEquals("unknown-owner STOP created before explicit sign-in must not send as u2", 0, flush.succeeded)
+            assertEquals("unknown-owner STOP must be dropped as stale on explicit sign-in", 1, flush.droppedAsStale)
+            assertEquals(0, posted.get())
+        } finally {
+            owned.closeActor()
+        }
+    }
+
+    @Test
     fun issue16_watchlistMutationWithCorruptStremioUserAtProcessStartResolvesOnceReadable() = runTest {
         val prefsName = "issue16_wl_${System.nanoTime()}"
         val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
@@ -6804,11 +6855,16 @@ class VelvetDataIntegrationTest {
         prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
 
         val watchlistPosts = java.util.concurrent.atomic.AtomicInteger(0)
+        val traktOffline = java.util.concurrent.atomic.AtomicBoolean(false)
         traktServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/sync/watchlist" -> {
-                    watchlistPosts.incrementAndGet()
-                    MockResponse().setResponseCode(201).setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    if (traktOffline.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        watchlistPosts.incrementAndGet()
+                        MockResponse().setResponseCode(201).setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
                 }
                 else -> MockResponse().setResponseCode(200).setBody("[]")
             }
@@ -6818,43 +6874,41 @@ class VelvetDataIntegrationTest {
         val owned = newClientOn(store)
         try {
             val movie = MetaPreview("tt_issue16_wl", "movie", "Watchlist Movie")
-            // Stremio-first invariant: while Stremio credentials are unreadable, a new toggle is refused.
+            // 1. Stremio-first invariant: while Stremio credentials are unreadable, public toggle is refused.
             assertEquals(WatchlistToggleResult.NotSaved("credentials_unreadable"), owned.watchlist.toggleWatchlist(movie, add = true))
+            assertEquals(0, watchlistPosts.get())
 
-            // A queued watchlist mutation with unknown Stremio owner stays held while unreadable, then resolves & sends once u1 is readable.
-            val pendingMutation = com.velvet.core.model.TraktWatchlistMutation(
-                add = true,
-                itemId = movie.id,
-                type = movie.type,
-                ids = TraktMediaIds(imdb = movie.id),
-                createdAtEpochMs = clock.get(),
-                stremioUserId = null,
-                stremioOwnerKnown = false,
-            )
-            db.offlineMutationDao().insert(
-                OfflineMutationEntity(
-                    accountScope = "trakt:alice",
-                    mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
-                    dedupeKey = com.velvet.core.model.WatchlistKey.of(movie.type, movie.id).storageKey,
-                    payloadJson = kotlinx.serialization.json.Json.encodeToString(
-                        com.velvet.core.model.TraktWatchlistMutation.serializer(),
-                        pendingMutation,
-                    ),
-                    createdAtMs = clock.get(),
-                ),
-            )
-            val heldFlush = owned.account.flushOfflineQueue()
-            assertEquals(0, heldFlush.succeeded)
-            assertEquals(0, heldFlush.droppedAsStale)
-            assertEquals("must not POST before Stremio owner is known", 0, watchlistPosts.get())
-
+            // 2. Stremio recovers while Trakt is offline: public toggle succeeds into the offline queue.
             prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
-            val flush = owned.account.flushOfflineQueue()
-            assertEquals("watchlist intent must be sent once Stremio becomes readable", 1, flush.succeeded)
-            assertEquals(0, flush.droppedAsStale)
-            assertEquals(1, watchlistPosts.get())
+            traktOffline.set(true)
+            assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie, add = true))
+            assertEquals(0, watchlistPosts.get())
         } finally {
             owned.closeActor()
+        }
+
+        // 3. Process restarts with Stremio temporarily unreadable again: queued public watchlist toggle is held, never dropped.
+        prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt_again")).commit()
+        traktOffline.set(false)
+        val restarted = newClientOn(store)
+        try {
+            val heldFlush = restarted.account.flushOfflineQueue()
+            assertEquals(0, heldFlush.succeeded)
+            assertEquals("queued public watchlist toggle must not be dropped while Stremio is unreadable", 0, heldFlush.droppedAsStale)
+            assertEquals(0, watchlistPosts.get())
+
+            // 4. Stremio recovers: flush sends the queued watchlist toggle, and a fresh public toggle syncs immediately.
+            prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+            val flush = restarted.account.flushOfflineQueue()
+            assertEquals("queued public watchlist toggle must send once Stremio recovers", 1, flush.succeeded)
+            assertEquals(0, flush.droppedAsStale)
+            assertEquals(1, watchlistPosts.get())
+
+            val movie2 = MetaPreview("tt_issue16_wl2", "movie", "Watchlist Movie 2")
+            assertEquals(WatchlistToggleResult.Synced, restarted.watchlist.toggleWatchlist(movie2, add = true))
+            assertEquals(2, watchlistPosts.get())
+        } finally {
+            restarted.closeActor()
         }
     }
 

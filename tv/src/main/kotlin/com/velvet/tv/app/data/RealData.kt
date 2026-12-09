@@ -1093,6 +1093,9 @@ class RealData(
         if (atStart) {
             // A boundary that was cut short last time is finished before anything is shown.
             pending = Pending.entries.firstOrNull { it.marker == owner.scope }
+            if (pending == Pending.Wipe) {
+                ownerAfterWipe = owner.browsingDuringWipe
+            }
             if (pending != null) {
                 val wasSigningOut = pending == Pending.SignOut
                 session.value = AccountSession(epoch, signedIn = false)
@@ -1142,8 +1145,10 @@ class RealData(
             if (pending?.keepsEveryoneOut == true) return
         } else {
             // Only the wipe is still due. This account is let in to browse, with the stores shut,
-            // and is the one the TV will be recorded for once the wipe is done.
+            // and is the one the TV will be recorded for once the wipe is done. Record it on disk
+            // too so a restart during WIPE_DUE remembers who may have connected Trakt.
             ownerAfterWipe = now
+            if (owner.browsingDuringWipe != now) owner.recordBrowsingDuringWipe(now)
         }
         if (now != current) {
             if (current != NO_ACCOUNT) hide()
@@ -1210,8 +1215,17 @@ class RealData(
 interface AccountOwner {
     val scope: String?
 
+    /**
+     * Who has browsed on this TV while [WIPE_DUE] is pending, persisted across restarts so a
+     * different viewer after a restart or unreadable-credentials read cannot inherit their Trakt.
+     */
+    val browsingDuringWipe: String? get() = null
+
     /** Writes the record through to disk. False when it could not be written: then it does not count as recorded. */
     fun record(holder: String?): Boolean
+
+    /** Persists who is browsing while [WIPE_DUE] is pending. */
+    fun recordBrowsingDuringWipe(viewer: String?): Boolean = true
 
     companion object {
         const val SIGN_OUT_DUE = "sign-out-due"
@@ -1222,6 +1236,7 @@ interface AccountOwner {
 
 class InMemoryAccountOwner : AccountOwner {
     override var scope: String? = null
+    override var browsingDuringWipe: String? = null
 
     /** A disk that will not take the write. */
     var refusesWrites = false
@@ -1231,7 +1246,17 @@ class InMemoryAccountOwner : AccountOwner {
 
     override fun record(holder: String?): Boolean {
         if (refusesWrites || refuses(holder)) return false
+        val previous = scope
         scope = holder
+        if (holder != AccountOwner.WIPE_DUE || previous != AccountOwner.WIPE_DUE) {
+            browsingDuringWipe = null
+        }
+        return true
+    }
+
+    override fun recordBrowsingDuringWipe(viewer: String?): Boolean {
+        if (refusesWrites || refuses(viewer)) return false
+        browsingDuringWipe = viewer
         return true
     }
 }

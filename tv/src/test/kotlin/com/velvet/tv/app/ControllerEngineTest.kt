@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -477,5 +478,58 @@ class ControllerEngineTest {
             stub0.requests.single().externalSubtitles.map { it.id },
         )
         created0.release()
+    }
+
+    @Test
+    fun remoteTorrentAllowsFull60SecondCreateBeforeStartTimeout() = runTest(StandardTestDispatcher()) {
+        val torrent = StreamSource.RemoteTorrent(
+            infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            fileIdx = null,
+            sources = listOf("tracker:udp://tracker.example:80/announce"),
+        )
+        val player = Stub()
+        val engine = ControllerEngine(
+            PlaybackDeps(context, resumeRows = { rows }, serverConfig = { null }, background = backgroundScope),
+            titleKey = "movie:slow_torrent",
+            stream = torrent,
+            fallbackDurationMs = 7_200_000L,
+            subtitlesEnabled = false,
+            scope = backgroundScope,
+            start = EngineStart.Opening(SavedPosition(0L, 1_000L)),
+            controllers = { player },
+        )
+        runCurrent()
+
+        // 55s elapsed (past the old 45s timeout, inside the 60s /create allowance): must still wait.
+        advanceTimeBy(55_000L)
+        runCurrent()
+        assertEquals("remote torrent must not time out before the 60s /create allowance", null, engine.error)
+
+        // First visible frame at 55s succeeds and cancels the timeout.
+        player.uiState.value = PlayerUiState(status = "PLAYING", playbackState = Player.STATE_READY, videoVisible = true)
+        runCurrent()
+        assertTrue(engine.hasPlayed)
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(null, engine.error)
+        engine.release()
+
+        // A dead torrent still times out once past the torrent timeout window (> 60s).
+        val deadPlayer = Stub()
+        val deadEngine = ControllerEngine(
+            PlaybackDeps(context, resumeRows = { rows }, serverConfig = { null }, background = backgroundScope),
+            titleKey = "movie:dead_torrent",
+            stream = torrent,
+            fallbackDurationMs = 7_200_000L,
+            subtitlesEnabled = false,
+            scope = backgroundScope,
+            start = EngineStart.Opening(SavedPosition(0L, 1_000L)),
+            controllers = { deadPlayer },
+        )
+        runCurrent()
+        advanceTimeBy(76_000L)
+        runCurrent()
+        assertTrue("dead torrent must eventually time out", deadEngine.error?.contains("did not start") == true)
+        deadEngine.release()
     }
 }

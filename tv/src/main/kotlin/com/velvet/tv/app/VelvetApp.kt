@@ -346,17 +346,34 @@ class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
     constructor(context: Context) : this(context.getSharedPreferences("account_owner", Context.MODE_PRIVATE))
 
     private var onDisk: String? = prefs.getString(KEY, null)
+    private var onDiskWipeViewer: String? = prefs.getString(KEY_WIPE_VIEWER, null)
 
     override val scope: String? get() = onDisk
 
+    override val browsingDuringWipe: String? get() = onDiskWipeViewer
+
     override fun record(holder: String?): Boolean {
-        val written = prefs.edit().putString(KEY, holder).commit()
-        if (written) onDisk = holder
+        val nextWipeViewer = if (holder == AccountOwner.WIPE_DUE && onDisk == AccountOwner.WIPE_DUE) onDiskWipeViewer else null
+        val written = prefs.edit()
+            .putString(KEY, holder)
+            .putString(KEY_WIPE_VIEWER, nextWipeViewer)
+            .commit()
+        if (written) {
+            onDisk = holder
+            onDiskWipeViewer = nextWipeViewer
+        }
+        return written
+    }
+
+    override fun recordBrowsingDuringWipe(viewer: String?): Boolean {
+        val written = prefs.edit().putString(KEY_WIPE_VIEWER, viewer).commit()
+        if (written) onDiskWipeViewer = viewer
         return written
     }
 
     private companion object {
         const val KEY = "scope"
+        const val KEY_WIPE_VIEWER = "wipe_viewer"
     }
 }
 

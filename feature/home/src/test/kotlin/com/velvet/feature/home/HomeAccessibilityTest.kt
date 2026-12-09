@@ -68,6 +68,7 @@ class HomeAccessibilityTest {
         val className: String,
         val text: String,
         val contentDesc: String,
+        val stateDesc: String,
         val clickable: Boolean,
         val focusable: Boolean,
         val focused: Boolean,
@@ -103,6 +104,7 @@ class HomeAccessibilityTest {
                 className = info.className?.toString().orEmpty(),
                 text = info.text?.toString().orEmpty(),
                 contentDesc = info.contentDescription?.toString().orEmpty(),
+                stateDesc = info.stateDescription?.toString().orEmpty(),
                 clickable = info.isClickable,
                 focusable = info.isFocusable,
                 focused = info.isFocused,
@@ -220,7 +222,84 @@ class HomeAccessibilityTest {
         }
     }
 
-    private fun fakeData(heroTitle: Title): VelvetData {
+    @Test
+    fun continueWatchingCardsExposeButtonRoleWithEpisodeRemainingTimeAndProgressState() {
+        val am = ApplicationProvider.getApplicationContext<Context>().getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        Shadows.shadowOf(am).apply {
+            setEnabled(true)
+            setTouchExplorationEnabled(true)
+            setEnabledAccessibilityServiceList(listOf(AccessibilityServiceInfo()))
+        }
+        val heroTitle = Title(
+            id = "movie:hollow",
+            name = "Hollow Sun",
+            year = "2026",
+            kind = TitleKind.Movie,
+            genres = listOf("Sci-Fi"),
+            synopsis = "A desert convoy.",
+        )
+        val cwSeries = Title(
+            id = "series:meridian",
+            name = "Saltwater Meridian",
+            year = "2025",
+            kind = TitleKind.Series,
+            genres = listOf("Mystery"),
+            synopsis = "A tide surveyor.",
+        )
+        val cwItem = com.velvet.feature.api.ContinueItem(
+            title = cwSeries,
+            progress = com.velvet.feature.api.WatchProgress(
+                season = 2,
+                episode = 4,
+                fraction = 0.64f,
+                remainingMinutes = 18,
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val data = fakeData(
+                heroTitle,
+                rows = listOf(HomeRow.ContinueWatching("cw", "Continue Watching", listOf(cwItem))),
+            )
+            val state = HomeState(
+                section = Section.Home,
+                data = data,
+                nav = object : HomeNavigator {
+                    override fun openDetails(titleId: String) = Unit
+                    override fun play(title: Title) = Unit
+                    override fun openTab(tab: Tab) = Unit
+                    override fun message(text: String) = Unit
+                },
+                scope = scope,
+            )
+            var composeView: View? = null
+            composeRule.setContent {
+                composeView = LocalView.current
+                CompositionLocalProvider(LocalDensity provides Density(2f, 1f)) {
+                    Box(Modifier.size(1920.px, 1080.px)) {
+                        HomeScreen(state, data.watchState)
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+
+            val nodes = dumpAccessibilityNodes(requireNotNull(composeView))
+            val cwNode = nodes.single { it.contentDesc == "Saltwater Meridian" }
+            assertEquals("Continue Watching card must keep Button role", "android.widget.Button", cwNode.className)
+            assertTrue("Continue Watching card must be clickable", cwNode.clickable)
+            assertTrue("Continue Watching card must be focusable", cwNode.focusable)
+            assertTrue("stateDescription must include episode S2 · E4 (was '${cwNode.stateDesc}')", cwNode.stateDesc.contains("S2 · E4"))
+            assertTrue("stateDescription must include remaining time 18 min left (was '${cwNode.stateDesc}')", cwNode.stateDesc.contains("18 min left"))
+            assertTrue("stateDescription must include progress 64% (was '${cwNode.stateDesc}')", cwNode.stateDesc.contains("64%"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun fakeData(
+        heroTitle: Title,
+        rows: List<HomeRow> = listOf(HomeRow.Posters("popular", "Popular", listOf(heroTitle))),
+    ): VelvetData {
         val watchState = object : WatchStateRepository {
             override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
             override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
@@ -229,9 +308,7 @@ class HomeAccessibilityTest {
         }
         val homeRepo = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(listOf(heroTitle))
-            override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(
-                listOf(HomeRow.Posters("popular", "Popular", listOf(heroTitle))),
-            )
+            override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(rows)
         }
         val titlesRepo = object : TitleRepository {
             override suspend fun details(titleId: String): TitleDetails? = null

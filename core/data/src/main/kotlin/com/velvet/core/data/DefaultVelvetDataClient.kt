@@ -529,7 +529,7 @@ class DefaultVelvetDataClient private constructor(
                 val roomStremioOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
                 if ((stremioKey == null) != (stremioUser == null)) {
                     // A torn pair reads as signed out either way, so a clear that does not persist is harmless.
-                    if (roomStremioOwner != null) stampUnknownOwnerIntentsInActor(roomStremioOwner)
+                    stampUnknownOwnerIntentsInActor(roomStremioOwner ?: "")
                     credentialsStore.clearStremioSession()
                     clearStremioLocalDataInActor()
                 } else if (stremioUser != null) {
@@ -4357,7 +4357,7 @@ class DefaultVelvetDataClient private constructor(
             val prevUserId = credentialsStore.getStremioUser()?.id
 
             if (currentOwner != user.id || (prevUserId != null && prevUserId != user.id)) {
-                if (currentOwner != null) stampUnknownOwnerIntentsInActor(currentOwner)
+                stampUnknownOwnerIntentsInActor(currentOwner ?: prevUserId ?: "")
                 clearStremioLocalDataInActor()
             }
 
@@ -4379,7 +4379,7 @@ class DefaultVelvetDataClient private constructor(
                 // Clear the stored session first: if that does not persist, change nothing.
                 val currentOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
                 if (!credentialsStore.clearStremioSession()) return@runActorNonCancellable false to null
-                if (currentOwner != null) stampUnknownOwnerIntentsInActor(currentOwner)
+                stampUnknownOwnerIntentsInActor(currentOwner ?: "")
                 stremioSessionGen++
                 stremioStartupValidated = true
                 stremioOwnerInMemory = null

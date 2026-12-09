@@ -1220,4 +1220,66 @@ class AccountSessionTest {
         // Silence unused local warning on f.
         assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
     }
+
+    @Test
+    fun restartDuringFailingWipeStillDisconnectsPriorBrowsersTraktBeforeNewViewer() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = InMemoryAccountOwner()
+        val stored = Stored().apply { fails = true }
+        val first = Fixture(backgroundScope, dispatcher, local = stored, owner = owner)
+
+        // A signs out, wipe keeps failing, then B browses on WIPE_DUE (and may connect Trakt).
+        first.real.signOut()
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, owner.scope)
+        first.account.value = signedInAs("user-b")
+        runCurrent()
+        assertTrue(first.real.accountKnown)
+
+        // Process restarts on the same persisted owner while wipe still fails and B's credentials are unreadable.
+        val restarted = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, owner.scope)
+        val disconnectsBeforeC = restarted.signOutCalls.count { it.startsWith("disconnectTrakt") }
+
+        // Viewer C signs in while Trakt cannot be reached: B's Trakt must be disconnected before C is admitted.
+        restarted.traktCannotBeReached = true
+        restarted.account.value = signedInAs("user-c")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(
+            "restart during WIPE_DUE must still disconnect B's Trakt before admitting C",
+            restarted.signOutCalls.count { it.startsWith("disconnectTrakt") } > disconnectsBeforeC,
+        )
+        assertFalse("C must not be admitted while B's Trakt is still connected", restarted.real.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, restarted.real.gate.value)
+
+        // Even if the wipe succeeds on restart while credentials are unreadable, B is recorded as owner
+        // so C signing in afterwards still disconnects B's Trakt before admission.
+        val owner2 = InMemoryAccountOwner()
+        val stored2 = Stored().apply { fails = true }
+        val run1 = Fixture(backgroundScope, dispatcher, local = stored2, owner = owner2)
+        run1.real.signOut()
+        advanceTimeBy(10_000L)
+        runCurrent()
+        run1.account.value = signedInAs("user-b")
+        runCurrent()
+        assertTrue(run1.real.accountKnown)
+
+        stored2.fails = false
+        val run2 = Fixture(backgroundScope, dispatcher, local = stored2, owner = owner2, startAs = noUser)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        run2.traktCannotBeReached = true
+        run2.account.value = signedInAs("user-c")
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(
+            "wipe completing during unreadable-credentials restart must keep B as owner so C disconnects B's Trakt",
+            run2.signOutCalls.any { it.startsWith("disconnectTrakt") },
+        )
+        assertFalse(run2.real.accountKnown)
+    }
 }

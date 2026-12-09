@@ -41,6 +41,7 @@ import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.formatRemaining
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.collectLatest
 
 /**
@@ -59,6 +60,8 @@ fun <T> CardRow(
     label: (T) -> String,
     modifier: Modifier = Modifier,
     gap: Int = 28,
+    /** Secondary state for assistive services (episode, time left, progress, year/kind). */
+    stateDescription: (T) -> String? = { null },
     card: @Composable (item: T, index: Int, focused: Boolean, after: Boolean) -> Unit,
 ) {
     RowScroll(focus, zone, state, itemWidth + gap)
@@ -72,7 +75,7 @@ fun <T> CardRow(
         itemsIndexed(items, key = { _, item -> key(item) }) { index, item ->
             val focused by focus.focusedState(zone, index)
             val after by remember(focus, zone, index) { derivedStateOf { focus.zoneId == zone && focus.index < index } }
-            Box(cardRowItemModifier(focus, zone, index, label(item), focused)) { card(item, index, focused, after) }
+            Box(cardRowItemModifier(focus, zone, index, label(item), focused, stateDescription(item))) { card(item, index, focused, after) }
         }
     }
 }
@@ -84,7 +87,8 @@ internal fun cardRowItemModifier(
     index: Int,
     label: String,
     focused: Boolean,
-): Modifier = Modifier.zIndex(if (focused) 1f else 0f).zoneItem(focus, zone, index, label)
+    state: String? = null,
+): Modifier = Modifier.zIndex(if (focused) 1f else 0f).zoneItem(focus, zone, index, label, state)
 
 @Composable
 private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int) {
@@ -164,6 +168,22 @@ fun continueLine(p: WatchProgress): String = listOfNotNull(
     if (p.season != null && p.episode != null) "S${p.season} · E${p.episode}" else null,
     p.remainingMinutes?.let(::formatRemaining),
 ).joinToString(" · ")
+
+/**
+ * Accessible state for a Continue Watching card: episode, remaining time, and percent watched.
+ * Kept on [stateDescription] rather than `ProgressBarRangeInfo` so Android accessibility preserves
+ * the card's `android.widget.Button` role while still announcing progress details.
+ */
+fun continueStateDescription(p: WatchProgress): String? {
+    val parts = buildList {
+        val line = continueLine(p)
+        if (line.isNotEmpty()) add(line)
+        if (p.remainingMinutes != null) {
+            add("${(p.fraction.coerceIn(0f, 1f) * 100f).roundToInt()}% watched")
+        }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(", ")
+}
 
 /** Continue Watching: a 16:9 card with the wordmark, what is left, and progress. */
 @Composable
