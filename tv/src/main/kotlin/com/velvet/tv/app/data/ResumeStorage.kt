@@ -4,7 +4,6 @@ import android.content.Context
 import com.velvet.core.model.StreamSource
 import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.core.storage.PlaybackResumeEntity
-import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.core.storage.VelvetDatabase
 import com.velvet.feature.player.withoutCredentials
 import kotlinx.coroutines.Dispatchers
@@ -40,10 +39,12 @@ class CredentialFreeResumeDao(private val rows: PlaybackResumeDao) : PlaybackRes
     override suspend fun deleteByContentKey(contentKey: String) = rows.deleteByContentKey(contentKey)
 }
 
-/** The resume store the player gets, and the two whole-table jobs the app runs itself. */
-class ResumeStorage(context: Context) {
-    private val database = VelvetDatabase.create(context)
-    val store = PlaybackResumeStore(dao = CredentialFreeResumeDao(database.playbackResumeDao()), ownedDatabase = database)
+/** The resume table the player engines get, and the two whole-table jobs the app runs itself. */
+class ResumeStorage(private val database: VelvetDatabase) {
+    constructor(context: Context) : this(VelvetDatabase.create(context))
+
+    /** The table with every row cleaned on its way in and out. */
+    val rows: PlaybackResumeDao = CredentialFreeResumeDao(database.playbackResumeDao())
 
     /** Rows written by an earlier build may still hold an address or headers. Run once at start. */
     suspend fun cleanAll() = withContext(Dispatchers.IO) {
@@ -60,7 +61,7 @@ class ResumeStorage(context: Context) {
         }
     }
 
-    /** An account left this TV: its positions go with it. */
+    /** An account left this TV for good: its positions go with it. */
     suspend fun deleteAll() = withContext(Dispatchers.IO) {
         database.openHelper.writableDatabase.execSQL("DELETE FROM playback_resume")
     }

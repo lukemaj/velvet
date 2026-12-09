@@ -114,8 +114,27 @@ class SourceRankingTest {
         val mark = sourceFingerprint(direct)
         assertEquals(16, mark.length)
         assertEquals(false, mark.contains("SECRET"))
-        assertEquals(mark, sourceFingerprint(direct.copy(requestHeaders = mapOf("a" to "b"))))
-        assertEquals(false, mark == sourceFingerprint(StreamSource.DirectHttp(url = "https://media.invalid/other.mkv")))
+    }
+
+    @Test
+    fun theSameAddressFetchedWithOtherHeadersIsAnotherStream() {
+        val url = "https://media.invalid/film.mkv"
+        val asOne = StreamSource.DirectHttp(url = url, requestHeaders = mapOf("Authorization" to "Bearer SECRET-ONE", "Referer" to "https://a.invalid/"))
+        val asOther = asOne.copy(requestHeaders = mapOf("Authorization" to "Bearer SECRET-TWO", "Referer" to "https://a.invalid/"))
+        assertEquals(false, sourceFingerprint(asOne) == sourceFingerprint(asOther))
+        assertEquals(false, sourceFingerprint(asOne) == sourceFingerprint(StreamSource.DirectHttp(url = url)))
+        // The order headers are listed in, and the case of their names, make no difference.
+        val reordered = asOne.copy(requestHeaders = mapOf("referer" to "https://a.invalid/", "AUTHORIZATION" to "Bearer SECRET-ONE"))
+        assertEquals(sourceFingerprint(asOne), sourceFingerprint(reordered))
+        // Only a digest is kept.
+        assertEquals(false, sourceFingerprint(asOne).contains("SECRET"))
+
+        // Two options that differ in nothing but a header: the one chosen comes back.
+        val first = SourceOption("a", "1080p", "", "", "", "Harbor", stream = asOne)
+        val second = SourceOption("b", "1080p", "", "", "", "Harbor", stream = asOther)
+        assertEquals(1, chooseSource(listOf(first, second), second.pick))
+        assertEquals(0, chooseSource(listOf(first, second), first.pick))
+        assertEquals(false, sourceFingerprint(asOne) == sourceFingerprint(StreamSource.DirectHttp(url = "https://media.invalid/other.mkv")))
     }
 
     @Test

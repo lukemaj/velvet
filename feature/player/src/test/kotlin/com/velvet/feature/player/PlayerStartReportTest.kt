@@ -1,0 +1,154 @@
+package com.velvet.feature.player
+
+import com.velvet.core.storage.PlaybackResumeDao
+import com.velvet.core.storage.PlaybackResumeEntity
+import com.velvet.feature.api.Episode
+import com.velvet.feature.api.HomeRepository
+import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.PlaybackMoment
+import com.velvet.feature.api.PlaybackReport
+import com.velvet.feature.api.PlaybackReporter
+import com.velvet.feature.api.SearchRepository
+import com.velvet.feature.api.SearchResults
+import com.velvet.feature.api.Section
+import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleDetails
+import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.ui.KeyTarget
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+/** What the player screen's state tells the data layer when an engine starts, with the engine stood in for. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class PlayerStartReportTest {
+    /** An engine that is asked to start at one place and, after reading this TV's own record, starts at another. */
+    private class SlowToDecideEngine(private val askedMs: Long) : PlayerEngine {
+        val decided = CompletableDeferred<Long>()
+        override val playing = true
+        override val ended = false
+        override val durationMs = 7_200_000L
+        override val decodingToPcm: Boolean? = null
+        override val buffering = false
+        override val hasPlayed get() = decided.isCompleted
+        override val endsOnStop = true
+        override val error: String? = null
+        override val video: VideoOutput? = null
+        override suspend fun awaitStart(): Long = decided.await()
+        override fun bufferedMs(): Long? = null
+        override fun positionMs(): Long = if (decided.isCompleted) decided.getCompleted() else askedMs
+        override fun togglePlay() = Unit
+        override fun seekTo(positionMs: Long) = Unit
+        override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+        override fun onStop() = Unit
+        override fun release() = Unit
+    }
+
+    private val film = Title("movie:fixture", "Fixture", TitleKind.Movie)
+
+    private fun data(reports: MutableList<PlaybackReport>, accountPositionMs: Long) = VelvetData(
+        home = object : HomeRepository {
+            override val featured: Flow<List<Title>> = flowOf(emptyList())
+            override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+        },
+        watchState = object : WatchStateRepository {
+            override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+            override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+        },
+        titles = object : TitleRepository {
+            override suspend fun details(titleId: String): TitleDetails? = null
+            override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = emptyList()
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
+                title = film, episode = null, durationMs = 7_200_000L, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
+                sources = listOf(SourceOption("s0", "4K", "", "", "", "Relay")), audioTracks = emptyList(), subtitleTracks = emptyList(), skipSegments = emptyList(),
+            )
+        },
+        search = object : SearchRepository {
+            override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+            override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+        },
+        playback = PlaybackReporter { reports += it },
+    )
+
+    private val nav = object : PlayerNavigator {
+        override fun close(screen: KeyTarget) = Unit
+        override fun message(text: String) = Unit
+        override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+        override fun notAvailable(what: String) = Unit
+    }
+
+    @Test
+    fun startedCarriesThePlaceTheEngineChoseNotTheOneItWasAskedFor() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        // The account says 10 s. This TV holds a newer record at 90 s, which the engine finds a moment later.
+        PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 10_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+        )
+        runCurrent()
+        assertEquals(1, engines.size)
+        assertEquals("nothing is reported while the engine has not decided", emptyList<PlaybackReport>(), reports)
+
+        engines.single().decided.complete(90_000L)
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started to 90_000L), reports.map { it.moment to it.positionMs })
+    }
+
+    @Test
+    fun leavingBeforeTheEngineDecidedReportsNoPlayAtAll() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 10_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs) },
+        )
+        runCurrent()
+        state.release()
+        runCurrent()
+        assertEquals(emptyList<PlaybackReport>(), reports)
+    }
+
+    /** A table whose reads never come back, and which records what reaches it. */
+    private class StuckTable : PlaybackResumeDao {
+        val upserts = mutableListOf<PlaybackResumeEntity>()
+        override suspend fun upsert(entity: PlaybackResumeEntity) {
+            upserts += entity
+        }
+        override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? = awaitCancellation()
+        override suspend fun getMostRecent(): PlaybackResumeEntity? = awaitCancellation()
+        override suspend fun deleteByContentKey(contentKey: String) = Unit
+    }
+
+    @Test
+    fun aRowTheEngineJustWroteIsReadBackWithoutWaitingOnTheTable() = runTest {
+        val table = StuckTable()
+        val rows = RememberingResumeDao(table)
+        rows.upsert(PlaybackResumeEntity("key", "{}", 90_000L, 7_200_000L, 5L, "http://server.invalid/SECRET"))
+
+        // The frozen controller's first act is this read. It must not suspend: a release that
+        // lands while it is suspended is swallowed by the controller, which then builds a player.
+        val read = withTimeout(1_000L) { rows.getByContentKey("key") }
+        assertEquals(90_000L, read?.positionMs)
+        assertNull("no resolved address is kept in memory", read?.lastResolvedUrl)
+        assertEquals(1, table.upserts.size)
+    }
+}

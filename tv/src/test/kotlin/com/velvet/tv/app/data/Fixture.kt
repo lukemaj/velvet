@@ -1,0 +1,134 @@
+package com.velvet.tv.app.data
+
+import com.velvet.core.data.AccountRepository
+import com.velvet.core.data.CatalogRepository
+import com.velvet.core.data.LibraryRepository
+import com.velvet.core.data.LibrarySyncOutcome
+import com.velvet.core.data.LibraryWriteResult
+import com.velvet.core.data.VelvetDataClient
+import com.velvet.core.data.WatchlistRepository
+import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.core.data.fake.FakeVelvetDataClient
+import com.velvet.core.model.AccountState
+import com.velvet.core.model.CatalogRef
+import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.StremioUser
+import com.velvet.core.model.TraktMediaIds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+
+/**
+ * The real adapter over Milestone 2's fake client, with the three things a
+ * test needs to steer taken over: who is signed in, how library and watchlist
+ * writes answer, and whether the catalog list has arrived.
+ */
+internal class RecordingLibrary(private val real: LibraryRepository) : LibraryRepository by real {
+    /** Each entry is added when its call returns, so a slow call shows in the order. */
+    val calls = mutableListOf<String>()
+
+    /** Answers for the playback writes to come, first to last. When it runs out every write is saved. */
+    val answers = ArrayDeque<LibraryWriteResult>()
+
+    /** How long each progress write takes. */
+    var recordTakesMs = 0L
+
+    /** Each sync takes the next gate, if there is one, and waits there until the test opens it. */
+    val syncGates = ArrayDeque<CompletableDeferred<Unit>>()
+
+    /** Continue Watching, held still by the test so that nothing the fake does on sign-out empties it. */
+    val continuing = MutableStateFlow<List<StremioLibraryItem>>(emptyList())
+
+    /** When set, marking watched is answered with this and changes nothing. */
+    var markAnswer: LibraryWriteResult? = null
+
+    override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> = continuing
+
+    override suspend fun syncWithRemote(): LibrarySyncOutcome {
+        syncGates.removeFirstOrNull()?.await()
+        return LibrarySyncOutcome(0)
+    }
+
+    override suspend fun markWatched(item: MetaPreview, watched: Boolean, videoId: String?): LibraryWriteResult =
+        markAnswer ?: real.markWatched(item, watched, videoId)
+
+    override suspend fun recordPlaybackProgress(
+        item: MetaPreview, positionMs: Long, durationMs: Long, videoId: String?, isSeek: Boolean, isNewPlaySession: Boolean,
+    ): LibraryWriteResult {
+        delay(recordTakesMs)
+        val answer = answers.removeFirstOrNull() ?: LibraryWriteResult.Saved
+        calls += "record pos=$positionMs seek=$isSeek new=$isNewPlaySession video=$videoId" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
+        return answer
+    }
+
+    override suspend fun finishPlaybackSession(item: MetaPreview, positionMs: Long, durationMs: Long, videoId: String?): LibraryWriteResult {
+        val answer = answers.removeFirstOrNull() ?: LibraryWriteResult.Saved
+        calls += "finish pos=$positionMs video=$videoId" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
+        return answer
+    }
+}
+
+internal class SteeredWatchlist(private val real: WatchlistRepository) : WatchlistRepository by real {
+    /** When set, a toggle is answered with this. */
+    var answer: WatchlistToggleResult? = null
+
+    /** Whether a toggle answered with [answer] still changes the list, as a change that reached Trakt only does. */
+    var changesTheListAnyway = false
+
+    override suspend fun toggleWatchlist(item: MetaPreview, add: Boolean, explicitIds: TraktMediaIds?): WatchlistToggleResult {
+        val forced = answer ?: return real.toggleWatchlist(item, add, explicitIds)
+        if (changesTheListAnyway) real.toggleWatchlist(item, add, explicitIds)
+        return forced
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class Fixture(
+    scope: CoroutineScope,
+    dispatcher: CoroutineDispatcher,
+    onAccountGone: () -> Unit = {},
+    owner: AccountOwner = InMemoryAccountOwner(),
+    startAs: AccountState = signedInAs("user-a"),
+) {
+    val fake = FakeVelvetDataClient()
+    val library = RecordingLibrary(fake.library)
+    val watchlist = SteeredWatchlist(fake.watchlist)
+
+    /** Who the data layer says is signed in. */
+    val account = MutableStateFlow(startAs)
+
+    /** False while the list of catalogs is still on its way. */
+    val catalogsArrived = MutableStateFlow(true)
+
+    private val client = object : VelvetDataClient by fake {
+        override val library: LibraryRepository = this@Fixture.library
+        override val watchlist: WatchlistRepository = this@Fixture.watchlist
+        override val account: AccountRepository = object : AccountRepository by fake.account {
+            override fun observeAccountState(): Flow<AccountState> = this@Fixture.account
+        }
+        override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
+            override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
+                catalogsArrived.flatMapLatest { arrived -> if (arrived) fake.catalogs.observeHomeCatalogs() else flow { awaitCancellation() } }
+        }
+    }
+
+    val real = RealData(client, scope, io = dispatcher, work = dispatcher, onAccountGone = onAccountGone, owner = owner)
+
+    companion object {
+        fun signedInAs(userId: String) = AccountState(stremioSignedIn = true, stremioUser = StremioUser(id = userId, traktLinked = false))
+
+        /** What the data layer reports both after a sign-out and when the stored credentials cannot be read. */
+        val noUser = AccountState(stremioSignedIn = false, stremioUser = null)
+    }
+}
+
+internal fun adapter(scope: CoroutineScope, dispatcher: CoroutineDispatcher, onAccountGone: () -> Unit = {}, owner: AccountOwner = InMemoryAccountOwner()) =
+    Fixture(scope, dispatcher, onAccountGone, owner)

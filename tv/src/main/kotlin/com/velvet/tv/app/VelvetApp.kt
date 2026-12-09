@@ -10,14 +10,16 @@ import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
 import com.velvet.core.data.DefaultVelvetDataClient
-import com.velvet.core.storage.PlaybackResumeStore
+import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.fake.GeneratedArtFetcher
 import com.velvet.feature.api.SourcePicks
 import com.velvet.feature.api.SourcePick
 import com.velvet.tv.app.data.ResumeStorage
+import com.velvet.tv.app.data.AccountOwner
 import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -37,17 +39,14 @@ class AppGraph(context: Context) {
     }
 
     /** Keeps positions only: no source address, header or resolved URL is ever written through it. */
-    val resumeStore: PlaybackResumeStore get() = resume.store
+    val resumeRows: PlaybackResumeDao get() = resume.rows
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
     private val sourcePicks = StoredSourcePicks(context) { real.accountScope }
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
-            onAccountGone = {
-                // What this TV kept for the account outside the data layer: where it stopped, and which sources it chose.
-                sourcePicks.clear()
-                background.launch { runCatching { resume.deleteAll() } }
-            },
+            onAccountGone = { accountGone(sourcePicks, resume, background) },
+            owner = StoredAccountOwner(context),
         ).also { real ->
             // The launcher's Watch Next row follows the account: emptied when it leaves, and
             // brought up to date when it has synced and whenever playback pauses or ends. The
@@ -56,6 +55,24 @@ class AppGraph(context: Context) {
             scope.launch { real.watchNext.collectLatest { publisher.sync(it) } }
         }
     }
+}
+
+/**
+ * An account left this TV for good (it signed out, or another took its place):
+ * what the app kept for it outside the data layer goes, namely where each
+ * title stopped and which sources were chosen by hand.
+ */
+fun accountGone(picks: StoredSourcePicks, resume: ResumeStorage, background: CoroutineScope): Job {
+    picks.clear()
+    return background.launch { runCatching { resume.deleteAll() } }
+}
+
+/** Which account's stored data this TV holds, kept across restarts as a short hash of the account id. */
+class StoredAccountOwner(context: Context) : AccountOwner {
+    private val prefs = context.getSharedPreferences("account_owner", Context.MODE_PRIVATE)
+    override var scope: String?
+        get() = prefs.getString("scope", null)
+        set(value) = prefs.edit().putString("scope", value).apply()
 }
 
 /**

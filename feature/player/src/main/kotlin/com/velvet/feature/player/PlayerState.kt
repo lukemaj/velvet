@@ -64,6 +64,7 @@ class PlayerState(
      * leaving the screen cancels the lookup.
      */
     private val resumeSeries: Boolean = false,
+    private val engines: EngineFactory = engineFactory(deps),
 ) : KeyTarget {
     private var season: Int? = season
     private var episode: Int? = episode
@@ -135,6 +136,8 @@ class PlayerState(
 
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
+        // Before a play is open there is nothing to pause, resume or stop.
+        if (moment != PlaybackMoment.Started && !sessionOpen) return
         when (moment) {
             PlaybackMoment.Started -> sessionOpen = true
             PlaybackMoment.Stopped, PlaybackMoment.Finished -> sessionOpen = false
@@ -155,13 +158,22 @@ class PlayerState(
     private fun carried(): SavedPosition =
         carriedPosition(engine?.positionMs(), engine?.hasPlayed == true, opened, System.currentTimeMillis())
 
+    private var announceJob: Job? = null
+
     /**
-     * Tells the data layer a new engine is playing. A source switch stays inside
-     * the play that is already open, as a jump; only the first engine, or the
-     * one after a stop, opens a new play.
+     * Tells the data layer a new engine is playing, once that engine knows where
+     * it starts: it may pick a newer position this TV holds over the one handed
+     * in, and the report must carry the place playback really begins. A source
+     * switch stays inside the play that is already open, as a jump; only the
+     * first engine, or the one after a stop, opens a new play.
      */
-    private fun reportEngineStarted() {
-        if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
+    private fun announce(started: PlayerEngine) {
+        announceJob?.cancel()
+        announceJob = scope.launch {
+            started.awaitStart()
+            if (engine !== started) return@launch
+            if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
+        }
     }
 
     /** Why nothing is playing, whichever side it came from: the data, the server setting, or the player. */
@@ -209,7 +221,7 @@ class PlayerState(
     private fun begin(loaded: PlaybackItem, from: SavedPosition) {
         startEngine(loaded, from)
         if (problem != null) return
-        reportEngineStarted()
+        engine?.let(::announce)
         refresh()
         focus.focus(restZone())
         armHide()
@@ -225,12 +237,8 @@ class PlayerState(
             return
         }
         problem = null
-        engine = if (stream != null && deps != null) {
-            val key = listOfNotNull(titleId, season, episode).joinToString(":")
-            ControllerEngine(deps, key, stream, loaded.durationMs, subtitlesEnabled = subtitleIndex > 0, scope = scope, requested = from)
-        } else {
-            PreviewEngine(loaded.durationMs, from.positionMs)
-        }
+        val key = listOfNotNull(titleId, season, episode).joinToString(":")
+        engine = engines.create(key, stream, loaded, from, subtitleIndex > 0, scope)
     }
 
     private fun restZone(): String = if (segment != null) SKIP else TIMELINE
@@ -361,7 +369,7 @@ class PlayerState(
         loaded.sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
         audioIndex = 0
         startEngine(loaded, from)
-        if (problem == null) reportEngineStarted()
+        if (problem == null) engine?.let(::announce)
         refresh()
     }
 
@@ -420,6 +428,7 @@ class PlayerState(
         started = false
         val e = engine ?: return
         stoppedAt = carried()
+        announceJob?.cancel()
         if (sessionOpen) report(PlaybackMoment.Stopped)
         e.onStop()
         hudVisible = true
@@ -436,9 +445,9 @@ class PlayerState(
         }
         val from = stoppedAt ?: return
         stoppedAt = null
-        if (engine is ControllerEngine) {
+        if (engine?.endsOnStop == true) {
             startEngine(loaded, from)
-            if (problem == null) reportEngineStarted()
+            if (problem == null) engine?.let(::announce)
         }
         refresh()
         // The HUD came back up while the app was away; let it fade again.
@@ -447,6 +456,7 @@ class PlayerState(
 
     fun release() {
         hideJob?.cancel()
+        announceJob?.cancel()
         // Leaving the player. A finished title already said so, and a stopped app already reported.
         if (sessionOpen) report(PlaybackMoment.Stopped)
         engine?.release()

@@ -176,13 +176,13 @@ class AppNavigator(
     override fun openAbout() = push { AboutState(version) }
 
     override fun signedIn() {
-        real?.sync()
+        // The data adapter syncs an account by itself when it appears.
         resetTo { HomeState(data, this, it) }
     }
 
     override fun signedOut() {
         val accountRepo = account ?: return
-        real?.forgetAccount()
+        real?.signedOut()
         resetTo { SignInState(accountRepo, this, it) }
     }
 

@@ -96,16 +96,33 @@ class WatchNextPublisher(private val context: Context) {
             false
         }
 
-        val existing = HashMap<String, Long>()
-        attempt("query") {
-            resolver.query(watchNext, WatchNextProgram.PROJECTION, null, null, null)?.use { c ->
+        if (items.isEmpty()) {
+            // Nothing may stay: an account left, or nothing is in progress. One delete of all of
+            // this app's rows needs no reading first, so it works even when reading fails, and
+            // it takes repeated rows of one title with it.
+            attempt("clear") {
+                removed = resolver.delete(watchNext, null, null)
+                true
+            }
+            return@withContext finish(added, updated, removed, failed)
+        }
+
+        // Every row this app has on the launcher, by title. One title may have more than one
+        // row after an earlier sync that could not read the table.
+        val existing = HashMap<String, MutableList<Long>>()
+        val read = attempt("query") {
+            val cursor = resolver.query(watchNext, WatchNextProgram.PROJECTION, null, null, null) ?: return@attempt false
+            cursor.use { c ->
                 while (c.moveToNext()) {
                     val program = WatchNextProgram.fromCursor(c)
-                    program.internalProviderId?.let { existing[it] = program.id }
+                    program.internalProviderId?.let { existing.getOrPut(it) { ArrayList() } += program.id }
                 }
             }
             true
         }
+        // Without knowing what is there, adding would repeat titles and nothing could be
+        // taken off. Leave the row as it is; the next sync tries again.
+        if (!read) return@withContext finish(added, updated, removed, failed)
         val now = System.currentTimeMillis()
         items.map(::watchNextCard).forEachIndexed { order, card ->
             val values = WatchNextProgram.Builder()
@@ -131,19 +148,23 @@ class WatchNextPublisher(private val context: Context) {
                 }
                 .build()
                 .toContentValues()
-            val id = existing.remove(card.key)
-            if (id != null) {
-                if (attempt("update") { resolver.update(ContentUris.withAppendedId(watchNext, id), values, null, null) > 0 }) updated++
+            val ids = existing.remove(card.key).orEmpty()
+            if (ids.isNotEmpty()) {
+                if (attempt("update") { resolver.update(ContentUris.withAppendedId(watchNext, ids.first()), values, null, null) > 0 }) updated++
+                // One row per title: any others are repeats.
+                ids.drop(1).forEach { id -> if (attempt("delete") { resolver.delete(ContentUris.withAppendedId(watchNext, id), null, null) > 0 }) removed++ }
             } else {
                 if (attempt("insert") { resolver.insert(watchNext, values) != null }) added++
             }
         }
-        existing.values.forEach { id ->
+        existing.values.flatten().forEach { id ->
             if (attempt("delete") { resolver.delete(ContentUris.withAppendedId(watchNext, id), null, null) > 0 }) removed++
         }
-        WatchNextResult(added, updated, removed, failed).also {
-            Log.i(TAG, "watch next sync: added=${it.added} updated=${it.updated} removed=${it.removed} failed=${it.failed}")
-        }
+        finish(added, updated, removed, failed)
+    }
+
+    private fun finish(added: Int, updated: Int, removed: Int, failed: Int) = WatchNextResult(added, updated, removed, failed).also {
+        Log.i(TAG, "watch next sync: added=${it.added} updated=${it.updated} removed=${it.removed} failed=${it.failed}")
     }
 
     private companion object {

@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
                 if (debuggable) Log.d("VelvetPlayback", "moment=${report.moment} positionMs=${report.positionMs} durationMs=${report.durationMs}")
             }
             navigator = AppNavigator(
-                data, PlaybackDeps(applicationContext, graph.resumeStore, serverConfig = { null }, accountScope = { "demo" }, background = graph.background),
+                data, PlaybackDeps(applicationContext, graph.resumeRows, serverConfig = { null }, accountScope = { "demo" }, background = graph.background),
                 activityJob, knowsTitle = { FakeCatalog.title(it) != null },
             )
             if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
             navigator = AppNavigator(
                 data,
                 PlaybackDeps(
-                    applicationContext, graph.resumeStore, serverConfig = { real.serverConfig },
+                    applicationContext, graph.resumeRows, serverConfig = { real.serverConfig },
                     accountScope = { real.accountScope }, background = graph.background,
                 ),
                 activityJob, knowsTitle = { ContentKey.parse(it) != null }, watchlist = graph.client.watchlist,

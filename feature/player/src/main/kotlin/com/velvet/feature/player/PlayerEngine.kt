@@ -14,10 +14,15 @@ import androidx.media3.ui.SubtitleView
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
+import com.velvet.core.storage.PlaybackResumeDao
+import com.velvet.core.storage.PlaybackResumeEntity
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.player.PlaybackRequest
 import com.velvet.player.VelvetPlayerController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -42,6 +47,16 @@ interface PlayerEngine {
 
     /** True once this engine has shown a picture, so its position is where the viewer really is. */
     val hasPlayed: Boolean
+
+    /** True when [onStop] ends this engine for good, so coming back to the app needs a new one. */
+    val endsOnStop: Boolean
+
+    /**
+     * Waits until the engine knows where playback starts, and gives that
+     * position. It can differ from the one asked for: this TV may hold a newer
+     * record for the source.
+     */
+    suspend fun awaitStart(): Long
 
     /** Set when playback failed for good. Already redacted; safe to show. */
     val error: String?
@@ -76,11 +91,15 @@ class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : Play
     override val decodingToPcm: Boolean? = null
     override val buffering: Boolean = false
     override val hasPlayed: Boolean = true
+    override val endsOnStop: Boolean = false
     override val error: String? = null
     override val video: VideoOutput? = null
 
+    private val startedAtMs = startPositionMs
     private var anchorPositionMs = startPositionMs
     private var anchorClockMs = SystemClock.elapsedRealtime()
+
+    override suspend fun awaitStart(): Long = startedAtMs
 
     override fun positionMs(): Long {
         val pos = if (playing) anchorPositionMs + (SystemClock.elapsedRealtime() - anchorClockMs) else anchorPositionMs
@@ -122,7 +141,8 @@ private fun displayModeCount(context: Context): Int {
 /** What the app provides so real streams can play. */
 class PlaybackDeps(
     val context: Context,
-    val resumeStore: PlaybackResumeStore,
+    /** The resume table as the app keeps it. Each engine reads and writes it through its own [RememberingResumeDao]. */
+    val resumeRows: PlaybackResumeDao,
     val serverConfig: () -> RemoteServerConfig?,
     /** Identifies the signed-in account without naming it. Part of every resume key. */
     val accountScope: () -> String = { "none" },
@@ -141,9 +161,15 @@ class ControllerEngine(
     /** A position from outside this TV's store: the account's, or where the viewer is when switching source. */
     private val requested: SavedPosition? = null,
 ) : PlayerEngine, VideoOutput {
+    // What this engine writes it can read back without waiting. The controller reads its
+    // start position first thing in start(); answered from memory, that read never
+    // suspends, so there is no moment in which a release could slip in between the read
+    // and the player being built. (The controller swallows the cancellation of that read
+    // and would build the player after its own release.)
+    private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows))
     private val controller = VelvetPlayerController(
         context = deps.context,
-        resumeStore = deps.resumeStore,
+        resumeStore = store,
         supportedDisplayModesCount = displayModeCount(deps.context),
     )
     private val contentKey = resumeKey(deps.accountScope(), titleKey, stream, deps.serverConfig())
@@ -171,7 +197,11 @@ class ControllerEngine(
     private var actuallyPlaying = true
     override var hasPlayed = false
         private set
+    override val endsOnStop: Boolean = true
     private var stopped = false
+    private val chosenStart = CompletableDeferred<Long>()
+
+    override suspend fun awaitStart(): Long = chosenStart.await()
     private val job: Job
     private val startTimeout: Job
 
@@ -180,18 +210,32 @@ class ControllerEngine(
             // Decide where to start and leave that as this source's record. The controller
             // resumes from it. The app's store keeps no address or header, so the controller
             // resolves the source afresh every time.
-            val local = runCatching { deps.resumeStore.get(contentKey) }.getOrNull()
+            // A failed read or write only costs the saved position. A cancelled one ends the start.
+            val local = try {
+                store.get(contentKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             val start = startPosition(local?.let { SavedPosition(it.positionMs, it.updatedAtMs) }, requested, fallbackDurationMs)
             anchorPositionMs = start
-            runCatching {
-                deps.resumeStore.save(
+            try {
+                store.save(
                     PlaybackResumeRecord(
                         contentKey = contentKey, source = withoutCredentials(stream), positionMs = start,
                         durationMs = local?.durationMs ?: fallbackDurationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
                     ),
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The engine starts at the chosen position all the same.
             }
+            // Released while the record was read or written: no player is built.
+            ensureActive()
             if (stopped) return@launch
+            chosenStart.complete(start)
             controller.start(
                 PlaybackRequest(
                     fixtureId = "app",
@@ -279,6 +323,7 @@ class ControllerEngine(
         if (stopped) return
         stopped = true
         job.cancel()
+        chosenStart.cancel()
         startTimeout.cancel()
         // The controller's own last write is cancelled along with it, so the place the
         // viewer stopped at is written here.
@@ -287,7 +332,6 @@ class ControllerEngine(
                 contentKey = contentKey, source = withoutCredentials(stream), positionMs = positionMs(),
                 durationMs = durationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
             )
-            val store = deps.resumeStore
             deps.background.launch { runCatching { store.save(record) } }
         }
         controller.release()
@@ -296,4 +340,37 @@ class ControllerEngine(
     private companion object {
         const val START_TIMEOUT_MS = 45_000L
     }
+}
+
+/**
+ * A resume table that remembers what was written through it. A read of a key
+ * it has written is answered from memory at once, without suspending; any
+ * other read goes to the table. No resolved address is kept, in memory either.
+ */
+class RememberingResumeDao(private val rows: PlaybackResumeDao) : PlaybackResumeDao {
+    private val written = java.util.concurrent.ConcurrentHashMap<String, PlaybackResumeEntity>()
+
+    override suspend fun upsert(entity: PlaybackResumeEntity) {
+        written[entity.contentKey] = entity.copy(lastResolvedUrl = null)
+        rows.upsert(entity)
+    }
+
+    override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? = written[contentKey] ?: rows.getByContentKey(contentKey)
+    override suspend fun getMostRecent(): PlaybackResumeEntity? = rows.getMostRecent()
+
+    override suspend fun deleteByContentKey(contentKey: String) {
+        written.remove(contentKey)
+        rows.deleteByContentKey(contentKey)
+    }
+}
+
+/** Builds the engine for one source. The app's builds real playback; a test hands in its own. */
+fun interface EngineFactory {
+    fun create(titleKey: String, stream: StreamSource?, item: com.velvet.feature.api.PlaybackItem, from: SavedPosition, subtitlesEnabled: Boolean, scope: CoroutineScope): PlayerEngine
+}
+
+/** Real playback for a source with a stream, when the app provided what it needs; otherwise the preview clock. */
+fun engineFactory(deps: PlaybackDeps?): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
+    if (stream != null && deps != null) ControllerEngine(deps, titleKey, stream, item.durationMs, subtitlesEnabled, scope, requested = from)
+    else PreviewEngine(item.durationMs, from.positionMs)
 }

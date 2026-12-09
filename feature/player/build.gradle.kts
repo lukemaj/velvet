@@ -31,6 +31,9 @@ dependencies {
     implementation(project(":ui"))
     implementation(project(":player"))
     implementation(libs.kotlinx.coroutines.android)
+    // PlaybackResumeStore's constructor names its JSON codec.
+    implementation(libs.kotlinx.serialization.json)
 
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

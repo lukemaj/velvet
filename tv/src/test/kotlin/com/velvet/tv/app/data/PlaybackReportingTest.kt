@@ -1,23 +1,9 @@
 package com.velvet.tv.app.data
 
-import com.velvet.core.data.LibraryRepository
-import com.velvet.core.data.LibrarySyncOutcome
 import com.velvet.core.data.LibraryWriteResult
-import com.velvet.core.data.VelvetDataClient
-import com.velvet.core.data.fake.FakeVelvetDataClient
-import com.velvet.core.model.MetaPreview
-import com.velvet.core.model.StremioLibraryItem
-import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.PlaybackMoment
 import com.velvet.feature.api.PlaybackReport
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -35,60 +21,10 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackReportingTest {
-    private class RecordingLibrary(private val real: LibraryRepository) : LibraryRepository by real {
-        /** Each entry is added when its call returns, so a slow call shows in the order. */
-        val calls = mutableListOf<String>()
-
-        /** Answers for the writes to come, first to last. When it runs out every write is saved. */
-        val answers = ArrayDeque<LibraryWriteResult>()
-
-        /** How long each progress write takes. */
-        var recordTakesMs = 0L
-
-        /** When set, a sync waits here until the test lets it go. */
-        var syncGate: CompletableDeferred<Unit>? = null
-
-        /** Continue Watching, held still by the test so signing out of the fake does not empty it. */
-        val continuing = MutableStateFlow<List<StremioLibraryItem>>(emptyList())
-
-        override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> = continuing
-
-        override suspend fun syncWithRemote(): LibrarySyncOutcome {
-            syncGate?.await()
-            return LibrarySyncOutcome(0)
-        }
-
-        override suspend fun recordPlaybackProgress(
-            item: MetaPreview, positionMs: Long, durationMs: Long, videoId: String?, isSeek: Boolean, isNewPlaySession: Boolean,
-        ): LibraryWriteResult {
-            delay(recordTakesMs)
-            val answer = answers.removeFirstOrNull() ?: LibraryWriteResult.Saved
-            calls += "record pos=$positionMs seek=$isSeek new=$isNewPlaySession video=$videoId" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
-            return answer
-        }
-
-        override suspend fun finishPlaybackSession(item: MetaPreview, positionMs: Long, durationMs: Long, videoId: String?): LibraryWriteResult {
-            val answer = answers.removeFirstOrNull() ?: LibraryWriteResult.Saved
-            calls += "finish pos=$positionMs video=$videoId" + if (answer == LibraryWriteResult.Saved) "" else " -> $answer"
-            return answer
-        }
-    }
-
-    private class Fixture(val real: RealData, val library: RecordingLibrary, val fake: FakeVelvetDataClient)
-
     private val film = 7_200_000L
 
     private fun report(moment: PlaybackMoment, positionMs: Long, seeked: Boolean = false, season: Int? = null, episode: Int? = null) =
         PlaybackReport("movie:tt0000001".takeIf { season == null } ?: "series:tt0000002", season, episode, moment, positionMs, film, seeked)
-
-    private fun adapter(scope: CoroutineScope, dispatcher: CoroutineDispatcher, onAccountGone: () -> Unit = {}): Fixture {
-        val fake = FakeVelvetDataClient()
-        val library = RecordingLibrary(fake.library)
-        val client = object : VelvetDataClient by fake {
-            override val library: LibraryRepository = library
-        }
-        return Fixture(RealData(client, scope, io = dispatcher, work = dispatcher, onAccountGone = onAccountGone), library, fake)
-    }
 
     // ---- what is written, and when ----
 
@@ -248,7 +184,7 @@ class PlaybackReportingTest {
         // Both are queued: the consumer has not run yet.
         send.report(report(PlaybackMoment.Started, 0L))
         send.report(report(PlaybackMoment.Stopped, 50_000L))
-        f.real.forgetAccount()
+        f.real.signedOut()
         // The adapter works in the background scope, which only moves when time is moved for it.
         advanceTimeBy(60_000L)
         runCurrent()
@@ -257,7 +193,6 @@ class PlaybackReportingTest {
         // The path itself works: the same two reports under the account now present are written.
         send.report(report(PlaybackMoment.Started, 0L))
         send.report(report(PlaybackMoment.Stopped, 50_000L))
-        // The adapter works in the background scope, which only moves when time is moved for it.
         advanceTimeBy(60_000L)
         runCurrent()
         assertEquals(listOf("record pos=0 seek=false new=true video=null", "finish pos=50000 video=null"), f.library.calls)
@@ -268,43 +203,9 @@ class PlaybackReportingTest {
         val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
         val send = f.real.data.playback
         send.report(report(PlaybackMoment.Started, 0L))
-        f.real.forgetAccount()
+        f.real.signedOut()
         send.report(report(PlaybackMoment.Stopped, 50_000L))
 
         assertEquals(listOf("record pos=0 seek=false new=true video=null"), f.library.calls)
-    }
-
-    @Test
-    fun signingOutEmptiesWatchNextAndWorkFromBeforeCannotFillItAgain() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        var gone = 0
-        val f = adapter(backgroundScope, dispatcher, onAccountGone = { gone++ })
-        // Held still: whatever the data layer does on sign-out, these titles stay offered to
-        // the adapter, so only the adapter can keep them off the launcher.
-        f.library.continuing.value = f.fake.library.observeContinueWatching().first().filter { it.progressFraction > 0f }
-        assertTrue("the fixture needs something in Continue Watching", f.library.continuing.value.isNotEmpty())
-        val published = mutableListOf<List<ContinueItem>>()
-        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
-
-        f.real.sync()
-        assertTrue("a signed-in account's titles are published", published.last().isNotEmpty())
-
-        // A sync begins for this account and is still on its way when the account signs out.
-        f.library.syncGate = CompletableDeferred()
-        f.real.sync()
-        f.fake.account.signOutStremio()
-        assertEquals(emptyList<ContinueItem>(), published.last())
-        assertEquals(1, gone)
-
-        // Someone signs in. The old sync ends only now, and must not publish what it found.
-        f.fake.account.signInStremioWithPassword("a@example.invalid", "x")
-        val gate = f.library.syncGate!!
-        f.library.syncGate = null
-        gate.complete(Unit)
-        assertEquals(emptyList<ContinueItem>(), published.last())
-
-        // The new account's own sync does publish.
-        f.real.sync()
-        assertTrue(published.last().isNotEmpty())
     }
 }

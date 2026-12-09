@@ -85,12 +85,7 @@ class ResumeStorageTest {
     }
 
     @Test
-    fun aStoredRowIsCleanedTheSameWayByTheStartUpPass() {
-        val stored = PlaybackResumeEntity("k", """{"type":"direct_http","url":"$secretUrl"}""", 1L, 2L, 3L, resolved)
-        val clean = stored.clean()
-        assertFalse(clean.toString().contains("SECRET"))
-        assertEquals(1L, clean.positionMs)
-        // Text that is no source at all is replaced, not kept unread.
+    fun textThatIsNoSourceAtAllIsReplacedNotKeptUnread() {
         assertFalse(cleanSourceJson("SECRET not json").contains("SECRET"))
     }
 

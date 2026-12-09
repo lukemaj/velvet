@@ -98,7 +98,10 @@ val SourceOption.pickKey: String get() = bingeGroup ?: "$addonName|$quality|$dyn
  */
 fun sourceFingerprint(source: StreamSource): String {
     val identity = when (source) {
-        is StreamSource.DirectHttp -> "http|${source.url}"
+        // The same address fetched with other headers is another stream. Header names are
+        // compared without case and in a fixed order; only the hash of all this is kept.
+        is StreamSource.DirectHttp -> "http|${source.url}|" +
+            source.requestHeaders.map { (name, value) -> "${name.trim().lowercase()}=${value.trim()}" }.sorted().joinToString("\n")
         is StreamSource.RemoteTorrent -> "torrent|${source.infoHash.lowercase()}|${source.fileIdx}|${source.seriesInfo?.season}|${source.seriesInfo?.episode}"
     }
     return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }

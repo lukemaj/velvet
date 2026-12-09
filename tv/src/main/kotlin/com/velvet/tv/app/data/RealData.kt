@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -83,6 +84,8 @@ class RealData(
     private val work: CoroutineDispatcher = Dispatchers.Default,
     /** Called when an account leaves this TV: what the app stored for it outside this class goes too. */
     private val onAccountGone: () -> Unit = {},
+    /** Which account's data this TV holds, remembered across restarts. */
+    private val owner: AccountOwner = InMemoryAccountOwner(),
 ) {
     // What screens have been shown, kept so a later toggle or progress report
     // can hand the data layer the full item it asks for.
@@ -122,11 +125,12 @@ class RealData(
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     /**
-     * Drops everything held for the signed-in account: titles seen, their details,
-     * their sources, open play sessions, and playback reports still waiting. The
-     * launcher's row is emptied, and nothing begun before this call can fill it again.
+     * Takes everything held in memory for the account out of sight: titles seen,
+     * their details, their sources, open play sessions, playback reports still
+     * waiting. The launcher's row is emptied, and nothing begun before this call
+     * can fill it again. Nothing stored is deleted: the same account may be back.
      */
-    fun forgetAccount() {
+    private fun hide() {
         val next = ++epoch
         previews.clear()
         metas.clear()
@@ -134,7 +138,23 @@ class RealData(
         sessions.clear()
         accountScope = NO_ACCOUNT
         session.value = AccountSession(next, NO_ACCOUNT, replacedAnother = true)
+    }
+
+    /** Deletes what this TV stored for the account that is gone for good. */
+    private fun purge() {
+        owner.scope = null
         onAccountGone()
+    }
+
+    /**
+     * The viewer signed out. Only this, and another account taking the place of
+     * the one this TV last knew, delete stored data. An account that merely
+     * cannot be read for a while (its stored credentials failed to open) is
+     * hidden and keeps its data.
+     */
+    fun signedOut() {
+        hide()
+        purge()
     }
 
     private fun seen(preview: MetaPreview): Title {
@@ -222,10 +242,7 @@ class RealData(
         flow {
             if (current.replacedAnother || current.scope == NO_ACCOUNT) emit(emptyList())
             if (current.scope != NO_ACCOUNT) {
-                watchNextDue.filter { it == current.number }.collect {
-                    val items = continueWatching.first()
-                    if (epoch == current.number) emit(items)
-                }
+                watchNextDue.filter { it == current.number }.collect { emit(continueWatching.first()) }
             }
         }
     }
@@ -251,9 +268,20 @@ class RealData(
     // One load of the Home catalogs serves the hero, the rows and Search's first page. It
     // stops five seconds after the last of them stops listening and then forgets what it
     // held. Another account starts it over, from an empty list.
+    //
+    // Every list carries the number of the account session it was loaded for, and is handed
+    // out only while that session is the current one. A subscriber that arrives after the
+    // account changed, while the new account's catalogs are still on their way, gets an
+    // empty list, never the previous account's rows.
+    private val sessionCatalogs: Flow<Pair<Int, List<HomeRow.Posters>>> =
+        session.filterNotNull().flatMapLatest { current ->
+            val rows = if (current.scope == NO_ACCOUNT) flowOf(emptyList()) else catalogRows(limit = 10, withType = true) { true }
+            // A screen that is already open is emptied at once; it does not wait for the new rows.
+            rows.onStart { emit(emptyList()) }.map { current.number to it }
+        }.shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L), replay = 1)
+
     private val homeCatalogs: Flow<List<HomeRow.Posters>> =
-        session.filterNotNull().flatMapLatest { catalogRows(limit = 10, withType = true) { true } }
-            .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L), replay = 1)
+        sessionCatalogs.map { (number, rows) -> if (number == epoch) rows else emptyList() }
 
     private val home = object : HomeRepository {
         // The hero shows the first loaded catalog's leading titles.
@@ -287,7 +315,13 @@ class RealData(
         // saved (or, for Trakt, queued). So a failed change leaves the screen as it was.
         override suspend fun setOnWatchlist(titleId: String, on: Boolean): WriteOutcome {
             val preview = previewFor(titleId) ?: return WriteOutcome.Refused
-            return write { watchlistOutcome(client.watchlist.toggleWatchlist(preview, on)) }
+            return write {
+                val outcome = watchlistOutcome(client.watchlist.toggleWatchlist(preview, on))
+                // The data layer may have changed Trakt and then failed to reach the account's
+                // own list. The screen then shows the change, so "not saved" would be untrue.
+                val failed = outcome == WriteOutcome.NotSaved || outcome == WriteOutcome.Refused
+                if (failed && client.watchlist.observeIsOnWatchlist(preview.id).first() == on) WriteOutcome.PartlySaved else outcome
+            }
         }
 
         override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {
@@ -330,11 +364,13 @@ class RealData(
         override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
             val key = ContentKey.parse(titleId) ?: return emptyList()
             val videoId = videoIdOf(meta(key), key, season, episode)
-            sourceCache[videoId]?.let { return it }
+            // A movie and an episode can carry the same addon id; their streams are not the same.
+            val cacheKey = "${key.type}|$videoId"
+            sourceCache[cacheKey]?.let { return it }
             val streams = withContext(io) { runCatching { client.streams.getStreams(key.type, videoId).items }.getOrNull().orEmpty() }
             // Reading a long source list is text work; it stays off the main thread.
             val found = withContext(work) { streams.mapIndexed { i, stream -> stream.toSourceOption(i) } }
-            if (found.isNotEmpty()) sourceCache[videoId] = found
+            if (found.isNotEmpty()) sourceCache[cacheKey] = found
             return found
         }
 
@@ -490,18 +526,27 @@ class RealData(
             var first = true
             client.account.observeAccountState().collect { state ->
                 val now = state.stremioUser?.id?.takeIf { state.stremioSignedIn }?.let(::accountScopeOf) ?: NO_ACCOUNT
-                if (first) {
-                    // The account this TV already had when the app started. Nothing was held for
-                    // another one, so nothing is dropped: Home may have loaded its rows already.
-                    first = false
-                    accountScope = now
-                    session.value = AccountSession(epoch, now, replacedAnother = session.value != null)
-                } else if (now != accountScope) {
-                    // Another account, or none: nothing looked up for the previous one may be shown or played.
-                    forgetAccount()
-                    accountScope = now
-                    session.value = AccountSession(epoch, now, replacedAnother = true)
+                if (now == NO_ACCOUNT) {
+                    // No user can be read. That is a sign-out, or stored credentials that would
+                    // not open just now; this class cannot tell which. Either way nothing of the
+                    // account may be shown, and nothing stored is deleted: [signedOut] does that.
+                    if (first) session.value = AccountSession(epoch, NO_ACCOUNT, replacedAnother = false)
+                    else if (accountScope != NO_ACCOUNT) hide()
+                } else {
+                    // A different account than the one this TV last held data for: that data goes.
+                    val last = owner.scope
+                    if (last != null && last != now) purge()
+                    owner.scope = now
+                    if (now != accountScope) {
+                        // The first account seen after start keeps what Home may have loaded already.
+                        if (!first) hide()
+                        accountScope = now
+                        session.value = AccountSession(epoch, now, replacedAnother = !first)
+                        // An account that appears while the app runs is synced here, whoever signed it in.
+                        if (!first) sync()
+                    }
                 }
+                first = false
             }
         }
     }
@@ -526,4 +571,13 @@ class RealData(
         fun accountScopeOf(userId: String): String =
             MessageDigest.getInstance("SHA-256").digest(userId.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
     }
+}
+
+/** Remembers which account's stored data this TV holds: a short hash of its id, or null for none. */
+interface AccountOwner {
+    var scope: String?
+}
+
+class InMemoryAccountOwner : AccountOwner {
+    override var scope: String? = null
 }
