@@ -164,11 +164,23 @@ class RealData(
         val keepsEveryoneOut: Boolean get() = this != Wipe
     }
 
+    private fun startupPending(): Pending? {
+        val onRecord = Pending.entries.firstOrNull { it.marker == owner.scope }
+        // A legacy WIPE_DUE written by a build without wipe-viewer tracking may have admitted a
+        // viewer who connected Trakt; disconnect Trakt first before wiping or admitting anyone.
+        return if (onRecord == Pending.Wipe && owner.wipeViewer == AccountOwner.WipeViewer.Unknown) {
+            Pending.Trakt
+        } else {
+            onRecord
+        }
+    }
+
     @Volatile
-    private var pending: Pending? = null
+    private var pending: Pending? = startupPending()
 
     // Who is put on record as holding the TV once the pending wipe is done.
-    private var ownerAfterWipe: String? = null
+    private var ownerAfterWipe: String? =
+        if (pending == Pending.Wipe) (owner.wipeViewer as? AccountOwner.WipeViewer.Known)?.scope else null
 
     // Who the data layer last said is signed in. Acted on once nothing keeps everyone out.
     private var reported = NO_ACCOUNT
@@ -186,7 +198,11 @@ class RealData(
         SignedIn,
     }
 
-    private val _gate = MutableStateFlow(Gate.Starting)
+    // Surface a persisted blocking boundary synchronously on construction so the very first frame
+    // shows FinishingSignOut instead of Starting before the background io coroutine runs.
+    private val initialGate = if (pending?.keepsEveryoneOut == true) Gate.FinishingSignOut else Gate.Starting
+
+    private val _gate = MutableStateFlow(initialGate)
     val gate: StateFlow<Gate> = _gate
 
     /**
@@ -197,13 +213,14 @@ class RealData(
      */
     data class Root(val gate: Gate, val session: Int)
 
-    private val _root = MutableStateFlow(Root(Gate.Starting, 0))
+    private val _root = MutableStateFlow(Root(initialGate, 0))
     val root: StateFlow<Root> = _root
 
     private fun publishGate() {
         val now = session.value
         val gate = when {
             pending?.keepsEveryoneOut == true -> Gate.FinishingSignOut
+            pending == Pending.Wipe && reported != NO_ACCOUNT && now?.signedIn != true -> Gate.FinishingSignOut
             now == null -> Gate.Starting
             now.signedIn -> Gate.SignedIn
             else -> Gate.SignedOut
@@ -350,7 +367,9 @@ class RealData(
     // Once nothing keeps everyone out, whoever the data layer last reported is let in, and
     // the gate says where the app stands now.
     private suspend fun admitIfNothingIsInTheWay() {
-        if (pending?.keepsEveryoneOut != true) accountIs(reported, atStart = false)
+        if (pending?.keepsEveryoneOut != true && (session.value != null || reported != NO_ACCOUNT)) {
+            accountIs(reported, atStart = false)
+        }
         publishGate()
     }
 
@@ -417,10 +436,10 @@ class RealData(
     /** Pulls the account's addons, library and watchlist. Safe to call on every start and after sign-in. */
     fun sync() {
         scope.launch(io) {
-            serverConfig = runCatching { client.account.getRemoteServerConfig() }.getOrNull()
             if (!client.account.observeAccountState().first().stremioSignedIn) return@launch
             // The account this sync is for, once this class has taken note of it.
             val startedIn = session.filterNotNull().first { it.signedIn }.number
+            serverConfig = runCatching { client.account.getRemoteServerConfig() }.getOrNull()
             runCatching { client.account.refreshAddons() }
             runCatching { client.library.syncWithRemote() }
             runCatching { client.watchlist.syncWatchlistAndLists() }
@@ -1084,10 +1103,14 @@ class RealData(
         reported = now
         if (atStart) {
             // A boundary that was cut short last time is finished before anything is shown.
-            pending = Pending.entries.firstOrNull { it.marker == owner.scope }
+            pending = startupPending()
+            if (pending == Pending.Wipe) {
+                ownerAfterWipe = (owner.wipeViewer as? AccountOwner.WipeViewer.Known)?.scope
+            }
             if (pending != null) {
                 val wasSigningOut = pending == Pending.SignOut
                 session.value = AccountSession(epoch, signedIn = false)
+                if (pending?.keepsEveryoneOut == true) publishGate()
                 settleNow()
                 // A sign-out that has just gone through leaves this report out of date: it may
                 // still name the account that was signed out. The data layer reports again.
@@ -1123,10 +1146,26 @@ class RealData(
                 settleNow()
                 if (pending?.keepsEveryoneOut == true) return
             }
-        } else {
-            // Only the wipe is still due. This account is let in to browse, with the stores shut,
-            // and is the one the TV will be recorded for once the wipe is done.
+        } else if (ownerAfterWipe != null && ownerAfterWipe != now) {
+            // Another account already browsed while the wipe was pending and may have connected
+            // Trakt. Disconnect Trakt before letting this new account in.
+            hide()
+            begin(Pending.Trakt, newOwner = now)
+            publishGate()
+            settleNow()
+            if (pending?.keepsEveryoneOut == true) return
+        }
+        if (pending == Pending.Wipe) {
+            // Only the wipe is still due. Persist both WIPE_DUE and who is browsing BEFORE any
+            // admission path (direct switch, post-sign-out, or clean-TV write failure) so a
+            // restart cannot forget who may have connected Trakt. Fail closed if persistence fails.
             ownerAfterWipe = now
+            val wipeOnRecord = owner.scope == AccountOwner.WIPE_DUE || owner.record(AccountOwner.WIPE_DUE)
+            val viewerOnRecord = wipeOnRecord && (owner.wipeViewer == AccountOwner.WipeViewer.Known(now) || owner.recordBrowsingDuringWipe(now))
+            if (!viewerOnRecord) {
+                if (session.value == null) session.value = AccountSession(epoch, signedIn = false) else if (current != NO_ACCOUNT) hide()
+                return
+            }
         }
         if (now != current) {
             if (current != NO_ACCOUNT) hide()
@@ -1134,8 +1173,9 @@ class RealData(
                 current = now
                 session.value = AccountSession(epoch, signedIn = true)
             }
-            // An account that appears while the app runs is synced here, whoever signed it in.
-            if (!atStart) sync()
+            // Every admitted account session (initial or later, direct or after a pending
+            // boundary) is synced once here by the adapter right after admission.
+            sync()
         }
     }
 
@@ -1191,10 +1231,29 @@ class RealData(
  * until Trakt is disconnected, then [WIPE_DUE] until everything stored is wiped.
  */
 interface AccountOwner {
+    /** Distinguishes no viewer yet, a known viewer, and a legacy [WIPE_DUE] without viewer tracking. */
+    sealed interface WipeViewer {
+        data object None : WipeViewer
+        data class Known(val scope: String) : WipeViewer
+        data object Unknown : WipeViewer
+    }
+
     val scope: String?
+
+    /**
+     * Who has browsed on this TV while [WIPE_DUE] is pending, persisted across restarts so a
+     * different viewer after a restart or unreadable-credentials read cannot inherit their Trakt.
+     */
+    val wipeViewer: WipeViewer get() = browsingDuringWipe?.let(WipeViewer::Known) ?: WipeViewer.None
+
+    /** Convenience view of [wipeViewer] when a known viewer scope is persisted. */
+    val browsingDuringWipe: String? get() = (wipeViewer as? WipeViewer.Known)?.scope
 
     /** Writes the record through to disk. False when it could not be written: then it does not count as recorded. */
     fun record(holder: String?): Boolean
+
+    /** Persists who is browsing while [WIPE_DUE] is pending. */
+    fun recordBrowsingDuringWipe(viewer: String?): Boolean = true
 
     companion object {
         const val SIGN_OUT_DUE = "sign-out-due"
@@ -1205,6 +1264,7 @@ interface AccountOwner {
 
 class InMemoryAccountOwner : AccountOwner {
     override var scope: String? = null
+    override var wipeViewer: AccountOwner.WipeViewer = AccountOwner.WipeViewer.None
 
     /** A disk that will not take the write. */
     var refusesWrites = false
@@ -1214,7 +1274,17 @@ class InMemoryAccountOwner : AccountOwner {
 
     override fun record(holder: String?): Boolean {
         if (refusesWrites || refuses(holder)) return false
+        val previous = scope
         scope = holder
+        if (holder != AccountOwner.WIPE_DUE || previous != AccountOwner.WIPE_DUE) {
+            wipeViewer = AccountOwner.WipeViewer.None
+        }
+        return true
+    }
+
+    override fun recordBrowsingDuringWipe(viewer: String?): Boolean {
+        if (refusesWrites || refuses(viewer)) return false
+        wipeViewer = viewer?.let(AccountOwner.WipeViewer::Known) ?: AccountOwner.WipeViewer.None
         return true
     }
 }

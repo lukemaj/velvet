@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
      * Null when playback came from a Room relaunch (the Room row is then its own source).
      */
     private var playingExtras: Bundle? = null
+    private var stopped: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,7 +91,7 @@ class MainActivity : AppCompatActivity() {
         when {
             playing != null -> startFromExtras(playing, recreated = true)
             savedInstanceState != null ->
-                relaunchFromSaved(extras = null, none = { handleLaunchIntent(intent, keepSavedSubtitles = true) })
+                relaunchFromSaved(extras = relaunchExtrasForResume(intent?.extras), none = { handleLaunchIntent(intent, keepSavedSubtitles = true) })
             else -> handleLaunchIntent(intent)
         }
     }
@@ -103,11 +104,25 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        stopped = false
         handleLaunchIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!stopped) return
+        stopped = false
+        val playing = playingExtras
+        when {
+            playing != null -> startFromExtras(playing, recreated = true)
+            manualInputContainer.visibility != View.VISIBLE ->
+                relaunchFromSaved(extras = relaunchExtrasForResume(intent?.extras), none = { showManualInput() })
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        stopped = true
         controller.onStop()
     }
 
@@ -246,6 +261,18 @@ class MainActivity : AppCompatActivity() {
         extras.containsKey(EXTRA_STREAM_URL) ||
             extras.containsKey(EXTRA_INFO_HASH) ||
             extras.containsKey(EXTRA_SOURCE_TYPE)
+
+    /**
+     * Launch extras to carry across an `onStop` -> `onStart` or recreated Room relaunch: keeps
+     * benchmark fixture, scoring window, tail, and telemetry settings while dropping one-shot
+     * expired-URL simulation and letting the viewer's saved subtitle toggle win.
+     */
+    private fun relaunchExtrasForResume(raw: Bundle?): Bundle? = raw?.let {
+        velvetExtras(it).apply {
+            remove(EXTRA_SIMULATE_EXPIRED_URL)
+            remove(EXTRA_SUBTITLES_ENABLED)
+        }
+    }
 
     private fun parsePlaybackRequest(extras: Bundle): PlaybackRequest? {
         val rawServerUrl = extras.getString(EXTRA_SERVER_URL)

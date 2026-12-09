@@ -17,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.core.data.episodeWatchedOrder
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.feature.api.notice
@@ -234,10 +235,45 @@ class MappingTest {
         assertEquals(emptySet<EpisodeRef>(), skipped.watchedEpisodes)
 
         // With the mark of episode 1 set, in the order the marks are kept in, it is watched; no other is.
-        val order = watchedOrder(threeEpisodes)
+        val order = episodeWatchedOrder(threeEpisodes)
         assertEquals(listOf("tt1:1:1", "tt1:1:2", "tt1:1:3"), order)
         val marks = StremioWatchedBitfield.constructEmpty(order).apply { setVideo("tt1:1:1", true) }.serialize()
         assertEquals(setOf(EpisodeRef(1, 1)), titleWatch(seriesRow("tt1:1:2", marks), threeEpisodes).watchedEpisodes)
+    }
+
+    @Test
+    fun specialsAndUnnumberedVideosShareSingleEpisodeWatchedOrder() {
+        val mixed = listOf(
+            VideoEpisode(id = "tt1:unnumbered:late", season = null, episode = null, releasedIso = "2024-02-01T00:00:00.000Z"),
+            VideoEpisode(id = "tt1:1:1", season = 1, episode = 1, releasedIso = "2024-01-10T00:00:00.000Z"),
+            VideoEpisode(id = "tt1:0:1", season = 0, episode = 1, releasedIso = "2024-01-01T00:00:00.000Z"),
+            VideoEpisode(id = "tt1:unnumbered:early", season = null, episode = null, releasedIso = "2024-01-05T00:00:00.000Z"),
+        )
+        val order = episodeWatchedOrder(mixed)
+        assertEquals(
+            listOf("tt1:unnumbered:early", "tt1:unnumbered:late", "tt1:0:1", "tt1:1:1"),
+            order,
+        )
+        val marks = StremioWatchedBitfield.constructEmpty(order).apply {
+            setVideo("tt1:0:1", true)
+            setVideo("tt1:1:1", true)
+        }.serialize()
+        assertEquals(
+            setOf(EpisodeRef(0, 1), EpisodeRef(1, 1)),
+            titleWatch(seriesRow("tt1:1:1", marks), mixed).watchedEpisodes,
+        )
+    }
+
+    @Test
+    fun closedPlayIsNotMatchedByFreeTextReason() {
+        assertTrue(
+            "the typed PlaySessionClosed result must be recognized as playIsOver",
+            LibraryWriteResult.PlaySessionClosed.playIsOver,
+        )
+        assertFalse(
+            "a free-text NotSaved reason must not be treated as a closed play session",
+            LibraryWriteResult.NotSaved("play_session_closed").playIsOver,
+        )
     }
 
     @Test

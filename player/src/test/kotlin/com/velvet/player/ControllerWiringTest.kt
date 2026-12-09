@@ -843,6 +843,32 @@ class ControllerWiringTest {
     }
 
     @Test
+    fun pcmRetryRebuildTracksRebuiltExclusionOpensSeparatelyFromPriorSeekOpens() {
+        started(request(id = "pcm_retry_opens"))
+        val listener = controller.transferListenerForTest!!
+
+        listener.onSeekOrSwitchStarted()
+        listener.recordOpen(excluded = true, position = 100_000L)
+        assertEquals(listOf(1), controller.opensPerSeekForTest)
+        assertEquals(emptyList<Int>(), controller.rebuiltOpensPerExclusionForTest)
+
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+
+        // Rebuild restart open plus one post-rebuild seek with 2 opens.
+        listener.recordOpen(excluded = true, position = 100_000L)
+        listener.onSeekOrSwitchStarted()
+        listener.recordOpen(excluded = true, position = 200_000L)
+        listener.recordOpen(excluded = true, position = 201_000L)
+
+        assertEquals(listOf(1), controller.opensPerSeekForTest)
+        assertEquals(listOf(1, 2), controller.rebuiltOpensPerExclusionForTest)
+        assertEquals(listOf(1, 2), controller.buildTelemetryReport().httpSummary.pcmRetryExclusionOpens)
+    }
+
+    @Test
     fun aVideoSizeChangeNeverRedrawsACachedBitmapCueWhenSubtitlesAreOff() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val surface = android.view.SurfaceView(context)

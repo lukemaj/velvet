@@ -12,7 +12,9 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.Density
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.model.tracks.TrackPreferences
@@ -102,10 +104,11 @@ class SettingsScreenRenderTest {
             val scrimBounds = scrimNode.getBoundsInRoot()
             assertTrue("scrim covers full viewport width", (scrimBounds.right - scrimBounds.left) >= (rootBounds.right - rootBounds.left))
             assertTrue("scrim covers full viewport height", (scrimBounds.bottom - scrimBounds.top) >= (rootBounds.bottom - rootBounds.top))
-            // Both the list row behind the scrim and the PopupMenu title render at 1080p TV coordinates.
-            val popupTitle = composeRule.onAllNodesWithText("Default subtitle language")
-            popupTitle.assertCountEquals(2)
-            val titleLeft = popupTitle[1].getBoundsInRoot().left.value
+            // Both the list row behind the scrim (a single zoneItem button node) and the PopupMenu title render at 1080p TV coordinates.
+            composeRule.onNodeWithContentDescription("Default subtitle language", substring = true).assertExists()
+            val popupTitle = composeRule.onNodeWithText("Default subtitle language")
+            popupTitle.assertIsDisplayed()
+            val titleLeft = popupTitle.getBoundsInRoot().left.value
             assertTrue("popup title renders at menu x offset ($titleLeft dp)", titleLeft >= 290f)
         } finally {
             scope.cancel()

@@ -6,7 +6,10 @@ import com.velvet.core.model.TelemetryRedactor
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -16,10 +19,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
 data class ResolvedStream(
     val url: String,
@@ -89,24 +95,14 @@ class RemoteStreamingServerClient(
             .post(requestPayload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val responseBody = try {
-            httpClient.newCall(request).execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw RemoteServerException(
-                        message = "Remote server /create failed with HTTP ${response.code}",
-                        httpStatus = response.code,
-                    )
-                }
-                rawBody
+        val responseBody = executeCancellable(httpClient, request) { code, rawBody ->
+            if (code !in 200..299) {
+                throw RemoteServerException(
+                    message = "Remote server /create failed with HTTP $code",
+                    httpStatus = code,
+                )
             }
-        } catch (e: RemoteServerException) {
-            throw e
-        } catch (e: IOException) {
-            throw RemoteServerException(
-                message = "Remote server /create network error: ${e.javaClass.simpleName}",
-                cause = e,
-            )
+            rawBody
         }
 
         val resolvedFileIdx = if (knownFileIdx == null) {
@@ -139,8 +135,15 @@ class RemoteStreamingServerClient(
             .url("${serverConfig.baseUrl}/settings")
             .get()
             .build()
+        val probeClient = if (httpClient.readTimeoutMillis > HEALTH_READ_TIMEOUT_MS) {
+            httpClient.newBuilder()
+                .readTimeout(HEALTH_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .build()
+        } else {
+            httpClient
+        }
         try {
-            httpClient.newCall(request).execute().use { response ->
+            probeClient.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     return@withContext ServerHealth(
@@ -254,15 +257,58 @@ class RemoteStreamingServerClient(
             .replace("%29", ")")
             .replace("%7E", "~")
 
+    private suspend fun <T> executeCancellable(
+        client: OkHttpClient,
+        request: Request,
+        handle: (code: Int, rawBody: String) -> T,
+    ): T = suspendCancellableCoroutine { cont ->
+        val call = client.newCall(request)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    cont.resumeWithException(
+                        RemoteServerException(
+                            message = "Remote server /create network error: ${e.javaClass.simpleName}",
+                            cause = e,
+                        ),
+                    )
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        if (!cont.isActive) return
+                        try {
+                            val rawBody = res.body?.string().orEmpty()
+                            cont.resume(handle(res.code, rawBody))
+                        } catch (e: RemoteServerException) {
+                            cont.resumeWithException(e)
+                        } catch (e: IOException) {
+                            cont.resumeWithException(
+                                RemoteServerException(
+                                    message = "Remote server /create network error: ${e.javaClass.simpleName}",
+                                    cause = e,
+                                ),
+                            )
+                        }
+                    }
+                }
+            },
+        )
+    }
+
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val PEER_SEARCH_MIN = 40
         const val PEER_SEARCH_MAX = 200
+        const val CREATE_READ_TIMEOUT_SECONDS = 60L
+        const val HEALTH_READ_TIMEOUT_MS = 10_000L
 
         fun defaultHttpClient(): OkHttpClient =
             OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(CREATE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .writeTimeout(10, TimeUnit.SECONDS)
                 .build()
     }

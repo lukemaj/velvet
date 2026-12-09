@@ -17,6 +17,7 @@ import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
 import com.velvet.core.data.WatchlistSyncOutcome
 import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.core.data.episodeWatchedOrder
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.AddonDescriptor
 import com.velvet.core.model.AddonManifest
@@ -224,7 +225,7 @@ class FakeVelvetDataClient(
 
         private fun liveFakePlay(handle: PlaySessionHandle): Pair<FakePlay?, LibraryWriteResult?> {
             if (handle.accountSessionGeneration != fakeSessionGeneration) return null to LibraryWriteResult.SessionChanged
-            val play = fakePlays[handle.id] ?: return null to LibraryWriteResult.NotSaved("play_session_closed")
+            val play = fakePlays[handle.id] ?: return null to LibraryWriteResult.PlaySessionClosed
             return play to null
         }
 
@@ -261,13 +262,13 @@ class FakeVelvetDataClient(
         ): LibraryWriteResult {
             val (play, refused) = liveFakePlay(handle)
             if (play == null) return refused!!
-            if (play.closed) return LibraryWriteResult.NotSaved("play_session_closed")
+            if (play.closed) return LibraryWriteResult.PlaySessionClosed
             val item = handle.item
             if (typeConflict(item)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
-            val orderedIds = metaById[item.id]?.videos?.map { it.id }.orEmpty()
+            val orderedIds = episodeWatchedOrder(metaById[item.id]?.videos.orEmpty())
             val playStart = play.startTimeWatched(existing)
             val result = LibraryProgressCalculator.applyProgress(
                 prevState = existing?.state ?: LibraryItemState(),
@@ -316,29 +317,42 @@ class FakeVelvetDataClient(
             val item = handle.item
             if (typeConflict(item)) return LibraryWriteResult.NotSaved(TYPE_CONFLICT)
             val current = fakeLibrary.value.toMutableMap()
-            val existing = current[item.id] ?: run {
-                play.closed = true
-                return LibraryWriteResult.Saved
-            }
-            val now = existing.mtimeEpochMs + 1000L
+            val existing = current[item.id]
+            val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
             val videoId = play.videoId
             val posKey = "${item.id}|$videoId"
             val explicitMark = fakeExplicitlyMarkedWatched.remove(posKey)
+            val clampedPos = positionMs.coerceAtLeast(0L)
+            val trailingDeltaMs = play.lastPositionMs?.let { (clampedPos - it).coerceAtLeast(0L) } ?: 0L
+            val orderedIds = episodeWatchedOrder(metaById[item.id]?.videos.orEmpty())
             val ended = LibraryProgressCalculator.applyPlaybackEnded(
-                prevState = existing.state,
-                positionMs = positionMs,
+                prevState = existing?.state ?: LibraryItemState(videoId = videoId),
+                positionMs = clampedPos,
                 durationMs = durationMs,
                 nowEpochMs = now,
                 explicitlyMarkedWatchedInPlay = explicitMark,
                 videoId = videoId,
+                additionalElapsedMs = trailingDeltaMs,
+                orderedVideoIds = orderedIds,
                 isNewPlaySession = play.newPlayPending,
                 playStartTimeWatchedMs = play.startTimeWatched(existing),
             )
-            current[item.id] = existing.copy(
+            current[item.id] = (existing ?: StremioLibraryItem(
+                id = item.id,
+                name = item.name,
+                type = item.type,
+                poster = item.poster,
+                removed = true,
+                temp = true,
+                ctimeEpochMs = now,
                 mtimeEpochMs = now,
-                temp = existing.temp || (existing.removed && ended.timeOffsetMs > 0L),
-                state = ended,
-            )
+            )).let { row ->
+                row.copy(
+                    mtimeEpochMs = now,
+                    temp = row.temp || (row.removed && ended.timeOffsetMs > 0L),
+                    state = ended,
+                )
+            }
             fakeLibrary.value = current
             play.closed = true
             return LibraryWriteResult.Saved
@@ -350,7 +364,7 @@ class FakeVelvetDataClient(
                 return markEpisodeWatched(
                     item = item,
                     videoId = videoId,
-                    orderedVideoIds = metaById[item.id]?.videos?.map { it.id }.orEmpty(),
+                    orderedVideoIds = episodeWatchedOrder(metaById[item.id]?.videos.orEmpty()),
                     watched = watched,
                 )
             }
@@ -393,7 +407,7 @@ class FakeVelvetDataClient(
             val current = fakeLibrary.value.toMutableMap()
             val existing = current[item.id]
             val now = (existing?.mtimeEpochMs ?: 1_760_000_000_000L) + 1000L
-            val ids = orderedVideoIds.ifEmpty { metaById[item.id]?.videos?.map { it.id } ?: listOf(videoId) }
+            val ids = orderedVideoIds.ifEmpty { episodeWatchedOrder(metaById[item.id]?.videos.orEmpty()).ifEmpty { listOf(videoId) } }
             val nextState = LibraryProgressCalculator.applyMarkEpisodeWatched(
                 prevState = existing?.state ?: LibraryItemState(),
                 videoId = videoId,

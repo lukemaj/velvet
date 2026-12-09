@@ -75,4 +75,40 @@ class StoredAccountOwnerTest {
         assertEquals(AccountOwner.SIGN_OUT_DUE, owner.scope)
         assertEquals(AccountOwner.SIGN_OUT_DUE, prefs.disk["scope"])
     }
+
+    @Test
+    fun browsingDuringWipePersistsAcrossRestartsAndClearsOnBoundaryTransition() {
+        val prefs = Prefs()
+        val owner = StoredAccountOwner(prefs)
+        assertTrue(owner.record(AccountOwner.WIPE_DUE))
+        assertTrue(owner.recordBrowsingDuringWipe("scope-of-user-b"))
+
+        // Fresh StoredAccountOwner reading persisted disk state restores both WIPE_DUE and viewer B.
+        val restarted = StoredAccountOwner(Prefs().apply { memory.putAll(prefs.disk); disk.putAll(prefs.disk) })
+        assertEquals(AccountOwner.WIPE_DUE, restarted.scope)
+        assertEquals("scope-of-user-b", restarted.browsingDuringWipe)
+
+        // Transitioning to TRAKT_DUE or a real owner clears browsingDuringWipe atomically.
+        assertTrue(restarted.record(AccountOwner.TRAKT_DUE))
+        assertEquals(null, restarted.browsingDuringWipe)
+        assertEquals(AccountOwner.WipeViewer.None, restarted.wipeViewer)
+    }
+
+    @Test
+    fun legacyWipeDueWithoutWipeViewerKeyReadsAsUnknownWhileNewWipeDueReadsAsNone() {
+        val legacyPrefs = Prefs().apply {
+            memory["scope"] = AccountOwner.WIPE_DUE
+            disk["scope"] = AccountOwner.WIPE_DUE
+        }
+        val legacy = StoredAccountOwner(legacyPrefs)
+        assertEquals(AccountOwner.WIPE_DUE, legacy.scope)
+        assertEquals(AccountOwner.WipeViewer.Unknown, legacy.wipeViewer)
+
+        val freshPrefs = Prefs()
+        val fresh = StoredAccountOwner(freshPrefs)
+        assertTrue(fresh.record(AccountOwner.WIPE_DUE))
+        val reloaded = StoredAccountOwner(Prefs().apply { memory.putAll(freshPrefs.disk); disk.putAll(freshPrefs.disk) })
+        assertEquals(AccountOwner.WIPE_DUE, reloaded.scope)
+        assertEquals(AccountOwner.WipeViewer.None, reloaded.wipeViewer)
+    }
 }

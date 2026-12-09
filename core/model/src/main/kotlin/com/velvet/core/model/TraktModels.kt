@@ -312,6 +312,8 @@ data class TraktWatchlistMutation(
     val poster: String? = null,
     /** D-6: Stremio user the intent was created under; a flush under another account drops it. */
     val stremioUserId: String? = null,
+    /** False when created before Stremio credentials were readable in this process (resolved on flush). */
+    val stremioOwnerKnown: Boolean = true,
 )
 
 data class ExternalTraktReconciliation(

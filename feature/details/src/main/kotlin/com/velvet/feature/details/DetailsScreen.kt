@@ -157,7 +157,12 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
             val cur = state.current
             val listed = title.id in onList
             val isWatched = state.watch.watched
-            WhitePill(if (cur != null) "$verb S${cur.first} · E${cur.second}" else verb, VIcon.Play, play, Modifier.zoneItem(focus, BUTTONS, 0, "$verb ${title.name}"))
+            WhitePill(
+                if (cur != null) "$verb S${cur.first} · E${cur.second}" else verb,
+                VIcon.Play,
+                play,
+                Modifier.zoneItem(focus, BUTTONS, 0, "$verb ${title.name}", cur?.let { "S${it.first} · E${it.second}" }),
+            )
             val chosen = state.sources.getOrNull(state.sourceIndex)
             GlassButton(
                 source, Modifier.zoneItem(focus, BUTTONS, 1, "Choose source", chosen?.let { "${it.quality} ${it.dynamicRange}".trim() }),
@@ -207,6 +212,17 @@ private fun BottomRow(state: DetailsState) {
                 state.episodes, focus, EPISODES, state.rowState, itemWidth = 316, key = { "${it.season}:${it.number}" },
                 label = { "Episode ${it.number}, ${it.name}" },
                 modifier = Modifier.padding(top = 22.px),
+                stateDescription = { ep ->
+                    val progress = state.episodeProgress(ep.number)
+                    val parts = buildList {
+                        ep.runtimeMinutes?.let { add(formatRuntime(it)) }
+                        when {
+                            progress != null -> com.velvet.ui.continueStateDescription(progress)?.let(::add)
+                            state.isWatchedEpisode(ep.number) -> add("Watched")
+                        }
+                    }
+                    parts.takeIf { it.isNotEmpty() }?.joinToString(", ")
+                },
             ) { ep, _, focused, _ ->
                 val progress = state.episodeProgress(ep.number)
                 WideCard(
@@ -236,6 +252,7 @@ private fun BottomRow(state: DetailsState) {
             CardRow(
                 details.related, focus, EPISODES, state.rowState, itemWidth = 316, key = { it.id }, label = { it.name },
                 modifier = Modifier.padding(top = 22.px),
+                stateDescription = { t -> listOfNotNull(t.year, t.kind.label).joinToString(" · ").ifEmpty { null } },
             ) { t, _, focused, _ ->
                 WideCard(t.landscape, 316, 16, focused) {
                     VText(

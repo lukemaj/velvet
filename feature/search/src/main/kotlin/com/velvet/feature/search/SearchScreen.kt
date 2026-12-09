@@ -225,6 +225,7 @@ private fun Results(state: SearchState) {
             Heading(if (results.query.isBlank()) "Trending Now" else "Top Results")
             CardRow(
                 results.top, focus, TOP, state.topState, itemWidth = 419, key = { it.id }, label = { it.name }, modifier = Modifier.padding(top = 22.px),
+                stateDescription = { t -> listOfNotNull(t.year, t.kind.label, t.genres.firstOrNull()).joinToString(" · ").ifEmpty { null } },
             ) { t, _, focused, _ ->
                 WideCard(t.landscape, 419, 20, focused) {
                     VText(t.name, 28, Modifier.padding(top = 14.px), weight = 700, maxLines = 1)

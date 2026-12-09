@@ -25,6 +25,7 @@ import com.velvet.core.model.TraktMediaIds
 import com.velvet.core.model.TraktRating
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
+import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.core.stremio.ServerHealth
@@ -69,6 +70,7 @@ data class LibrarySyncOutcome(
  * - [Throttled]: progress tick accumulated in memory within the push interval.
  * - [Offline]: network/remote failure; local Room state unchanged.
  * - [SessionChanged]: active Stremio account session changed before or during the write.
+ * - [PlaySessionClosed]: the play handle was already finished or superseded by a newer play.
  * - [NotSaved]: write refused without mutating local state.
  */
 sealed interface LibraryWriteResult {
@@ -77,8 +79,24 @@ sealed interface LibraryWriteResult {
     data object Throttled : LibraryWriteResult
     data object Offline : LibraryWriteResult
     data object SessionChanged : LibraryWriteResult
+    data object PlaySessionClosed : LibraryWriteResult
     data class NotSaved(val reason: String) : LibraryWriteResult
 }
+
+/**
+ * Canonical episode ordering used when reading and writing Stremio watched bitfields:
+ * by season, then episode, then release date.
+ */
+fun episodeWatchedOrder(videos: List<VideoEpisode>): List<String> =
+    videos
+        .sortedWith(
+            compareBy<VideoEpisode>(
+                { it.season ?: Int.MIN_VALUE },
+                { it.episode ?: Int.MIN_VALUE },
+                { it.releasedIso ?: "" },
+            ),
+        )
+        .map { it.id }
 
 data class WatchlistSyncOutcome(
     val itemCount: Int,
@@ -210,8 +228,8 @@ interface LibraryRepository {
      * - Pass `isSeek = true` on EVERY user seek (especially backward jumps/rewinds): a backward
      *   position jump without `isSeek = true` keeps the previous higher `timeOffsetMs` resume
      *   offset to preserve monotonic progress across normal ticks and unload.
-     * - Returns [LibraryWriteResult.NotSaved] `("play_session_closed")` for a finished or
-     *   superseded handle, without a network call.
+     * - Returns [LibraryWriteResult.PlaySessionClosed] for a finished or superseded handle,
+     *   without a network call.
      */
     suspend fun recordPlaybackProgress(
         handle: PlaySessionHandle,

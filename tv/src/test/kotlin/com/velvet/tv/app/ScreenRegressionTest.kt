@@ -210,8 +210,8 @@ class ScreenRegressionTest {
                     return node.children.firstNotNullOfOrNull(::progressOf)
                 }
 
-                val ep1Node = compose.onNodeWithContentDescription("Episode 1, Pilot").fetchSemanticsNode()
-                val ep2Node = compose.onNodeWithContentDescription("Episode 2, Second").fetchSemanticsNode()
+                val ep1Node = compose.onNodeWithContentDescription("Episode 1, Pilot", useUnmergedTree = true).fetchSemanticsNode()
+                val ep2Node = compose.onNodeWithContentDescription("Episode 2, Second", useUnmergedTree = true).fetchSemanticsNode()
                 assertEquals("episode 1 no longer renders a progress bar", null, progressOf(ep1Node))
                 val ep2Progress = progressOf(ep2Node)
                 assertNotNull("episode 2 renders a live progress bar", ep2Progress)
@@ -224,8 +224,8 @@ class ScreenRegressionTest {
                 state.onRemoteKey(RemoteKey.Enter) // select season 0
                 compose.waitForIdle()
 
-                compose.onNodeWithText("Specials").assertExists()
-                compose.onNodeWithText("Season 0").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Specials").assertExists()
+                compose.onNodeWithContentDescription("Season 0").assertDoesNotExist()
             }
         } finally {
             scope.cancel()

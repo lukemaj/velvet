@@ -3,6 +3,9 @@ package com.velvet.core.stremio
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.SeriesInfo
 import com.velvet.core.model.StreamSource
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -158,5 +161,44 @@ class RemoteStreamingServerClientTest {
         assertTrue(health.reachable)
         assertEquals(200, health.httpStatus)
         assertEquals(85899345920L, health.cacheSizeBytes)
+    }
+
+    @Test
+    fun defaultClientGivesSlowTorrentCreateMoreThan25SecondsAndCancelsInFlightCreate() = runBlocking {
+        // A slow swarm can take longer than 25s for /create metadata; default client must wait > 45s.
+        val defaultClient = RemoteStreamingServerClient()
+        val httpField = RemoteStreamingServerClient::class.java.getDeclaredField("httpClient").apply { isAccessible = true }
+        val okHttp = httpField.get(defaultClient) as okhttp3.OkHttpClient
+        assertTrue(
+            "default /create read timeout must exceed 45s for slow swarms, was ${okHttp.readTimeoutMillis}ms",
+            okHttp.readTimeoutMillis >= 60_000,
+        )
+
+        // Cancelling a pending /create aborts the in-flight HTTP call promptly instead of blocking until timeout.
+        val requestReceived = java.util.concurrent.CountDownLatch(1)
+        val releaseServer = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                requestReceived.countDown()
+                releaseServer.await(15, java.util.concurrent.TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(200).setBody("""{"guessedFileIdx":0}""")
+            }
+        }
+        try {
+            val job = launch(kotlinx.coroutines.Dispatchers.IO) {
+                defaultClient.resolveTorrent(
+                    serverConfig,
+                    StreamSource.RemoteTorrent(infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", fileIdx = null),
+                )
+            }
+            assertTrue("server should receive /create request", requestReceived.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val cancelStartedNs = System.nanoTime()
+            job.cancel()
+            job.join()
+            val elapsedMs = (System.nanoTime() - cancelStartedNs) / 1_000_000L
+            assertTrue("cancelling resolveTorrent must return promptly (< 1500 ms), took ${elapsedMs}ms", elapsedMs < 1_500L)
+        } finally {
+            releaseServer.countDown()
+        }
     }
 }

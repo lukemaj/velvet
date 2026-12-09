@@ -156,7 +156,7 @@ class SettingsState(
                 "Streaming server address", "The address of your Stremio streaming server, for example http://server.local:11470",
                 initial = serverUrl ?: "http://", kind = TextEntrySpec.Kind.Url,
             ) { text ->
-                val config = RemoteServerConfig.parse(text).getOrNull()
+                val config = parseServerAddress(text)
                 if (config == null) {
                     nav.message("That is not a valid http or https address")
                 } else {
@@ -291,4 +291,16 @@ fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
         PopupMenu(state.menu, state.focus, width = 760, Modifier.align(Alignment.TopStart).padding(start = 580.px, top = 240.px))
         TopBar(Tab.Settings, state.focus)
     }
+}
+
+private val REPEATED_HTTP_SCHEME = Regex("^(?:https?://)(?=https?://)", RegexOption.IGNORE_CASE)
+private val LEADING_HTTP_SCHEME = Regex("^https?://", RegexOption.IGNORE_CASE)
+
+internal fun parseServerAddress(raw: String): RemoteServerConfig? {
+    var cleaned = raw.trim()
+    while (REPEATED_HTTP_SCHEME.containsMatchIn(cleaned)) {
+        cleaned = cleaned.replaceFirst(LEADING_HTTP_SCHEME, "")
+    }
+    if (cleaned.substringAfter("://", "").contains("://")) return null
+    return RemoteServerConfig.parse(cleaned).getOrNull()
 }

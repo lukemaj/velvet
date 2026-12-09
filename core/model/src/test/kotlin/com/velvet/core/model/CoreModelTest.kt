@@ -39,6 +39,9 @@ class CoreModelTest {
         assertTrue(RemoteServerConfig.parse("ftp://example.test:11470").isFailure)
         assertTrue(RemoteServerConfig.parse("http://user:pass@example.test:11470").isFailure)
         assertTrue(RemoteServerConfig.parse("http://example.test:11470?token=1").isFailure)
+        assertTrue(RemoteServerConfig.parse("http://http://example.test:11470").isFailure)
+        assertTrue(RemoteServerConfig.parse("http://https://example.test:11470").isFailure)
+        assertTrue(RemoteServerConfig.parse("http://example.test:").isFailure)
         assertTrue(RemoteServerConfig.parse("   ").isFailure)
     }
 

@@ -1426,6 +1426,7 @@ class VelvetPlayerController(
                         "maxFreezeMs=${TelemetryNumbers.fixed(report.maxFreezeMs, 1)} startupGapMs=${TelemetryNumbers.fixed(metricsTracker.startupTransitionGapMs(), 1)} " +
                         "coveredMs=${TelemetryNumbers.fixed(coveredAfterFirstFrameMs, 1)} reveal=$revealReason " +
                         "seekOpens=${transferListener?.opensPerSeek()?.joinToString(",").orEmpty()} " +
+                        "pcmRetryOpens=${transferListener?.rebuiltOpensPerExclusion()?.joinToString(",").orEmpty()} " +
                         "cbLagMs=${TelemetryNumbers.fixed(metricsTracker.estimatedCallbackLagMs(), 1)} " +
                         "httpSteady=${report.httpSummary.steadyStateOpens} " +
                         "httpBack=${report.httpSummary.backwardJumps} cues=${report.subtitleCuesObserved} " +
@@ -1605,6 +1606,7 @@ class VelvetPlayerController(
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
     internal val networkReadsForTest: Long get() = transferListener?.networkReads() ?: 0L
     internal val opensPerSeekForTest: List<Int> get() = transferListener?.opensPerSeek().orEmpty()
+    internal val rebuiltOpensPerExclusionForTest: List<Int> get() = transferListener?.rebuiltOpensPerExclusion().orEmpty()
     internal val totalBytesTransferredForTest: Long get() = transferListener?.snapshot()?.totalBytesTransferred ?: 0L
     internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()

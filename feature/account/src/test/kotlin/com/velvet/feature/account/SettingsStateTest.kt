@@ -26,9 +26,14 @@ class SettingsStateTest {
     private val states = MutableStateFlow(connected)
     private var disconnectFails = false
 
+    private var savedServer: RemoteServerConfig? = null
+
     private val account = object : AccountRepository by FakeVelvetDataClient().account {
         override fun observeAccountState(): Flow<AccountState> = states
-        override suspend fun getRemoteServerConfig(): RemoteServerConfig? = null
+        override suspend fun getRemoteServerConfig(): RemoteServerConfig? = savedServer
+        override suspend fun setRemoteServerConfig(config: RemoteServerConfig) {
+            savedServer = config
+        }
         override suspend fun disconnectTrakt() {
             if (disconnectFails) throw CredentialsNotPersistedException("trakt_disconnect")
             states.value = states.value.copy(traktConnected = false)
@@ -38,9 +43,10 @@ class SettingsStateTest {
     private class Nav : AccountNavigator {
         val opened = mutableListOf<String>()
         val said = mutableListOf<String>()
+        var lastTextEntry: TextEntrySpec? = null
         override fun close(screen: KeyTarget) = Unit
         override fun openTab(tab: Tab) = Unit
-        override fun openTextEntry(spec: TextEntrySpec) = Unit
+        override fun openTextEntry(spec: TextEntrySpec) { lastTextEntry = spec }
         override fun openTraktConnect() = Unit
         override fun openAddons() { opened += "addons" }
         override fun openAbout() { opened += "about" }
@@ -121,5 +127,42 @@ class SettingsStateTest {
         repeat(8) { state.onRemoteKey(RemoteKey.Down) }
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf("about"), nav.opened)
+    }
+
+    @Test
+    fun doubledServerAddressSchemeIsNormalizedOrRefusedAndValidAddressStillSaves() = runTest {
+        val nav = Nav()
+        val state = SettingsState(account, nav, backgroundScope)
+        runCurrent()
+        // Row 1 is "Streaming server".
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        val spec = requireNotNull(nav.lastTextEntry)
+
+        // Typing a full http:// address after the prefilled http:// must not save http://http//host:port.
+        spec.onDone("http://http://198.51.100.10:11470")
+        runCurrent()
+        assertEquals("http://198.51.100.10:11470", savedServer?.baseUrl)
+        assertEquals("http://198.51.100.10:11470", state.serverUrl)
+
+        // Typing an https:// address after prefilled http:// keeps https://.
+        spec.onDone("http://https://198.51.100.10:11470")
+        runCurrent()
+        assertEquals("https://198.51.100.10:11470", savedServer?.baseUrl)
+
+        // Repeated scheme with no host or non-http inner scheme is refused.
+        nav.said.clear()
+        spec.onDone("http://http://")
+        spec.onDone("http://ftp://198.51.100.10:11470")
+        runCurrent()
+        assertEquals(
+            listOf("That is not a valid http or https address", "That is not a valid http or https address"),
+            nav.said,
+        )
+
+        // A normal valid address still saves.
+        spec.onDone("http://198.51.100.11:11470")
+        runCurrent()
+        assertEquals("http://198.51.100.11:11470", savedServer?.baseUrl)
     }
 }

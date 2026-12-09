@@ -171,6 +171,9 @@ internal class Fixture(
     /** When set, the logout waits here, as a slow network makes it. */
     var logoutGate: CompletableDeferred<Unit>? = null
 
+    /** When set, Trakt disconnect waits here, as a slow network makes it. */
+    var traktGate: CompletableDeferred<Unit>? = null
+
     /** The account cannot be logged out just now. */
     var logoutFails = false
 
@@ -215,6 +218,7 @@ internal class Fixture(
 
             override suspend fun disconnectTrakt() {
                 signOutCalls += "disconnectTrakt with ${owner.scope} on record"
+                traktGate?.await()
                 if (traktCannotBeReached) throw java.io.IOException("trakt")
                 if (credentialsCannotBeWritten) throw CredentialsNotPersistedException("trakt_disconnect")
                 fake.account.disconnectTrakt()

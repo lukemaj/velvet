@@ -18,6 +18,7 @@ import com.velvet.core.model.tracks.LanguageCodes
 import com.velvet.feature.api.ContinueItem
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.core.data.episodeWatchedOrder
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.SkipSegment as UiSkipSegment
@@ -187,7 +188,7 @@ val LibraryWriteResult.kept: Boolean get() = this == LibraryWriteResult.Saved ||
  * another play of the same title took its place. Nothing is wrong and nothing
  * is to be tried again; the play simply gets no more writes.
  */
-val LibraryWriteResult.playIsOver: Boolean get() = this is LibraryWriteResult.NotSaved && reason == "play_session_closed"
+val LibraryWriteResult.playIsOver: Boolean get() = this == LibraryWriteResult.PlaySessionClosed
 
 /**
  * The account already holds a title of another type under this id (a movie
@@ -218,7 +219,7 @@ fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
     LibraryWriteResult.Offline -> WriteOutcome.NotSaved
     // Refused for a reason other than the network: another account took over, or the write was held back.
     is LibraryWriteResult.NotSaved -> if (result.isTypeConflict) WriteOutcome.TypeConflict else WriteOutcome.Refused
-    LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged -> WriteOutcome.Refused
+    LibraryWriteResult.Throttled, LibraryWriteResult.SessionChanged, LibraryWriteResult.PlaySessionClosed -> WriteOutcome.Refused
 }
 
 /** How the data layer answered a watchlist change, as the screens put it. */
@@ -234,14 +235,6 @@ fun watchlistOutcome(result: WatchlistToggleResult): WriteOutcome = when (result
 }
 
 /**
- * The order a series' episodes have in the account's watched marks: by
- * season, then episode, then release date. The marks are one bit per episode
- * in this order, so reading them in any other order names the wrong episodes.
- */
-internal fun watchedOrder(videos: List<VideoEpisode>): List<String> =
-    videos.sortedWith(compareBy<VideoEpisode>({ it.season ?: Int.MIN_VALUE }, { it.episode ?: Int.MIN_VALUE }, { it.releasedIso ?: "" })).map { it.id }
-
-/**
  * What the account holds about a title, from its library row. [videos] is the
  * title's episode list when it is known. An episode counts as watched only
  * when its own mark is set; a row with no marks marks none, however far the
@@ -250,7 +243,7 @@ internal fun watchedOrder(videos: List<VideoEpisode>): List<String> =
 fun titleWatch(item: StremioLibraryItem?, videos: List<VideoEpisode>?): TitleWatch {
     if (item == null) return TitleWatch()
     val marks = videos?.takeIf { it.isNotEmpty() && !item.state.watchedBitfield.isNullOrBlank() }
-        ?.let { StremioWatchedBitfield.tryConstructAndResize(item.state.watchedBitfield, watchedOrder(it)) }
+        ?.let { StremioWatchedBitfield.tryConstructAndResize(item.state.watchedBitfield, episodeWatchedOrder(it)) }
     val watchedEpisodes = if (marks == null) emptySet() else videos.orEmpty()
         .filter { it.season != null && it.episode != null && marks.getVideo(it.id) }
         .mapTo(HashSet()) { EpisodeRef(it.season!!, it.episode!!) }

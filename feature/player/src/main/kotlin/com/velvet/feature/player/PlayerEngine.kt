@@ -544,10 +544,12 @@ class ControllerEngine(
             }
         }
         // A source with nothing behind it (a dead torrent) would load forever. Say so instead.
+        // Remote torrents need the full 60s /create allowance plus startup headroom before timing out.
+        val timeoutMs = if (stream is StreamSource.RemoteTorrent) TORRENT_START_TIMEOUT_MS else START_TIMEOUT_MS
         startTimeout = scope.launch {
-            delay(START_TIMEOUT_MS)
+            delay(timeoutMs)
             if (!hasPlayed && error == null) {
-                error = "The stream did not start within ${START_TIMEOUT_MS / 1000} seconds."
+                error = "The stream did not start within ${timeoutMs / 1000} seconds."
                 playing = false
                 stop()
             }
@@ -634,6 +636,7 @@ class ControllerEngine(
 
     private companion object {
         const val START_TIMEOUT_MS = 45_000L
+        const val TORRENT_START_TIMEOUT_MS = 75_000L
     }
 }
 
