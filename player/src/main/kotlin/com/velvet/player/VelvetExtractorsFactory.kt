@@ -32,8 +32,9 @@ import java.io.IOException
  *    (clearing `upstreamFormat`) and retry via `Extractor.seek()`, re-emitting each track's last
  *    [Format] prevents Media3 1.9.0's `SampleQueue.commitSample` `NullPointerException`.
  * 3. [MatroskaExtractor] skips the `FlagCommentary`, `FlagHearingImpaired` and `FlagVisualImpaired`
- *    track flags; [TrackFlagsMatroskaExtractor] reads them into the format's role flags, so automatic
- *    track choice sees a flagged commentary or audio-description track.
+ *    track flags and the `LanguageBCP47` element; [TrackFlagsMatroskaExtractor] reads the flags into
+ *    the format's role flags and the BCP 47 tag over the legacy `Language`, so automatic track
+ *    choice sees a flagged commentary track and keeps pt-BR apart from pt-PT.
  * The tracks are announced exactly when Media3 would announce them: the JOC upgrade applies to the
  * playing stream, so the automatic track choice ranks Atmos by label and codec instead.
  */
@@ -58,7 +59,11 @@ internal class VelvetExtractorsFactory(
                 // Same configuration DefaultExtractorsFactory uses by default (this factory never
                 // forwards subtitle settings to it): parsed subtitles, no extra Matroska flags.
                 val withFlags = TrackFlagsMatroskaExtractor()
-                MatroskaJocAndFormatGuardExtractor(withFlags) { trackNumber -> withFlags.roleFlags(trackNumber) }
+                MatroskaJocAndFormatGuardExtractor(
+                    withFlags,
+                    roleFlagsFor = { trackNumber -> withFlags.roleFlags(trackNumber) },
+                    languageFor = { trackNumber -> withFlags.bcp47Language(trackNumber) },
+                )
             } else {
                 extractor
             }
@@ -69,6 +74,7 @@ internal class VelvetExtractorsFactory(
 internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
     private val roleFlagsFor: (trackNumber: Int) -> Int = { 0 },
+    private val languageFor: (trackNumber: Int) -> String? = { null },
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
@@ -81,6 +87,7 @@ internal class MatroskaJocAndFormatGuardExtractor(
                         delegate = output.track(id, type),
                         trackType = type,
                         extraRoleFlags = roleFlagsFor(id),
+                        languageOverride = languageFor(id),
                     )
                     trackedOutputs.add(wrapped)
                     return wrapped
@@ -122,6 +129,7 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     private val delegate: TrackOutput,
     private val trackType: Int,
     private val extraRoleFlags: Int = 0,
+    private val languageOverride: String? = null,
 ) : TrackOutput {
     private var lastFormat: Format? = null
     private var formatNeedsReemit: Boolean = false
@@ -137,8 +145,13 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     }
 
     override fun format(incoming: Format) {
-        val format = if (extraRoleFlags != 0 && incoming.roleFlags and extraRoleFlags != extraRoleFlags) {
-            incoming.buildUpon().setRoleFlags(incoming.roleFlags or extraRoleFlags).build()
+        val needsFlags = extraRoleFlags != 0 && incoming.roleFlags and extraRoleFlags != extraRoleFlags
+        val needsLanguage = languageOverride != null && incoming.language != languageOverride
+        val format = if (needsFlags || needsLanguage) {
+            incoming.buildUpon()
+                .setRoleFlags(incoming.roleFlags or extraRoleFlags)
+                .apply { if (needsLanguage) setLanguage(languageOverride) }
+                .build()
         } else {
             incoming
         }
@@ -249,11 +262,27 @@ internal class Eac3JocAndFormatGuardTrackOutput(
 internal class TrackFlagsMatroskaExtractor : MatroskaExtractor(DefaultSubtitleParserFactory(), 0) {
     private val pending = java.util.IdentityHashMap<Any, Int>()
     private val byTrackNumber = HashMap<Int, Int>()
+    private val pendingLanguage = java.util.IdentityHashMap<Any, String>()
+    private val languageByTrackNumber = HashMap<Int, String>()
 
     fun roleFlags(trackNumber: Int): Int = byTrackNumber[trackNumber] ?: 0
 
-    override fun getElementType(id: Int): Int =
-        if (id in ROLE_BY_ELEMENT) EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT else super.getElementType(id)
+    /** The track's `LanguageBCP47` (pt-BR, zh-Hant), which Matroska prefers over the legacy `Language`. */
+    fun bcp47Language(trackNumber: Int): String? = languageByTrackNumber[trackNumber]
+
+    override fun getElementType(id: Int): Int = when (id) {
+        in ROLE_BY_ELEMENT -> EbmlProcessor.ELEMENT_TYPE_UNSIGNED_INT
+        ID_LANGUAGE_BCP47 -> EbmlProcessor.ELEMENT_TYPE_STRING
+        else -> super.getElementType(id)
+    }
+
+    override fun stringElement(id: Int, value: String) {
+        if (id == ID_LANGUAGE_BCP47) {
+            if (value.isNotBlank()) pendingLanguage[getCurrentTrack(id)] = value.trim()
+        } else {
+            super.stringElement(id, value)
+        }
+    }
 
     override fun integerElement(id: Int, value: Long) {
         val role = ROLE_BY_ELEMENT[id]
@@ -271,12 +300,14 @@ internal class TrackFlagsMatroskaExtractor : MatroskaExtractor(DefaultSubtitlePa
         if (id == ID_TRACK_ENTRY) {
             val track = getCurrentTrack(id)
             pending.remove(track)?.let { byTrackNumber[track.number] = it }
+            pendingLanguage.remove(track)?.let { languageByTrackNumber[track.number] = it }
         }
         super.endMasterElement(id)
     }
 
     private companion object {
         const val ID_TRACK_ENTRY = 0xAE
+        const val ID_LANGUAGE_BCP47 = 0x22B59D
         val ROLE_BY_ELEMENT = mapOf(
             0x55AB to C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND,
             0x55AC to C.ROLE_FLAG_DESCRIBES_VIDEO,

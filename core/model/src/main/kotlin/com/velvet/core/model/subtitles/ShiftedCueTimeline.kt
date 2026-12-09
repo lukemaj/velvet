@@ -30,6 +30,10 @@ class ShiftedCueTimeline<T> {
     /** Set when the entry with the latest end was removed; recomputed once, on the next query. */
     private var maxEndStale = false
 
+    /** Full scans made to recompute the latest end (one per query after removals, at most). */
+    internal var maxEndRecomputes = 0
+        private set
+
     val size: Int get() = entries.size
 
     /** Start times of the entries held, in order. */
@@ -78,6 +82,7 @@ class ShiftedCueTimeline<T> {
         if (maxEndStale) {
             maxEndUs = entries.maxOfOrNull { it.endUs } ?: Long.MIN_VALUE
             maxEndStale = false
+            maxEndRecomputes++
         }
         return maxEndUs > positionUs - offsetUs
     }

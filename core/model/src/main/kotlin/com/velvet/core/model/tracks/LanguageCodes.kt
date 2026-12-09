@@ -25,37 +25,82 @@ object LanguageCodes {
         putAll(bibliographic)
     }
 
-    private data class Tag(val language: String, val script: String?)
+    /** A parsed BCP 47 tag: language (with any extlang), script, region and variants, lowercase. */
+    private data class Tag(val language: String, val script: String?, val region: String?, val variants: List<String>) {
+        fun full(): String = (listOf(language) + listOfNotNull(script, region) + variants).joinToString("-")
+    }
 
     private fun parse(tag: String?): Tag? {
-        val subtags = tag?.trim()?.lowercase()?.split('-', '_').orEmpty()
+        val subtags = tag?.trim()?.lowercase()?.split('-', '_')?.filter { it.isNotEmpty() }.orEmpty()
         val first = subtags.firstOrNull()
         if (first.isNullOrEmpty() || first in undetermined) return null
         val iso1 = if (first.length == 3) terminologyToIso1[first] ?: first else first
-        val script = subtags.drop(1).firstOrNull { it.length == 4 && it.all(Char::isLetter) }
-        return Tag(legacy[iso1] ?: iso1, script)
+        var language = legacy[iso1] ?: iso1
+        var i = 1
+        // extlang: up to three 3-letter subtags right after the language (zh-yue: Cantonese).
+        while (i < subtags.size && i <= 3 && subtags[i].length == 3 && subtags[i].all(Char::isLetter)) {
+            language += "-" + subtags[i]
+            i++
+        }
+        var script: String? = null
+        if (i < subtags.size && subtags[i].length == 4 && subtags[i].all(Char::isLetter)) script = subtags[i++]
+        var region: String? = null
+        if (i < subtags.size && (subtags[i].length == 2 && subtags[i].all(Char::isLetter) || subtags[i].length == 3 && subtags[i].all(Char::isDigit))) {
+            region = subtags[i++]
+        }
+        val variants = ArrayList<String>()
+        while (i < subtags.size) {
+            val v = subtags[i]
+            if (v.length in 5..8 || v.length == 4 && v[0].isDigit()) variants += v else break
+            i++
+        }
+        // Chinese without a script: the region implies it (Taiwan, Hong Kong, Macau use Traditional).
+        if (script == null && language == "zh") {
+            script = when (region) {
+                "tw", "hk", "mo" -> "hant"
+                "cn", "sg", "my" -> "hans"
+                else -> null
+            }
+        }
+        return Tag(language, script, region, variants)
     }
 
     /**
-     * The comparable form: the ISO 639-1 language plus a script when the tag names one
+     * The comparable form: the language plus a script when the tag names or implies one
      * ("eng" and "en-US" give "en", "zh-Hant-TW" gives "zh-hant"), or null when undetermined.
      */
     fun normalize(tag: String?): String? = parse(tag)?.let { t -> t.script?.let { "${t.language}-$it" } ?: t.language }
 
     /**
-     * The full comparable tag: the ISO 639-1 language with the script and region subtags the tag
-     * names ("pt-BR" gives "pt-br", "zh-Hant-TW" gives "zh-hant-tw", "spa-419" gives "es-419"), or
-     * null when undetermined. A remembered pick is matched on this first.
+     * The full comparable tag: language (with extlang), script, region and variants ("pt-BR" gives
+     * "pt-br", "zh-TW" gives "zh-hant-tw", "spa-419" gives "es-419", "ca-valencia" stays), or null
+     * when undetermined. A remembered pick stores this.
      */
-    fun fullTag(tag: String?): String? {
-        val subtags = tag?.trim()?.lowercase()?.split('-', '_').orEmpty()
-        val base = parse(tag) ?: return null
-        val rest = subtags.drop(1).filter { it.isNotEmpty() && (it.length == 4 && it.all(Char::isLetter) || it.length == 2 && it.all(Char::isLetter) || it.length == 3 && it.all(Char::isDigit)) }
-        return (listOf(base.language) + rest).joinToString("-")
+    fun fullTag(tag: String?): String? = parse(tag)?.full()
+
+    /** How a file track's tag relates to a remembered one. */
+    enum class Match {
+        /** Same language, script, region and variants. */
+        EXACT,
+
+        /** Same language and a compatible script (same, or one unnamed); region or variant differs. */
+        COMPATIBLE,
+
+        /** Another language or another script (zh-Hant vs zh-Hans). */
+        NONE,
     }
 
-    /** The primary language only ("pt-BR" and "pt-PT" both give "pt"): the fallback match. */
-    fun baseLanguage(tag: String?): String? = parse(tag)?.language
+    fun match(remembered: String?, track: String?): Match {
+        val r = parse(remembered)
+        val t = parse(track)
+        if (r == null || t == null) return if (r == null && t == null) Match.EXACT else Match.NONE
+        if (r.language != t.language) return Match.NONE
+        if (r.script != null && t.script != null && r.script != t.script) return Match.NONE
+        return if (r.full() == t.full()) Match.EXACT else Match.COMPATIBLE
+    }
+
+    /** Whether [tag] names nothing beyond the language (an old row such as "pt"). */
+    fun isBareLanguage(tag: String?): Boolean = parse(tag)?.let { it.script == null && it.region == null && it.variants.isEmpty() } ?: true
 
     /** Same language; a script, when both name one, must match too (Simplified vs Traditional). */
     fun same(left: String?, right: String?): Boolean {

@@ -116,6 +116,16 @@ class ShiftedCueTimelineTest {
     }
 
     @Test
+    fun theLatestEndIsRecomputedOnceAfterABatchOfRemovals() {
+        val t = timeline((0 until 50).map { Sample("S$it", it * 1_000L, 1_000) })
+        t.endedBy(60_000_000, 0).forEach { t.remove(it) } // the one with the latest end included
+        assertEquals("no scan while removing", 0, t.maxEndRecomputes)
+        assertFalse(t.hasCuesAfter(0, 0))
+        assertFalse(t.hasCuesAfter(0, 0))
+        assertEquals("one scan, on the first query", 1, t.maxEndRecomputes)
+    }
+
+    @Test
     fun whetherAnythingIsLeftComesWithoutAScan() {
         val t = timeline(overlapping + Sample("sign", 0, 600_000))
         assertTrue(t.hasCuesAfter(599_000_000, 0))

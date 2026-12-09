@@ -438,6 +438,75 @@ class TrackSelectionEngineTest {
         assertEquals(TrackSelection(pick(1), subPick(1)), selection)
     }
 
+    /** One table for the remembered-language contract, audio and subtitles through the same rule. */
+    @Test
+    fun rememberedLanguageContractTable() {
+        data class Row(val name: String, val actual: () -> Any, val expected: Any)
+        fun audioPick(tracks: List<AudioTrackCandidate>, memory: AudioMemory) =
+            TrackSelectionEngine.select(tracks, emptyList(), TrackPreferences(), TitleTrackMemory(audio = memory)).audio
+        fun subPickWith(subs: List<TextTrackCandidate>, memory: SubtitleMemory.Track) =
+            TrackSelectionEngine.select(listOf(audio(0, "ja")), subs, TrackPreferences(), TitleTrackMemory(subtitle = memory)).text
+        fun audioMemory(tag: String, codec: String = AC3, channels: Int = 2, label: String? = null, ordinal: Int = 0) =
+            AudioMemory(LanguageCodes.fullTag(tag), codec, channels, label, AudioRole.STANDARD, ordinal)
+        fun subMemory(tag: String, label: String? = null, ordinal: Int = 0) =
+            SubtitleMemory.Track(LanguageCodes.fullTag(tag), forced = false, hearingImpaired = false, label = label, ordinal = ordinal)
+        val rows = listOf(
+            Row(
+                "pt-BR and pt-PT swapped positions: the exact tag wins over the position",
+                { audioPick(listOf(audio(0, "pt-PT", channels = 2, codec = AC3), audio(1, "pt-BR", channels = 2, codec = AC3)), audioMemory("pt-BR")) },
+                pick(1),
+            ),
+            Row(
+                "a pt-BR stereo pick plays pt-BR 5.1 over pt-PT stereo",
+                { audioPick(listOf(audio(0, "pt-PT", channels = 2, codec = AC3), audio(1, "pt-BR", channels = 6, codec = EAC3)), audioMemory("pt-BR")) },
+                pick(1),
+            ),
+            Row(
+                "an old bare pt row with pt and pt-BR offered: the label and position decide",
+                { audioPick(listOf(audio(0, "pt", label = "Portugues"), audio(1, "pt-BR", label = "Brasileiro")), audioMemory("pt", codec = "x", channels = 6, label = "Brasileiro", ordinal = 1)) },
+                pick(1),
+            ),
+            Row(
+                "a pt-BR pick with only pt-PT left: the compatible fallback",
+                { audioPick(listOf(audio(0, "en"), audio(1, "pt-PT")), audioMemory("pt-BR")) },
+                pick(1),
+            ),
+            Row(
+                "zh-Hant-TW memory: zh-Hans-CN at the old position never, zh-Hant-HK elsewhere yes",
+                { subPickWith(listOf(sub(0, "zh-Hans-CN", label = "Chinese"), sub(1, "en"), sub(2, "zh-Hant-HK", label = "Chinese")), subMemory("zh-Hant-TW", label = "Chinese")) },
+                subPick(2),
+            ),
+            Row(
+                "zh-Hant memory with only zh-Hans: another script never, the rules decide (English subtitles)",
+                { subPickWith(listOf(sub(0, "zh-Hans"), sub(1, "en")), subMemory("zh-Hant")) },
+                subPick(1),
+            ),
+            Row(
+                "zh-TW without a script counts as Traditional",
+                { subPickWith(listOf(sub(0, "zh-CN"), sub(1, "zh-TW")), subMemory("zh-Hant-TW")) },
+                subPick(1),
+            ),
+            Row(
+                "ca-valencia and ca swapped: the variant is kept and wins",
+                { subPickWith(listOf(sub(0, "ca"), sub(1, "ca-valencia")), subMemory("ca-valencia")) },
+                subPick(1),
+            ),
+            Row(
+                "zh-yue (Cantonese) is not plain zh",
+                { audioPick(listOf(audio(0, "zh"), audio(1, "zh-yue")), audioMemory("zh-yue")) },
+                pick(1),
+            ),
+        )
+        val failures = rows.mapNotNull { row ->
+            val actual = row.actual()
+            if (actual == row.expected) null else "${row.name}: expected ${row.expected}, got $actual"
+        }
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
+        assertEquals("ca-valencia", LanguageCodes.fullTag("ca-valencia"))
+        assertEquals("zh-yue-hk", LanguageCodes.fullTag("zh-yue-HK"))
+        assertEquals("zh-hant-tw", LanguageCodes.fullTag("zh-TW"))
+    }
+
     @Test
     fun aRememberedCommentaryPickMissingFromTheFileStillGivesAnAudioLanguageForSubtitles() {
         // Remembered English commentary; this file has only Japanese audio description and English

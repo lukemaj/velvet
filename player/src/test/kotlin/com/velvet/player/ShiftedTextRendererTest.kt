@@ -218,6 +218,16 @@ class ShiftedTextRendererTest {
     }
 
     @Test
+    fun eachHeldCueCountsItsEncodedBytesPlusAFixedOverhead() {
+        assertEquals("pinned per-cue overhead", 128L, ShiftedTextRenderer.CUE_OVERHEAD_BYTES)
+        val one = listOf(Sample("only", 1_000, 1_000))
+        val (renderer, _, _) = enabled(one)
+        renderer.render(1_500_000, 0)
+        val encoded = CueEncoder().encode(listOf(Cue.Builder().setText("only").build()), 1_000_000).size
+        assertEquals(encoded + ShiftedTextRenderer.CUE_OVERHEAD_BYTES, renderer.heldBytes)
+    }
+
+    @Test
     fun outputsOnlyWhenTheCuesOnScreenChange() {
         val (renderer, _, output) = enabled(srt)
         listOf(1_100L, 1_200L, 1_300L, 1_400L).forEach { renderer.render(it * 1000, 0) }

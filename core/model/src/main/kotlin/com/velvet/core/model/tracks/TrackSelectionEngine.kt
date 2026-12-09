@@ -91,30 +91,54 @@ object TrackSelectionEngine {
 
     private fun rememberedAudio(tracks: List<AudioTrackCandidate>, memory: AudioMemory): AudioTrackCandidate? {
         val label = memory.label.normalizedLabel()
-        val tiers: List<(AudioTrackCandidate) -> Boolean> = listOf(
-            { it.codec == memory.codec && it.channelCount == memory.channelCount && it.label.normalizedLabel() == label },
-            { it.codec == memory.codec && it.channelCount == memory.channelCount },
-            { it.channelCount == memory.channelCount },
+        return restore(
+            tracks = tracks,
+            rememberedLanguage = memory.language,
+            language = { it.language },
+            // Only tracks of the same role: a normal pick never comes back as commentary or description.
+            eligible = { it.role() == memory.role },
+            tieBreakers = listOf(
+                { it.codec == memory.codec && it.channelCount == memory.channelCount && it.label.normalizedLabel() == label },
+                { it.codec == memory.codec && it.channelCount == memory.channelCount },
+                { it.channelCount == memory.channelCount },
+            ),
+            ordinal = memory.ordinal,
+            best = ::bestAudio,
         )
-        // The full tag first (pt-BR is not pt-PT), the base language only as a fallback; only tracks
-        // of the same role, so a normal pick never comes back as commentary or description.
-        for (sameLanguage in sameLanguageFirstFull(tracks, memory.language) { it.language }) {
-            val sameKind = sameLanguage.filter { it.role() == memory.role }
-            for (tier in tiers) {
-                val hits = sameKind.filter(tier)
-                // Among identical tracks, the position the viewer picked.
-                if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
-            }
-            tracks.getOrNull(memory.ordinal)?.takeIf { it in sameKind }?.let { return it }
-        }
-        return null
     }
 
-    /** Tracks whose full tag equals [remembered], then those sharing only its base language. */
-    private fun <C> sameLanguageFirstFull(tracks: List<C>, remembered: String?, language: (C) -> String?): List<List<C>> {
-        val full = tracks.filter { LanguageCodes.fullTag(language(it)) == LanguageCodes.fullTag(remembered) }
-        val base = tracks.filter { it !in full && LanguageCodes.baseLanguage(language(it)) == LanguageCodes.baseLanguage(remembered) }
-        return listOf(full, base)
+    /**
+     * The one contract for restoring a remembered pick, audio and subtitles alike:
+     * 1. Tracks whose full tag (language, script, region, variants) equals the remembered one win,
+     *    whatever their codec or channels: a pt-BR stereo pick plays pt-BR 5.1 over pt-PT stereo.
+     * 2. Otherwise tracks of the same language and a compatible script (region or variant differs:
+     *    zh-Hant-TW and zh-Hant-HK, pt and pt-BR either way).
+     * 3. Another script (zh-Hant vs zh-Hans) or language never: the rules decide instead.
+     * A remembered bare language ("pt", from an older row) takes groups 1 and 2 together. Within the
+     * group, [tieBreakers] in order, then the remembered position, then [best].
+     */
+    private fun <C> restore(
+        tracks: List<C>,
+        rememberedLanguage: String?,
+        language: (C) -> String?,
+        eligible: (C) -> Boolean,
+        tieBreakers: List<(C) -> Boolean>,
+        ordinal: Int,
+        best: (List<C>) -> C,
+    ): C? {
+        val candidates = tracks.filter(eligible)
+        val exact = candidates.filter { LanguageCodes.match(rememberedLanguage, language(it)) == LanguageCodes.Match.EXACT }
+        val compatible = candidates.filter { LanguageCodes.match(rememberedLanguage, language(it)) == LanguageCodes.Match.COMPATIBLE }
+        val groups = if (LanguageCodes.isBareLanguage(rememberedLanguage)) listOf(exact + compatible) else listOf(exact, compatible)
+        for (group in groups) {
+            if (group.isEmpty()) continue
+            for (tie in tieBreakers) {
+                val hits = group.filter(tie)
+                if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == ordinal } ?: hits.first()
+            }
+            return group.firstOrNull { tracks.indexOf(it) == ordinal } ?: best(group)
+        }
+        return null
     }
 
     private fun bestAudio(pool: List<AudioTrackCandidate>): AudioTrackCandidate =
@@ -154,25 +178,19 @@ object TrackSelectionEngine {
     private fun rememberedText(tracks: List<TextTrackCandidate>, memory: SubtitleMemory.Track): TextTrackCandidate? {
         val label = memory.label.normalizedLabel()
         val sameLabel: (TextTrackCandidate) -> Boolean = { label.isNotEmpty() && it.label.normalizedLabel() == label }
-        val tiers: List<(TextTrackCandidate) -> Boolean> = listOf(
-            { sameLabel(it) && it.external == memory.external },
-            sameLabel,
-            { it.external == memory.external },
-            { true },
-        )
-        // The full tag first (zh-Hant is not zh-Hans), the base language only as a fallback.
-        for (sameLanguage in sameLanguageFirstFull(tracks, memory.language) { it.language }) {
-            val matching = sameLanguage.filter {
+        return restore(
+            tracks = tracks,
+            rememberedLanguage = memory.language,
+            language = { it.language },
+            eligible = {
                 it.isForced() == memory.forced &&
                     it.isHearingImpaired() == memory.hearingImpaired &&
                     it.isCommentary() == memory.commentary
-            }
-            for (tier in tiers) {
-                val hits = matching.filter(tier)
-                if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
-            }
-        }
-        return null
+            },
+            tieBreakers = listOf({ sameLabel(it) && it.external == memory.external }, sameLabel, { it.external == memory.external }),
+            ordinal = memory.ordinal,
+            best = { it.first() },
+        )
     }
 
     private fun fullSubtitles(tracks: List<TextTrackCandidate>, languages: List<String>): TextTrackCandidate? {
