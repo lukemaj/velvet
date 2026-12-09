@@ -297,7 +297,26 @@ class VelvetPlayerController(
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
+        val extractorsFactory = VelvetExtractorsFactory(
+            mp4Policy = {
+                currentRequest?.let { req ->
+                    Mp4TrackKeepPolicy(
+                        subtitlesEnabled = req.subtitlesEnabled,
+                        preferredSubtitleLanguage = req.preferredSubtitleLanguage,
+                        preferredAudioMime = req.preferredAudioMime,
+                    )
+                }
+            },
+            onMp4Pruned = { kept, dropped ->
+                mainHandler.post {
+                    logRedacted(
+                        "MP4_TRACKS_PRUNED fixture=${currentRequest?.fixtureId} kept=$kept dropped=${dropped.size} " +
+                            "droppedKinds=${dropped.joinToString(",") { "${it.handler}/${it.sampleEntry}" }}",
+                    )
+                }
+            },
+        )
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, extractorsFactory)
             .setDataSourceFactory(httpFactory)
             .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
 
@@ -407,8 +426,16 @@ class VelvetPlayerController(
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
-        // A text-track switch usually keeps STATE_READY, so no READY transition would follow.
-        if (player?.playbackState == Player.STATE_READY) {
+        // MP4 files expose only the tracks the request needs, so a changed subtitle choice
+        // re-prepares the current item at its position (a track switch, already excluded).
+        val exo = player
+        val url = currentResolvedUrl
+        if (exo != null && url != null) {
+            val positionMs = exo.currentPosition.coerceAtLeast(0L)
+            exo.setMediaItem(MediaItem.fromUri(url), positionMs)
+            exo.prepare()
+        } else if (exo?.playbackState == Player.STATE_READY) {
+            // A text-track switch usually keeps STATE_READY, so no READY transition would follow.
             metricsTracker.onPlayerReady(System.nanoTime())
         }
         if (!enabled) {

@@ -24,6 +24,9 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // Media3 Format/Util touch android.text.TextUtils; the MP4 integration test runs real extractors.
+        unitTests.isReturnDefaultValues = true
+        unitTests.all { it.maxHeapSize = "1g" }
     }
 }
 

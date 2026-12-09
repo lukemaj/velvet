@@ -19,6 +19,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp4.Mp4Extractor
 import java.io.IOException
 
 /**
@@ -33,6 +34,9 @@ import java.io.IOException
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
     private val delegate: ExtractorsFactory = DefaultExtractorsFactory(),
+    /** MP4 tracks playback needs; null keeps every track. Read when an extractor reaches `moov`. */
+    private val mp4Policy: () -> Mp4TrackKeepPolicy? = { null },
+    private val onMp4Pruned: (kept: Int, dropped: List<Mp4TrakInfo>) -> Unit = { _, _ -> },
 ) : ExtractorsFactory {
 
     override fun createExtractors(): Array<Extractor> =
@@ -47,10 +51,10 @@ internal class VelvetExtractorsFactory(
     private fun wrapExtractors(extractors: Array<Extractor>): Array<Extractor> =
         Array(extractors.size) { idx ->
             val extractor = extractors[idx]
-            if (extractor is MatroskaExtractor) {
-                MatroskaJocAndFormatGuardExtractor(extractor)
-            } else {
-                extractor
+            when (extractor) {
+                is MatroskaExtractor -> MatroskaJocAndFormatGuardExtractor(extractor)
+                is Mp4Extractor -> Mp4TrackPruningExtractor(extractor, mp4Policy, onMp4Pruned)
+                else -> extractor
             }
         }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.6] - 2026-12-09
+
+### Changed
+
+- MP4 track pruning: hide unselected subtitle, secondary audio, cover and data tracks from Mp4Extractor so steady playback and seeks need no extra HTTP opens (Pass A1 GET gate)
+
 ## [0.1.5] - 2026-12-09
 
 ### Changed
