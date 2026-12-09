@@ -36,8 +36,9 @@ class VelvetRenderersFactory(
 
     override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory = codecAdapterFactory
 
-    // Velvet's renderer comes first so it takes every parsed text track and applies the subtitle
-    // timing adjustment; the stock one after it keeps CEA-608/708 captions, which it alone decodes.
+    // Velvet's renderer comes first so it takes every merge-mode text track (SRT, WebVTT, SSA/ASS)
+    // and applies the subtitle timing adjustment; the stock one after it plays replace-mode tracks
+    // (tx3g, PGS, VobSub, DVB) and CEA-608/708 captions as Media3 does, without an offset.
     override fun buildTextRenderers(
         context: Context,
         output: TextOutput,

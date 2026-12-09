@@ -26,34 +26,39 @@ import androidx.media3.extractor.text.CueDecoder
 import com.velvet.core.model.subtitles.ShiftedCueTimeline
 
 /**
- * Velvet's text renderer: shows subtitle cues shifted by the viewer's timing adjustment.
+ * Velvet's text renderer: shows text subtitle cues shifted by the viewer's timing adjustment.
  *
- * Media3 parses every text track it can during extraction (embedded SRT, SSA/ASS, tx3g, PGS,
- * WebVTT and addon subtitle files alike) into [MimeTypes.APPLICATION_MEDIA3_CUES] samples; this
- * renderer reads those, keeps them in a [ShiftedCueTimeline] and at each position outputs the
- * cues active at `position - offset`. Positive offsets show subtitles later, negative earlier.
- * Samples are read as soon as they are buffered and fit under the cap below, so cues ahead of the
- * playhead are there when a negative offset needs them. A new offset ([setSubtitleOffsetMs]) re-renders at once,
- * paused or playing, and applies to the cue on screen and every later one, also after seeks.
+ * Media3 parses text tracks during extraction (embedded and addon SRT, WebVTT, SSA/ASS) into
+ * [MimeTypes.APPLICATION_MEDIA3_CUES] samples whose cues overlap freely and carry their own end
+ * ("merge" cue replacement). This renderer takes only those: it keeps them in a
+ * [ShiftedCueTimeline] and at each position outputs the cues active at `position - offset`.
+ * Positive offsets show subtitles later, negative earlier. A new offset ([setSubtitleOffsetMs])
+ * re-renders at once, paused or playing, and applies to the cue on screen and every later one,
+ * also after seeks and track switches.
  *
- * Stremio's web player shifts only addon subtitles (its delay control is disabled for embedded
- * tracks); Velvet shifts embedded tracks too, since remuxed releases are often mistimed as well and
- * one control for every track is simpler on a remote.
+ * Replace-mode tracks (tx3g, PGS, VobSub, DVB), whose cues end when the next starts, go to Media3's
+ * stock `TextRenderer`, which [VelvetRenderersFactory] adds after this one: no history, no offset
+ * ([isOffsetAdjustable] is false for them). Decision D-e on Issue #7: Stremio itself shifts only
+ * addon text subtitles. CEA-608/708 captions also stay with the stock renderer.
  *
- * Samples read are kept encoded as Media3 stored them (PGS bitmaps stay PNG-compressed) per text
- * track of the current media item, and decoded only for display. All tracks together hold at most
- * [cueHistoryBytes] (16 MB by default; the player's gate is 300 MB PSS on a 2 GB TV), a hard cap: a
- * sample is peeked first and taken from the stream only once it fits, after dropping, in order,
- * other tracks (least recently used), cues read before a seek back (reading on delivers them
- * again), and the current track's oldest cues behind the shifted playhead. Text tracks keep the last
- * 60 s behind it unless a cue due within 5 s would not fit otherwise; bitmap tracks may keep less.
- * Cues on screen are never dropped.
+ * Stremio's web player shifts only addon subtitles; Velvet shifts embedded text tracks too, since
+ * remuxed releases are often mistimed as well and one control for every track is simpler on a
+ * remote.
  *
- * Limits, as with Media3's own renderer: after a seek into a range whose cues were dropped, a cue
- * that started before the container's seek point may stay blank until the next cue. An offset is
- * honoured for the history held (at least the last 60 s of text cues); a larger offset change into
- * dropped bitmap history may blank until the next cue. Formats Media3 still decodes in the renderer
- * (CEA-608/708 captions) stay with the stock `TextRenderer` without an offset.
+ * Samples are read as soon as they are buffered and fit under the cap, so cues ahead of the
+ * playhead are there when a negative offset needs them; they are kept encoded per text track of the
+ * current media item and decoded only for display. All tracks together hold at most
+ * [cueHistoryBytes] (16 MB by default), a hard cap: a sample is peeked first and taken from the
+ * stream only once it fits, after dropping, in order, other tracks (least recently used), cues read
+ * before a seek back (reading on delivers them again), and the current track's cues that ended
+ * longest ago. The last 60 s behind the shifted playhead stay unless a cue due within 5 s would not
+ * fit otherwise. Cues on screen are never dropped.
+ *
+ * Limits: after a seek into a range whose cues were dropped, a cue that started before the
+ * container's seek point may stay blank until the next cue, as with Media3's own renderer. An
+ * offset is honoured for the history held (at least the last 60 s); a larger change into dropped
+ * history may blank until the next cue. A negative offset larger than what is buffered ahead
+ * shows nothing until those cues are read.
  */
 @OptIn(UnstableApi::class)
 class ShiftedTextRenderer(
@@ -75,7 +80,7 @@ class ShiftedTextRenderer(
         override fun hashCode() = bytes.contentHashCode() * 31 + timeUs.hashCode()
     }
 
-    private class TrackTimeline(val timeline: ShiftedCueTimeline<EncodedCues>, val bitmap: Boolean) {
+    private class TrackTimeline(val timeline: ShiftedCueTimeline<EncodedCues>) {
         var bytes = 0L
 
         /** Latest sample time read since the last reset; later entries were read before a seek back. */
@@ -96,7 +101,7 @@ class ShiftedTextRenderer(
 
     override fun supportsFormat(format: Format): Int = RendererCapabilities.create(
         when {
-            format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES ->
+            isOffsetAdjustable(format) ->
                 if (format.cryptoType == C.CRYPTO_TYPE_NONE) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_DRM
             MimeTypes.isText(format.sampleMimeType) -> C.FORMAT_UNSUPPORTED_SUBTYPE
             else -> C.FORMAT_UNSUPPORTED_TYPE
@@ -124,13 +129,7 @@ class ShiftedTextRenderer(
         }
         val format = formats[0]
         val key = "${format.id}|${format.language}|${format.label}"
-        val mode = if (format.cueReplacementBehavior == Format.CUE_REPLACEMENT_BEHAVIOR_MERGE) {
-            ShiftedCueTimeline.Mode.MERGE
-        } else {
-            ShiftedCueTimeline.Mode.REPLACE
-        }
-        val bitmap = format.codecs in BITMAP_SUBTITLE_TYPES
-        current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline(mode), bitmap) }
+        current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline()) }
         inputEnded = false
         enforceBudget(startPositionUs)
     }
@@ -142,10 +141,6 @@ class ShiftedTextRenderer(
     override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
         inputEnded = false
         current?.readUntilUs = positionUs
-        current?.let { track ->
-            track.timeline.removeOpenEntries().forEach { entry -> track.bytes -= entry.cues.sumOf { it.bytes.size.toLong() } }
-            track.timeline.startNewRun()
-        }
         lastPositionUs = positionUs
         output(emptyList(), positionUs)
     }
@@ -165,7 +160,7 @@ class ShiftedTextRenderer(
     // TextRenderer does: an open-ended last cue (often an empty clear) does not hold playback.
     override fun isEnded(): Boolean {
         val timeline = current?.timeline ?: return inputEnded
-        return inputEnded && lastPositionUs != C.TIME_UNSET && timeline.nextChangeAfter(lastPositionUs, offsetUs) == null
+        return inputEnded && lastPositionUs != C.TIME_UNSET && !timeline.hasCuesAfter(lastPositionUs, offsetUs)
     }
 
     // Disabled when subtitles are turned off or the player stops; the timelines stay for this media
@@ -219,8 +214,11 @@ class ShiftedTextRenderer(
                     // Take the peeked sample from the stream without copying it again.
                     readSource(formatHolder, skipBuffer, SampleStream.FLAG_OMIT_SAMPLE_DATA)
                     skipBuffer.clear()
+                    // Merge-mode samples always carry their duration; one without is skipped.
                     val durationUs = readDurationUs(bytes)
-                    if (track.timeline.add(timeUs, durationUs, listOf(EncodedCues(bytes, timeUs)))) track.bytes += size
+                    if (durationUs != null && track.timeline.add(timeUs, durationUs, listOf(EncodedCues(bytes, timeUs)))) {
+                        track.bytes += size
+                    }
                     track.readUntilUs = maxOf(track.readUntilUs, timeUs)
                 }
                 C.RESULT_FORMAT_READ -> Unit
@@ -274,7 +272,7 @@ class ShiftedTextRenderer(
         }
         // Then every cue that ended behind the (shifted) playhead, longest ago first, wherever it is:
         // a long-running sign does not shield later dialogue. Text keeps at least the last minute.
-        val keepBehindUs = if (track.bitmap || !keepTextMinute) 0L else TEXT_HISTORY_KEPT_US
+        val keepBehindUs = if (keepTextMinute) TEXT_HISTORY_KEPT_US else 0L
         for (entry in track.timeline.endedBy(positionUs - keepBehindUs, offsetUs)) {
             if (total <= limit) break
             if (track.timeline.remove(entry)) drop(entry)
@@ -290,7 +288,7 @@ class ShiftedTextRenderer(
         return cueDecoder.decode(sample.timeUs, sample.bytes, 0, sample.bytes.size).cues
     }
 
-    /** The cue duration from an encoded sample, without decoding its cues (and bitmaps). */
+    /** The cue duration from an encoded sample, without decoding its cues. */
     private fun readDurationUs(bytes: ByteArray): Long? {
         val parcel = Parcel.obtain()
         try {
@@ -304,7 +302,7 @@ class ShiftedTextRenderer(
     }
 
     private fun output(active: List<ShiftedCueTimeline.Entry<EncodedCues>>, rendererTimeUs: Long) {
-        // Decoded cues (bitmaps included) live only while on screen.
+        // Decoded cues live only while on screen.
         lastOutput.filter { it !in active }.forEach { entry -> entry.cues.forEach { it.decoded = null } }
         lastOutput = active
         val cues = active.flatMap { entry ->
@@ -341,7 +339,14 @@ class ShiftedTextRenderer(
         /** CueEncoder's duration field (`androidx.media3.extractor.text.CueDecoder`, Media3 1.9.0). */
         private const val CUE_BUNDLE_DURATION_US = "d"
 
-        private val BITMAP_SUBTITLE_TYPES = setOf(MimeTypes.APPLICATION_PGS, MimeTypes.APPLICATION_VOBSUB, MimeTypes.APPLICATION_DVBSUBS)
+        /**
+         * Whether the timing offset applies to a text track: Media3-parsed cues in merge mode (SRT,
+         * WebVTT, SSA/ASS). Replace-mode tracks (tx3g, PGS, VobSub, DVB) and captions are not
+         * adjustable; the player UI shows the control disabled for them.
+         */
+        fun isOffsetAdjustable(format: Format): Boolean =
+            format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES &&
+                format.cueReplacementBehavior == Format.CUE_REPLACEMENT_BEHAVIOR_MERGE
 
         private const val MAX_READS_PER_RENDER = 64
 
