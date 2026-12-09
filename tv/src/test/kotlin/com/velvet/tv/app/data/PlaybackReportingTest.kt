@@ -110,6 +110,8 @@ class PlaybackReportingTest {
     @Test
     fun aSlowWriteHoldsBackEveryReportBehindIt() = runTest {
         val f = adapter(backgroundScope, StandardTestDispatcher(testScheduler))
+        // The adapter first has to learn who is signed in.
+        runCurrent()
         f.library.recordTakesMs = 1_000L
         val send = f.real.data.playback
         send.report(report(PlaybackMoment.Started, 0L))
@@ -138,7 +140,7 @@ class PlaybackReportingTest {
     // ---- writes that fail ----
 
     @Test
-    fun aWriteThatWasNotSavedIsTriedAgainAsTheOpeningWrite() = runTest {
+    fun aWriteThatWasNotSavedIsTriedAgainWithoutCallingThePlayNewAgain() = runTest {
         val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
         f.library.answers += LibraryWriteResult.Offline
         val send = f.real.data.playback
@@ -148,7 +150,8 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Progress, 20_000L))
 
         assertEquals(
-            listOf("record pos=0 seek=false new=true video=null -> Offline", "record pos=10000 seek=false new=true video=null"),
+            // Only the report that starts the play says "new". The retry is an ordinary write.
+            listOf("record pos=0 seek=false new=true video=null -> Offline", "record pos=10000 seek=false new=false video=null"),
             f.library.calls,
         )
     }
@@ -184,13 +187,16 @@ class PlaybackReportingTest {
         // Both are queued: the consumer has not run yet.
         send.report(report(PlaybackMoment.Started, 0L))
         send.report(report(PlaybackMoment.Stopped, 50_000L))
-        f.real.signedOut()
+        f.real.signOut()
         // The adapter works in the background scope, which only moves when time is moved for it.
         advanceTimeBy(60_000L)
         runCurrent()
         assertTrue(f.library.calls.toString(), f.library.calls.isEmpty())
 
         // The path itself works: the same two reports under the account now present are written.
+        f.account.value = Fixture.signedInAs("user-b")
+        advanceTimeBy(1_000L)
+        runCurrent()
         send.report(report(PlaybackMoment.Started, 0L))
         send.report(report(PlaybackMoment.Stopped, 50_000L))
         advanceTimeBy(60_000L)
@@ -203,9 +209,27 @@ class PlaybackReportingTest {
         val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
         val send = f.real.data.playback
         send.report(report(PlaybackMoment.Started, 0L))
-        f.real.signedOut()
+        f.real.signOut()
         send.report(report(PlaybackMoment.Stopped, 50_000L))
 
         assertEquals(listOf("record pos=0 seek=false new=true video=null"), f.library.calls)
+    }
+
+    @Test
+    fun aPlayWatchedWhileNobodyIsKnownToBeSignedInIsNotReportedAnywhere() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        // Nobody signed out; the account simply cannot be read. A title is played from Search.
+        f.account.value = Fixture.noUser
+        send.report(report(PlaybackMoment.Started, 0L))
+        send.report(report(PlaybackMoment.Paused, 60_000L))
+        send.report(report(PlaybackMoment.Stopped, 60_000L))
+        assertEquals(emptyList<String>(), f.library.calls)
+
+        // The same reports once the account is back are written.
+        f.account.value = Fixture.signedInAs("user-a")
+        send.report(report(PlaybackMoment.Started, 0L))
+        send.report(report(PlaybackMoment.Stopped, 60_000L))
+        assertEquals(listOf("record pos=0 seek=false new=true video=null", "finish pos=60000 video=null"), f.library.calls)
     }
 }

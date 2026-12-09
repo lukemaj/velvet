@@ -18,7 +18,9 @@ import com.velvet.tv.app.data.AccountOwner
 import com.velvet.tv.app.data.Fixture
 import com.velvet.tv.app.data.Fixture.Companion.noUser
 import com.velvet.tv.app.data.Fixture.Companion.signedInAs
+import com.velvet.core.storage.PlaybackResumeEntity
 import com.velvet.tv.app.data.ResumeStorage
+import com.velvet.tv.app.data.ResumeTables
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -26,6 +28,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -79,18 +82,19 @@ class AccountStorageTest {
 
     private fun card(id: String) = ContinueItem(Title(id, "Fixture $id", TitleKind.Movie), WatchProgress(fraction = 0.5f, remainingMinutes = 30))
 
-    private class App(val adapter: Fixture, val picks: StoredSourcePicks)
+    private class App(val adapter: Fixture, val picks: StoredSourcePicks, val tables: ResumeTables)
 
     /** The adapter over the real stores, as the app starts it. Called again, it is the app starting again. */
     private fun TestScope.app(startAs: AccountState = signedInAs("user-a")): App {
         lateinit var fixture: Fixture
-        val picks = StoredSourcePicks(context) { fixture.real.accountKnown }
+        val picks = StoredSourcePicks(context, open = { fixture.real.localStoresOpen }, session = { fixture.real.sessionNumber })
+        val tables = ResumeTables(resume.rows, open = { fixture.real.localStoresOpen }, session = { fixture.real.sessionNumber })
         fixture = Fixture(
             backgroundScope, UnconfinedTestDispatcher(testScheduler),
-            local = { wipeLocalData(picks, resume, publisher) },
+            local = { wipeLocalData(picks, tables, resume, publisher) },
             owner = StoredAccountOwner(context), startAs = startAs,
         )
-        return App(fixture, picks)
+        return App(fixture, picks, tables)
     }
 
     /** Fills the TV as a signed-in account leaves it: positions, a remembered choice, launcher cards. */
@@ -134,8 +138,7 @@ class AccountStorageTest {
         val app = app()
         fill(app)
 
-        app.adapter.account.value = noUser
-        app.adapter.real.signedOut()
+        app.adapter.real.signOut()
 
         // All of it is gone the moment sign-out returns: there is nothing left to wait for.
         assertEquals("resume rows, however they were keyed", emptyList<String>(), rowsLeft())
@@ -148,8 +151,7 @@ class AccountStorageTest {
     fun theSameAccountSigningInAgainFindsNothingOld() = runTest {
         val app = app()
         fill(app)
-        app.adapter.account.value = noUser
-        app.adapter.real.signedOut()
+        app.adapter.real.signOut()
 
         app.adapter.account.value = signedInAs("user-a")
 
@@ -168,7 +170,8 @@ class AccountStorageTest {
         app.adapter.account.value = noUser
         assertNull("its source choices are not handed out", app.picks.pickFor("movie:x"))
         app.picks.remember("movie:q", SourcePick("ee55", "other"))
-        assertEquals("and none is kept for whoever is using the TV now", 1, picksLeft())
+        assertEquals("and none is stored for whoever is using the TV now", 1, picksLeft())
+        assertNull("nor is a stored position handed to a player", app.tables.forEngine().getByContentKey(rowKeys.first()))
 
         // The same user is back.
         app.adapter.account.value = signedInAs("user-a")
@@ -197,8 +200,7 @@ class AccountStorageTest {
         // The launcher's provider refuses the delete.
         launcher.deletesFail = true
 
-        app.adapter.account.value = noUser
-        app.adapter.real.signedOut()
+        app.adapter.real.signOut()
 
         assertTrue("the cards are still there", launcher.titles().isNotEmpty())
         assertEquals("so the TV is not recorded as clean", AccountOwner.WIPE_DUE, StoredAccountOwner(context).scope)
@@ -210,5 +212,49 @@ class AccountStorageTest {
 
         assertEquals(emptyList<String>(), launcher.titles())
         assertNull(StoredAccountOwner(context).scope)
+    }
+
+    private fun entity(key: String) = PlaybackResumeEntity(key, "{}", 42_000L, 7_200_000L, 9L, null)
+
+    @Test
+    fun aPlayerSavingItsLastPositionAfterTheSignOutPutsNothingBack() = runTest {
+        val app = app()
+        // A film is playing: its engine holds the table it was handed.
+        val engine = app.tables.forEngine()
+        engine.upsert(entity("movie:x|source|server"))
+        assertNotNull(rawTable.get("movie:x|source|server"))
+
+        app.adapter.real.signOut()
+        // The closing player writes where the viewer stopped, a moment too late.
+        engine.upsert(entity("movie:x|source|server"))
+
+        assertNull(rawTable.get("movie:x|source|server"))
+    }
+
+    @Test
+    fun whileAWipeCannotBeFinishedTheNextAccountUsesNothingStoredAndStoresNothing() = runTest {
+        val first = app()
+        fill(first)
+        // The launcher will not let its cards go, so the wipe cannot be completed.
+        launcher.deletesFail = true
+        first.adapter.account.value = signedInAs("user-b")
+        until("B is let in") { first.adapter.real.accountKnown }
+
+        assertFalse(first.adapter.real.localStoresOpen)
+        assertEquals(AccountOwner.WIPE_DUE, StoredAccountOwner(context).scope)
+        // B picks a source and plays something.
+        first.picks.remember("movie:b", SourcePick("cd34", "group-b"))
+        first.tables.forEngine().upsert(entity("movie:b|source|server"))
+        assertEquals("B's choice is not stored", 0, picksLeft())
+        assertNull("nor B's position", rawTable.get("movie:b|source|server"))
+        assertEquals("B still gets its own choice back while the app runs", SourcePick("cd34", "group-b"), first.picks.pickFor("movie:b"))
+
+        // The launcher recovers. Within minutes the wipe is finished and the stores open for B.
+        launcher.deletesFail = false
+        advanceTimeBy(5 * 60_000L + 1_000L)
+        until("the stores open") { first.adapter.real.localStoresOpen }
+        assertEquals(emptyList<String>(), launcher.titles())
+        first.tables.forEngine().upsert(entity("movie:b|source|server"))
+        assertNotNull(rawTable.get("movie:b|source|server"))
     }
 }

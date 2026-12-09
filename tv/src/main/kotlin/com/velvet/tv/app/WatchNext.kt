@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.BaseColumns
 import android.util.Log
 import androidx.tvprovider.media.tv.TvContractCompat
 import androidx.tvprovider.media.tv.WatchNextProgram
@@ -86,15 +87,20 @@ class WatchNextPublisher(private val context: Context) {
     private val oneAtATime = Mutex()
 
     /**
-     * Takes every card of this app off the launcher. True when the launcher
-     * confirmed it; false when it could not be reached, so the caller knows
-     * cards may be left.
+     * Takes every card of this app off the launcher. True only when the launcher
+     * was seen to hold none afterwards. A refused delete, a delete the provider
+     * answers with a negative count (it does when the call to it failed), a row
+     * still there, or a table that cannot be read to check: all are false, so
+     * the caller knows cards may be left.
      */
     suspend fun clear(): Boolean = oneAtATime.withLock {
         withContext(Dispatchers.IO) {
             try {
-                context.contentResolver.delete(TvContractCompat.WatchNextPrograms.CONTENT_URI, null, null)
-                true
+                val resolver = context.contentResolver
+                val watchNext = TvContractCompat.WatchNextPrograms.CONTENT_URI
+                if (resolver.delete(watchNext, null, null) < 0) return@withContext false
+                val left = resolver.query(watchNext, arrayOf(BaseColumns._ID), null, null, null)?.use { it.count }
+                left == 0
             } catch (e: RuntimeException) {
                 Log.w(TAG, "watch next clear failed: ${e.javaClass.simpleName}")
                 false

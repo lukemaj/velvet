@@ -110,6 +110,15 @@ internal class Fixture(
     /** When set, a stream lookup that has already been sent waits here for its answer. */
     var streamsGate: CompletableDeferred<Unit>? = null
 
+    /** What a sign-out asked of the data layer, in order, and what the TV had on record when it logged out. */
+    val signOutCalls = mutableListOf<String>()
+
+    /** When set, a search that has already been sent waits here for its answer. */
+    var searchGate: CompletableDeferred<Unit>? = null
+
+    /** When true the addons cannot describe any title, so a screen falls back on what a row or a search showed. */
+    var noDetails = false
+
     /** When set, a lookup of a title's details that has already been sent waits here for its answer. */
     var metaGate: CompletableDeferred<Unit>? = null
 
@@ -124,12 +133,32 @@ internal class Fixture(
         override val watchlist: WatchlistRepository = this@Fixture.watchlist
         override val account: AccountRepository = object : AccountRepository by fake.account {
             override fun observeAccountState(): Flow<AccountState> = this@Fixture.account
+
+            override suspend fun disconnectTrakt() {
+                signOutCalls += "disconnectTrakt"
+                fake.account.disconnectTrakt()
+            }
+
+            override suspend fun signOutStremio() {
+                signOutCalls += "signOutStremio with ${owner.scope} on record"
+                fake.account.signOutStremio()
+                // As the data layer does: after the logout it reports no user.
+                this@Fixture.account.value = noUser
+            }
         }
         override val meta: MetaRepository = object : MetaRepository {
             override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? {
+                if (noDetails) return null
                 val variant = metaVariant
                 metaGate?.await()
                 return fake.meta.getMeta(type, id, forceRefresh)?.let { it.copy(name = it.name + variant) }
+            }
+        }
+        override val search: com.velvet.core.data.SearchRepository = object : com.velvet.core.data.SearchRepository {
+            override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> {
+                val answer = fake.search.search(query, typeFilter)
+                searchGate?.await()
+                return answer
             }
         }
         override val streams: StreamRepository = object : StreamRepository by fake.streams {

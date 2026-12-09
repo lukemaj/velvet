@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.core.data.LibraryWriteResult
@@ -121,6 +122,27 @@ class RealData(
      */
     val accountKnown: Boolean get() = session.value?.signedIn == true
 
+    // False from the moment a wipe is due until one has fully succeeded.
+    @Volatile
+    private var clean = false
+
+    /**
+     * True while what is stored on this TV may be used: an account is known and
+     * no wipe is outstanding. While it is false the app works from throwaway
+     * tables and publishes nothing to the launcher, so nothing of an earlier
+     * account can be read and nothing of this one lands beside it.
+     */
+    val localStoresOpen: Boolean get() = accountKnown && clean
+
+    /** Grows with every account change. Whatever was started under an earlier number belongs to an account that left. */
+    val sessionNumber: Int get() = epoch
+
+    // The record of whose data this TV holds, and with it whether the stores may be used.
+    private fun record(holder: String?) {
+        owner.scope = holder
+        clean = holder != AccountOwner.WIPE_DUE
+    }
+
     // Account changes are taken one at a time: a wipe always finishes before the next account begins.
     private val boundary = Mutex()
 
@@ -159,23 +181,51 @@ class RealData(
 
     /**
      * An account boundary: this TV keeps nothing across it. Everything in memory
-     * is hidden, then everything stored is wiped, and only when that is done is
-     * [newOwner] written down as the one whose data this TV holds. Until then the
-     * record says a wipe is due, so a wipe that failed or was cut short is done
-     * again at the next start.
+     * is hidden and a wipe is put on record as due. Then everything stored is
+     * wiped, a few times over if it does not work at once, and only when that
+     * is done is [newOwner] written down as the one whose data this TV holds.
+     * If it never works the record stays "wipe due": the next account may browse,
+     * on throwaway tables only, and the wipe is tried again every few minutes
+     * and at every start.
      */
     private suspend fun wipeFor(newOwner: String?) {
         hide()
-        owner.scope = AccountOwner.WIPE_DUE
-        val clean = withContext(io) { runCatching { local.wipe() }.getOrDefault(false) }
-        if (clean) owner.scope = newOwner
+        withContext(io) {
+            record(AccountOwner.WIPE_DUE)
+            finishWipe(newOwner, attempts = WIPE_ATTEMPTS)
+        }
+    }
+
+    // Tries the wipe that is on record as due. True when it worked and [newOwner] is on record instead.
+    private suspend fun finishWipe(newOwner: String?, attempts: Int): Boolean {
+        repeat(attempts) { attempt ->
+            if (attempt > 0) delay(WIPE_RETRY_MS * attempt)
+            if (runCatching { local.wipe() }.getOrDefault(false)) {
+                record(newOwner)
+                return true
+            }
+        }
+        return false
     }
 
     /**
-     * The viewer signed out. Returns when this TV holds nothing of the account
-     * any more; only then may a sign-in screen be shown.
+     * Signs the account out of this TV, all of it: Trakt is disconnected too,
+     * since the TV holds one account at a time. Returns when nothing of the
+     * account is left here (or the wipe is on record as still due); only then
+     * may a sign-in screen be shown.
+     *
+     * The wipe is put on record before the first network call, so a sign-out
+     * that is killed half way is finished at the next start.
      */
-    suspend fun signedOut() = boundary.withLock { wipeFor(null) }
+    suspend fun signOut() = boundary.withLock {
+        hide()
+        withContext(io) {
+            record(AccountOwner.WIPE_DUE)
+            runCatching { client.account.disconnectTrakt() }
+            runCatching { client.account.signOutStremio() }
+            finishWipe(null, attempts = WIPE_ATTEMPTS)
+        }
+    }
 
     /**
      * A flow of something that belongs to the account, as the screens may see
@@ -273,7 +323,9 @@ class RealData(
     val watchNext: Flow<List<ContinueItem>> = session.filterNotNull().flatMapLatest { now ->
         flow {
             if (!now.signedIn) emit(emptyList())
-            else watchNextDue.filter { it == now.number }.collect { emit(continueWatching.first()) }
+            // With a wipe outstanding the launcher may still hold an earlier account's cards,
+            // and nothing of this account is put beside them.
+            else watchNextDue.filter { it == now.number && clean }.collect { emit(continueWatching.first()) }
         }
     }
 
@@ -487,7 +539,8 @@ class RealData(
     // Reports are handled one at a time, in the order the player sent them. A pause can
     // never overtake the progress before it, and a finish is always the last word.
     private val reports = Channel<Queued>(Channel.UNLIMITED)
-    private val reporter = PlaybackReporter { r -> reports.trySend(Queued(r, epoch)) }
+    // A play watched while nobody is known to be signed in is nobody's: it is not reported at all.
+    private val reporter = PlaybackReporter { r -> if (accountKnown) reports.trySend(Queued(r, epoch)) }
 
     private suspend fun handle(queued: Queued) {
         val r = queued.report
@@ -510,7 +563,10 @@ class RealData(
             if (stale()) return null
             val result = client.library.recordPlaybackProgress(
                 preview, r.positionMs, r.durationMs, videoId,
-                isSeek = r.seeked && session.wroteLibrary, isNewPlaySession = !session.wroteLibrary,
+                // A new play is announced once, by the report that starts it. A write that has to
+                // be tried again is an ordinary one: the data layer opens the play itself, and
+                // told "new" a second time it would throw away the time watched in between.
+                isSeek = r.seeked, isNewPlaySession = r.moment == PlaybackMoment.Started,
             )
             if (result == LibraryWriteResult.Saved) {
                 session.wroteLibrary = true
@@ -578,24 +634,25 @@ class RealData(
     // declared above, and must not run before every one of them exists.
     init {
         scope.launch(io) {
+            clean = owner.scope != AccountOwner.WIPE_DUE
             var first = true
             client.account.observeAccountState().collect { state ->
                 val now = state.stremioUser?.id?.takeIf { state.stremioSignedIn }?.let(::accountScopeOf) ?: NO_ACCOUNT
                 boundary.withLock {
-                    // A wipe that failed or was cut short last time is finished before anything else.
-                    if (first && owner.scope == AccountOwner.WIPE_DUE) wipeFor(null)
                     if (now == NO_ACCOUNT) {
                         // No user can be read. That is a sign-out, or stored credentials that would
                         // not open just now; this class cannot tell which. Either way nothing of
-                        // the account is shown. Nothing stored is wiped here: [signedOut] does that,
+                        // the account is shown. Nothing stored is wiped here: [signOut] does that,
                         // and the same account coming back finds its data.
                         if (first) session.value = AccountSession(epoch, signedIn = false)
                         else if (current != NO_ACCOUNT) hide()
+                        // A wipe that failed or was cut short last time is tried again at every start.
+                        if (first && !clean) finishWipe(null, attempts = WIPE_ATTEMPTS)
                     } else {
                         val held = owner.scope
                         // A clean TV takes its first owner as it is. Anyone else's data, or a
-                        // wipe still due, goes before this account is shown anything.
-                        if (held == null) owner.scope = now
+                        // wipe still due, goes before this account is given the stores.
+                        if (held == null) record(now)
                         else if (held != now) wipeFor(now)
                         if (now != current) {
                             synchronized(caches) {
@@ -608,6 +665,19 @@ class RealData(
                     }
                 }
                 first = false
+            }
+        }
+    }
+
+    init {
+        // A wipe that could not be done is tried again every few minutes for as long as the app
+        // runs. Until it works the stores stay shut; when it does, they open for whoever is signed in.
+        scope.launch(io) {
+            while (true) {
+                delay(WIPE_AGAIN_MS)
+                boundary.withLock {
+                    if (!clean && finishWipe(current.takeIf { it != NO_ACCOUNT }, attempts = 1) && accountKnown) watchNextDue.tryEmit(epoch)
+                }
             }
         }
     }
@@ -626,6 +696,9 @@ class RealData(
         const val LIBRARY_WRITE_MS = 30_000L
         const val TRENDING_WAIT_MS = 8_000L
         const val NO_ACCOUNT = "none"
+        const val WIPE_ATTEMPTS = 3
+        const val WIPE_RETRY_MS = 500L
+        const val WIPE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
 

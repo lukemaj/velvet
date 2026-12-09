@@ -32,8 +32,12 @@ interface AccountNavigator {
     /** Signed in: leave the sign-in screen for Home and load the account. */
     fun signedIn()
 
-    /** Signed out: everything from the account is gone; return to sign-in. */
-    fun signedOut()
+    /**
+     * Signs the account out of this TV and returns to sign-in once nothing of it
+     * is left here. The app does all of it, in an order that survives being
+     * interrupted; a screen only asks.
+     */
+    fun signOut()
 
     /** The streaming server address changed. */
     fun serverChanged()

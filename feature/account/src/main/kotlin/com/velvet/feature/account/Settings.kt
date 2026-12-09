@@ -109,12 +109,8 @@ class SettingsState(
         )
     }
 
-    private fun signOut() {
-        scope.launch {
-            runCatching { account.signOutStremio() }
-            nav.signedOut()
-        }
-    }
+    // The app owns the whole of it: the record, Trakt, the account, the wipe.
+    private fun signOut() = nav.signOut()
 
     private fun editServer() {
         nav.openTextEntry(

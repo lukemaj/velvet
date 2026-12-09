@@ -180,11 +180,11 @@ class AppNavigator(
         resetTo { HomeState(data, this, it) }
     }
 
-    override fun signedOut() {
+    override fun signOut() {
         val accountRepo = account ?: return
         // The sign-in screen comes up only once this TV holds nothing of the account that left.
         appScope.launch {
-            real?.signedOut()
+            real?.signOut()
             resetTo { SignInState(accountRepo, this@AppNavigator, it) }
         }
     }

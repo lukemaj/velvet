@@ -17,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -58,8 +59,7 @@ class AccountSessionTest {
         assertEquals("the TV knows whose data it holds", false, f.owner.scope == null)
         assertEquals(0, stored.wipes)
 
-        f.account.value = noUser
-        f.real.signedOut()
+        f.real.signOut()
 
         assertEquals("by the time the sign-in screen may be shown", 1, stored.wipes)
         assertNull("and the TV is on record as holding nobody's data", f.owner.scope)
@@ -67,12 +67,45 @@ class AccountSessionTest {
     }
 
     @Test
+    fun aSignOutIsOnRecordBeforeItTalksToTheNetworkAndTakesTraktWithIt() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        runCurrent()
+        assertTrue("the account has a watchlist", f.real.data.watchState.watchlist.value.isNotEmpty())
+
+        f.real.signOut()
+
+        // Trakt first, then the account; and had the app died inside the logout, the wipe was already due.
+        assertEquals(listOf("disconnectTrakt", "signOutStremio with ${AccountOwner.WIPE_DUE} on record"), f.signOutCalls)
+
+        // The next account does not find the last one's watchlist on Home.
+        f.account.value = signedInAs("user-b")
+        runCurrent()
+        assertEquals(emptySet<String>(), f.real.data.watchState.watchlist.value)
+    }
+
+    @Test
+    fun anAccountThatArrivesDuringASignOutWaitsForItsWipe() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored().apply { gate = CompletableDeferred() }
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        val signOut = backgroundScope.launch(dispatcher) { f.real.signOut() }
+
+        // The wipe is still running when the data layer reports the next user.
+        f.account.value = signedInAs("user-b")
+        assertFalse("B is not let in through the middle of the wipe", f.real.accountKnown)
+
+        stored.gate!!.complete(Unit)
+        signOut.join()
+        assertTrue(f.real.accountKnown)
+        assertEquals("one wipe, finished before B began; B needed none of its own", 1, stored.wipes)
+    }
+
+    @Test
     fun theSameAccountSigningInAgainStartsOnACleanTv() = runTest {
         val stored = Stored()
         val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), local = stored)
         val scopeOfA = f.owner.scope
-        f.account.value = noUser
-        f.real.signedOut()
+        f.real.signOut()
 
         f.account.value = signedInAs("user-a")
 
@@ -133,25 +166,81 @@ class AccountSessionTest {
     }
 
     @Test
-    fun aWipeThatFailedIsDoneAgainAtTheNextStart() = runTest {
+    fun aWipeThatKeepsFailingIsTriedThreeTimesThenAgainAtTheNextStart() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val owner = InMemoryAccountOwner()
         val stored = Stored().apply { fails = true }
         val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner)
-        f.account.value = noUser
-        f.real.signedOut()
-        assertEquals(1, stored.wipes)
+        f.real.signOut()
+        assertEquals("tried again at once, a few times", 3, stored.wipes)
         assertEquals("the failure is on record", AccountOwner.WIPE_DUE, owner.scope)
 
         // The app starts again; nobody is signed in. The wipe is tried again, and now works.
         stored.fails = false
         Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
-        assertEquals(2, stored.wipes)
+        assertEquals(4, stored.wipes)
         assertNull(owner.scope)
 
         // A start after that has nothing left to do.
         Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = noUser)
+        assertEquals(4, stored.wipes)
+    }
+
+    @Test
+    fun aWipeThatFailsOnceIsSimplyDoneAgain() = runTest {
+        val stored = object : LocalData {
+            var wipes = 0
+            override suspend fun wipe(): Boolean = ++wipes > 1
+        }
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler), local = stored)
+        f.real.signOut()
         assertEquals(2, stored.wipes)
+        assertNull("the TV is clean after the second try", f.owner.scope)
+    }
+
+    @Test
+    fun afterAWipeThatWillNotWorkTheNextAccountMayBrowseButTheStoresStayShut() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored().apply { fails = true }
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        f.continueWatchingHeldStill()
+        val published = mutableListOf<List<ContinueItem>>()
+        backgroundScope.launch(dispatcher) { f.real.watchNext.collect { published += it } }
+        val home = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
+        f.real.sync()
+        runCurrent()
+        assertTrue(f.real.localStoresOpen)
+        val publishedForA = published.size
+
+        // B takes A's place, and A's data cannot be wiped.
+        f.account.value = signedInAs("user-b")
+        advanceTimeBy(10_000L)
+        runCurrent()
+
+        assertEquals(3, stored.wipes)
+        assertTrue("B is not locked out", f.real.accountKnown)
+        assertTrue("and can browse", home.last().isNotEmpty())
+        assertFalse("but what is stored on the TV stays shut", f.real.localStoresOpen)
+        assertEquals(AccountOwner.WIPE_DUE, f.owner.scope)
+        assertTrue("nothing of B goes to the launcher beside A's cards", published.drop(publishedForA).all { it.isEmpty() })
+
+        // Minutes later the wipe is tried again, by itself, and still fails; then it works.
+        advanceTimeBy(5 * 60_000L + 1_000L)
+        assertEquals(4, stored.wipes)
+        assertFalse(f.real.localStoresOpen)
+        stored.fails = false
+        advanceTimeBy(5 * 60_000L)
+        runCurrent()
+
+        assertEquals(5, stored.wipes)
+        assertTrue("the stores open for B", f.real.localStoresOpen)
+        assertTrue("B is on record as the owner", f.owner.scope != null && f.owner.scope != AccountOwner.WIPE_DUE)
+        assertTrue("and B's titles reach the launcher", published.last().isNotEmpty())
+
+        // Nothing more is tried once it has worked.
+        advanceTimeBy(15 * 60_000L)
+        assertEquals(5, stored.wipes)
     }
 
     @Test
@@ -196,8 +285,7 @@ class AccountSessionTest {
         val newSync = CompletableDeferred<Unit>()
         f.library.syncGates += listOf(oldSync, newSync)
         f.real.sync()
-        f.account.value = noUser
-        f.real.signedOut()
+        f.real.signOut()
         assertEquals(emptyList<ContinueItem>(), published.last())
 
         // Someone signs in; their own sync starts and waits. The old sync ends only now, and
@@ -364,6 +452,27 @@ class AccountSessionTest {
 
         f.metaGate = null
         assertEquals("$lateForA (B)", titles.details(id)?.title?.name)
+    }
+
+    @Test
+    fun aSearchAnsweredAfterTheAccountChangedLeavesNothingBehindForTheNextOne() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // Found without the gate first, to know a title the search returns.
+        val found = f.real.data.search.search("a").let { it.top + it.more }.first()
+        // The addons cannot describe titles, so Details can only show what a row or a search remembered.
+        f.noDetails = true
+        assertEquals("a title the account searched for can be opened", found.name, f.real.data.titles.details(found.id)?.title?.name)
+
+        // A searches again; the answer is slow. B takes over, and only then does it arrive.
+        f.searchGate = CompletableDeferred()
+        val lateForA = backgroundScope.async(dispatcher) { f.real.data.search.search("a") }
+        f.account.value = signedInAs("user-b")
+        f.searchGate!!.complete(Unit)
+        assertTrue(lateForA.await().let { it.top + it.more }.any { it.id == found.id })
+
+        // B never saw that title anywhere. Nothing A's late answer held is there for B.
+        assertNull(f.real.data.titles.details(found.id))
     }
 
     // ---- changes the viewer makes ----

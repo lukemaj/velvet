@@ -15,6 +15,8 @@ import com.velvet.fake.GeneratedArtFetcher
 import com.velvet.feature.api.SourcePicks
 import com.velvet.feature.api.SourcePick
 import com.velvet.tv.app.data.ResumeStorage
+import com.velvet.tv.app.data.ResumeTables
+import com.velvet.tv.app.data.TemporaryResumeRows
 import com.velvet.tv.app.data.AccountOwner
 import com.velvet.tv.app.data.RealData
 import kotlinx.coroutines.CoroutineScope
@@ -37,15 +39,23 @@ class AppGraph(context: Context) {
         ResumeStorage(context).also { storage -> background.launch { runCatching { storage.cleanAll() } } }
     }
 
-    /** Keeps positions only: no source address, header or resolved URL is ever written through it. */
-    val resumeRows: PlaybackResumeDao get() = resume.rows
+    /**
+     * The resume table for a player engine about to start. It keeps positions only
+     * (no source address, header or resolved URL), and only for the account
+     * session it is handed out in.
+     */
+    fun resumeRowsForEngine(): PlaybackResumeDao = resumeTables.forEngine()
+
+    /** In demo mode there is no account: positions are kept for as long as the app runs, and never stored. */
+    val demoResumeRows: PlaybackResumeDao = TemporaryResumeRows()
+    private val resumeTables: ResumeTables by lazy { ResumeTables(resume.rows, open = { real.localStoresOpen }, session = { real.sessionNumber }) }
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
-    private val sourcePicks = StoredSourcePicks(context) { real.accountKnown }
+    private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val watchNext = WatchNextPublisher(context)
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
-            local = { wipeLocalData(sourcePicks, resume, watchNext) },
+            local = { wipeLocalData(sourcePicks, resumeTables, resume, watchNext) },
             owner = StoredAccountOwner(context),
         ).also { real ->
             // The launcher's Watch Next row follows the account: emptied while none is known,
@@ -62,14 +72,14 @@ class AppGraph(context: Context) {
  * to. True only when all three are gone; then, and only then, the TV may be
  * recorded as holding the next owner's data.
  */
-suspend fun wipeLocalData(picks: StoredSourcePicks, resume: ResumeStorage, watchNext: WatchNextPublisher): Boolean {
+suspend fun wipeLocalData(picks: StoredSourcePicks, tables: ResumeTables, resume: ResumeStorage, watchNext: WatchNextPublisher): Boolean {
     val picksGone = picks.clear()
-    val positionsGone = runCatching { resume.deleteAll() }.isSuccess
+    val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
     val cardsGone = watchNext.clear()
     return picksGone && positionsGone && cardsGone
 }
 
-/** Whose stored data this TV holds, kept across restarts. See [AccountOwner]. */
+/** Whose stored data this TV holds, kept across restarts. See [AccountOwner]. Read and written off the main thread. */
 class StoredAccountOwner(context: Context) : AccountOwner {
     private val prefs = context.getSharedPreferences("account_owner", Context.MODE_PRIVATE)
     override var scope: String?
@@ -83,20 +93,37 @@ class StoredAccountOwner(context: Context) : AccountOwner {
 /**
  * The viewer's manual source choices, kept in app-private storage so they
  * survive a restart: one short entry per title. They belong to the account
- * signed in and go at every account boundary. An entry holds
- * two short hashes and labels, never an address.
+ * signed in and go at every account boundary. An entry holds two short hashes
+ * and labels, never an address.
+ *
+ * While the stored ones may not be used ([open] is false: nobody is known to
+ * be signed in, or a wipe is outstanding) choices are kept in memory only,
+ * apart from the stored ones, for the length of one account session.
  */
-class StoredSourcePicks(context: Context, private val accountKnown: () -> Boolean) : SourcePicks {
+class StoredSourcePicks(context: Context, private val open: () -> Boolean, private val session: () -> Int) : SourcePicks {
     private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
+    private val temporary = HashMap<String, SourcePick>()
+    private var temporaryIsOf = Int.MIN_VALUE
 
-    // While nobody is known to be signed in, choices are neither read nor kept.
-    override fun pickFor(titleId: String): SourcePick? = if (accountKnown()) decodePick(prefs.getString(titleId, null)) else null
-
-    override fun remember(titleId: String, pick: SourcePick) {
-        if (accountKnown()) prefs.edit().putString(titleId, encodePick(pick)).apply()
+    // The in-memory choices of the session now running; an earlier session's are dropped on the way.
+    private fun unsaved(): HashMap<String, SourcePick> {
+        val now = session()
+        if (now != temporaryIsOf) {
+            temporary.clear()
+            temporaryIsOf = now
+        }
+        return temporary
     }
 
-    /** Forgets every choice. True once that is on disk. */
+    @Synchronized
+    override fun pickFor(titleId: String): SourcePick? = if (open()) decodePick(prefs.getString(titleId, null)) else unsaved()[titleId]
+
+    @Synchronized
+    override fun remember(titleId: String, pick: SourcePick) {
+        if (open()) prefs.edit().putString(titleId, encodePick(pick)).apply() else unsaved()[titleId] = pick
+    }
+
+    /** Forgets every stored choice. True once that is on disk. */
     fun clear(): Boolean = prefs.edit().clear().commit()
 }
 

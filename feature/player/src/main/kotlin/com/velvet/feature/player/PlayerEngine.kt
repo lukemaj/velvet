@@ -143,9 +143,9 @@ class PlaybackDeps(
     val context: Context,
     /**
      * The resume table for the engine about to start, as the app keeps it. Asked
-     * for at each start: while no account is known the app hands out
-     * [NoResumeRows], so nothing is read or kept. Each engine reads and writes
-     * through its own [RememberingResumeDao].
+     * for at each start: the app decides which table this engine may use, and
+     * may drop what the engine writes once its account has left. Each engine
+     * reads and writes through its own [RememberingResumeDao].
      */
     val resumeRows: () -> PlaybackResumeDao,
     val serverConfig: () -> RemoteServerConfig?,
@@ -365,14 +365,6 @@ class RememberingResumeDao(private val rows: PlaybackResumeDao) : PlaybackResume
         written.remove(contentKey)
         rows.deleteByContentKey(contentKey)
     }
-}
-
-/** A resume table that holds nothing and keeps nothing: every play starts at the beginning and leaves no trace. */
-object NoResumeRows : PlaybackResumeDao {
-    override suspend fun upsert(entity: PlaybackResumeEntity) = Unit
-    override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? = null
-    override suspend fun getMostRecent(): PlaybackResumeEntity? = null
-    override suspend fun deleteByContentKey(contentKey: String) = Unit
 }
 
 /** Builds the engine for one source. The app's builds real playback; a test hands in its own. */
