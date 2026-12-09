@@ -575,6 +575,63 @@ class AccountSessionTest {
         assertEquals(one.enabledOnHome, f.fake.watchlist.observePersonalLists().first().first { it.id == one.id }.enabledOnHome)
     }
 
+    @Test
+    fun theFinishingScreenIsDueFromTheMomentASignOutStarts() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // The logout is slow. While it runs nothing of the old screens may be usable.
+        f.logoutGate = CompletableDeferred()
+        val signOut = backgroundScope.launch(dispatcher) { f.real.signOut() }
+
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+
+        f.logoutGate!!.complete(Unit)
+        signOut.join()
+        assertEquals(RealData.Gate.SignedOut, f.real.gate.value)
+    }
+
+    @Test
+    fun oneAccountInPlaceOfAnotherIsAnotherRoot() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val rootOfA = f.real.root.value
+        assertEquals(RealData.Gate.SignedIn, rootOfA.gate)
+
+        // B is reported straight after A. The gate reads "signed in" before and after.
+        f.account.value = signedInAs("user-b")
+
+        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
+        assertNotEquals("what A had open does not belong to B's root", rootOfA, f.real.root.value)
+
+        // The same user reported again is the same root: nothing is rebuilt under the viewer.
+        val rootOfB = f.real.root.value
+        f.account.value = signedInAs("user-b").copy(lastSyncEpochMs = 1_800_000_000_000L)
+        assertEquals(rootOfB, f.real.root.value)
+    }
+
+    @Test
+    fun aTitleOutsideTheLibraryShowsItsSavedWatchedFlagAndCanTakeItBack() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // A catalog title the account never added to its library.
+        val id = "movie:tt7654321"
+        val seen = mutableListOf<Boolean>()
+        backgroundScope.launch(dispatcher) { f.real.data.titles.watch(id).collect { seen += it.watched } }
+        runCurrent()
+        assertEquals(false, seen.last())
+
+        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setWatched(id, true))
+        runCurrent()
+        // The flag is saved on a row that is not a library member, so the library's set does not hold it...
+        assertFalse(id in f.real.data.watchState.watched.value)
+        // ...and the title's own state, which the button and its indicator read, does.
+        assertEquals(true, seen.last())
+
+        // So the button, sending the opposite of what it shows, takes the mark back.
+        assertEquals(WriteOutcome.Saved, f.real.data.watchState.setWatched(id, !seen.last()))
+        runCurrent()
+        assertEquals(false, seen.last())
+    }
+
     // ---- the launcher row ----
 
     @Test

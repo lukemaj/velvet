@@ -9,6 +9,8 @@ import com.velvet.feature.api.Episode
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.firstEpisodeOf
@@ -22,6 +24,7 @@ import com.velvet.ui.RemoteKey
 import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 interface DetailsNavigator {
@@ -72,6 +75,17 @@ class DetailsState(
     var currentEpisodeName by mutableStateOf<String?>(null)
         private set
 
+    /**
+     * What the account holds about this title, kept up to date while the screen
+     * is open, also while it sits under the player. The watched button, the
+     * episode marks and the episode Play resumes all read it.
+     */
+    var watch by mutableStateOf(TitleWatch())
+        private set
+
+    /** True when Play would resume rather than start. */
+    val resumes: Boolean get() = watch.progress != null
+
     private val rowCount: Int get() = if (isSeries) episodes.size else details?.related?.size ?: 0
 
     // Declared before `focus`; it only asks for focus once a menu opens.
@@ -91,7 +105,8 @@ class DetailsState(
                         // The buttons show what the data layer holds, so a change that was not
                         // kept leaves them as they were; the viewer is told why.
                         2 -> scope.launch { data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value).notice?.let(nav::message) }
-                        else -> scope.launch { data.watchState.setWatched(d.title.id, titleId !in data.watchState.watched.value).notice?.let(nav::message) }
+                        // The same saved flag the button shows, so pressing it again takes the mark back.
+                        else -> scope.launch { data.watchState.setWatched(d.title.id, !watch.watched).notice?.let(nav::message) }
                     }
                 },
             ),
@@ -120,6 +135,38 @@ class DetailsState(
         start = BUTTONS,
     )
 
+    private var sourcesJob: Job? = null
+
+    // Loads the sources of the episode Play starts (or of the movie). They come from every
+    // addon and can take seconds; the page does not wait for them.
+    private fun loadSources() {
+        sourcesJob?.cancel()
+        sourcesLoaded = false
+        val cur = current
+        sourcesJob = scope.launch {
+            val found = data.titles.sources(titleId, cur?.first, cur?.second)
+            // The viewer's own earlier choice for this title, else the best picture and sound.
+            sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId))
+            sources = found
+            sourcesLoaded = true
+            // This screen stays open under the player. A source chosen there is the viewer's
+            // latest choice: the label names it and Play starts with it, from the moment it is made.
+            data.sourcePicks.changes.collect { sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId)) }
+        }
+    }
+
+    // Play starts the episode the account would resume. When that moves, because another
+    // episode was started from the row below, Play moves with it.
+    private fun follow(now: TitleWatch) {
+        watch = now
+        val p = now.progress ?: return
+        val target = (p.season ?: return) to (p.episode ?: return)
+        if (!isSeries || target == current) return
+        current = target
+        currentEpisodeName = episodes.firstOrNull { it.season == target.first && it.number == target.second }?.name
+        loadSources()
+    }
+
     init {
         scope.launch {
             val d = data.titles.details(titleId) ?: return@launch nav.close(this@DetailsState)
@@ -135,29 +182,18 @@ class DetailsState(
                     currentEpisodeName = episodes.firstOrNull { it.number == episode }?.name
                 }
             }
-            val cur = current
+            watch = TitleWatch(progress = d.progress)
             focus.focus(BUTTONS, 0)
-            // Sources come from every addon and can take seconds; the page does not wait for them.
-            val found = data.titles.sources(titleId, cur?.first, cur?.second)
-            // The viewer's own earlier choice for this title, else the best picture and sound.
-            sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId))
-            sources = found
-            sourcesLoaded = true
-            // This screen stays open under the player. A source chosen there is the viewer's
-            // latest choice: the label names it and Play starts with it, from the moment it is made.
-            data.sourcePicks.changes.collect { sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId)) }
+            loadSources()
+            data.titles.watch(titleId).collect(::follow)
         }
     }
 
     /** Episode number in progress within the shown season, if any. */
-    fun episodeInProgress(): Int? = details?.progress?.takeIf { isSeries && it.season == season }?.episode
+    fun episodeInProgress(): Int? = watch.progress?.takeIf { isSeries && it.season == season }?.episode
 
-    fun isWatchedEpisode(number: Int): Boolean {
-        val p = details?.progress ?: return false
-        val ps = p.season ?: return false
-        val pe = p.episode ?: return false
-        return season < ps || (season == ps && number < pe)
-    }
+    /** Whether the account has this episode of the shown season marked watched. Never guessed from the resume point. */
+    fun isWatchedEpisode(number: Int): Boolean = EpisodeRef(season, number) in watch.watchedEpisodes
 
     private fun openSheet() {
         if (sources.isEmpty()) return

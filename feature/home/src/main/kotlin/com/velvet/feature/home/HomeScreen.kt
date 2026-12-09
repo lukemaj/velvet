@@ -157,14 +157,13 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
                 horizontalArrangement = Arrangement.spacedBy(16.px), verticalAlignment = Alignment.CenterVertically,
             ) {
                 val onList by watchState.watchlist.collectAsState()
-                val watched by watchState.watched.collectAsState()
                 val live = state.currentFeatured ?: title
                 val play by focus.focusedState(HERO, 0)
                 val list by focus.focusedState(HERO, 1)
                 val seen by focus.focusedState(HERO, 2)
                 val info by focus.focusedState(HERO, 3)
                 val listed = live.id in onList
-                val isWatched = live.id in watched
+                val isWatched = state.heroWatched
                 WhitePill("Play", VIcon.Play, play, Modifier.zoneItem(focus, HERO, 0, "Play ${live.name}"))
                 ActionButton(TitleAction.Watchlist, on = listed, focused = list, modifier = Modifier.zoneItem(focus, HERO, 1, TitleAction.Watchlist.label(listed)))
                 ActionButton(TitleAction.Watched, on = isWatched, focused = seen, modifier = Modifier.zoneItem(focus, HERO, 2, TitleAction.Watched.label(isWatched)))

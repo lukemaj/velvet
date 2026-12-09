@@ -88,13 +88,20 @@ class SettingsState(
         listOf(
             menu.zone,
             tabsZone(Tab.Settings, below = ROWS) { if (it != Tab.Settings) nav.openTab(it) },
-            Zone(ROWS, count = { rows.size }, columns = 1, neighbors = { if (it == RemoteKey.Up) listOf(TABS_ZONE) else emptyList() }, onAct = { rows[it].run() }),
+            Zone(ROWS, count = { rows.size }, columns = 1, neighbors = { if (it == RemoteKey.Up) listOf(TABS_ZONE) else emptyList() }, onAct = { rows.getOrNull(it)?.run?.invoke() }),
         ),
         start = ROWS,
     )
 
     init {
-        scope.launch { account.observeAccountState().collect { state = it } }
+        scope.launch {
+            account.observeAccountState().collect {
+                state = it
+                // Rows come and go with the account's state (Trakt connected or not). Focus
+                // that pointed past the last row moves onto it.
+                if (focus.zoneId == ROWS && focus.index > rows.lastIndex) focus.focus(ROWS, rows.lastIndex)
+            }
+        }
         scope.launch { serverUrl = runCatching { account.getRemoteServerConfig()?.baseUrl }.getOrNull() }
     }
 
@@ -168,8 +175,10 @@ class SettingsState(
 
     private fun disconnectTrakt() {
         scope.launch {
-            runCatching { account.disconnectTrakt() }
-            nav.message("Trakt disconnected")
+            // Only what really happened is announced: a disconnect that could not be written
+            // down leaves Trakt connected.
+            val done = runCatching { account.disconnectTrakt() }.isSuccess
+            nav.message(if (done) "Trakt disconnected" else "Could not disconnect Trakt")
         }
     }
 

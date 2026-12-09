@@ -12,7 +12,10 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
+import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.WriteOutcome
@@ -40,6 +43,12 @@ class DetailsStateTest {
     // The first is the better picture and so the default; the second is what the viewer ends up choosing.
     private val offered = listOf(source("s0", "4K", 'a'), source("s1", "1080p", 'b'))
 
+    /** What the account holds about the title; a test changes it as a play elsewhere would. */
+    private val held = MutableStateFlow(TitleWatch())
+    private val watchedCalls = mutableListOf<Boolean>()
+    private val series = Title("series:fixture", "Fixture", TitleKind.Series)
+    private val sourcesAskedFor = mutableListOf<Pair<Int?, Int?>>()
+
     private val data = VelvetData(
         home = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(emptyList())
@@ -49,12 +58,22 @@ class DetailsStateTest {
             override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
             override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
             override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
-            override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {
+                watchedCalls += watched
+                held.value = held.value.copy(watched = watched)
+                return WriteOutcome.Saved
+            }
         },
         titles = object : TitleRepository {
-            override suspend fun details(titleId: String) = TitleDetails(film, emptyList(), null, emptyList())
-            override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
-            override suspend fun sources(titleId: String, season: Int?, episode: Int?) = offered
+            override suspend fun details(titleId: String) =
+                if (titleId == series.id) TitleDetails(series, listOf(1), held.value.progress, emptyList()) else TitleDetails(film, emptyList(), null, emptyList())
+            override suspend fun episodes(titleId: String, season: Int): List<Episode> =
+                if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it") } else emptyList()
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+                sourcesAskedFor += season to episode
+                return offered
+            }
+            override fun watch(titleId: String): Flow<TitleWatch> = held
             override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
         },
         search = object : SearchRepository {
@@ -65,9 +84,11 @@ class DetailsStateTest {
 
     private class Plays : DetailsNavigator {
         val startedWith = mutableListOf<Int?>()
+        val episodesStarted = mutableListOf<Pair<Int?, Int?>>()
         override fun openDetails(titleId: String) = Unit
         override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?) {
             startedWith += sourceIndex
+            episodesStarted += season to episode
         }
         override fun close(screen: KeyTarget) = Unit
         override fun message(text: String) = Unit
@@ -100,5 +121,60 @@ class DetailsStateTest {
         data.sourcePicks.remember("movie:other", offered[1].pick)
         runCurrent()
         assertEquals(0, state.sourceIndex)
+    }
+
+    @Test
+    fun playFollowsTheEpisodeTheAccountWouldResume() = runTest {
+        val nav = Plays()
+        val state = DetailsState(series.id, data, nav, backgroundScope)
+        runCurrent()
+        assertEquals("an unstarted series starts at its first episode", 1 to 1, state.current)
+
+        // The viewer starts episode 2 from the row below and comes back. The account now resumes episode 2.
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.1f, remainingMinutes = 40))
+        runCurrent()
+
+        assertEquals(1 to 2, state.current)
+        assertEquals("Episode 2", state.currentEpisodeName)
+        assertEquals("the sources shown are that episode's", 1 to 2, sourcesAskedFor.last())
+        // The Play button is where focus rests.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf<Pair<Int?, Int?>>(1 to 2), nav.episodesStarted)
+    }
+
+    @Test
+    fun anEpisodeBeforeTheOneInProgressIsNotShownAsWatchedUnlessItIsMarked() = runTest {
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        // Episode 2 was started without episode 1 ever being watched: no episode is marked.
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.1f, remainingMinutes = 40))
+        runCurrent()
+        assertEquals(false, state.isWatchedEpisode(1))
+
+        // When the account does hold a mark for episode 1, it shows.
+        held.value = held.value.copy(watchedEpisodes = setOf(EpisodeRef(1, 1)))
+        runCurrent()
+        assertEquals(true, state.isWatchedEpisode(1))
+        assertEquals(false, state.isWatchedEpisode(3))
+    }
+
+    @Test
+    fun theWatchedButtonSendsTheOppositeOfTheSavedFlagItShows() = runTest {
+        val state = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(false, state.watch.watched)
+        // Play, Source, Watchlist, Watched: three to the right.
+        fun pressWatched() {
+            state.onRemoteKey(RemoteKey.Enter)
+            runCurrent()
+        }
+        repeat(3) { state.onRemoteKey(RemoteKey.Right) }
+
+        // The title is in no library; the flag is saved all the same and the button shows it.
+        pressWatched()
+        assertEquals(true, state.watch.watched)
+        // Pressed again it takes the mark back, rather than setting it a second time.
+        pressWatched()
+        assertEquals(listOf(true, false), watchedCalls)
+        assertEquals(false, state.watch.watched)
     }
 }

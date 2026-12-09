@@ -16,7 +16,10 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
+import com.velvet.core.model.StreamSource
 import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
+import com.velvet.ui.RemoteKey
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.WriteOutcome
@@ -33,6 +36,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** What the player screen's state tells the data layer when an engine starts, with the engine stood in for. */
@@ -41,12 +45,16 @@ class PlayerStartReportTest {
     /** An engine that is asked to start at one place and, after reading this TV's own record, starts at another. */
     private class SlowToDecideEngine(private val askedMs: Long) : PlayerEngine {
         val decided = CompletableDeferred<Long>()
+
+        /** Set once the first frame is on screen. Until then the engine has decided where to start and shown nothing. */
+        var pictureShown: Boolean? = null
+        var released = false
         override val playing = true
         override val ended = false
         override val durationMs = 7_200_000L
         override val decodingToPcm: Boolean? = null
         override val buffering = false
-        override val hasPlayed get() = decided.isCompleted
+        override val hasPlayed get() = pictureShown ?: decided.isCompleted
         override val endsOnStop = true
         override val error: String? = null
         override val video: VideoOutput? = null
@@ -57,7 +65,9 @@ class PlayerStartReportTest {
         override fun seekTo(positionMs: Long) = Unit
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
         override fun onStop() = Unit
-        override fun release() = Unit
+        override fun release() {
+            released = true
+        }
     }
 
     private val film = Title("movie:fixture", "Fixture", TitleKind.Movie)
@@ -77,9 +87,14 @@ class PlayerStartReportTest {
             override suspend fun details(titleId: String): TitleDetails? = null
             override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = emptyList()
+            override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
                 title = film, episode = null, durationMs = 7_200_000L, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
-                sources = listOf(SourceOption("s0", "4K", "", "", "", "Relay")), audioTracks = emptyList(), subtitleTracks = emptyList(), skipSegments = emptyList(),
+                sources = listOf(
+                    SourceOption("s0", "4K", "", "", "", "Relay"),
+                    // Plays through the streaming server.
+                    SourceOption("s1", "1080p", "", "", "", "Relay", stream = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0)),
+                ), audioTracks = emptyList(), subtitleTracks = emptyList(), skipSegments = emptyList(),
             )
         },
         search = object : SearchRepository {
@@ -150,5 +165,83 @@ class PlayerStartReportTest {
         assertEquals(90_000L, read?.positionMs)
         assertNull("no resolved address is kept in memory", read?.lastResolvedUrl)
         assertEquals(1, table.upserts.size)
+    }
+
+    @Test
+    fun aStopBeforeAnyPictureSaysThatNothingWasShown() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 6_120_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.pictureShown = false; engines += it } },
+        )
+        runCurrent()
+        // The engine knows it resumes at 85 percent, and is still loading the first frame.
+        engines.single().decided.complete(6_120_000L)
+        runCurrent()
+
+        // The viewer backs out.
+        state.release()
+
+        assertEquals(listOf(PlaybackMoment.Started, PlaybackMoment.Stopped), reports.map { it.moment })
+        assertEquals("the stop carries the saved position", 6_120_000L, reports.last().positionMs)
+        assertEquals("and says no picture was shown in this play", false, reports.last().played)
+    }
+
+    @Test
+    fun onceAPictureWasShownTheStopSaysSoEvenAfterASourceSwitchThatHasNotStartedYet() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 10_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(10_000L)
+        runCurrent()
+        assertEquals(true, reports.last().played)
+
+        // The viewer switches source; the new engine has not shown anything when they leave.
+        chooseSecondSource(state)
+        runCurrent()
+        engines.last().pictureShown = false
+        state.release()
+
+        assertEquals(PlaybackMoment.Stopped, reports.last().moment)
+        assertEquals("the play did show a picture, from its first source", true, reports.last().played)
+    }
+
+    // With the HUD up: up to the option buttons, across to Source, open the list, down to the second entry, choose it.
+    private fun chooseSecondSource(state: PlayerState) =
+        listOf(RemoteKey.Up, RemoteKey.Right, RemoteKey.Right, RemoteKey.Enter, RemoteKey.Down, RemoteKey.Enter).forEach { state.onRemoteKey(it) }
+
+    @Test
+    fun aSourceSwitchThatCannotStartFinishesThePlayThatWasOpen() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        // No streaming server is set, so the second source, a torrent, cannot play.
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 10_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { true },
+        )
+        runCurrent()
+        engines.single().decided.complete(90_000L)
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started), reports.map { it.moment })
+
+        chooseSecondSource(state)
+        runCurrent()
+
+        assertEquals("no engine was built for the source that cannot play", 1, engines.size)
+        assertTrue(engines.single().released)
+        assertTrue("the viewer is told why nothing plays", state.failure?.contains("streaming server") == true)
+        // The play that was open is finished, where its engine stood.
+        assertEquals(listOf(PlaybackMoment.Started to 90_000L, PlaybackMoment.Stopped to 90_000L), reports.map { it.moment to it.positionMs })
+
+        // Leaving afterwards reports nothing more.
+        state.release()
+        assertEquals(2, reports.size)
     }
 }

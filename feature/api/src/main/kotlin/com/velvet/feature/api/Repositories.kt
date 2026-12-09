@@ -74,6 +74,14 @@ interface TitleRepository {
     suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption>
 
     suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem?
+
+    /**
+     * What the account holds about the title, and again whenever that changes: a
+     * play that moved the resume point to another episode, a watched mark set or
+     * taken back. It covers titles outside the library too. A screen that shows
+     * any of it, and the buttons that change it, read this one value.
+     */
+    fun watch(titleId: String): Flow<TitleWatch>
 }
 
 interface SearchRepository {
@@ -95,6 +103,12 @@ data class PlaybackReport(
     val durationMs: Long,
     /** This position was reached by a jump (seek, skip), not by playing up to it. */
     val seeked: Boolean = false,
+    /**
+     * A picture has been shown in this play. False while the stream is still
+     * loading: the position is then only where playback would start, and
+     * nothing was watched.
+     */
+    val played: Boolean = true,
 )
 
 /**

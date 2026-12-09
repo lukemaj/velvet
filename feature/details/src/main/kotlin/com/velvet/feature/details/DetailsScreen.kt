@@ -109,11 +109,10 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
             val list by focus.focusedState(BUTTONS, 2)
             val seen by focus.focusedState(BUTTONS, 3)
             val onList by watchState.watchlist.collectAsState()
-            val watched by watchState.watched.collectAsState()
-            val verb = if (state.details?.progress != null) "Resume" else "Play"
+            val verb = if (state.resumes) "Resume" else "Play"
             val cur = state.current
             val listed = title.id in onList
-            val isWatched = title.id in watched
+            val isWatched = state.watch.watched
             WhitePill(if (cur != null) "$verb S${cur.first} · E${cur.second}" else verb, VIcon.Play, play, Modifier.zoneItem(focus, BUTTONS, 0, "$verb ${title.name}"))
             val chosen = state.sources.getOrNull(state.sourceIndex)
             GlassButton(

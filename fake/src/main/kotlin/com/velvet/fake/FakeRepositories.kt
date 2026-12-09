@@ -13,6 +13,7 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.WriteOutcome
@@ -75,7 +76,10 @@ class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
     }
 }
 
-class FakeTitles(private val demoStreamUrl: String? = null) : TitleRepository {
+class FakeTitles(private val demoStreamUrl: String? = null, private val watchState: FakeWatchState = FakeWatchState()) : TitleRepository {
+    override fun watch(titleId: String): Flow<TitleWatch> =
+        watchState.watched.map { watched -> TitleWatch(progress = FakeCatalog.progress[titleId], watched = titleId in watched) }
+
     override suspend fun details(titleId: String): TitleDetails? = FakeCatalog.details(titleId)
     override suspend fun episodes(titleId: String, season: Int): List<Episode> = FakeCatalog.episodes(titleId, season)
     override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = FakeCatalog.sources(demoStreamUrl)
@@ -91,5 +95,5 @@ class FakeSearch : SearchRepository {
 /** [demoStreamUrl] gives every fake source one real stream, to exercise the player. */
 fun fakeVelvetData(demoStreamUrl: String? = null, playback: PlaybackReporter = PlaybackReporter { }): VelvetData {
     val watchState = FakeWatchState()
-    return VelvetData(home = FakeHome(watchState), watchState = watchState, titles = FakeTitles(demoStreamUrl), search = FakeSearch(), playback = playback)
+    return VelvetData(home = FakeHome(watchState), watchState = watchState, titles = FakeTitles(demoStreamUrl, watchState), search = FakeSearch(), playback = playback)
 }

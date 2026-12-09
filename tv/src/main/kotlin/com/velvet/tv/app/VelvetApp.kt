@@ -3,6 +3,7 @@ package com.velvet.tv.app
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -82,14 +83,33 @@ suspend fun wipeLocalData(picks: StoredSourcePicks, tables: ResumeTables, resume
     return picksGone && positionsGone && cardsGone
 }
 
-/** Whose stored data this TV holds, kept across restarts. See [AccountOwner]. Read and written off the main thread. */
-class StoredAccountOwner(context: Context) : AccountOwner {
-    private val prefs = context.getSharedPreferences("account_owner", Context.MODE_PRIVATE)
-    override val scope: String? get() = prefs.getString("scope", null)
+/**
+ * Whose stored data this TV holds, kept across restarts. See [AccountOwner].
+ * Read and written off the main thread.
+ *
+ * What it reports is what is known to be on disk. Android puts an edit into
+ * memory before it tries the disk, so after a write that failed the
+ * preferences themselves would still read back the new value, and a retry
+ * would take a step for done that a restart knows nothing of. So the value is
+ * kept here and changed only when the write was confirmed; the preferences
+ * are read once, at start, when they hold what the disk holds.
+ */
+class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
+    constructor(context: Context) : this(context.getSharedPreferences("account_owner", Context.MODE_PRIVATE))
 
-    // Written through before returning: a boundary that is about to start must be on record even
-    // if the process dies in it. The answer says whether it is.
-    override fun record(holder: String?): Boolean = prefs.edit().putString("scope", holder).commit()
+    private var onDisk: String? = prefs.getString(KEY, null)
+
+    override val scope: String? get() = onDisk
+
+    override fun record(holder: String?): Boolean {
+        val written = prefs.edit().putString(KEY, holder).commit()
+        if (written) onDisk = holder
+        return written
+    }
+
+    private companion object {
+        const val KEY = "scope"
+    }
 }
 
 /**

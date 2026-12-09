@@ -310,4 +310,23 @@ class PlaybackReportingTest {
         send.report(report(PlaybackMoment.Stopped, 60_000L))
         assertEquals(listOf("Progress not saved"), said)
     }
+
+    @Test
+    fun aPlayThatNeverShowedAPictureIsPutOnHoldAtTraktNotStopped() = runTest {
+        val f = adapter(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val send = f.real.data.playback
+        val nearTheEnd = film * 85 / 100
+        // Resume at 85 percent; the viewer backs out while the first frame is still loading.
+        send.report(report(PlaybackMoment.Started, nearTheEnd).copy(played = false))
+        send.report(report(PlaybackMoment.Stopped, nearTheEnd).copy(played = false))
+
+        // A stop at 85 percent would count the title as watched. Nothing was watched.
+        assertEquals(listOf("START at 85%", "PAUSE at 85%"), f.scrobbles)
+
+        // The same after a picture was shown is a real stop.
+        f.scrobbles.clear()
+        send.report(report(PlaybackMoment.Started, nearTheEnd))
+        send.report(report(PlaybackMoment.Stopped, nearTheEnd))
+        assertEquals(listOf("START at 85%", "STOP at 85%"), f.scrobbles)
+    }
 }

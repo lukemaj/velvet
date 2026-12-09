@@ -81,24 +81,27 @@ class AppNavigator(
             // Which screen comes first, and when the whole stack is replaced, follows what the data
             // adapter says about the account. Not the data layer's raw report: after a sign-out
             // that was cut short that still names the account being signed out.
-            appScope.launch { real.gate.collect(::gateIs) }
+            appScope.launch { real.root.collect(::rootIs) }
         }
     }
 
-    // The gate whose root screen is on the stack now. Null before the first one.
-    private var rootIsFor: RealData.Gate? = null
+    // What the root screen on the stack was put there for. Null before the first one.
+    private var rootShown: RealData.Root? = null
 
     /**
-     * Puts the root screen that belongs to [gate] on the stack, unless it is
+     * Puts the root screen that belongs to [root] on the stack, unless it is
      * there already. This is the only way a root screen comes up while real
      * data is in use: Home only for an account the adapter has let in, the
      * finishing screen while a sign-out is not done, sign-in otherwise. A
-     * screen cannot open Home by saying so.
+     * screen cannot open Home by saying so. Another account in place of the
+     * one that was signed in is another root: everything the first had open,
+     * a title, a player, Settings, is taken off and the new one starts on Home.
      */
-    private fun gateIs(gate: RealData.Gate) {
-        if (gate == RealData.Gate.Starting || gate == rootIsFor) return
-        val first = rootIsFor == null
-        rootIsFor = gate
+    private fun rootIs(root: RealData.Root) {
+        val gate = root.gate
+        if (gate == RealData.Gate.Starting || root == rootShown) return
+        val first = rootShown == null
+        rootShown = root
         // The account found at start is synced here; one that appears later, by the adapter.
         if (first && gate == RealData.Gate.SignedIn) real?.sync()
         resetTo { scope ->
@@ -196,7 +199,7 @@ class AppNavigator(
         // A sign-in screen saying it is done only asks for the root the gate allows. If the
         // adapter has not let the account in (a sign-out is still being finished, or the call
         // comes late, after the gate moved on), nothing changes; Home comes up when it does.
-        if (real == null) resetTo { HomeState(data, this, it) } else gateIs(real.gate.value)
+        if (real == null) resetTo { HomeState(data, this, it) } else rootIs(real.root.value)
     }
 
     override fun signOut() {
@@ -206,7 +209,7 @@ class AppNavigator(
             if (real == null) return@launch resetTo { SignInState(accountRepo, this@AppNavigator, it) }
             real.signOut()
             // Sign-in, or the finishing screen if the sign-out could not be completed.
-            gateIs(real.gate.value)
+            rootIs(real.root.value)
         }
     }
 

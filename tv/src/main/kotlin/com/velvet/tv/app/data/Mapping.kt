@@ -5,6 +5,7 @@ import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.PersonalListItem
 import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.feature.api.ContinueItem
@@ -15,6 +16,7 @@ import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.WatchProgress
 
@@ -147,6 +149,34 @@ fun watchlistOutcome(result: WatchlistToggleResult): WriteOutcome = when (result
     is WatchlistToggleResult.UnmappedForTrakt, is WatchlistToggleResult.UnmatchedOnTrakt -> WriteOutcome.NotOnTrakt
     // Trakt said no for good, and the data layer took the change back off the list.
     is WatchlistToggleResult.RejectedByTrakt -> WriteOutcome.RefusedByTrakt
+}
+
+/**
+ * The order a series' episodes have in the account's watched marks: by
+ * season, then episode, then release date. The marks are one bit per episode
+ * in this order, so reading them in any other order names the wrong episodes.
+ */
+internal fun watchedOrder(videos: List<VideoEpisode>): List<String> =
+    videos.sortedWith(compareBy<VideoEpisode>({ it.season ?: Int.MIN_VALUE }, { it.episode ?: Int.MIN_VALUE }, { it.releasedIso ?: "" })).map { it.id }
+
+/**
+ * What the account holds about a title, from its library row. [videos] is the
+ * title's episode list when it is known. An episode counts as watched only
+ * when its own mark is set; a row with no marks marks none, however far the
+ * resume point is.
+ */
+fun titleWatch(item: StremioLibraryItem?, videos: List<VideoEpisode>?): TitleWatch {
+    if (item == null) return TitleWatch()
+    val marks = videos?.takeIf { it.isNotEmpty() && !item.state.watchedBitfield.isNullOrBlank() }
+        ?.let { StremioWatchedBitfield.tryConstructAndResize(item.state.watchedBitfield, watchedOrder(it)) }
+    val watchedEpisodes = if (marks == null) emptySet() else videos.orEmpty()
+        .filter { it.season != null && it.episode != null && marks.getVideo(it.id) }
+        .mapTo(HashSet()) { EpisodeRef(it.season!!, it.episode!!) }
+    return TitleWatch(
+        progress = item.takeIf { it.isInContinueWatching && it.progressFraction > 0f }?.toProgress(videos),
+        watched = item.isWatched,
+        watchedEpisodes = watchedEpisodes,
+    )
 }
 
 /** Seasons in viewing order: 1, 2, 3 and then specials (season 0) last. */

@@ -57,6 +57,18 @@ data class WatchProgress(
 
 data class ContinueItem(val title: Title, val progress: WatchProgress)
 
+/**
+ * What the account holds about one title, as of now: where Play resumes, the
+ * watched flag, and which episodes are marked watched. Every one of them is
+ * what was saved; none is worked out from another.
+ */
+data class TitleWatch(
+    /** Null when there is nothing to resume. For a series it names the episode to resume. */
+    val progress: WatchProgress? = null,
+    val watched: Boolean = false,
+    val watchedEpisodes: Set<EpisodeRef> = emptySet(),
+)
+
 /** One Home row. The variant decides the card shape. */
 sealed interface HomeRow {
     val id: String

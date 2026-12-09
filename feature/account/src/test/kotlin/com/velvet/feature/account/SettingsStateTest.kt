@@ -1,0 +1,96 @@
+package com.velvet.feature.account
+
+import com.velvet.core.data.AccountRepository
+import com.velvet.core.data.CredentialsNotPersistedException
+import com.velvet.core.data.fake.FakeVelvetDataClient
+import com.velvet.core.model.AccountState
+import com.velvet.core.model.RemoteServerConfig
+import com.velvet.core.model.StremioUser
+import com.velvet.ui.KeyTarget
+import com.velvet.ui.RemoteKey
+import com.velvet.ui.Tab
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** The Settings list, whose rows come and go with the account's state. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class SettingsStateTest {
+    private val connected = AccountState(
+        stremioSignedIn = true, stremioUser = StremioUser(id = "user-a"), traktConnected = true, traktCredentialsConfigured = true,
+    )
+    private val states = MutableStateFlow(connected)
+    private var disconnectFails = false
+
+    private val account = object : AccountRepository by FakeVelvetDataClient().account {
+        override fun observeAccountState(): Flow<AccountState> = states
+        override suspend fun getRemoteServerConfig(): RemoteServerConfig? = null
+        override suspend fun disconnectTrakt() {
+            if (disconnectFails) throw CredentialsNotPersistedException("trakt_disconnect")
+            states.value = states.value.copy(traktConnected = false)
+        }
+    }
+
+    private class Nav : AccountNavigator {
+        val opened = mutableListOf<String>()
+        val said = mutableListOf<String>()
+        override fun close(screen: KeyTarget) = Unit
+        override fun openTab(tab: Tab) = Unit
+        override fun openTextEntry(spec: TextEntrySpec) = Unit
+        override fun openTraktConnect() = Unit
+        override fun openAddons() { opened += "addons" }
+        override fun openAbout() { opened += "about" }
+        override fun openTraktLists() { opened += "lists" }
+        override fun accountChanged() = Unit
+        override fun signedIn() = Unit
+        override fun signOut() = Unit
+        override fun serverChanged() = Unit
+        override fun message(text: String) { said += text }
+    }
+
+    @Test
+    fun whenRowsDisappearUnderTheFocusItMovesOntoTheLastRowAndOkStillWorks() = runTest {
+        val nav = Nav()
+        val state = SettingsState(account, nav, backgroundScope)
+        runCurrent()
+        assertEquals(8, state.rows.size)
+        // Down to the last row, About and licenses.
+        repeat(7) { state.onRemoteKey(RemoteKey.Down) }
+        assertEquals(7, state.focus.index)
+
+        // Trakt is disconnected, from this TV or elsewhere: the Trakt lists row goes.
+        states.value = connected.copy(traktConnected = false)
+        runCurrent()
+        assertEquals(7, state.rows.size)
+
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("focus is on the last row there is, which is still About", listOf("about"), nav.opened)
+        assertEquals(6, state.focus.index)
+    }
+
+    @Test
+    fun disconnectingTraktSaysWhatReallyHappened() = runTest {
+        val nav = Nav()
+        val state = SettingsState(account, nav, backgroundScope)
+        runCurrent()
+        // The fourth row is Trakt, with Disconnect.
+        repeat(3) { state.onRemoteKey(RemoteKey.Down) }
+        assertEquals("Disconnect", state.rows[state.focus.index].action)
+
+        // The removal of the token cannot be written to disk: Trakt stays connected.
+        disconnectFails = true
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(listOf("Could not disconnect Trakt"), nav.said)
+        assertEquals("Disconnect", state.rows[state.focus.index].action)
+
+        disconnectFails = false
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(listOf("Could not disconnect Trakt", "Trakt disconnected"), nav.said)
+    }
+}

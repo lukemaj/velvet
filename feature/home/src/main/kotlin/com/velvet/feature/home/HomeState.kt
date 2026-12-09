@@ -18,6 +18,11 @@ import com.velvet.ui.Tab
 import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** Where Home sends the viewer. */
@@ -64,6 +69,16 @@ class HomeState(
 
     val currentFeatured: Title? get() = featured.getOrNull(featuredIndex)
 
+    /**
+     * Whether the account has the featured title marked watched: the saved flag,
+     * also for a title that is not in the library, which most featured ones are not.
+     */
+    var heroWatched by mutableStateOf(false)
+        private set
+
+    // The title the hero shows now, for the lookup of its watched flag.
+    private val featuredId = MutableStateFlow<String?>(null)
+
     /** Index of the focused row, or -1 while focus is on the hero or the tabs. */
     val focusedRow: Int
         get() {
@@ -74,10 +89,15 @@ class HomeState(
     init {
         if (hasHero) {
             scope.launch {
+                @OptIn(ExperimentalCoroutinesApi::class)
+                featuredId.flatMapLatest { id -> if (id == null) flowOf(false) else data.titles.watch(id).map { it.watched } }.collect { heroWatched = it }
+            }
+            scope.launch {
                 data.home.featured.collect {
                     val hadHero = featured.isNotEmpty()
                     featured = it
                     featuredIndex = featuredIndex.coerceIn(0, maxOf(0, it.size - 1))
+                    featuredId.value = currentFeatured?.id
                     // The hero arrives after the tabs took focus on an empty page.
                     if (!hadHero && it.isNotEmpty() && focus.zoneId == TABS_ZONE && !focus.hasVisited(HERO)) focus.focus(HERO)
                 }
@@ -133,7 +153,8 @@ class HomeState(
                         // The buttons show what the data layer holds, so a change that was not
                         // kept leaves them as they were; the viewer is told why.
                         1 -> scope.launch { data.watchState.setOnWatchlist(t.id, t.id !in data.watchState.watchlist.value).notice?.let(nav::message) }
-                        2 -> scope.launch { data.watchState.setWatched(t.id, t.id !in data.watchState.watched.value).notice?.let(nav::message) }
+                        // The same saved flag the button shows, so pressing it again takes the mark back.
+                        2 -> scope.launch { data.watchState.setWatched(t.id, !heroWatched).notice?.let(nav::message) }
                         else -> nav.openDetails(t.id)
                     }
                 },
@@ -159,6 +180,7 @@ class HomeState(
     private fun feature(step: Int) {
         if (featured.isEmpty()) return
         featuredIndex = (featuredIndex + step + featured.size) % featured.size
+        featuredId.value = currentFeatured?.id
     }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {

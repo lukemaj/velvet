@@ -3,6 +3,7 @@ package com.velvet.tv.app.data
 import com.velvet.core.model.LibraryItemState
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.StremioLibraryItem
+import com.velvet.core.model.StremioWatchedBitfield
 import com.velvet.core.model.VideoEpisode
 import com.velvet.feature.api.TitleKind
 import org.junit.Assert.assertEquals
@@ -176,5 +177,42 @@ class MappingTest {
         assertEquals(WriteOutcome.NotOnTrakt, watchlistOutcome(WatchlistToggleResult.UnmappedForTrakt("x")))
         assertEquals("Not saved, no connection", watchlistOutcome(WatchlistToggleResult.Offline).notice)
         assertEquals("Not saved", watchlistOutcome(WatchlistToggleResult.NotSaved("credentials")).notice)
+    }
+
+    private val threeEpisodes = listOf(
+        VideoEpisode(id = "tt1:1:2", season = 1, episode = 2),
+        VideoEpisode(id = "tt1:1:1", season = 1, episode = 1),
+        VideoEpisode(id = "tt1:1:3", season = 1, episode = 3),
+    )
+
+    private fun seriesRow(videoId: String, marks: String?) = StremioLibraryItem(
+        id = "tt1", name = "Fixture", type = "series", mtimeEpochMs = 1L,
+        state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 1_440_000L, videoId = videoId, watchedBitfield = marks),
+    )
+
+    @Test
+    fun anEpisodeIsWatchedOnlyWhenItsOwnMarkIsSet() {
+        // Episode 2 is in progress and nothing is marked: episode 1 was skipped, not watched.
+        val skipped = titleWatch(seriesRow("tt1:1:2", marks = null), threeEpisodes)
+        assertEquals(EpisodeRef(1, 2), skipped.progress?.let { EpisodeRef(it.season!!, it.episode!!) })
+        assertEquals(emptySet<EpisodeRef>(), skipped.watchedEpisodes)
+
+        // With the mark of episode 1 set, in the order the marks are kept in, it is watched; no other is.
+        val order = watchedOrder(threeEpisodes)
+        assertEquals(listOf("tt1:1:1", "tt1:1:2", "tt1:1:3"), order)
+        val marks = StremioWatchedBitfield.constructEmpty(order).apply { setVideo("tt1:1:1", true) }.serialize()
+        assertEquals(setOf(EpisodeRef(1, 1)), titleWatch(seriesRow("tt1:1:2", marks), threeEpisodes).watchedEpisodes)
+    }
+
+    @Test
+    fun theWatchedFlagIsReadFromTheRowWhetherOrNotItIsInTheLibrary() {
+        val outside = StremioLibraryItem(
+            id = "tt2", name = "Fixture", type = "movie", removed = true, temp = true, mtimeEpochMs = 1L,
+            state = LibraryItemState(timesWatched = 1),
+        )
+        assertFalse(outside.isInLibrary)
+        assertTrue(titleWatch(outside, null).watched)
+        assertFalse(titleWatch(outside.copy(state = LibraryItemState()), null).watched)
+        assertFalse("no row, nothing saved", titleWatch(null, null).watched)
     }
 }

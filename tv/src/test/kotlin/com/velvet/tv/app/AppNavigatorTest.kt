@@ -150,4 +150,42 @@ class AppNavigatorTest {
         assertTrue(nav.root is SignInState)
         assertEquals(1, nav.stack.size)
     }
+
+    @Test
+    fun anotherAccountInPlaceOfTheFirstFindsNothingOfItOpen() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        val homeOfA = nav.root
+        // A has a title open.
+        nav.openDetails("movie:tt9000001")
+        assertEquals(2, nav.stack.size)
+
+        // B is signed in straight after A, with no sign-out in between.
+        f.account.value = signedInAs("user-b")
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        assertEquals("A's title screen is gone", 1, nav.stack.size)
+        assertTrue(nav.root is HomeState)
+        assertTrue("and Home is B's own, built anew", nav.root !== homeOfA)
+    }
+
+    @Test
+    fun theFinishingScreenIsUpWhileTheSignOutIsStillRunning() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        nav.openTab(com.velvet.ui.Tab.Settings)
+        f.logoutGate = kotlinx.coroutines.CompletableDeferred()
+
+        nav.signOut()
+        runCurrent()
+        // The logout has not answered yet. Settings is no longer there to take a key.
+        assertTrue(nav.root is FinishingSignOutState)
+        assertEquals(1, nav.stack.size)
+
+        f.logoutGate!!.complete(Unit)
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertTrue(nav.root is SignInState)
+    }
 }

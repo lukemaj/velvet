@@ -40,6 +40,7 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.TrackOption
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
@@ -173,14 +174,27 @@ class RealData(
     private val _gate = MutableStateFlow(Gate.Starting)
     val gate: StateFlow<Gate> = _gate
 
+    /**
+     * Which root screen belongs on the stack: the gate, and for a signed-in
+     * account which stay of an account it is. When one account takes another's
+     * place the gate reads "signed in" before and after; the session differs,
+     * and whatever the first account had open must go.
+     */
+    data class Root(val gate: Gate, val session: Int)
+
+    private val _root = MutableStateFlow(Root(Gate.Starting, 0))
+    val root: StateFlow<Root> = _root
+
     private fun publishGate() {
         val now = session.value
-        _gate.value = when {
+        val gate = when {
             pending?.keepsEveryoneOut == true -> Gate.FinishingSignOut
             now == null -> Gate.Starting
             now.signedIn -> Gate.SignedIn
             else -> Gate.SignedOut
         }
+        _gate.value = gate
+        _root.value = Root(gate, if (gate == Gate.SignedIn) now!!.number else 0)
     }
 
     /**
@@ -297,6 +311,9 @@ class RealData(
         hide()
         withContext(io) {
             begin(Pending.SignOut, newOwner = null)
+            // From this moment the sign-out is under way: the finishing screen replaces whatever
+            // was open, so nothing can be pressed while the steps run or are tried again.
+            publishGate()
             settleNow()
             admitIfNothingIsInTheWay()
         }
@@ -572,6 +589,13 @@ class RealData(
             return TitleDetails(title = title, seasons = seasonsOf(meta?.videos.orEmpty()), progress = progress, related = emptyList())
         }
 
+        override fun watch(titleId: String): Flow<TitleWatch> {
+            val key = ContentKey.parse(titleId) ?: return flowOf(TitleWatch())
+            // The row is read by its id, so a title outside the library is covered too.
+            return owned(TitleWatch()) { client.library.observeItem(key.id).map { item -> titleWatch(item, meta(key)?.videos) } }
+                .distinctUntilChanged().flowOn(io)
+        }
+
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {
             val key = ContentKey.parse(titleId) ?: return emptyList()
             return episodesOf(meta(key)?.videos.orEmpty(), season)
@@ -741,7 +765,10 @@ class RealData(
         val action = when (r.moment) {
             PlaybackMoment.Started, PlaybackMoment.Resumed -> TraktScrobbleAction.START
             PlaybackMoment.Paused -> TraktScrobbleAction.PAUSE
-            PlaybackMoment.Stopped, PlaybackMoment.Finished -> TraktScrobbleAction.STOP
+            // A stop tells Trakt how far the title was watched, and far enough counts as watched.
+            // A play that never showed a picture watched nothing: it is only put on hold, which
+            // can never count, wherever the saved position it would have resumed from is.
+            PlaybackMoment.Stopped, PlaybackMoment.Finished -> if (r.played) TraktScrobbleAction.STOP else TraktScrobbleAction.PAUSE
             PlaybackMoment.Progress -> null
         }
         if (action != null && !stale()) {
@@ -825,6 +852,7 @@ class RealData(
                 // account is let in.
                 hide()
                 begin(Pending.Trakt, newOwner = now)
+                publishGate()
                 settleNow()
                 if (pending?.keepsEveryoneOut == true) return
             }

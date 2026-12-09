@@ -10,7 +10,10 @@ import com.velvet.core.data.MetaRepository
 import com.velvet.core.data.OfflineQueueFlushResult
 import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.model.MetaItem
+import com.velvet.core.data.ScrobbleExecutionResult
 import com.velvet.core.data.StreamRepository
+import com.velvet.core.model.TraktScrobbleRequest
+import com.velvet.core.data.TraktScrobbleRepository
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
 import com.velvet.core.data.WatchlistToggleResult
@@ -134,8 +137,14 @@ internal class Fixture(
     /** How many queued watchlist changes Trakt refuses for good when the queue is next flushed. */
     var traktRejectedWhileFlushing = 0
 
+    /** What was sent to Trakt as scrobbles: the action and how far into the title. */
+    val scrobbles = mutableListOf<String>()
+
     /** Trakt does not answer: disconnecting it fails. */
     var traktCannotBeReached = false
+
+    /** When set, the logout waits here, as a slow network makes it. */
+    var logoutGate: CompletableDeferred<Unit>? = null
 
     /** The account cannot be logged out just now. */
     var logoutFails = false
@@ -173,11 +182,18 @@ internal class Fixture(
 
             override suspend fun signOutStremio() {
                 signOutCalls += "signOutStremio with ${owner.scope} on record"
+                logoutGate?.await()
                 if (logoutFails) throw java.io.IOException("logout")
                 if (credentialsCannotBeWritten) throw CredentialsNotPersistedException("stremio_sign_out")
                 fake.account.signOutStremio()
                 // As the data layer does: after the logout it reports no user.
                 this@Fixture.account.value = noUser
+            }
+        }
+        override val scrobble: TraktScrobbleRepository = object : TraktScrobbleRepository {
+            override suspend fun scrobble(request: TraktScrobbleRequest): ScrobbleExecutionResult {
+                scrobbles += "${request.action} at ${request.progressPercent.toInt()}%"
+                return fake.scrobble.scrobble(request)
             }
         }
         override val meta: MetaRepository = object : MetaRepository {

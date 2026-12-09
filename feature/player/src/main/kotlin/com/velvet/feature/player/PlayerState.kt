@@ -65,6 +65,8 @@ class PlayerState(
      */
     private val resumeSeries: Boolean = false,
     private val engines: EngineFactory = engineFactory(deps),
+    /** True when sources that play through the streaming server cannot, because none is set. */
+    private val serverMissing: () -> Boolean = { deps != null && deps.serverConfig() == null },
 ) : KeyTarget {
     private var season: Int? = season
     private var episode: Int? = episode
@@ -134,17 +136,24 @@ class PlayerState(
     /** True between a Started report and the Stopped or Finished that ends it. */
     private var sessionOpen = false
 
+    // Whether any engine of the open play has shown a picture.
+    private var shownInThisPlay = false
+
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
         // Before a play is open there is nothing to pause, resume or stop.
         if (moment != PlaybackMoment.Started && !sessionOpen) return
         when (moment) {
-            PlaybackMoment.Started -> sessionOpen = true
+            PlaybackMoment.Started -> {
+                sessionOpen = true
+                shownInThisPlay = false
+            }
             PlaybackMoment.Stopped, PlaybackMoment.Finished -> sessionOpen = false
             else -> Unit
         }
+        if (e.hasPlayed) shownInThisPlay = true
         lastProgressReportMs = e.positionMs()
-        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs, seeked))
+        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, e.durationMs, seeked, played = shownInThisPlay))
     }
 
     /** False between the app leaving the screen and coming back. Nothing starts playing then. */
@@ -228,14 +237,18 @@ class PlayerState(
     }
 
     private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
-        engine?.release()
         val stream = loaded.sources.getOrNull(sourceIndex)?.stream
-        if (stream is StreamSource.RemoteTorrent && deps != null && deps.serverConfig() == null) {
-            // This source plays through the streaming server, and none is set.
+        if (stream is StreamSource.RemoteTorrent && serverMissing()) {
+            // This source plays through the streaming server, and none is set. Nothing will
+            // play, so the play that is open ends here; it is finished while the engine that
+            // played it can still say where it stopped.
+            if (sessionOpen) report(PlaybackMoment.Stopped)
+            engine?.release()
             engine = null
             problem = "This source needs your streaming server. Set its address in Settings, then play again."
             return
         }
+        engine?.release()
         problem = null
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         engine = engines.create(key, stream, loaded, from, subtitleIndex > 0, scope)
