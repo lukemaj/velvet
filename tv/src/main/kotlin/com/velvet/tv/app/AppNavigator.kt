@@ -5,7 +5,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.data.AccountRepository
-import com.velvet.core.data.WatchlistRepository
 import com.velvet.feature.account.TraktListsState
 import com.velvet.feature.account.AboutState
 import com.velvet.feature.account.AccountNavigator
@@ -60,7 +59,6 @@ class AppNavigator(
     private val version: String = "",
     /** Whether a link's title id can be looked up at all. A link that fails this never opens a player. */
     private val knowsTitle: (String) -> Boolean = { true },
-    private val watchlist: WatchlistRepository? = null,
 ) : HomeNavigator, DetailsNavigator, SearchNavigator, PlayerNavigator, AccountNavigator {
     private val appScope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main.immediate)
     val stack = mutableStateListOf<Entry>()
@@ -87,33 +85,30 @@ class AppNavigator(
         }
     }
 
-    private var gateShown: RealData.Gate? = null
+    // The gate whose root screen is on the stack now. Null before the first one.
+    private var rootIsFor: RealData.Gate? = null
 
+    /**
+     * Puts the root screen that belongs to [gate] on the stack, unless it is
+     * there already. This is the only way a root screen comes up while real
+     * data is in use: Home only for an account the adapter has let in, the
+     * finishing screen while a sign-out is not done, sign-in otherwise. A
+     * screen cannot open Home by saying so.
+     */
     private fun gateIs(gate: RealData.Gate) {
-        if (gate == RealData.Gate.Starting || gate == gateShown) return
-        val before = gateShown
-        gateShown = gate
-        val finishing = RealData.Gate.FinishingSignOut
-        when {
-            before == null -> {
-                if (gate == RealData.Gate.SignedIn) real?.sync()
-                resetTo(rootFor(gate))
-                if (gate == RealData.Gate.SignedIn) pendingLink?.let(::openPlayback)
+        if (gate == RealData.Gate.Starting || gate == rootIsFor) return
+        val first = rootIsFor == null
+        rootIsFor = gate
+        // The account found at start is synced here; one that appears later, by the adapter.
+        if (first && gate == RealData.Gate.SignedIn) real?.sync()
+        resetTo { scope ->
+            when (gate) {
+                RealData.Gate.SignedIn -> HomeState(data, this, scope)
+                RealData.Gate.FinishingSignOut -> FinishingSignOutState({ real?.retryPending() }, scope)
+                else -> SignInState(account!!, this, scope)
             }
-            // Into or out of "finishing sign-out" everything on screen is replaced.
-            gate == finishing || before == finishing -> resetTo(rootFor(gate))
-            // Between signed in and signed out the screens move themselves: sign-in opens Home,
-            // sign-out opens sign-in, and an account that merely cannot be read keeps its place.
-            else -> Unit
         }
-    }
-
-    private fun rootFor(gate: RealData.Gate): (CoroutineScope) -> KeyTarget = { scope ->
-        when (gate) {
-            RealData.Gate.SignedIn -> HomeState(data, this, scope)
-            RealData.Gate.FinishingSignOut -> FinishingSignOutState({ real?.retryPending() }, scope)
-            else -> SignInState(account!!, this, scope)
-        }
+        if (first && gate == RealData.Gate.SignedIn) pendingLink?.let(::openPlayback)
     }
 
     private fun resetTo(build: (CoroutineScope) -> KeyTarget) {
@@ -198,17 +193,20 @@ class AppNavigator(
     override fun openAbout() = push { AboutState(version) }
 
     override fun signedIn() {
-        // The data adapter syncs an account by itself when it appears.
-        resetTo { HomeState(data, this, it) }
+        // A sign-in screen saying it is done only asks for the root the gate allows. If the
+        // adapter has not let the account in (a sign-out is still being finished, or the call
+        // comes late, after the gate moved on), nothing changes; Home comes up when it does.
+        if (real == null) resetTo { HomeState(data, this, it) } else gateIs(real.gate.value)
     }
 
     override fun signOut() {
         val accountRepo = account ?: return
         // The sign-in screen comes up only once this TV holds nothing of the account that left.
         appScope.launch {
-            real?.signOut()
-            // A sign-out that could not be finished shows its own screen, by way of the gate.
-            if (real?.gate?.value != RealData.Gate.FinishingSignOut) resetTo { SignInState(accountRepo, this@AppNavigator, it) }
+            if (real == null) return@launch resetTo { SignInState(accountRepo, this@AppNavigator, it) }
+            real.signOut()
+            // Sign-in, or the finishing screen if the sign-out could not be completed.
+            gateIs(real.gate.value)
         }
     }
 
@@ -217,7 +215,8 @@ class AppNavigator(
     }
 
     override fun openTraktLists() {
-        val lists = watchlist ?: return notAvailable("Trakt lists in demo mode")
+        // The account's Trakt lists as the adapter hands them out: nothing while no account is let in.
+        val lists = real?.traktLists ?: return notAvailable("Trakt lists in demo mode")
         push { TraktListsState(lists, this, it) }
     }
 

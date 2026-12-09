@@ -101,7 +101,7 @@ class MainActivity : ComponentActivity() {
                     resumeRows = graph::resumeRowsForEngine,
                     serverConfig = { real.serverConfig }, background = graph.background,
                 ),
-                activityJob, knowsTitle = { ContentKey.parse(it) != null }, watchlist = graph.client.watchlist,
+                activityJob, knowsTitle = { ContentKey.parse(it) != null },
                 account = graph.client.account, real = real, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
             )
         }

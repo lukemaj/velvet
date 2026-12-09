@@ -134,7 +134,7 @@ internal class Fixture(
     /** False while the list of catalogs is still on its way. */
     val catalogsArrived = MutableStateFlow(true)
 
-    private val client = object : VelvetDataClient by fake {
+    val client: VelvetDataClient = object : VelvetDataClient by fake {
         override val library: LibraryRepository = this@Fixture.library
         override val watchlist: WatchlistRepository = this@Fixture.watchlist
         override val account: AccountRepository = object : AccountRepository by fake.account {

@@ -3,6 +3,7 @@ package com.velvet.tv.app.data
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.data.WatchlistToggleResult
+import com.velvet.core.model.PersonalList
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.PlaybackMoment
@@ -527,6 +528,27 @@ class AccountSessionTest {
         val before = healthy.real.sessionNumber
         healthy.account.value = signedInAs("user-a").copy(lastSyncEpochMs = 1_800_000_000_000L)
         assertEquals(before, healthy.real.sessionNumber)
+    }
+
+    @Test
+    fun theTraktListsScreenIsHandedNothingWhileNobodyIsLetIn() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        val lists = mutableListOf<List<PersonalList>>()
+        backgroundScope.launch(dispatcher) { f.real.traktLists.observePersonalLists().collect { lists += it } }
+        runCurrent()
+        assertTrue("a signed-in account sees its lists", lists.last().isNotEmpty())
+        val one = lists.last().first()
+
+        // The account signs out and its Trakt cannot be disconnected: the data layer still holds the lists.
+        f.traktCannotBeReached = true
+        f.real.signOut()
+        runCurrent()
+        assertEquals(emptyList<PersonalList>(), lists.last())
+
+        // Nor can a list be switched while nobody is let in.
+        f.real.traktLists.setPersonalListEnabledOnHome(one.id, !one.enabledOnHome)
+        assertEquals(one.enabledOnHome, f.fake.watchlist.observePersonalLists().first().first { it.id == one.id }.enabledOnHome)
     }
 
     // ---- the launcher row ----

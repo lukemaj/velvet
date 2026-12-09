@@ -1,6 +1,9 @@
 package com.velvet.tv.app.data
 
 import com.velvet.core.data.VelvetDataClient
+import com.velvet.core.data.WatchlistRepository
+import com.velvet.core.model.PersonalList
+import com.velvet.core.model.PersonalListItem
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.filter
@@ -444,6 +447,22 @@ class RealData(
         client.library.observeLibrary().map { items ->
             items.filter { it.isInLibrary && it.type == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }
                 ?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview(), startedIn) }.uniqueTitles()) }
+        }
+    }
+
+    /**
+     * The account's Trakt lists for a screen that manages them. Like every row
+     * built from them, they are empty while no account is let in, and nothing is
+     * changed then either.
+     */
+    val traktLists: WatchlistRepository = object : WatchlistRepository by client.watchlist {
+        override fun observePersonalLists(): Flow<List<PersonalList>> = owned(emptyList()) { client.watchlist.observePersonalLists() }
+        override fun observeHomePersonalLists(): Flow<List<PersonalList>> = owned(emptyList()) { client.watchlist.observeHomePersonalLists() }
+        override fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>> =
+            owned(emptyList()) { client.watchlist.observePersonalListItems(listId) }
+
+        override suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean) {
+            if (accountKnown) client.watchlist.setPersonalListEnabledOnHome(listId, enabled)
         }
     }
 
