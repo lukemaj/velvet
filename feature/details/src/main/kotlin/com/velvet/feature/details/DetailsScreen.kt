@@ -29,6 +29,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.formatRuntime
@@ -141,7 +142,7 @@ private fun BottomRow(state: DetailsState) {
     val details = state.details ?: return
     val focus = state.focus
     Column(Modifier.offset(y = 706.px)) {
-        Row(Modifier.padding(start = 80.px).height(36.px), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = 80.px).height(36.px).zIndex(1f), verticalAlignment = Alignment.CenterVertically) {
             if (state.isSeries) {
                 val seasonFocused by focus.focusedState(SEASON, 0)
                 // The pill is larger than the heading line; it overhangs by its padding.

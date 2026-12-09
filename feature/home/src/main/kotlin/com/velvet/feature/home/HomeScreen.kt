@@ -35,6 +35,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
@@ -205,7 +206,7 @@ private fun Dots(state: HomeState) {
 private fun RowSection(state: HomeState, row: HomeRow, top: Int, above: Boolean) {
     val alpha by animateFloatAsState(if (above) 0f else 1f, Motion.fade(), label = "row")
     Column(Modifier.offset(y = top.px).graphicsLayer { this.alpha = alpha }) {
-        VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+        VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
         val zone = rowZone(row.id)
         when (row) {
             is HomeRow.ContinueWatching -> CardRow(
