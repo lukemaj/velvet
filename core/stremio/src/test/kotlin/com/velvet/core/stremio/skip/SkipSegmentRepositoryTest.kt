@@ -100,6 +100,14 @@ class SkipSegmentRepositoryTest {
         assertEquals(SkipSegments(emptyList()), result)
     }
 
+    @Test
+    fun unknownDurationGivesNoSkipsAndAsksNoSource() = runBlocking {
+        for (unknown in listOf(0L, -1L, Long.MIN_VALUE + 1)) {
+            assertEquals(SkipSegments(emptyList()), repository().load(SkipQuery("tt0000001", SkipQuery.Episode(1, 1), durationMs = unknown)))
+        }
+        assertEquals(0, theIntroDb.requestCount + introDb.requestCount + aniSkip.requestCount)
+    }
+
     private class GatedSource(
         override val source: SkipSource,
         private val started: MutableList<SkipSource>,

@@ -57,8 +57,9 @@ data class ContainerChapter(val title: String?, val startMs: Long)
 
 /**
  * What to look up: a movie or series episode by IMDb id, an anime episode by MyAnimeList id, or
- * both. Skips are loaded only once the player knows the length of this release ([durationMs] > 0):
- * it picks the matching cut and resolves "to the end".
+ * both. Skips need the length of this release: it picks the matching cut and resolves "to the end".
+ * While the player does not know it ([durationMs] of zero or less, such as Media3's
+ * `C.TIME_UNSET`), the skip repository returns no skips and asks no source.
  */
 data class SkipQuery(
     val imdbId: String?,
@@ -66,9 +67,7 @@ data class SkipQuery(
     val anime: AnimeEpisode? = null,
     val durationMs: Long,
 ) {
-    init {
-        require(durationMs > 0) { "load skips once the duration is known (got $durationMs)" }
-    }
+    val isDurationKnown: Boolean get() = durationMs > 0
 
     data class Episode(val season: Int, val episode: Int)
 

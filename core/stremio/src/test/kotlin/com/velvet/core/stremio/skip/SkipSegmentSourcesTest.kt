@@ -183,14 +183,19 @@ class SkipSegmentSourcesTest {
     }
 
     @Test
-    fun skipsAreLoadedOnlyOnceTheDurationIsKnown() {
-        for (unknown in listOf(0L, -1L, Long.MIN_VALUE + 1)) {
-            try {
-                SkipQuery("tt0000001", SkipQuery.Episode(1, 1), durationMs = unknown)
-                fail("a query with duration $unknown must be refused")
-            } catch (expected: IllegalArgumentException) {
-            }
-        }
+    fun aNonNumericEndDropsTheSpanInsteadOfRunningToTheEnd() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"tvdb_id":1,"type":"tv","credits":[{"start_ms":1300000,"end_ms":"soon"},{"start_ms":1310000,"end_ms":1.5e3}],
+                "preview":[{"start_ms":"x","end_ms":null},{"start_ms":1350000,"end_ms":null},{"start_ms":1360000}]}""",
+            ),
+        )
+        val evidence = TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000007", SkipQuery.Episode(1, 1), durationMs = 1_400_000))
+        // A string end and a fractional end are dropped; JSON null and an absent end mean the end of media.
+        assertEquals(
+            listOf(SkipEvidence.Segment(THE_INTRO_DB, PREVIEW, 1_350_000, null), SkipEvidence.Segment(THE_INTRO_DB, PREVIEW, 1_360_000, null)),
+            evidence,
+        )
     }
 
     @Test

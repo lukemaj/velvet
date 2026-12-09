@@ -37,7 +37,7 @@ class TitleTrackMemoryStoreTest {
             assertEquals(TitleTrackMemory(audio = japanese), store.get("tt0000001"))
 
             clock = 2_000L
-            val full = SubtitleMemory.Track("en", forced = false, hearingImpaired = true, label = "English SDH", external = true)
+            val full = SubtitleMemory.Track("en", forced = false, hearingImpaired = true, label = "English SDH", external = true, commentary = true, ordinal = 3)
             store.rememberSubtitle("tt0000001", full)
             assertEquals(TitleTrackMemory(japanese, full), store.get("tt0000001"))
 

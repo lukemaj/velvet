@@ -30,6 +30,8 @@ data class TitleTrackMemoryEntity(
     val subtitleHearingImpaired: Boolean,
     val subtitleLabel: String?,
     val subtitleExternal: Boolean,
+    val subtitleCommentary: Boolean,
+    val subtitleOrdinal: Int,
     val updatedAtMs: Long,
 ) {
     companion object {
@@ -45,8 +47,8 @@ abstract class TitleTrackMemoryDao {
 
     @Query(
         "INSERT OR IGNORE INTO title_track_memory " +
-            "(titleId, subtitleForced, subtitleHearingImpaired, subtitleExternal, updatedAtMs) " +
-            "VALUES (:titleId, 0, 0, 0, :nowMs)",
+            "(titleId, subtitleForced, subtitleHearingImpaired, subtitleExternal, subtitleCommentary, " +
+            "subtitleOrdinal, updatedAtMs) VALUES (:titleId, 0, 0, 0, 0, -1, :nowMs)",
     )
     protected abstract suspend fun ensureRow(titleId: String, nowMs: Long)
 
@@ -69,7 +71,8 @@ abstract class TitleTrackMemoryDao {
     @Query(
         "UPDATE title_track_memory SET subtitleState = :state, subtitleLanguage = :language, " +
             "subtitleForced = :forced, subtitleHearingImpaired = :hearingImpaired, subtitleLabel = :label, " +
-            "subtitleExternal = :external, updatedAtMs = :nowMs WHERE titleId = :titleId",
+            "subtitleExternal = :external, subtitleCommentary = :commentary, subtitleOrdinal = :ordinal, " +
+            "updatedAtMs = :nowMs WHERE titleId = :titleId",
     )
     protected abstract suspend fun updateSubtitle(
         titleId: String,
@@ -79,6 +82,8 @@ abstract class TitleTrackMemoryDao {
         hearingImpaired: Boolean,
         label: String?,
         external: Boolean,
+        commentary: Boolean,
+        ordinal: Int,
         nowMs: Long,
     )
 
@@ -100,10 +105,12 @@ abstract class TitleTrackMemoryDao {
         hearingImpaired: Boolean,
         label: String?,
         external: Boolean,
+        commentary: Boolean,
+        ordinal: Int,
         nowMs: Long,
     ) {
         ensureRow(titleId, nowMs)
-        updateSubtitle(titleId, state, language, forced, hearingImpaired, label, external, nowMs)
+        updateSubtitle(titleId, state, language, forced, hearingImpaired, label, external, commentary, ordinal, nowMs)
     }
 
     @Query("DELETE FROM title_track_memory WHERE titleId = :titleId")
@@ -122,7 +129,7 @@ class TitleTrackMemoryStore(
     suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
         when (memory) {
             SubtitleMemory.Off ->
-                dao.setSubtitle(titleId, TitleTrackMemoryEntity.SUBTITLE_OFF, null, false, false, null, false, nowMs())
+                dao.setSubtitle(titleId, TitleTrackMemoryEntity.SUBTITLE_OFF, null, false, false, null, false, false, -1, nowMs())
             is SubtitleMemory.Track -> dao.setSubtitle(
                 titleId,
                 TitleTrackMemoryEntity.SUBTITLE_TRACK,
@@ -131,6 +138,8 @@ class TitleTrackMemoryStore(
                 memory.hearingImpaired,
                 memory.label,
                 memory.external,
+                memory.commentary,
+                memory.ordinal,
                 nowMs(),
             )
         }
@@ -145,7 +154,10 @@ class TitleTrackMemoryStore(
         subtitle = when (subtitleState) {
             TitleTrackMemoryEntity.SUBTITLE_OFF -> SubtitleMemory.Off
             TitleTrackMemoryEntity.SUBTITLE_TRACK ->
-                SubtitleMemory.Track(subtitleLanguage, subtitleForced, subtitleHearingImpaired, subtitleLabel, subtitleExternal)
+                SubtitleMemory.Track(
+                    subtitleLanguage, subtitleForced, subtitleHearingImpaired, subtitleLabel, subtitleExternal,
+                    subtitleCommentary, subtitleOrdinal,
+                )
             else -> null
         },
     )

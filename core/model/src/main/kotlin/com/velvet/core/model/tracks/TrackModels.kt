@@ -91,6 +91,9 @@ sealed interface SubtitleMemory {
         val hearingImpaired: Boolean,
         val label: String?,
         val external: Boolean = false,
+        val commentary: Boolean = false,
+        /** Position among the subtitle tracks, to tell identical tracks apart; -1 when unknown. */
+        val ordinal: Int = -1,
     ) : SubtitleMemory
 }
 

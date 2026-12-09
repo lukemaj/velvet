@@ -66,6 +66,7 @@ class TrackSelectionEngineTest {
         const val AC3 = "audio/ac3"
         const val EAC3 = "audio/eac3"
         const val TRUEHD = "audio/true-hd"
+        const val DTS = "audio/vnd.dts.hd"
     }
 
     // Defaults are the user's settings: audio English then Polish, spoken = the audio list,
@@ -142,6 +143,30 @@ class TrackSelectionEngineTest {
             listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", DECODED, channels = 2, codec = AC3, label = "Director's Commentary")),
             pick(1),
             memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", standard = false, ordinal = 2)),
+        ),
+        AudioCase(
+            "a remembered normal pick never comes back as commentary, even by position",
+            listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", DECODED, channels = 2, codec = AC3, label = "Commentary")),
+            pick(0),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", standard = true, ordinal = 1)),
+        ),
+        AudioCase(
+            "among identical tracks, the position the viewer picked",
+            listOf(audio(0, "en", channels = 2, codec = AC3, label = "Stereo"), audio(1, "en", channels = 2, codec = AC3, label = "Stereo")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", standard = true, ordinal = 1)),
+        ),
+        AudioCase(
+            "codec tier: same channels, the remembered codec",
+            listOf(audio(0, "en", PASSTHROUGH, channels = 6, codec = EAC3), audio(1, "en", DECODED, channels = 6, codec = DTS, label = "DTS 5.1")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", DTS, 6, "DTS-HD MA 5.1", standard = true, ordinal = 0)),
+        ),
+        AudioCase(
+            "label tier: same codec and channels, the remembered label",
+            listOf(audio(0, "en", PASSTHROUGH, codec = EAC3, label = "Main"), audio(1, "en", PASSTHROUGH, codec = EAC3, label = "Alternate mix")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", EAC3, 6, "Alternate mix", standard = true, ordinal = 0)),
         ),
         AudioCase(
             "position is the last resort within the remembered language",
@@ -266,6 +291,20 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English", external = true)),
         ),
         TextCase(
+            "a remembered normal subtitle never comes back as commentary",
+            "ja",
+            listOf(sub(0, "en", label = "English", commentary = true)),
+            TextChoice.Off,
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English")),
+        ),
+        TextCase(
+            "identical subtitle tracks: the position the viewer picked",
+            "ja",
+            listOf(sub(0, "en", label = "English"), sub(1, "en", label = "English")),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English", ordinal = 1)),
+        ),
+        TextCase(
             "a remembered pick wins over spoken-audio off",
             "en",
             listOf(sub(0, "pl")),
@@ -301,10 +340,10 @@ class TrackSelectionEngineTest {
         val episode1Subs = listOf(sub(0, "en", label = "Signs"), sub(1, "en", label = "Full Dialogue"))
         val memory = TitleTrackMemory(
             audio = TrackSelectionEngine.rememberAudio(episode1Audio, episode1Audio[1]),
-            subtitle = TrackSelectionEngine.rememberSubtitle(episode1Subs[1]),
+            subtitle = TrackSelectionEngine.rememberSubtitle(episode1Subs, episode1Subs[1]),
         )
         assertEquals(
-            TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 1), SubtitleMemory.Track("en", false, false, "Full Dialogue")),
+            TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 1), SubtitleMemory.Track("en", false, false, "Full Dialogue", ordinal = 1)),
             memory,
         )
 
@@ -312,7 +351,7 @@ class TrackSelectionEngineTest {
         val episode2Subs = listOf(sub(5, "eng", label = "Full Dialogue"), sub(6, "eng", label = "Signs"))
         assertEquals(TrackSelection(pick(3), subPick(5)), TrackSelectionEngine.select(episode2Audio, episode2Subs, TrackPreferences(), memory))
 
-        assertEquals(SubtitleMemory.Off, TrackSelectionEngine.rememberSubtitle(null))
+        assertEquals(SubtitleMemory.Off, TrackSelectionEngine.rememberSubtitle(episode1Subs, null))
     }
 
     @Test

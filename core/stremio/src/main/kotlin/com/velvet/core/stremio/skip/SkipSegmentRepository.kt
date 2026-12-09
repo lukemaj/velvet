@@ -22,6 +22,7 @@ class SkipSegmentRepository(
     private val perSourceTimeoutMs: Long = 4_000L,
 ) {
     suspend fun load(query: SkipQuery): SkipSegments = coroutineScope {
+        if (!query.isDurationKnown) return@coroutineScope SkipSegments(emptyList())
         val results = sources.map { source ->
             async { source.source to fetchOrNull(source, query) }
         }.awaitAll()

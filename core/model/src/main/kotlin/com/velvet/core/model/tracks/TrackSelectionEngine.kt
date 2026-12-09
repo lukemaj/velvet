@@ -37,8 +37,8 @@ object TrackSelectionEngine {
         return TrackSelection(audioChoice, textChoice)
     }
 
-    /** What to remember when the viewer picks subtitle [track] by hand, or turns subtitles off (null). */
-    fun rememberSubtitle(track: TextTrackCandidate?): SubtitleMemory =
+    /** What to remember when the viewer picks subtitle [track] from [tracks] by hand, or turns subtitles off (null). */
+    fun rememberSubtitle(tracks: List<TextTrackCandidate>, track: TextTrackCandidate?): SubtitleMemory =
         if (track == null) {
             SubtitleMemory.Off
         } else {
@@ -48,6 +48,8 @@ object TrackSelectionEngine {
                 hearingImpaired = track.isHearingImpaired(),
                 label = track.label,
                 external = track.external,
+                commentary = track.isCommentary(),
+                ordinal = tracks.indexOf(track),
             )
         }
 
@@ -81,15 +83,20 @@ object TrackSelectionEngine {
     }
 
     private fun rememberedAudio(tracks: List<AudioTrackCandidate>, memory: AudioMemory): AudioTrackCandidate? {
-        val sameLanguage = tracks.filter { LanguageCodes.normalize(it.language) == memory.language }
+        // Only tracks of the same kind: a normal pick never comes back as commentary or description.
+        val sameKind = tracks.filter { LanguageCodes.normalize(it.language) == memory.language && it.isStandard() == memory.standard }
         val label = memory.label.normalizedLabel()
         val tiers: List<(AudioTrackCandidate) -> Boolean> = listOf(
             { it.codec == memory.codec && it.channelCount == memory.channelCount && it.label.normalizedLabel() == label },
-            { it.codec == memory.codec && it.channelCount == memory.channelCount && it.isStandard() == memory.standard },
-            { it.channelCount == memory.channelCount && it.isStandard() == memory.standard },
+            { it.codec == memory.codec && it.channelCount == memory.channelCount },
+            { it.channelCount == memory.channelCount },
         )
-        for (tier in tiers) sameLanguage.firstOrNull(tier)?.let { return it }
-        return tracks.getOrNull(memory.ordinal)?.takeIf { LanguageCodes.normalize(it.language) == memory.language }
+        for (tier in tiers) {
+            val hits = sameKind.filter(tier)
+            // Among identical tracks, the position the viewer picked.
+            if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
+        }
+        return tracks.getOrNull(memory.ordinal)?.takeIf { it in sameKind }
     }
 
     private fun bestAudio(pool: List<AudioTrackCandidate>): AudioTrackCandidate =
@@ -129,14 +136,22 @@ object TrackSelectionEngine {
         val matching = tracks.filter {
             LanguageCodes.normalize(it.language) == LanguageCodes.normalize(memory.language) &&
                 it.isForced() == memory.forced &&
-                it.isHearingImpaired() == memory.hearingImpaired
+                it.isHearingImpaired() == memory.hearingImpaired &&
+                it.isCommentary() == memory.commentary
         }
         val label = memory.label.normalizedLabel()
         val sameLabel: (TextTrackCandidate) -> Boolean = { label.isNotEmpty() && it.label.normalizedLabel() == label }
-        return matching.firstOrNull { sameLabel(it) && it.external == memory.external }
-            ?: matching.firstOrNull(sameLabel)
-            ?: matching.firstOrNull { it.external == memory.external && !it.isCommentary() }
-            ?: matching.firstOrNull { !it.isCommentary() }
+        val tiers: List<(TextTrackCandidate) -> Boolean> = listOf(
+            { sameLabel(it) && it.external == memory.external },
+            sameLabel,
+            { it.external == memory.external },
+            { true },
+        )
+        for (tier in tiers) {
+            val hits = matching.filter(tier)
+            if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
+        }
+        return null
     }
 
     private fun fullSubtitles(tracks: List<TextTrackCandidate>, languages: List<String>): TextTrackCandidate? {

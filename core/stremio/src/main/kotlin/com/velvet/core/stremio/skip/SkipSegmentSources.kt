@@ -137,7 +137,11 @@ class TheIntroDbSource(
             "preview" to SkipSegmentType.PREVIEW,
         ).flatMap { (key, type) ->
             (root[key] as? JsonArray).orEmpty().mapNotNull { element ->
-                (element as? JsonObject)?.let { span(type, it.long("start_ms"), it.long("end_ms"), query.durationMs) }
+                val obj = element as? JsonObject ?: return@mapNotNull null
+                // A present but non-numeric value is invalid; only JSON null or an absent field
+                // means "start of media" / "end of media".
+                if (obj.isInvalidTimestamp("start_ms") || obj.isInvalidTimestamp("end_ms")) return@mapNotNull null
+                span(type, obj.long("start_ms"), obj.long("end_ms"), query.durationMs)
             }
         }
     }
@@ -217,7 +221,13 @@ private fun String.parseObject(): JsonObject =
 
 private fun JsonObject.objectOrNull(key: String): JsonObject? = this[key] as? JsonObject
 
-private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+
+private fun JsonObject.isInvalidTimestamp(key: String): Boolean {
+    val value = this[key] ?: return false
+    if (value is kotlinx.serialization.json.JsonNull) return false
+    return (value as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull == null
+}
 
 private fun JsonObject.seconds(key: String): Long? =
     (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it.isFinite() }?.let { (it * 1000).roundToLong() }
