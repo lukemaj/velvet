@@ -7,6 +7,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.core.app.ApplicationProvider
@@ -81,6 +82,9 @@ class SubtitleOffsetPlaybackTest {
                 }
             },
         )
+        val polishSrt = File(dir, "addon-pl.srt").apply {
+            writeText("1\n00:00:05,000 --> 00:00:07,000\nP\n\n2\n00:00:13,000 --> 00:00:15,000\nQ\n")
+        }
         player.setMediaItem(
             MediaItem.Builder()
                 .setUri(Uri.fromFile(clip))
@@ -90,6 +94,10 @@ class SubtitleOffsetPlaybackTest {
                             .setMimeType(MimeTypes.APPLICATION_SUBRIP)
                             .setLanguage("en")
                             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                            .build(),
+                        MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(polishSrt))
+                            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                            .setLanguage("pl")
                             .build(),
                     ),
                 )
@@ -111,5 +119,19 @@ class SubtitleOffsetPlaybackTest {
         waitUntil("B by -250 ms") { onScreen == listOf("B") }
         showsAt(9_800, listOf("C"))
         showsAt(11_800, emptyList())
+
+        // Switch to the Polish addon file: the renderer keeps the offset until told otherwise
+        // (the wiring sets the stored offset of the new track), and the new track shifts live too.
+        val polish = player.currentTracks.groups.first { it.type == C.TRACK_TYPE_TEXT && it.getTrackFormat(0).language == "pl" }
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(polish.mediaTrackGroup, 0))
+            .build()
+        showsAt(5_100, listOf("P")) // -250 ms: P is on screen from 4.75 s
+        showsAt(4_800, listOf("P"))
+        ShiftedTextRenderer.setSubtitleOffsetMs(player, 2_000)
+        waitUntil("P hidden by +2000 ms") { onScreen.isEmpty() }
+        showsAt(7_500, listOf("P"))
+        showsAt(14_500, emptyList())
+        showsAt(15_500, listOf("Q"))
     }
 }
