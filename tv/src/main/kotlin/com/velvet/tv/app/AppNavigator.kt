@@ -10,6 +10,7 @@ import com.velvet.feature.account.TraktListsState
 import com.velvet.feature.account.AboutState
 import com.velvet.feature.account.AccountNavigator
 import com.velvet.feature.account.AddonsState
+import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SettingsState
 import com.velvet.feature.account.SignInState
 import com.velvet.feature.account.TextEntrySpec
@@ -76,21 +77,42 @@ class AppNavigator(
     init {
         // Something that could not be saved while the viewer was elsewhere, such as the stop of a play.
         real?.let { appScope.launch { it.messages.collect(toast::show) } }
-        if (account == null) {
+        if (account == null || real == null) {
             push { HomeState(data, this, it) }
         } else {
-            // The first screen depends on whether an account is stored on this TV.
-            appScope.launch {
-                val signedIn = account.observeAccountState().first().stremioSignedIn
-                if (stack.isNotEmpty()) return@launch
-                if (signedIn) {
-                    real?.sync()
-                    push { HomeState(data, this@AppNavigator, it) }
-                    pendingLink?.let(::openPlayback)
-                } else {
-                    push { SignInState(account, this@AppNavigator, it) }
-                }
+            // Which screen comes first, and when the whole stack is replaced, follows what the data
+            // adapter says about the account. Not the data layer's raw report: after a sign-out
+            // that was cut short that still names the account being signed out.
+            appScope.launch { real.gate.collect(::gateIs) }
+        }
+    }
+
+    private var gateShown: RealData.Gate? = null
+
+    private fun gateIs(gate: RealData.Gate) {
+        if (gate == RealData.Gate.Starting || gate == gateShown) return
+        val before = gateShown
+        gateShown = gate
+        val finishing = RealData.Gate.FinishingSignOut
+        when {
+            before == null -> {
+                if (gate == RealData.Gate.SignedIn) real?.sync()
+                resetTo(rootFor(gate))
+                if (gate == RealData.Gate.SignedIn) pendingLink?.let(::openPlayback)
             }
+            // Into or out of "finishing sign-out" everything on screen is replaced.
+            gate == finishing || before == finishing -> resetTo(rootFor(gate))
+            // Between signed in and signed out the screens move themselves: sign-in opens Home,
+            // sign-out opens sign-in, and an account that merely cannot be read keeps its place.
+            else -> Unit
+        }
+    }
+
+    private fun rootFor(gate: RealData.Gate): (CoroutineScope) -> KeyTarget = { scope ->
+        when (gate) {
+            RealData.Gate.SignedIn -> HomeState(data, this, scope)
+            RealData.Gate.FinishingSignOut -> FinishingSignOutState({ real?.retryPending() }, scope)
+            else -> SignInState(account!!, this, scope)
         }
     }
 
@@ -185,7 +207,8 @@ class AppNavigator(
         // The sign-in screen comes up only once this TV holds nothing of the account that left.
         appScope.launch {
             real?.signOut()
-            resetTo { SignInState(accountRepo, this@AppNavigator, it) }
+            // A sign-out that could not be finished shows its own screen, by way of the gate.
+            if (real?.gate?.value != RealData.Gate.FinishingSignOut) resetTo { SignInState(accountRepo, this@AppNavigator, it) }
         }
     }
 

@@ -26,6 +26,8 @@ import com.velvet.feature.account.AboutScreen
 import com.velvet.feature.account.AboutState
 import com.velvet.feature.account.AddonsScreen
 import com.velvet.feature.account.AddonsState
+import com.velvet.feature.account.FinishingSignOutScreen
+import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SettingsScreen
 import com.velvet.feature.account.SettingsState
 import com.velvet.feature.account.SignInScreen
@@ -208,6 +210,7 @@ private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
                 is SearchState -> SearchScreen(state)
                 is PlayerState -> PlayerScreen(state)
                 is SignInState -> SignInScreen(state)
+                is FinishingSignOutState -> FinishingSignOutScreen(state)
                 is SettingsState -> SettingsScreen(state)
                 is AddonsState -> AddonsScreen(state)
                 is TraktConnectState -> TraktConnectScreen(state)

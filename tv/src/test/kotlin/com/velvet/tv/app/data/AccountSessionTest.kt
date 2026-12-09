@@ -5,6 +5,8 @@ import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.PlaybackMoment
+import com.velvet.feature.api.PlaybackReport
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WriteOutcome
@@ -81,7 +83,7 @@ class AccountSessionTest {
         assertEquals(
             listOf(
                 "signOutStremio with ${AccountOwner.SIGN_OUT_DUE} on record",
-                "disconnectTrakt with ${AccountOwner.WIPE_DUE} on record",
+                "disconnectTrakt with ${AccountOwner.TRAKT_DUE} on record",
             ),
             f.signOutCalls,
         )
@@ -293,12 +295,13 @@ class AccountSessionTest {
         runCurrent()
 
         assertEquals(
-            listOf("signOutStremio with ${AccountOwner.SIGN_OUT_DUE} on record", "disconnectTrakt with ${AccountOwner.WIPE_DUE} on record"),
+            listOf("signOutStremio with ${AccountOwner.SIGN_OUT_DUE} on record", "disconnectTrakt with ${AccountOwner.TRAKT_DUE} on record"),
             f.signOutCalls,
         )
         assertEquals(1, stored.wipes)
         assertNull(owner.scope)
         assertFalse("the account that was being signed out is not opened again", f.real.accountKnown)
+        assertEquals("the app comes up on sign-in, not on an empty Home", RealData.Gate.SignedOut, f.real.gate.value)
         assertTrue("and none of its rows was ever shown", home.all { it.isEmpty() })
     }
 
@@ -334,10 +337,15 @@ class AccountSessionTest {
     }
 
     @Test
-    fun aTraktThatCannotBeDisconnectedKeepsTheSignOutUnfinished() = runTest {
+    fun untilTraktIsDisconnectedNobodyIsLetIn() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val stored = Stored()
         val f = Fixture(backgroundScope, dispatcher, local = stored)
+        f.continueWatchingHeldStill()
+        val home = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
+        runCurrent()
+        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
         f.traktCannotBeReached = true
 
         f.real.signOut()
@@ -345,22 +353,109 @@ class AccountSessionTest {
         assertEquals("three attempts", 3, f.signOutCalls.count { it.startsWith("disconnectTrakt") })
         assertEquals("the account was logged out once, not three times", 1, f.signOutCalls.count { it.startsWith("signOutStremio") })
         assertEquals("nothing is wiped, so nothing can be recorded as clean, before Trakt is gone", 0, stored.wipes)
-        assertEquals(AccountOwner.WIPE_DUE, f.owner.scope)
+        assertEquals(AccountOwner.TRAKT_DUE, f.owner.scope)
+        assertEquals("the app shows that the sign-out is not finished", RealData.Gate.FinishingSignOut, f.real.gate.value)
 
-        // The next account may browse; the stores stay shut.
+        // The data layer names another user. With A's Trakt still connected, B would see A's
+        // lists and B's plays would go to A's Trakt. B is not let in.
+        val shownBefore = home.size
         f.account.value = signedInAs("user-b")
         advanceTimeBy(10_000L)
-        assertTrue(f.real.accountKnown)
-        assertFalse(f.real.localStoresOpen)
-        assertEquals(0, stored.wipes)
-
-        // Trakt answers again. The boundary is finished within minutes, for B.
-        f.traktCannotBeReached = false
-        advanceTimeBy(5 * 60_000L)
         runCurrent()
+        assertFalse(f.real.accountKnown)
+        assertTrue("nothing is shown", home.drop(shownBefore).all { it.isEmpty() })
+        f.real.data.playback.report(PlaybackReport("movie:tt0000001", null, null, PlaybackMoment.Started, 0L, 7_200_000L))
+        assertEquals("and nothing B does is reported", emptyList<String>(), f.library.calls)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+
+        // Trakt answers again and the viewer chooses "Try again".
+        f.traktCannotBeReached = false
+        f.real.retryPending()
+        runCurrent()
+
         assertEquals(1, stored.wipes)
+        assertTrue("B is let in", f.real.accountKnown)
         assertTrue(f.real.localStoresOpen)
+        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
+        assertTrue(home.last().isNotEmpty())
         assertEquals("B was never logged out by a late retry", 1, f.signOutCalls.count { it.startsWith("signOutStremio") })
+    }
+
+    @Test
+    fun anotherUserInPlaceOfTheLastWaitsForThatOnesTraktToo() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored()
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        // A's credentials stop opening; nobody signs out. Trakt cannot be reached when B signs in.
+        f.account.value = noUser
+        f.traktCannotBeReached = true
+        f.account.value = signedInAs("user-b")
+        advanceTimeBy(10_000L)
+        runCurrent()
+
+        assertFalse("B is not let in next to A's Trakt", f.real.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+        assertEquals(0, stored.wipes)
+        assertEquals("nobody was logged out: there was no sign-out", 0, f.signOutCalls.count { it.startsWith("signOutStremio") })
+
+        f.traktCannotBeReached = false
+        f.real.retryPending()
+        runCurrent()
+        assertTrue(f.real.accountKnown)
+        assertTrue(f.real.localStoresOpen)
+        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
+    }
+
+    @Test
+    fun aStepIsOnlyDoneOnceItIsOnRecord() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored()
+        val owner = InMemoryAccountOwner()
+        val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner)
+
+        // The disk will not take "sign-out due". Nothing is done that could not be picked up after a crash.
+        owner.refuses = { it == AccountOwner.SIGN_OUT_DUE }
+        f.real.signOut()
+        assertEquals(emptyList<String>(), f.signOutCalls)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+
+        // It takes that one, but not "Trakt due": the account is logged out, and Trakt is not
+        // touched while that step is not on record.
+        owner.refuses = { it == AccountOwner.TRAKT_DUE }
+        f.real.retryPending()
+        assertEquals(1, f.signOutCalls.count { it.startsWith("signOutStremio") })
+        assertEquals(0, f.signOutCalls.count { it.startsWith("disconnectTrakt") })
+        assertEquals(AccountOwner.SIGN_OUT_DUE, owner.scope)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+
+        // Nor does it move on from Trakt to the wipe. The logout is not done a second time.
+        owner.refuses = { it == AccountOwner.WIPE_DUE }
+        f.real.retryPending()
+        assertEquals(1, f.signOutCalls.count { it.startsWith("signOutStremio") })
+        assertEquals(1, f.signOutCalls.count { it.startsWith("disconnectTrakt") })
+        assertEquals(0, stored.wipes)
+        assertEquals(AccountOwner.TRAKT_DUE, owner.scope)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+
+        // The disk recovers; the rest goes through.
+        owner.refuses = { false }
+        f.real.retryPending()
+        assertEquals(1, stored.wipes)
+        assertNull(owner.scope)
+        assertEquals(RealData.Gate.SignedOut, f.real.gate.value)
+    }
+
+    @Test
+    fun theGateFollowsTheAccount() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        assertEquals(RealData.Gate.SignedIn, Fixture(backgroundScope, dispatcher).real.gate.value)
+        assertEquals(RealData.Gate.SignedOut, Fixture(backgroundScope, dispatcher, startAs = noUser).real.gate.value)
+        // Before the first report nothing is known, and no screen is chosen.
+        assertEquals(RealData.Gate.Starting, Fixture(backgroundScope, StandardTestDispatcher(testScheduler)).real.gate.value)
+
+        val f = Fixture(backgroundScope, dispatcher)
+        f.real.signOut()
+        assertEquals(RealData.Gate.SignedOut, f.real.gate.value)
     }
 
     @Test
@@ -371,7 +466,7 @@ class AccountSessionTest {
         assertEquals(emptyList<String>(), f.signOutCalls)
         f.account.value = signedInAs("user-b")
 
-        assertEquals(listOf("disconnectTrakt with ${AccountOwner.WIPE_DUE} on record"), f.signOutCalls)
+        assertEquals(listOf("disconnectTrakt with ${AccountOwner.TRAKT_DUE} on record"), f.signOutCalls)
         assertTrue(f.real.localStoresOpen)
     }
 
@@ -380,8 +475,8 @@ class AccountSessionTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val stored = Stored()
         val owner = InMemoryAccountOwner().apply { scope = "scope-of-user-a" }
-        // The disk takes no writes when B is found in A's place.
-        owner.refusesWrites = true
+        // B is found in A's place and everything works, except that the new owner cannot be written down.
+        owner.refuses = { it != null && it !in setOf(AccountOwner.SIGN_OUT_DUE, AccountOwner.TRAKT_DUE, AccountOwner.WIPE_DUE) }
         val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = signedInAs("user-b"))
         advanceTimeBy(10_000L)
         runCurrent()
@@ -391,7 +486,7 @@ class AccountSessionTest {
         assertFalse("but B is not on record, so the stores stay shut", f.real.localStoresOpen)
 
         // The disk recovers.
-        owner.refusesWrites = false
+        owner.refuses = { false }
         advanceTimeBy(5 * 60_000L)
         runCurrent()
         assertTrue(f.real.localStoresOpen)

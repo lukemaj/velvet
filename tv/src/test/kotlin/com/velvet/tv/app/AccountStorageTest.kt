@@ -21,8 +21,11 @@ import com.velvet.tv.app.data.Fixture.Companion.signedInAs
 import com.velvet.core.storage.PlaybackResumeEntity
 import com.velvet.tv.app.data.ResumeStorage
 import com.velvet.tv.app.data.ResumeTables
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -82,19 +85,23 @@ class AccountStorageTest {
 
     private fun card(id: String) = ContinueItem(Title(id, "Fixture $id", TitleKind.Movie), WatchProgress(fraction = 0.5f, remainingMinutes = 30))
 
-    private class App(val adapter: Fixture, val picks: StoredSourcePicks, val tables: ResumeTables)
+    private class App(val adapter: Fixture, val picks: StoredSourcePicks, val tables: ResumeTables, private val running: Job) {
+        /** The app is killed: nothing of this instance runs any more, its retries included. */
+        suspend fun stop() = running.cancelAndJoin()
+    }
 
     /** The adapter over the real stores, as the app starts it. Called again, it is the app starting again. */
     private fun TestScope.app(startAs: AccountState = signedInAs("user-a")): App {
         lateinit var fixture: Fixture
         val picks = StoredSourcePicks(context, open = { fixture.real.localStoresOpen }, session = { fixture.real.sessionNumber })
         val tables = ResumeTables(resume.rows, open = { fixture.real.localStoresOpen }, session = { fixture.real.sessionNumber })
+        val running = Job(backgroundScope.coroutineContext[Job])
         fixture = Fixture(
-            backgroundScope, UnconfinedTestDispatcher(testScheduler),
+            CoroutineScope(backgroundScope.coroutineContext + running), UnconfinedTestDispatcher(testScheduler),
             local = { wipeLocalData(picks, tables, resume, publisher) },
             owner = StoredAccountOwner(context), startAs = startAs,
         )
-        return App(fixture, picks, tables)
+        return App(fixture, picks, tables, running)
     }
 
     /** Fills the TV as a signed-in account leaves it: positions, a remembered choice, launcher cards. */
@@ -181,9 +188,11 @@ class AccountStorageTest {
 
     @Test
     fun aDifferentUserFoundAtStartGetsACleanTv() = runTest {
-        fill(app())
+        val first = app()
+        fill(first)
 
         // The app starts again and finds another user signed in. No sign-out was ever seen.
+        first.stop()
         val restarted = app(startAs = signedInAs("user-b"))
         until("the new user is let in") { restarted.adapter.real.accountKnown }
 
@@ -206,6 +215,7 @@ class AccountStorageTest {
         assertEquals("so the TV is not recorded as clean", AccountOwner.WIPE_DUE, StoredAccountOwner(context).scope)
 
         // The app starts again; the provider works again. Nobody is signed in.
+        app.stop()
         launcher.deletesFail = false
         app(startAs = noUser)
         until("the TV is recorded as clean") { StoredAccountOwner(context).scope == null }
