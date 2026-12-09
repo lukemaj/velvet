@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="432" height="432" viewBox="0 0 432 432"><defs>
+<filter id="fgh1" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="30"/></filter>
+<filter id="fgh2" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="12"/></filter>
+</defs><g opacity="0.434" filter="url(#fgh1)"><g fill="#FFC55C" stroke="#FFC55C" stroke-width="8" stroke-linejoin="round"><polygon points="124,140 176,140 242,298 190,298"/><polygon points="308,140 256,140 190,298 242,298"/></g></g><g opacity="0.620" filter="url(#fgh2)"><g fill="#FFC55C" stroke="#FFC55C" stroke-width="8" stroke-linejoin="round"><polygon points="124,140 176,140 242,298 190,298"/><polygon points="308,140 256,140 190,298 242,298"/></g></g><defs>
+<linearGradient id="fgl" gradientUnits="userSpaceOnUse" x1="0" y1="140" x2="0" y2="298"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#DCDCE2"/></linearGradient>
+<linearGradient id="fgr" gradientUnits="userSpaceOnUse" x1="0" y1="140" x2="0" y2="298"><stop offset="0" stop-color="#B9B9C1"/><stop offset=".62" stop-color="#7C7C85"/><stop offset="1" stop-color="#3A3A41"/></linearGradient>
+<clipPath id="fgrc"><polygon points="308,140 256,140 190,298 242,298"/></clipPath>
+<filter id="fgb" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="9"/></filter>
+<filter id="fgd" x="-40%" y="-40%" width="180%" height="190%"><feGaussianBlur in="SourceAlpha" stdDeviation="10"/><feOffset dy="12"/><feComponentTransfer><feFuncA type="linear" slope=".75"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs><g filter="url(#fgd)" stroke-linejoin="round" stroke-width="8">
+<polygon points="308,140 256,140 190,298 242,298" fill="url(#fgr)" stroke="url(#fgr)"/>
+<g clip-path="url(#fgrc)"><polygon points="124,140 176,140 242,298 190,298" transform="translate(14 4)" fill="#000" opacity=".55" filter="url(#fgb)"/></g>
+<polygon points="124,140 176,140 242,298 190,298" fill="url(#fgl)" stroke="url(#fgl)"/>
+</g></svg>

@@ -113,11 +113,22 @@ def a_banner(p):
 
 # ------------------------------------------------------------------- B. Fold
 
-def fold_mark(p):
-    """A ribbon folded once into a V, in the 432 icon space."""
+def fold_mark(p, halo=0.0):
+    """A ribbon folded once into a V, in the 432 icon space.
+
+    halo > 0 adds amber light behind the mark; the mark itself is unchanged.
+    """
     left = "124,140 176,140 242,298 190,298"
     right = "308,140 256,140 190,298 242,298"
-    return f'''<defs>
+    light = ""
+    if halo:
+        shape = (f'<g fill="{AMBER}" stroke="{AMBER}" stroke-width="8" stroke-linejoin="round">'
+                 f'<polygon points="{left}"/><polygon points="{right}"/></g>')
+        light = f'''<defs>
+<filter id="{p}h1" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="30"/></filter>
+<filter id="{p}h2" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="12"/></filter>
+</defs><g opacity="{halo * 0.7:.3f}" filter="url(#{p}h1)">{shape}</g><g opacity="{halo:.3f}" filter="url(#{p}h2)">{shape}</g>'''
+    return light + f'''<defs>
 <linearGradient id="{p}l" gradientUnits="userSpaceOnUse" x1="0" y1="140" x2="0" y2="298"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#DCDCE2"/></linearGradient>
 <linearGradient id="{p}r" gradientUnits="userSpaceOnUse" x1="0" y1="140" x2="0" y2="298"><stop offset="0" stop-color="#B9B9C1"/><stop offset=".62" stop-color="#7C7C85"/><stop offset="1" stop-color="#3A3A41"/></linearGradient>
 <clipPath id="{p}rc"><polygon points="{right}"/></clipPath>
@@ -130,13 +141,21 @@ def fold_mark(p):
 </g>'''
 
 
-def b_bg(p):
+def warm(p, w, h, cx, cy, strength):
+    """Amber light on the background, centred behind the mark."""
+    if not strength:
+        return ""
+    return f'''<defs><radialGradient id="{p}w" cx="{cx}" cy="{cy}" r=".42"><stop offset="0" stop-color="{AMBER}" stop-opacity="{strength}"/><stop offset=".5" stop-color="{AMBER}" stop-opacity="{strength * 0.25:.3f}"/><stop offset="1" stop-color="{AMBER}" stop-opacity="0"/></radialGradient></defs>
+<rect width="{w}" height="{h}" fill="url(#{p}w)"/>'''
+
+
+def b_bg(p, glow=0.0):
     return f'''<defs><radialGradient id="{p}g" cx=".5" cy=".44" r=".62"><stop offset="0" stop-color="#2E2E34"/><stop offset=".55" stop-color="#111114"/><stop offset="1" stop-color="#000"/></radialGradient></defs>
-<rect width="432" height="432" fill="url(#{p}g)"/>'''
+<rect width="432" height="432" fill="url(#{p}g)"/>''' + warm(p, 432, 432, .5, .52, glow)
 
 
-def b_fg(p):
-    return fold_mark(p)
+def b_fg(p, halo=0.0):
+    return fold_mark(p, halo)
 
 
 def lockup(mark, mark_box, size, gap, text_fill="#fff"):
@@ -153,9 +172,15 @@ def lockup(mark, mark_box, size, gap, text_fill="#fff"):
     return f'<g transform="translate({tx:.2f} {ty:.2f}) scale({scale:.4f})">{mark}</g>{word}'
 
 
-def b_banner(p):
+def b_banner(p, glow=0.0, halo=0.0):
     return f'''<defs><radialGradient id="{p}g" cx=".3" cy=".46" r=".8"><stop offset="0" stop-color="#2B2B31"/><stop offset=".5" stop-color="#101013"/><stop offset="1" stop-color="#000"/></radialGradient></defs>
-<rect width="320" height="180" fill="url(#{p}g)"/>''' + lockup(fold_mark(p + "m"), (120, 136, 312, 302), 74, 20)
+<rect width="320" height="180" fill="url(#{p}g)"/>''' + warm(p, 320, 180, .23, .52, glow) + lockup(
+        fold_mark(p + "m", halo), (120, 136, 312, 302), 74, 20)
+
+
+def fold_glow(glow, halo):
+    """Direction D: B's Fold with C's amber light behind the mark."""
+    return (lambda p: b_bg(p, glow), lambda p: b_fg(p, halo), lambda p: b_banner(p, glow, halo))
 
 
 # ------------------------------------------------------------------- C. Beam
@@ -193,6 +218,10 @@ DIRECTIONS = [
      "Strictly black and white, the closest to Direction B's own screens.", b_bg, b_fg, b_banner),
     ("c", "Beam", "The V is projector light: white at the lens, amber as it spreads. "
      "The only option that leads with the amber accent.", c_bg, c_fg, c_banner),
+    ("d1", "Fold, soft glow", "B's Fold mark, wordmark and black-and-white base, with C's orange-gold "
+     "light behind the mark. The softer of two strengths.", *fold_glow(0.13, 0.34)),
+    ("d2", "Fold, strong glow", "The same as D1 with the light turned up: a clear amber halo "
+     "around the mark and a warmer background.", *fold_glow(0.26, 0.62)),
 ]
 
 
@@ -287,7 +316,7 @@ def build_index():
 <style>
 body {{ margin: 0; padding: 40px; background: #0B0B0D; color: #EBEBF5; font: 16px/1.5 system-ui, sans-serif; }}
 h1 {{ font-size: 28px; margin: 0 0 6px; }} .lead {{ color: #A9A9B4; max-width: 900px; margin: 0 0 32px; }}
-main {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 32px; }}
+main {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 32px; }}
 section {{ background: #141417; border: 1px solid #26262B; border-radius: 18px; padding: 24px; min-width: 0; }}
 h2 {{ margin: 0 0 6px; font-size: 24px; }} h2 span {{ color: #FFC55C; margin-right: 6px; }}
 h3 {{ font-size: 13px; font-weight: 600; color: #A9A9B4; margin: 24px 0 10px; text-transform: uppercase; letter-spacing: .04em; }}
@@ -298,7 +327,7 @@ p {{ margin: 0; min-height: 4.5em; }} img {{ display: block; }}
 .check {{ background: repeating-conic-gradient(#2a2a2e 0 25%, #1c1c20 0 50%) 0 0 / 24px 24px; }}
 </style>
 <h1>Velvet: app icon and TV banner options</h1>
-<p class="lead">Three directions in the Direction B "Cinema" palette. Each shows the banner in a mock Google TV apps row, the banner on its own, and the launcher icon under a circle and a squircle mask. Nothing here is wired into the app.</p>
+<p class="lead">Three directions in the Direction B "Cinema" palette, plus D1 and D2: the Fold mark with the Beam glow at two strengths. Each shows the banner in a mock Google TV apps row, the banner on its own, and the launcher icon under a circle and a squircle mask. Nothing here is wired into the app.</p>
 <main>{"".join(cols)}</main></html>
 ''')
 
