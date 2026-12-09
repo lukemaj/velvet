@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.28] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 17: count HTTP requests in an OkHttp network interceptor (catching OkHttp-internal retries), retain carried switch position across consecutive switches before first frame, close 200-on-EOF range responses immediately as EOF, and set Content-Length after setBody in MkvRetryTest
+
 ## [0.1.27] - 2026-12-09
 
 ### Changed

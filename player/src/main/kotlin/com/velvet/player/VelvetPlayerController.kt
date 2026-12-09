@@ -307,10 +307,24 @@ class VelvetPlayerController(
         val recordRejected = offered != null && providedResume == null
         val request = if (recordRejected) original.copy(resumeFromSaved = false) else original
         val outgoingContentKey = currentRequest?.contentKey
-        // Save the outgoing stream's position to Room, and carry it in memory to the new start when
-        // switching streams of the same content (no Room round-trip or 2 s lookup deadline).
+        // Save the outgoing stream's position to Room, and keep it in memory across consecutive
+        // starts of the same content (even if the next switch happens before a first frame) until
+        // a newer viewer position exists or another content starts.
         val outgoingSavedPos = releasePlayerInternal(saveResume = true)
-        val carriedPositionMs = if (outgoingContentKey == request.contentKey) outgoingSavedPos else null
+        if (providedResume != null) {
+            carriedContentKey = null
+            carriedPositionMs = null
+        } else {
+            if (outgoingSavedPos != null && outgoingContentKey != null) {
+                carriedContentKey = outgoingContentKey
+                carriedPositionMs = outgoingSavedPos
+            }
+            if (carriedContentKey != request.contentKey) {
+                carriedContentKey = null
+                carriedPositionMs = null
+            }
+        }
+        val carriedForStart = if (carriedContentKey == request.contentKey) carriedPositionMs else null
         resetSessionMetrics(request)
 
         val safeFixtureId = TelemetryRedactor.sanitizeFixtureId(request.fixtureId)
@@ -335,7 +349,7 @@ class VelvetPlayerController(
                 val positionMs = when {
                     providedResume != null -> providedResume.positionMs
                     !sanitizedRequest.resumeFromSaved -> null
-                    carriedPositionMs != null -> carriedPositionMs
+                    carriedForStart != null -> carriedForStart
                     else -> readResumeRecord(sanitizedRequest.contentKey)?.positionMs
                 }
                 markStartup("resumeLookup")
@@ -396,12 +410,15 @@ class VelvetPlayerController(
         releasePlayerOnly()
         val generation = playerGeneration
 
-        val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
-        val abortable = AbortableCallFactory(requestHeaders = requestHeaders)
-        callFactory = abortable
-
         val xfer = RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() })
         transferListener = xfer
+
+        val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
+        val abortable = AbortableCallFactory(
+            requestHeaders = requestHeaders,
+            networkInterceptors = listOf(xfer.networkInterceptor(), EofRange200Interceptor()),
+        )
+        callFactory = abortable
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
@@ -581,6 +598,8 @@ class VelvetPlayerController(
         persistResumePositionNow()?.let { savedMs ->
             logRedacted("RESUME_SAVED fixture=${currentRequest?.fixtureId} positionMs=$savedMs")
         }
+        carriedContentKey = null
+        carriedPositionMs = null
         releasePlayerInternal(saveResume = false)
     }
 
@@ -597,6 +616,8 @@ class VelvetPlayerController(
     fun release() {
         sessionGuard.end()
         persistResumePositionNow()
+        carriedContentKey = null
+        carriedPositionMs = null
         releasePlayerInternal(saveResume = false)
         scope.cancel()
         // Pending resume saves stay queued on the process-lifetime ResumeSaveQueue: never cancelled
@@ -1163,6 +1184,7 @@ class VelvetPlayerController(
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
     internal val networkReadsForTest: Long get() = transferListener?.networkReads() ?: 0L
     internal val opensPerSeekForTest: List<Int> get() = transferListener?.opensPerSeek().orEmpty()
+    internal val totalBytesTransferredForTest: Long get() = transferListener?.snapshot()?.totalBytesTransferred ?: 0L
     internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 
@@ -1173,6 +1195,10 @@ class VelvetPlayerController(
 
     /** Where the current session started playing (the resume position, or 0). */
     private var sessionStartPositionMs: Long = 0L
+
+    /** In-memory resume position carried across consecutive starts of the same content. */
+    private var carriedContentKey: String? = null
+    private var carriedPositionMs: Long? = null
 
     /** Last known storage aspect (coded width / height, before the pixel aspect ratio; 0 = unknown). */
     private var videoStorageAspect: Float = 0f

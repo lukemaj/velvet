@@ -358,9 +358,9 @@ class MkvRetryTest {
                     return MockResponse()
                         .setResponseCode(206)
                         .setHeader("Content-Range", "bytes $from-$to/${mkv.size}")
-                        // Advertise full remaining length, send only up to byte 17000, then drop.
-                        .setHeader("Content-Length", (to - from + 1).toString())
+                        // Set body first so Content-Length advertises full remaining bytes (not partialLen).
                         .setBody(Buffer().write(mkv, from.toInt(), partialLen))
+                        .setHeader("Content-Length", (to - from + 1).toString())
                         .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
                 }
                 if (from >= 15_000L && from <= 18_000L && failRetryOpenOnce.compareAndSet(false, true)) {
@@ -389,5 +389,89 @@ class MkvRetryTest {
         assertTrue("retried from mid-cluster position: $requests", afterCluster.size >= 2)
         assertTrue("mid-cluster retry offset in 15000..18000, was ${afterCluster[0]}", afterCluster[0] in 15_000L..18_000L)
         assertEquals("failed retry open stays at mid-cluster offset", afterCluster[0], afterCluster[1])
+    }
+
+    @Test
+    fun aViewerSeekWithOkHttpInternalRetryCountsBothGets() {
+        mkv = javaClass.getResourceAsStream("/media/av-16x16-120s.mkv")!!.readBytes()
+        val failNextWithRetryAfter = AtomicBoolean(false)
+        val throttleInitialCluster = AtomicBoolean(true)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
+                val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
+                requests += from
+                if (failNextWithRetryAfter.compareAndSet(true, false)) {
+                    return MockResponse()
+                        .setResponseCode(503)
+                        .setHeader("Retry-After", "0")
+                }
+                val to = range?.getOrNull(1)?.toLongOrNull() ?: (mkv.size - 1L)
+                val response = MockResponse().setResponseCode(if (range != null) 206 else 200)
+                    .apply { if (range != null) setHeader("Content-Range", "bytes $from-$to/${mkv.size}") }
+                    .setBody(Buffer().write(mkv, from.toInt(), (to - from + 1).toInt()))
+                if (from == 765L && throttleInitialCluster.compareAndSet(true, false)) {
+                    response.throttleBody(16_000L, 500, TimeUnit.MILLISECONDS)
+                }
+                return response
+            }
+        }
+
+        var error: PlaybackException? = startAndWaitUntil { p ->
+            p.duration > 0L && p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) && p.bufferedPosition >= 10_000L
+        }
+        val exo = controller.playerForTest!!
+        assertNull("no initial error:\n" + describe(error), error)
+        exo.addListener(object : Player.Listener {
+            override fun onPlayerError(e: PlaybackException) {
+                error = e
+            }
+        })
+
+        val beforeSeek = requests.size
+        failNextWithRetryAfter.set(true)
+        controller.seekTo(105_000L)
+        waitFor { error != null || (requests.size >= beforeSeek + 2 && exo.bufferedPosition >= 110_000L) }
+
+        assertNull("no playback error:\n" + describe(error), error)
+        assertEquals("OkHttp-internal 503 + Retry-After: 0 retry counts as 2 GETs", listOf(2), controller.opensPerSeekForTest)
+    }
+
+    @Test
+    fun anIncompleteMkvWith200OnEofRangeDoesNotDownloadTheWholeFile() {
+        // Incomplete cached MKV with the final Cues byte missing: Media3 retries bytes=<size>-,
+        // and a Stremio-style server answers with 200 OK + full file from byte 0.
+        val full = javaClass.getResourceAsStream("/media/av-16x16-120s.mkv")!!.readBytes()
+        val truncated = full.copyOf(full.size - 1)
+        val eofRequests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
+                val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
+                requests += from
+                if (from >= truncated.size.toLong()) {
+                    eofRequests.incrementAndGet()
+                    // Stremio streaming server behavior: 200 OK with full file from byte 0.
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Accept-Ranges", "bytes")
+                        .setBody(Buffer().write(truncated))
+                }
+                val to = (range?.getOrNull(1)?.toLongOrNull() ?: (truncated.size - 1L)).coerceAtMost(truncated.size - 1L)
+                return MockResponse().setResponseCode(if (range != null) 206 else 200)
+                    .apply { if (range != null) setHeader("Content-Range", "bytes $from-$to/${truncated.size}") }
+                    .setBody(Buffer().write(truncated, from.toInt(), (to - from + 1).toInt()))
+            }
+        }
+
+        val error = startAndWaitUntil(deadlineMs = 15_000L) { false }
+        // Let the truncated Cues fail after retries; the point is that 200-on-EOF does not
+        // download and discard 3 x 132 KB (~407 KB), staying under ~20 KB like an exact-end 416.
+        assertTrue("at least one bytes=<size>- request was sent (got ${eofRequests.get()}, requests=$requests)", eofRequests.get() >= 1)
+        val transferred = controller.totalBytesTransferredForTest
+        assertTrue(
+            "bytes transferred ($transferred B) must stay small (< 25 KB), not re-download the full file on 200-at-EOF (error=${error?.errorCodeName})",
+            transferred < 25_000L,
+        )
     }
 }

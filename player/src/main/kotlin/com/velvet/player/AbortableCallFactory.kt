@@ -5,6 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -17,9 +18,11 @@ import okio.buffer
 class AbortableCallFactory(
     baseClient: OkHttpClient = defaultHttp11Client(),
     @Volatile private var requestHeaders: Map<String, String> = emptyMap(),
+    networkInterceptors: List<Interceptor> = emptyList(),
 ) : Call.Factory {
     private val client: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
+        .apply { networkInterceptors.forEach { addNetworkInterceptor(it) } }
         .build()
 
     private val activeCalls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap())

@@ -6,7 +6,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -62,7 +61,8 @@ class BenchEvidenceTest {
         server.start()
         try {
             val listener = RedactedTransferListener(isExcludedWindow = { true })
-            val source = OkHttpDataSource.Factory(OkHttpClient())
+            val callFactory = AbortableCallFactory(networkInterceptors = listOf(listener.networkInterceptor()))
+            val source = OkHttpDataSource.Factory(callFactory)
                 .setTransferListener(listener)
                 .createDataSource()
             val spec = DataSpec.Builder()
@@ -79,6 +79,46 @@ class BenchEvidenceTest {
             source.close()
 
             assertEquals("both the failed 503 and succeeded 206 GETs are counted", listOf(2), listener.opensPerSeek())
+            assertEquals(2, listener.snapshot().totalOpens)
+            assertEquals(2, listener.snapshot().excludedOpens)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun okHttpInternalRetryIsCountedAsASecondGetInSeekOpens() {
+        val server = MockWebServer()
+        // OkHttp retries 503 + Retry-After: 0 internally within a single Call.execute().
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setHeader("Retry-After", "0"),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes 1000-1003/2000")
+                .setBody("abcd"),
+        )
+        server.start()
+        try {
+            val listener = RedactedTransferListener(isExcludedWindow = { true })
+            val callFactory = AbortableCallFactory(networkInterceptors = listOf(listener.networkInterceptor()))
+            val source = OkHttpDataSource.Factory(callFactory)
+                .setTransferListener(listener)
+                .createDataSource()
+            val spec = DataSpec.Builder()
+                .setUri(Uri.parse(server.url("/stream.mkv").toString()))
+                .setPosition(1_000L)
+                .build()
+
+            listener.onSeekOrSwitchStarted()
+            source.open(spec)
+            source.close()
+
+            assertEquals("OkHttp sent two GETs on the wire", 2, server.requestCount)
+            assertEquals("internal retry counts as a second GET in opensPerSeek", listOf(2), listener.opensPerSeek())
             assertEquals(2, listener.snapshot().totalOpens)
             assertEquals(2, listener.snapshot().excludedOpens)
         } finally {

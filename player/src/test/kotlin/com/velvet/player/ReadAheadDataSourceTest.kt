@@ -8,6 +8,12 @@ import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -82,5 +88,58 @@ class ReadAheadDataSourceTest {
         val b = ByteArray(3)
         source.read(b, 0, 3)
         assertArrayEquals(data.copyOfRange(70_000, 70_003), b)
+    }
+
+    @Test
+    fun rangeAtOrPastEofWith200FullBodyClosesImmediatelyAndReportsEofWhileInBoundsKeepsBytes() {
+        val server = MockWebServer()
+        // Simulate a server that falls back to 200 OK + full file from byte 0 on Range requests.
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Accept-Ranges", "bytes")
+                    .setBody(Buffer().write(data))
+        }
+        server.start()
+        try {
+            val listener = RedactedTransferListener(isExcludedWindow = { false })
+            val callFactory = AbortableCallFactory(
+                networkInterceptors = listOf(listener.networkInterceptor(), EofRange200Interceptor()),
+            )
+            val httpFactory = OkHttpDataSource.Factory(callFactory).setTransferListener(listener)
+            val source = ReadAheadDataSource(httpFactory.createDataSource())
+            val uri = Uri.parse(server.url("/cached.mkv").toString())
+
+            // Exact EOF (bytes=<size>-): closes immediately and reports EOF with 0 body bytes read.
+            val exactLen = source.open(DataSpec.Builder().setUri(uri).setPosition(data.size.toLong()).build())
+            assertEquals(0L, exactLen)
+            assertEquals(C.RESULT_END_OF_INPUT, source.read(ByteArray(16), 0, 16))
+            source.close()
+            assertEquals("no body bytes transferred on exact-EOF 200", 0L, listener.snapshot().totalBytesTransferred)
+
+            // Strictly past EOF (bytes=<size+500>-): also reports EOF with 0 body bytes read.
+            val pastLen = source.open(DataSpec.Builder().setUri(uri).setPosition(data.size.toLong() + 500L).build())
+            assertEquals(0L, pastLen)
+            assertEquals(C.RESULT_END_OF_INPUT, source.read(ByteArray(16), 0, 16))
+            source.close()
+            assertEquals("no body bytes transferred on past-EOF 200", 0L, listener.snapshot().totalBytesTransferred)
+
+            // Offset strictly below known length: keeps playable bytes (must not be treated as EOF).
+            val tailOffset = data.size - 16
+            source.open(DataSpec.Builder().setUri(uri).setPosition(tailOffset.toLong()).build())
+            val tail = ByteArray(16)
+            var got = 0
+            while (got < tail.size) {
+                val n = source.read(tail, got, tail.size - got)
+                if (n == C.RESULT_END_OF_INPUT) break
+                got += n
+            }
+            source.close()
+            assertEquals("all 16 playable tail bytes returned", 16, got)
+            assertArrayEquals(data.copyOfRange(tailOffset, data.size), tail)
+        } finally {
+            server.shutdown()
+        }
     }
 }

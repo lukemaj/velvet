@@ -612,5 +612,60 @@ class ResumeAndRecoveryTest {
         waitUntil("movie-b built") { controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path == "/b.mp4" }
         assertEquals("other content uses its own Room position", 42_000L, controller.playerForTest!!.currentPosition)
     }
+
+    @Test
+    fun aCarriedPositionSurvivesConsecutiveSwitchesBeforeTheFirstFrame() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        val realDao = db.playbackResumeDao()
+        val getCallsDuringSwitches = java.util.concurrent.atomic.AtomicInteger(0)
+        val switchesStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        useStore(object : com.velvet.core.storage.PlaybackResumeDao by realDao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) {
+                if (switchesStarted.get()) kotlinx.coroutines.delay(2_800L)
+                realDao.upsert(entity)
+            }
+
+            override suspend fun getByContentKey(contentKey: String): com.velvet.core.storage.PlaybackResumeEntity? {
+                if (switchesStarted.get()) getCallsDuringSwitches.incrementAndGet()
+                return realDao.getByContentKey(contentKey)
+            }
+        })
+
+        startAndLoad(direct("a").copy(resumeFromSaved = true)) // resumes at 30 s
+        showFirstFrame()
+        controller.seekTo(5_000L) // rewind to 5 s
+
+        switchesStarted.set(true)
+        // First switch: opens at 5 s while the 2.8 s Room write is still pending.
+        controller.start(direct("b").copy(resumeFromSaved = true))
+        waitUntil("second source built") { controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path == "/b.mp4" }
+        assertEquals(5_000L, controller.playerForTest!!.currentPosition)
+
+        // Second consecutive switch BEFORE source B shows a first frame: third source must still
+        // open at 5 s (not fall back to the stale 30 s Room row after the 2 s lookup deadline).
+        controller.start(direct("c").copy(resumeFromSaved = true))
+        var advancedMs = 0L
+        val realDeadline = System.currentTimeMillis() + 10_000L
+        while (
+            controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path != "/c.mp4" &&
+            System.currentTimeMillis() < realDeadline
+        ) {
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            advancedMs += 100
+            Thread.sleep(10)
+        }
+        assertEquals("/c.mp4", controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path)
+        assertEquals("third source keeps the carried 5 s position", 5_000L, controller.playerForTest!!.currentPosition)
+        assertEquals("no Room reads during consecutive same-content switches", 0, getCallsDuringSwitches.get())
+        assertTrue("built without waiting on the 2 s deadline (${advancedMs} ms)", advancedMs < VelvetPlayerController.RESUME_LOOKUP_DEADLINE_MS)
+
+        // Once source C shows a frame and moves to 12 s, a later switch carries 12 s.
+        waitUntil("source C duration") { (controller.playerForTest?.duration ?: C.TIME_UNSET) > 0L }
+        showFirstFrame()
+        controller.seekTo(12_000L)
+        controller.start(direct("d").copy(resumeFromSaved = true))
+        waitUntil("fourth source built") { controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path == "/d.mp4" }
+        assertEquals(12_000L, controller.playerForTest!!.currentPosition)
+    }
 }
 

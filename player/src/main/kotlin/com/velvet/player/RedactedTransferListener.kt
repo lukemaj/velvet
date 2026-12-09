@@ -6,10 +6,11 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import com.velvet.core.model.HttpTransferSummary
+import okhttp3.Interceptor
 
 /**
- * Counts HTTP open() calls, byte offsets, and backward Range jumps without ever storing
- * or logging raw URLs, hosts, infoHashes, or headers.
+ * Counts HTTP GET requests sent on the wire (via [networkInterceptor]), byte offsets, and
+ * backward Range jumps without ever storing or logging raw URLs, hosts, infoHashes, or headers.
  */
 @OptIn(UnstableApi::class)
 class RedactedTransferListener(
@@ -36,13 +37,20 @@ class RedactedTransferListener(
     @Synchronized
     internal fun opensPerSeek(): List<Int> = opensPerSeek.toList()
 
-    @Synchronized
-    override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
-        // Count every network open attempt, including opens that fail with HTTP 5xx or timeout
-        // before onTransferStart() fires, so retried seeks cannot hide extra GETs.
-        if (!isNetwork) return
-        recordOpen(isExcludedWindow(), dataSpec.position)
+    /**
+     * OkHttp network interceptor that counts every HTTP request actually sent on the wire,
+     * including failed opens and OkHttp-internal retries (such as `503` with `Retry-After: 0`
+     * or connection-failure retries).
+     */
+    fun networkInterceptor(): Interceptor = Interceptor { chain ->
+        val request = chain.request()
+        val position = parseRangeStart(request.header("Range")) ?: 0L
+        recordOpen(isExcludedWindow(), position)
+        chain.proceed(request)
     }
+
+    @Synchronized
+    override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
 
     @Synchronized
     override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
@@ -102,4 +110,14 @@ class RedactedTransferListener(
         maxBackwardJumpBytes = maxBackwardJumpBytes,
         totalBytesTransferred = totalBytesTransferred,
     )
+
+    companion object {
+        /** Parses the start offset from an HTTP `Range: bytes=<start>-...` header, or null if absent/invalid. */
+        internal fun parseRangeStart(rangeHeader: String?): Long? {
+            if (rangeHeader == null || !rangeHeader.startsWith("bytes=", ignoreCase = true)) return null
+            val dash = rangeHeader.indexOf('-', startIndex = 6)
+            if (dash <= 6) return null
+            return rangeHeader.substring(6, dash).trim().toLongOrNull()?.takeIf { it >= 0L }
+        }
+    }
 }
