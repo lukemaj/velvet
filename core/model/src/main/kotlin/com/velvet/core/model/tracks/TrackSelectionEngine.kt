@@ -13,7 +13,8 @@ package com.velvet.core.model.tracks
  *   them present, the language of the file's default track.
  * - Within that language: passthrough Atmos (E-AC-3 JOC or TrueHD) first, then the most channels,
  *   then passthrough before decoding to PCM, the default flag and track order. Commentary and
- *   audio-description tracks are never picked automatically (flag or label).
+ *   audio-description tracks (flag or label) are never picked automatically while the file has any
+ *   other track; when they are all it has, the best of them plays, since silence is worse.
  * - Subtitles, when the audio is in a spoken language (or its language is unknown): off, except a
  *   forced track in the audio's language (signs, foreign dialogue). Forced means the flag or the
  *   whole word in the label ("non-forced" is not); a commentary track is never the forced one.
@@ -60,7 +61,7 @@ object TrackSelectionEngine {
             codec = track.codec,
             channelCount = track.channelCount,
             label = track.label,
-            standard = track.isStandard(),
+            role = track.role(),
             ordinal = tracks.indexOf(track),
         )
 
@@ -70,8 +71,9 @@ object TrackSelectionEngine {
         memory: TitleTrackMemory?,
     ): AudioTrackCandidate? {
         memory?.audio?.let { remembered -> rememberedAudio(tracks, remembered)?.let { return it } }
-        val eligible = tracks.filter { it.isStandard() }
-        if (eligible.isEmpty()) return null
+        if (tracks.isEmpty()) return null
+        // Commentary and audio description only when the file has nothing else: sound beats silence.
+        val eligible = tracks.filter { it.isStandard() }.ifEmpty { tracks }
         val languages = listOfNotNull(memory?.audio?.language) + preferences.audioLanguages
         for (language in languages) {
             val pool = eligible.filter { LanguageCodes.same(it.language, language) }
@@ -84,7 +86,7 @@ object TrackSelectionEngine {
 
     private fun rememberedAudio(tracks: List<AudioTrackCandidate>, memory: AudioMemory): AudioTrackCandidate? {
         // Only tracks of the same kind: a normal pick never comes back as commentary or description.
-        val sameKind = tracks.filter { LanguageCodes.normalize(it.language) == memory.language && it.isStandard() == memory.standard }
+        val sameKind = tracks.filter { LanguageCodes.normalize(it.language) == memory.language && it.role() == memory.role }
         val label = memory.label.normalizedLabel()
         val tiers: List<(AudioTrackCandidate) -> Boolean> = listOf(
             { it.codec == memory.codec && it.channelCount == memory.channelCount && it.label.normalizedLabel() == label },
@@ -175,12 +177,16 @@ object TrackSelectionEngine {
         return hits.firstOrNull { !it.external } ?: hits.firstOrNull()
     }
 
-    private fun AudioTrackCandidate.isStandard(): Boolean {
+    private fun AudioTrackCandidate.role(): AudioRole {
         val l = label.normalizedLabel()
-        val commentary = flaggedCommentary || "commentary" in l
-        val description = flaggedDescribesVideo || "descriptive" in l || "audio description" in l
-        return !commentary && !description
+        return when {
+            flaggedDescribesVideo || "descriptive" in l || "audio description" in l -> AudioRole.DESCRIPTION
+            flaggedCommentary || "commentary" in l -> AudioRole.COMMENTARY
+            else -> AudioRole.STANDARD
+        }
     }
+
+    private fun AudioTrackCandidate.isStandard(): Boolean = role() == AudioRole.STANDARD
 
     private val forcedWord = Regex("""\bforced\b""")
     private val notForced = Regex("""\b(non|not|un)[\s-]?forced\b""")

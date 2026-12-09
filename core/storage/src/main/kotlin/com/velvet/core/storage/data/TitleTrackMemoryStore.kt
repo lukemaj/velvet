@@ -6,6 +6,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Transaction
 import com.velvet.core.model.tracks.AudioMemory
+import com.velvet.core.model.tracks.AudioRole
 import com.velvet.core.model.tracks.SubtitleMemory
 import com.velvet.core.model.tracks.TitleTrackMemory
 
@@ -22,7 +23,7 @@ data class TitleTrackMemoryEntity(
     val audioCodec: String?,
     val audioChannels: Int?,
     val audioLabel: String?,
-    val audioStandard: Boolean?,
+    val audioRole: String?,
     val audioOrdinal: Int?,
     val subtitleState: String?,
     val subtitleLanguage: String?,
@@ -54,7 +55,7 @@ abstract class TitleTrackMemoryDao {
 
     @Query(
         "UPDATE title_track_memory SET audioLanguage = :language, audioCodec = :codec, " +
-            "audioChannels = :channels, audioLabel = :label, audioStandard = :standard, " +
+            "audioChannels = :channels, audioLabel = :label, audioRole = :role, " +
             "audioOrdinal = :ordinal, updatedAtMs = :nowMs WHERE titleId = :titleId",
     )
     protected abstract suspend fun updateAudio(
@@ -63,7 +64,7 @@ abstract class TitleTrackMemoryDao {
         codec: String?,
         channels: Int,
         label: String?,
-        standard: Boolean,
+        role: String,
         ordinal: Int,
         nowMs: Long,
     )
@@ -91,7 +92,7 @@ abstract class TitleTrackMemoryDao {
     open suspend fun setAudio(titleId: String, memory: AudioMemory, nowMs: Long) {
         ensureRow(titleId, nowMs)
         updateAudio(
-            titleId, memory.language, memory.codec, memory.channelCount, memory.label, memory.standard,
+            titleId, memory.language, memory.codec, memory.channelCount, memory.label, memory.role.name,
             memory.ordinal, nowMs,
         )
     }
@@ -149,7 +150,10 @@ class TitleTrackMemoryStore(
 
     private fun TitleTrackMemoryEntity.toModel() = TitleTrackMemory(
         audio = audioOrdinal?.let { ordinal ->
-            AudioMemory(audioLanguage, audioCodec, audioChannels ?: 0, audioLabel, audioStandard ?: true, ordinal)
+            AudioMemory(
+                audioLanguage, audioCodec, audioChannels ?: 0, audioLabel,
+                audioRole?.let { runCatching { AudioRole.valueOf(it) }.getOrNull() } ?: AudioRole.STANDARD, ordinal,
+            )
         },
         subtitle = when (subtitleState) {
             TitleTrackMemoryEntity.SUBTITLE_OFF -> SubtitleMemory.Off

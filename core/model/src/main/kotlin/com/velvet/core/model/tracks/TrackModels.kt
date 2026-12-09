@@ -68,7 +68,7 @@ data class TitleTrackMemory(
 
 /**
  * A hand-picked audio track, remembered by what it is (track ids move between episodes): language,
- * codec, channels, label, whether it was a standard track, and its position among the audio tracks
+ * codec, channels, label, its role (standard, commentary or audio description) and its position among the audio tracks
  * as a last resort. A stereo pick stays stereo.
  */
 data class AudioMemory(
@@ -76,9 +76,12 @@ data class AudioMemory(
     val codec: String?,
     val channelCount: Int,
     val label: String?,
-    val standard: Boolean,
+    val role: AudioRole,
     val ordinal: Int,
 )
+
+/** What an audio track is for; a remembered pick comes back only as a track of the same role. */
+enum class AudioRole { STANDARD, COMMENTARY, DESCRIPTION }
 
 sealed interface SubtitleMemory {
     /** The viewer turned subtitles off for this title. */

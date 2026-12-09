@@ -107,7 +107,17 @@ class TrackSelectionEngineTest {
             listOf(audio(0, "en", PASSTHROUGH, label = "English (Audio Description)"), audio(1, "en", PASSTHROUGH, describesVideo = true), audio(2, "en", DECODED, channels = 2)),
             pick(2),
         ),
-        AudioCase("only commentary tracks: leave it to the player", listOf(audio(0, "en", commentary = true)), AudioChoice.PlayerDefault),
+        AudioCase(
+            "only commentary and description tracks: the best of them plays (silence is worse)",
+            listOf(audio(0, "en", channels = 2, commentary = true), audio(1, "en", channels = 6, describesVideo = true)),
+            pick(1),
+        ),
+        AudioCase(
+            "a remembered audio-description pick restores description, not commentary, when positions swap",
+            listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", channels = 2, codec = AC3, commentary = true), audio(2, "en", channels = 2, codec = AC3, describesVideo = true)),
+            pick(2),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, null, role = AudioRole.DESCRIPTION, ordinal = 1)),
+        ),
         AudioCase(
             "no list language: the default track's language, best track in it",
             listOf(audio(0, "ja", DECODED, channels = 2, default = true), audio(1, "ja", PASSTHROUGH, atmos = true), audio(2, "fr", PASSTHROUGH, channels = 8)),
@@ -124,61 +134,61 @@ class TrackSelectionEngineTest {
             "a remembered pick for the title wins",
             listOf(audio(0, "en", PASSTHROUGH, channels = 8), audio(1, "jpn")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 1)),
+            memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, role = AudioRole.STANDARD, ordinal = 1)),
         ),
         AudioCase(
             "a remembered stereo pick stays stereo",
             listOf(audio(0, "en", PASSTHROUGH, channels = 6, atmos = true, codec = EAC3), audio(1, "en", PASSTHROUGH, channels = 2, codec = AC3, label = "Stereo")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", standard = true, ordinal = 3)),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", role = AudioRole.STANDARD, ordinal = 3)),
         ),
         AudioCase(
             "a remembered pick is found by codec and channels when the label changed",
             listOf(audio(0, "en", PASSTHROUGH, channels = 6, atmos = true, codec = EAC3), audio(1, "en", DECODED, channels = 8, codec = TRUEHD, label = "Dolby TrueHD")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", TRUEHD, 8, "TrueHD 7.1", standard = true, ordinal = 0)),
+            memory = TitleTrackMemory(AudioMemory("en", TRUEHD, 8, "TrueHD 7.1", role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase(
             "a hand-picked commentary track is restored",
             listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", DECODED, channels = 2, codec = AC3, label = "Director's Commentary")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", standard = false, ordinal = 2)),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Commentary", role = AudioRole.COMMENTARY, ordinal = 2)),
         ),
         AudioCase(
             "a remembered normal pick never comes back as commentary, even by position",
             listOf(audio(0, "en", PASSTHROUGH, codec = EAC3), audio(1, "en", DECODED, channels = 2, codec = AC3, label = "Commentary")),
             pick(0),
-            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", standard = true, ordinal = 1)),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", role = AudioRole.STANDARD, ordinal = 1)),
         ),
         AudioCase(
             "among identical tracks, the position the viewer picked",
             listOf(audio(0, "en", channels = 2, codec = AC3, label = "Stereo"), audio(1, "en", channels = 2, codec = AC3, label = "Stereo")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", standard = true, ordinal = 1)),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, "Stereo", role = AudioRole.STANDARD, ordinal = 1)),
         ),
         AudioCase(
             "codec tier: same channels, the remembered codec",
             listOf(audio(0, "en", PASSTHROUGH, channels = 6, codec = EAC3), audio(1, "en", DECODED, channels = 6, codec = DTS, label = "DTS 5.1")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", DTS, 6, "DTS-HD MA 5.1", standard = true, ordinal = 0)),
+            memory = TitleTrackMemory(AudioMemory("en", DTS, 6, "DTS-HD MA 5.1", role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase(
             "label tier: same codec and channels, the remembered label",
             listOf(audio(0, "en", PASSTHROUGH, codec = EAC3, label = "Main"), audio(1, "en", PASSTHROUGH, codec = EAC3, label = "Alternate mix")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", EAC3, 6, "Alternate mix", standard = true, ordinal = 0)),
+            memory = TitleTrackMemory(AudioMemory("en", EAC3, 6, "Alternate mix", role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase(
             "position is the last resort within the remembered language",
             listOf(audio(0, "en", channels = 6), audio(1, "en", channels = 2)),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("en", "audio/x-unknown", 7, null, standard = true, ordinal = 1)),
+            memory = TitleTrackMemory(AudioMemory("en", "audio/x-unknown", 7, null, role = AudioRole.STANDARD, ordinal = 1)),
         ),
         AudioCase(
             "a remembered language this file lacks falls back to the list",
             listOf(audio(0, "de"), audio(1, "en")),
             pick(1),
-            memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 0)),
+            memory = TitleTrackMemory(AudioMemory("ja", null, 6, null, role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase("no audio tracks: leave it to the player", emptyList(), AudioChoice.PlayerDefault),
     )
@@ -298,6 +308,13 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English")),
         ),
         TextCase(
+            "a remembered commentary subtitle comes back as commentary",
+            "ja",
+            listOf(sub(0, "en", label = "English"), sub(1, "en", label = "English", commentary = true)),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English", commentary = true)),
+        ),
+        TextCase(
             "identical subtitle tracks: the position the viewer picked",
             "ja",
             listOf(sub(0, "en", label = "English"), sub(1, "en", label = "English")),
@@ -343,7 +360,7 @@ class TrackSelectionEngineTest {
             subtitle = TrackSelectionEngine.rememberSubtitle(episode1Subs, episode1Subs[1]),
         )
         assertEquals(
-            TitleTrackMemory(AudioMemory("ja", null, 6, null, standard = true, ordinal = 1), SubtitleMemory.Track("en", false, false, "Full Dialogue", ordinal = 1)),
+            TitleTrackMemory(AudioMemory("ja", null, 6, null, role = AudioRole.STANDARD, ordinal = 1), SubtitleMemory.Track("en", false, false, "Full Dialogue", ordinal = 1)),
             memory,
         )
 

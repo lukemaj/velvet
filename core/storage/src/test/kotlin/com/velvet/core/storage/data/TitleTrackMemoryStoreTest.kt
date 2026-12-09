@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.tracks.TitleTrackMemory
 import com.velvet.core.model.tracks.AudioMemory
+import com.velvet.core.model.tracks.AudioRole
 import com.velvet.core.model.tracks.SubtitleMemory
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import kotlinx.coroutines.Dispatchers
@@ -22,8 +23,8 @@ class TitleTrackMemoryStoreTest {
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val offsetKey = SubtitleOffsetKey("tt0000002", "tt0000002:1:1", "torrent:" + "0".repeat(64), "embedded:3")
-    private val japanese = AudioMemory("ja", "audio/ac3", 2, "Stereo", standard = true, ordinal = 1)
-    private val english = AudioMemory("en", "audio/true-hd", 8, null, standard = true, ordinal = 0)
+    private val japanese = AudioMemory("ja", "audio/ac3", 2, "Audio description", role = AudioRole.DESCRIPTION, ordinal = 1)
+    private val english = AudioMemory("en", "audio/true-hd", 8, null, role = AudioRole.STANDARD, ordinal = 0)
 
     @Test
     fun audioAndSubtitleChoicesAreRememberedIndependently() = runBlocking {

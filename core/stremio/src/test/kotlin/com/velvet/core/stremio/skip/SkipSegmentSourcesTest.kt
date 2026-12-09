@@ -199,6 +199,32 @@ class SkipSegmentSourcesTest {
     }
 
     @Test
+    fun malformedIntroAndRecapStartsDropTheSpan() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"tvdb_id":1,"type":"tv",
+                "intro":[{"start_ms":"x","end_ms":20000},{"start_ms":-1,"end_ms":30000},{"start_ms":1000,"end_ms":40000}],
+                "recap":[{"start_ms":-2000,"end_ms":15000},{"start_ms":"later","end_ms":15000},{"start_ms":null,"end_ms":12000}]}""",
+            ),
+        )
+        val evidence = TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt0000008", SkipQuery.Episode(1, 1), durationMs = 1_400_000))
+        assertEquals(
+            listOf(SkipEvidence.Segment(THE_INTRO_DB, INTRO, 1_000, 40_000), SkipEvidence.Segment(THE_INTRO_DB, RECAP, null, 12_000)),
+            evidence,
+        )
+    }
+
+    @Test
+    fun aniSkipNonFiniteTimesDropTheResult() = runBlocking {
+        // 1e400 parses to infinity: without the finite check the end would become Long.MAX_VALUE.
+        server.enqueue(MockResponse().setBody("""{"found":true,"results":[{"interval":{"startTime":10,"endTime":1e400},"skipType":"op"},{"interval":{"startTime":20,"endTime":80},"skipType":"recap"}]}"""))
+        assertEquals(
+            listOf(SkipEvidence.Segment(ANI_SKIP, RECAP, 20_000, 80_000)),
+            AniSkipSource(http, base("v2")).fetch(SkipQuery(null, anime = SkipQuery.AnimeEpisode(1, 1), durationMs = 1_400_000)),
+        )
+    }
+
+    @Test
     fun malformedSpansAreDroppedAtTheSource() = runBlocking {
         server.enqueue(
             MockResponse().setBody(

@@ -12,7 +12,7 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS `title_track_memory` (" +
                 "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `audioCodec` TEXT, `audioChannels` INTEGER, " +
-                "`audioLabel` TEXT, `audioStandard` INTEGER, `audioOrdinal` INTEGER, `subtitleState` TEXT, " +
+                "`audioLabel` TEXT, `audioRole` TEXT, `audioOrdinal` INTEGER, `subtitleState` TEXT, " +
                 "`subtitleLanguage` TEXT, `subtitleForced` INTEGER NOT NULL, " +
                 "`subtitleHearingImpaired` INTEGER NOT NULL, `subtitleLabel` TEXT, " +
                 "`subtitleExternal` INTEGER NOT NULL, `subtitleCommentary` INTEGER NOT NULL, " +
