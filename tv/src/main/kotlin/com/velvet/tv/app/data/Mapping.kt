@@ -1,6 +1,7 @@
 package com.velvet.tv.app.data
 
 import com.velvet.core.model.AddonStream
+import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.PersonalListItem
@@ -318,7 +319,41 @@ fun streamLabels(text: String, sizeBytes: Long? = null): StreamLabels {
     return StreamLabels(quality, range, audio, bytes, pcm)
 }
 
-internal fun AddonStream.toSourceOption(index: Int): SourceOption {
+/** Deduplicates external subtitles by URL (or addon/id/lang fallback) while keeping order. */
+internal fun mergeSubtitles(subtitles: List<ExternalSubtitle>): List<ExternalSubtitle> {
+    if (subtitles.size <= 1) return subtitles
+    val seen = LinkedHashSet<String>(subtitles.size)
+    val merged = ArrayList<ExternalSubtitle>(subtitles.size)
+    for (sub in subtitles) {
+        val url = sub.url.trim()
+        val key = if (url.isNotEmpty()) "url|$url" else "id|${sub.addonId.orEmpty()}|${sub.id}|${sub.lang}"
+        if (seen.add(key)) merged += sub
+    }
+    return merged
+}
+
+/**
+ * Maps addon streams into [SourceOption]s, merging rows that resolve to the
+ * exact same stream fingerprint into one option whose [SourceOption.externalSubtitles]
+ * is the deduplicated union of all merged rows' subtitles in order.
+ */
+internal fun List<AddonStream>.toSourceOptions(): List<SourceOption> {
+    val byFingerprint = LinkedHashMap<String, Pair<AddonStream, MutableList<ExternalSubtitle>>>()
+    for (stream in this) {
+        val fp = com.velvet.feature.api.sourceFingerprint(stream.source)
+        val existing = byFingerprint[fp]
+        if (existing == null) {
+            byFingerprint[fp] = stream to stream.subtitles.toMutableList()
+        } else {
+            existing.second += stream.subtitles
+        }
+    }
+    return byFingerprint.values.mapIndexed { index, (primary, subs) ->
+        primary.toSourceOption(index, mergeSubtitles(subs))
+    }
+}
+
+internal fun AddonStream.toSourceOption(index: Int, mergedSubtitles: List<ExternalSubtitle> = mergeSubtitles(subtitles)): SourceOption {
     val text = listOfNotNull(name, description, behaviorHints.filename).joinToString(" ")
     val labels = streamLabels(text, behaviorHints.videoSize)
     // Nothing recognisable: show the addon's own first line so sources stay tellable apart.
@@ -347,8 +382,8 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
             sizeBytes = labels.sizeBytes,
             infoHash = torrent?.infoHash,
             fileIdx = torrent?.fileIdx,
-            subtitleSignature = subtitles.joinToString(",") { "${it.lang}:${it.id}:${it.label.orEmpty()}" },
         ),
+        externalSubtitles = mergedSubtitles,
     )
 }
 

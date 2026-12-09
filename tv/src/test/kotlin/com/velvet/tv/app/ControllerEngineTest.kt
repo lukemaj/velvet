@@ -401,4 +401,27 @@ class ControllerEngineTest {
         assertTrue(PlaybackResumeStore(rows).get(key)!!.updatedAtMs >= before)
         carrying.release()
     }
+
+    @Test
+    fun controllerEnginePassesExternalSubtitlesIntoPlaybackRequestEvenWhenInitiallyDisabled() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val subs = listOf(
+            com.velvet.core.model.ExternalSubtitle("s1", "eng", "https://subs.invalid/en.srt", label = "English"),
+            com.velvet.core.model.ExternalSubtitle("s2", "pol", "https://subs.invalid/pl.vtt", label = "Polish"),
+        )
+        val engine = ControllerEngine(
+            PlaybackDeps(context, resumeRows = { rows }, serverConfig = { null }, background = backgroundScope),
+            titleKey = "movie:fixture",
+            stream = stream,
+            fallbackDurationMs = 7_200_000L,
+            subtitlesEnabled = false,
+            scope = backgroundScope,
+            start = EngineStart.Opening(SavedPosition(0L, 1_000L)),
+            externalSubtitles = subs,
+            controllers = { player },
+        )
+        runCurrent()
+        assertEquals(subs, player.requests.single().externalSubtitles)
+        engine.release()
+    }
 }

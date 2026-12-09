@@ -17,7 +17,6 @@ import com.velvet.feature.api.autoplaySource
 import com.velvet.feature.api.chooseSource
 import com.velvet.feature.api.matchRefreshedSourceIndex
 import com.velvet.feature.api.pick
-import com.velvet.feature.api.stableIdentityOccurrence
 import com.velvet.feature.api.catalogRuntimeMs
 import com.velvet.feature.api.rankedSourceIndices
 import com.velvet.feature.api.firstEpisodeOf
@@ -96,8 +95,6 @@ class PlayerState(
     private val torrentProgress: suspend (StreamSource.RemoteTorrent) -> TorrentProgress? = deps?.torrentProgress ?: { null },
     /** The source selected on Details, matched by stable identity against freshly fetched sources instead of a stale row index. */
     private val initialSource: SourceOption? = null,
-    /** 0-based position of [initialSource] among entries sharing its stable identity. */
-    private val initialSourceOccurrence: Int = 0,
     /** False when the navigator is stopped: the lookup may finish, but playback waits for [onStart]. */
     initiallyStarted: Boolean = true,
 ) : KeyTarget {
@@ -343,7 +340,7 @@ class PlayerState(
             // (or fall back to normal ranking), never a stale row index from Details.
             val runtimeMs = catalogRuntimeMs(loaded.title, loaded.episode)
             sourceIndex = when {
-                initialSource != null -> matchRefreshedSourceIndex(initialSource, loaded.sources, runtimeMs, initialSourceOccurrence)
+                initialSource != null -> matchRefreshedSourceIndex(initialSource, loaded.sources, runtimeMs)
                 initialSourceIndex != null -> initialSourceIndex
                 else -> chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), runtimeMs)
             }.coerceIn(0, maxOf(0, loaded.sources.size - 1))
@@ -394,7 +391,6 @@ class PlayerState(
 
     private data class PendingRefresh(
         val wanted: SourceOption,
-        val preferredOccurrence: Int,
         val failedUrl: String?,
         val fromAutoFallback: Boolean,
         val from: SavedPosition,
@@ -475,7 +471,6 @@ class PlayerState(
                 refreshFailedDirectSource(
                     loaded = loaded,
                     wanted = wanted,
-                    preferredOccurrence = stableIdentityOccurrence(loaded.sources, sourceIndex),
                     failedUrl = failedDirectUrl,
                     fromAutoFallback = true,
                     from = carried(),
@@ -522,13 +517,12 @@ class PlayerState(
     private fun refreshFailedDirectSource(
         loaded: PlaybackItem,
         wanted: SourceOption,
-        preferredOccurrence: Int,
         failedUrl: String?,
         fromAutoFallback: Boolean,
         from: SavedPosition,
         paused: Boolean,
     ) {
-        val pending = PendingRefresh(wanted, preferredOccurrence, failedUrl, fromAutoFallback, from, paused)
+        val pending = PendingRefresh(wanted, failedUrl, fromAutoFallback, from, paused)
         pendingRefresh = pending
         refreshJob?.cancel()
         if (!started) return
@@ -543,12 +537,12 @@ class PlayerState(
                 if (fromAutoFallback) {
                     giveUpOnSources(updated)
                 } else {
-                    val fallbackIdx = matchRefreshedSourceIndex(wanted, updated.sources, catalogRuntimeMs(updated.title, updated.episode), preferredOccurrence)
+                    val fallbackIdx = matchRefreshedSourceIndex(wanted, updated.sources, catalogRuntimeMs(updated.title, updated.episode))
                     if (fallbackIdx >= 0) startPickedSource(updated, fallbackIdx, from, paused = false) else giveUpOnSources(updated)
                 }
                 return@launch
             }
-            val chosenIndex = matchRefreshedSourceIndex(wanted, fresh, catalogRuntimeMs(updated.title, updated.episode), preferredOccurrence)
+            val chosenIndex = matchRefreshedSourceIndex(wanted, fresh, catalogRuntimeMs(updated.title, updated.episode))
             val freshUrl = (fresh.getOrNull(chosenIndex)?.stream as? StreamSource.DirectHttp)?.url
             val stillFailedUrl = freshUrl != null && (freshUrl == failedUrl || freshUrl in failedDirectUrls)
             if (stillFailedUrl) {
@@ -600,7 +594,8 @@ class PlayerState(
         // Where the play stands is kept here whatever comes of this start: a source that
         // cannot even be tried leaves the failure screen, and the play is still where it was.
         handedIn = from
-        val stream = loaded.sources.getOrNull(sourceIndex)?.stream
+        val chosenSource = loaded.sources.getOrNull(sourceIndex)
+        val stream = chosenSource?.stream
         if (stream is StreamSource.RemoteTorrent && serverMissing()) {
             // This source plays through the streaming server, and none is set. Nothing will
             // play, so the play that is open ends here; it is finished while the engine that
@@ -618,7 +613,7 @@ class PlayerState(
         // against this TV's, nor a resume point to be dropped for being a few seconds in.
         opensPlay = !everShown && !from.byViewer
         val start = if (opensPlay) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
-        engine = engines.create(key, stream, loaded, start, subtitleIndex > 0, scope)
+        engine = engines.create(key, chosenSource, loaded, start, subtitleIndex > 0, scope)
     }
 
     private fun restZone(): String = if (segment != null) SKIP else TIMELINE
@@ -793,7 +788,6 @@ class PlayerState(
             refreshFailedDirectSource(
                 loaded = loaded,
                 wanted = picked,
-                preferredOccurrence = stableIdentityOccurrence(loaded.sources, i),
                 failedUrl = pickedDirect.url,
                 fromAutoFallback = false,
                 from = carried(),
@@ -901,7 +895,6 @@ class PlayerState(
             refreshFailedDirectSource(
                 loaded = loaded,
                 wanted = pending.wanted,
-                preferredOccurrence = pending.preferredOccurrence,
                 failedUrl = pending.failedUrl,
                 fromAutoFallback = pending.fromAutoFallback,
                 from = pending.from,

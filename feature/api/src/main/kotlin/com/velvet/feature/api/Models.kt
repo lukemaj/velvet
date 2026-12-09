@@ -1,5 +1,6 @@
 package com.velvet.feature.api
 
+import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.StreamSource
 
 enum class TitleKind(val label: String) { Movie("Movie"), Series("Series") }
@@ -118,6 +119,8 @@ data class SourceOption(
     val seeders: Int? = null,
     /** Stable non-URL identity hash so refreshing an expired direct URL finds the same source after reordering. */
     val refreshKey: String? = null,
+    /** External subtitle tracks advertised by addons for this stream. */
+    val externalSubtitles: List<ExternalSubtitle> = emptyList(),
 ) {
     /** The size as the source list shows it. Empty when unknown. */
     val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()
