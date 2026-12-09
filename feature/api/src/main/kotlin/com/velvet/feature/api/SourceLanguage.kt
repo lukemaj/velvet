@@ -53,13 +53,14 @@ private val SUBTITLE_MARKER = Regex(
 )
 
 // Explicit `Audio: ...` sections where flags, 2-letter/3-letter codes, and full names are audio.
+// Uses horizontal whitespace `[ \t]` only so a section never crosses a line break.
 private val AUDIO_SECTION = Regex(
-    """(?i)(?<![\p{L}\d])audio\s*[:=]\s*([^|\n\r•·\x{1F4BE}\x{1F464}\u2699]+)""",
+    """(?i)(?<![\p{L}\d])audio[ \t]*[:=][ \t]*([^|\n\r•·\x{1F4BE}\x{1F464}\u2699]+)""",
 )
 
 // Explicit `Dual-Audio` / `Multi-Audio` headers followed immediately by audio language tokens/flags.
 private val EXPLICIT_AUDIO_LIST_HEADER = Regex(
-    """(?i)(?<![\p{L}\d])(?:dual|multi)[\s._-]*audio(?![\p{L}\d])""",
+    """(?i)(?<![\p{L}\d])(?:dual|multi)[ \t._-]*audio(?![\p{L}\d])""",
 )
 
 // `MULTi` header that may introduce an explicit audio list (`MULTi: JPN, ENG`, `MULTi.JPN-ENG`).
@@ -159,8 +160,23 @@ private val BOUNDED_WORD = Regex("""(?<![\p{L}\d])([\p{L}]+)(?![\p{L}\d])""")
 private const val LIST_SEPARATORS = " \t._-/+,:=(" + "["
 
 /**
+ * Parses each stream metadata field (`addonName`, `name`, `description`, `filename`) on its own
+ * and unions the results, so a subtitle marker or `Audio:` section in one field never suppresses
+ * or bleeds into another field.
+ */
+fun parseSourceLanguages(vararg fields: String?): Set<String> {
+    val found = LinkedHashSet<String>()
+    for (field in fields) {
+        if (!field.isNullOrBlank()) {
+            found.addAll(parseSourceLanguages(field))
+        }
+    }
+    return found
+}
+
+/**
  * Conservatively extracts explicit audio languages (normalized ISO 639-1, Norwegian unified as
- * `"no"`) from a source's addon name, stream title, description, and filename.
+ * `"no"`) from a single source metadata field (addon name, stream title, description, or filename).
  *
  * When a release name or description contains any subtitle marker (`SUB`, `SUBS`, `Subtitles`,
  * `EngSub`, `Multi-Subs`, `VOSTFR`, etc.), bare language tokens and flags are ambiguous and do

@@ -459,4 +459,53 @@ class SourceRankingTest {
             ),
         )
     }
+
+    @Test
+    fun perFieldSubtitleMarkerAndLineBreakBoundaries() {
+        data class Case(val label: String, val fields: List<String?>, val expected: Set<String>)
+        val cases = listOf(
+            Case(
+                "Subs in description does not hide JPN in filename",
+                listOf("Torrentio", "Torrentio 1080p", "Show.S01E01\nSubs: EN", "Show.S01E01.1080p.JPN.mkv"),
+                setOf("ja"),
+            ),
+            Case(
+                "Subs in description does not hide RUS in filename",
+                listOf("Torrentio", "Torrentio 4K", "Show.S01E01\nSubs: EN", "Show.S01E01.2160p.RUS.mkv"),
+                setOf("ru"),
+            ),
+            Case(
+                "Audio section in description does not bleed into IT filename",
+                listOf("Torrentio", "Torrentio 1080p", "Movie\nAudio: RUS", "IT.2017.1080p.mkv"),
+                setOf("ru"),
+            ),
+            Case(
+                "Audio section stops at line break before IT on next line",
+                listOf("Movie\nAudio:\nIT.2017.1080p.mkv"),
+                emptySet(),
+            ),
+            Case(
+                "single field ENG.Sub + JP flag never counts en as audio",
+                listOf("Anime.S01E01.1080p.ENG.Sub\n🇯🇵"),
+                emptySet(),
+            ),
+            Case(
+                "single field ENG.SUB + JPN never counts en as audio",
+                listOf("Anime.S01E01.1080p.ENG.SUB\nJPN"),
+                emptySet(),
+            ),
+            Case(
+                "single field RUS.Sub + JP flag never counts ru as audio",
+                listOf("Anime.S01E01.1080p.RUS.Sub\n🇯🇵"),
+                emptySet(),
+            ),
+            Case("ENG.HardSub is unmarked", listOf("ENG.HardSub"), emptySet()),
+            Case("HardSub.ENG is unmarked", listOf("HardSub.ENG"), emptySet()),
+            Case("SoftSub.ENG is unmarked", listOf("SoftSub.ENG"), emptySet()),
+            Case("RUS.HardSub.JPN is unmarked", listOf("RUS.HardSub.JPN"), emptySet()),
+        )
+        for (case in cases) {
+            assertEquals(case.label, case.expected, parseSourceLanguages(*case.fields.toTypedArray()))
+        }
+    }
 }

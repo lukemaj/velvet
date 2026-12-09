@@ -346,7 +346,7 @@ fun streamLabels(text: String, sizeBytes: Long? = null): StreamLabels {
 internal fun AddonStream.toSourceOption(index: Int): SourceOption {
     val text = listOfNotNull(name, description, behaviorHints.filename).joinToString(" ")
     val labels = streamLabels(text, behaviorHints.videoSize)
-    val sourceLangs = parseSourceLanguages(listOfNotNull(addonName, name, description, behaviorHints.filename).joinToString(" "))
+    val sourceLangs = parseSourceLanguages(addonName, name, description, behaviorHints.filename)
     // Nothing recognisable: show the addon's own first line so sources stay tellable apart.
     val fallback = (name ?: description).orEmpty().lineSequence().firstOrNull().orEmpty().trim().take(28)
     return SourceOption(

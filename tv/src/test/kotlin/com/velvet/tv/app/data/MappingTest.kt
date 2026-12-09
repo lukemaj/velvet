@@ -513,4 +513,37 @@ class MappingTest {
         ).toSourceOption(1)
         assertEquals(setOf("ja"), jpnStream.languages)
     }
+
+    @Test
+    fun toSourceOptionParsesAudioLanguagesPerFieldNotJoined() {
+        val jpnWithSubsDesc = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n1080p",
+            description = "Show.S01E01\nSubs: EN",
+            source = StreamSource.RemoteTorrent("c".repeat(40), 0),
+            behaviorHints = com.velvet.core.model.StreamBehaviorHints(filename = "Show.S01E01.1080p.JPN.mkv"),
+        ).toSourceOption(0)
+        assertEquals(setOf("ja"), jpnWithSubsDesc.languages)
+
+        val rusWithSubsDesc = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n4K",
+            description = "Show.S01E01\nSubs: EN",
+            source = StreamSource.RemoteTorrent("d".repeat(40), 0),
+            behaviorHints = com.velvet.core.model.StreamBehaviorHints(filename = "Show.S01E01.2160p.RUS.mkv"),
+        ).toSourceOption(1)
+        assertEquals(setOf("ru"), rusWithSubsDesc.languages)
+
+        val audioDescWithItFilename = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n1080p",
+            description = "Movie\nAudio: RUS",
+            source = StreamSource.RemoteTorrent("e".repeat(40), 0),
+            behaviorHints = com.velvet.core.model.StreamBehaviorHints(filename = "IT.2017.1080p.mkv"),
+        ).toSourceOption(2)
+        assertEquals(setOf("ru"), audioDescWithItFilename.languages)
+    }
 }
