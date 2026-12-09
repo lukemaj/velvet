@@ -50,7 +50,8 @@ object Media3TrackSelection {
                         flaggedCommentary = (format.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
                         flaggedDescribesVideo = (format.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
                         output = if (isPassthrough(format)) AudioOutput.PASSTHROUGH else AudioOutput.DECODED,
-                        isAtmos = format.sampleMimeType == MimeTypes.AUDIO_E_AC3_JOC,
+                        isAtmos = format.sampleMimeType == MimeTypes.AUDIO_E_AC3_JOC ||
+                            format.label?.contains("atmos", ignoreCase = true) == true,
                         channelCount = format.channelCount.coerceAtLeast(0),
                     )
                     C.TRACK_TYPE_TEXT -> text += TextTrackCandidate(

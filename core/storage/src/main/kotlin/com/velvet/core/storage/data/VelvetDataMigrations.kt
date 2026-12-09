@@ -4,17 +4,17 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
- * Adds the viewer's per-series track memory ([SeriesTrackMemoryEntity]) and per-stream subtitle
+ * Adds the viewer's per-title track memory ([TitleTrackMemoryEntity]) and per-stream subtitle
  * timing ([SubtitleOffsetEntity]); every other table is untouched.
  */
 val MIGRATION_2_3: Migration = object : Migration(2, 3) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL(
-            "CREATE TABLE IF NOT EXISTS `series_track_memory` (" +
-                "`seriesId` TEXT NOT NULL, `audioLanguage` TEXT, `subtitleState` TEXT, " +
+            "CREATE TABLE IF NOT EXISTS `title_track_memory` (" +
+                "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `subtitleState` TEXT, " +
                 "`subtitleLanguage` TEXT, `subtitleForced` INTEGER NOT NULL, " +
                 "`subtitleHearingImpaired` INTEGER NOT NULL, `subtitleLabel` TEXT, " +
-                "`updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`seriesId`))",
+                "`updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`titleId`))",
         )
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS `subtitle_offset` (" +

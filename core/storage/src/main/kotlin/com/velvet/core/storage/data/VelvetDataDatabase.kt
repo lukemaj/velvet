@@ -13,7 +13,7 @@ import androidx.room.migration.Migration
  *
  * Schema versioning policy: pre-release versions without a path in [MIGRATIONS] fall back to
  * [RoomDatabase.Builder.fallbackToDestructiveMigration], because those tables hold only caches and
- * queues (credentials live in [SecureCredentialsStore]). Version 3 adds the per-series track memory
+ * queues (credentials live in [SecureCredentialsStore]). Version 3 adds the per-title track memory
  * and per-stream subtitle offsets, which are the viewer's own choices, so they arrive through
  * [MIGRATION_2_3]. Every version bump from 3 on needs an explicit [Migration] from the version
  * before, even one that only touches a cache: without a path the destructive fallback wipes those
@@ -34,7 +34,7 @@ import androidx.room.migration.Migration
         CompletedScrobbleEntity::class,
         ConsumedTraktHistoryEntity::class,
         SyncMetadataEntity::class,
-        SeriesTrackMemoryEntity::class,
+        TitleTrackMemoryEntity::class,
         SubtitleOffsetEntity::class,
     ],
     version = 3,
@@ -51,7 +51,7 @@ abstract class VelvetDataDatabase : RoomDatabase() {
     abstract fun completedScrobbleDao(): CompletedScrobbleDao
     abstract fun consumedTraktHistoryDao(): ConsumedTraktHistoryDao
     abstract fun syncMetadataDao(): SyncMetadataDao
-    abstract fun seriesTrackMemoryDao(): SeriesTrackMemoryDao
+    abstract fun titleTrackMemoryDao(): TitleTrackMemoryDao
     abstract fun subtitleOffsetDao(): SubtitleOffsetDao
 
     companion object {

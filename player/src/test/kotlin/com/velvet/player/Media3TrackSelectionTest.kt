@@ -15,7 +15,6 @@ import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.tracks.AudioChoice
 import com.velvet.core.model.tracks.AudioOutput
-import com.velvet.core.model.tracks.SubtitleMode
 import com.velvet.core.model.tracks.TextChoice
 import com.velvet.core.model.tracks.TrackPreferences
 import com.velvet.core.model.tracks.TrackRef
@@ -29,34 +28,42 @@ import org.robolectric.RobolectricTestRunner
 
 /**
  * Runs the engine's choice through a real [DefaultTrackSelector] for an MKV-like track list:
- * TrueHD 7.1 (default flag, decoded to PCM on this device), E-AC-3 JOC 5.1 (passthrough), a
- * commentary track and English full, SDH and forced subtitles.
+ * TrueHD Atmos 7.1 (default flag, decoded to PCM on this device), E-AC-3 Atmos 5.1 (passthrough),
+ * a commentary track and English SDH, full and forced subtitles.
  */
 @RunWith(RobolectricTestRunner::class)
 class Media3TrackSelectionTest {
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
 
+    // An MKV-like file: Media3's Matroska extractor reports E-AC-3 Atmos as plain audio/eac3, so
+    // Atmos is known only from the label; TrueHD Atmos likewise.
     private val trueHd = Format.Builder().setId("a-truehd").setSampleMimeType(MimeTypes.AUDIO_TRUEHD)
-        .setLanguage("en").setChannelCount(8).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
-    private val joc = Format.Builder().setId("a-joc").setSampleMimeType(MimeTypes.AUDIO_E_AC3_JOC)
-        .setLanguage("en").setChannelCount(6).setLabel("DD+ Atmos").build()
+        .setLanguage("en").setChannelCount(8).setLabel("TrueHD Atmos 7.1").setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+    private val eac3Atmos = Format.Builder().setId("a-eac3").setSampleMimeType(MimeTypes.AUDIO_E_AC3)
+        .setLanguage("en").setChannelCount(6).setLabel("DDP 5.1 Atmos").build()
     private val commentary = Format.Builder().setId("a-commentary").setSampleMimeType(MimeTypes.AUDIO_AC3)
         .setLanguage("en").setChannelCount(2).setLabel("Commentary").build()
-    private val fullSubs = Format.Builder().setId("t-full").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP)
-        .setLanguage("en").build()
     private val sdhSubs = Format.Builder().setId("t-sdh").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP)
         .setLanguage("en").setLabel("English SDH").setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+    private val fullSubs = Format.Builder().setId("t-full").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP)
+        .setLanguage("en").build()
     private val forcedSubs = Format.Builder().setId("t-forced").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP)
         .setLanguage("en").setSelectionFlags(C.SELECTION_FLAG_FORCED).build()
 
-    private val trackGroups = listOf(trueHd, joc, commentary, sdhSubs, fullSubs, forcedSubs)
-        .map { TrackGroup(it.id!!, it) }
+    // Group 3 holds two subtitle tracks, so a pick of its second track exercises a nonzero index.
+    private val trackGroups = listOf(
+        TrackGroup("a-truehd", trueHd),
+        TrackGroup("a-eac3", eac3Atmos),
+        TrackGroup("a-commentary", commentary),
+        TrackGroup("t-en", sdhSubs, fullSubs),
+        TrackGroup("t-forced", forcedSubs),
+    )
     private val tracks = Tracks(
-        trackGroups.map { Tracks.Group(it, false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(false)) },
+        trackGroups.map { g -> Tracks.Group(g, false, IntArray(g.length) { C.FORMAT_HANDLED }, BooleanArray(g.length)) },
     )
 
-    private fun passthrough(format: Format) = format.sampleMimeType in setOf(MimeTypes.AUDIO_E_AC3_JOC, MimeTypes.AUDIO_AC3)
+    private fun passthrough(format: Format) = format.sampleMimeType in setOf(MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_AC3)
 
     private class Renderer(private val type: Int) : RendererCapabilities {
         override fun getName() = "stub-$type"
@@ -79,7 +86,7 @@ class Media3TrackSelectionTest {
             MediaSource.MediaPeriodId(Any()),
             Timeline.EMPTY,
         )
-        return result.selections.map { it?.getFormat(it.getIndexInTrackGroup(0)) }
+        return result.selections.map { it?.getFormat(0) }
     }
 
     @Test
@@ -88,10 +95,11 @@ class Media3TrackSelectionTest {
         assertEquals(listOf(TrackRef(0, 0), TrackRef(1, 0), TrackRef(2, 0)), candidates.audio.map { it.ref })
         val (hd, atmos, comm) = candidates.audio
         assertEquals(AudioOutput.DECODED, hd.output)
-        assertTrue(hd.isDefault && hd.channelCount == 8 && !hd.isAtmos)
+        assertTrue(hd.isDefault && hd.channelCount == 8 && hd.isAtmos)
         assertEquals(AudioOutput.PASSTHROUGH, atmos.output)
-        assertTrue(atmos.isAtmos && atmos.label == "DD+ Atmos")
-        assertEquals("Commentary", comm.label)
+        assertTrue(atmos.isAtmos && atmos.channelCount == 6)
+        assertTrue(!comm.isAtmos && comm.label == "Commentary")
+        assertEquals(listOf(TrackRef(3, 0), TrackRef(3, 1), TrackRef(4, 0)), candidates.text.map { it.ref })
         val (sdh, full, forced) = candidates.text
         assertTrue(sdh.isDefault && !sdh.flaggedForced && sdh.label == "English SDH")
         assertTrue(full.external && !full.flaggedForced)
@@ -102,7 +110,7 @@ class Media3TrackSelectionTest {
     fun unsupportedTracksAreNotCandidates() {
         val partly = Tracks(
             trackGroups.mapIndexed { i, g ->
-                Tracks.Group(g, false, intArrayOf(if (i == 1) C.FORMAT_UNSUPPORTED_SUBTYPE else C.FORMAT_HANDLED), booleanArrayOf(false))
+                Tracks.Group(g, false, IntArray(g.length) { if (i == 1) C.FORMAT_UNSUPPORTED_SUBTYPE else C.FORMAT_HANDLED }, BooleanArray(g.length))
             },
         )
         val audio = Media3TrackSelection.candidates(partly, ::passthrough).audio
@@ -116,42 +124,36 @@ class Media3TrackSelectionTest {
     }
 
     @Test
-    fun defaultTrackSelectorAppliesTheEngineChoice() {
+    fun spokenAudioGetsPassthroughAtmosAndForcedSubtitlesThroughTheSelector() {
         val candidates = Media3TrackSelection.candidates(tracks, ::passthrough)
-        val selection = TrackSelectionEngine.select(
-            candidates.audio,
-            candidates.text,
-            TrackPreferences(audioLanguages = listOf("eng"), subtitleLanguages = listOf("en"), forcedForNativeAudio = false),
-        )
+        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, TrackPreferences())
         assertEquals(AudioChoice.Track(TrackRef(1, 0)), selection.audio)
         assertEquals(TextChoice.Track(TrackRef(4, 0)), selection.text)
 
         val selector = newSelector()
         selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
-        assertEquals(listOf(joc, fullSubs), selectWith(selector))
+        assertEquals(listOf(eac3Atmos, forcedSubs), selectWith(selector))
     }
 
     @Test
-    fun forcedOnlyAndOffReachTheSelector() {
+    fun unspokenAudioGetsFullSubtitlesFromAMultiTrackGroup() {
         val candidates = Media3TrackSelection.candidates(tracks, ::passthrough)
-        val forced = TrackSelectionEngine.select(
-            candidates.audio,
-            candidates.text,
-            TrackPreferences(audioLanguages = listOf("en"), subtitleMode = SubtitleMode.FORCED_ONLY),
-        )
-        val selector = newSelector()
-        selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, forced))
-        assertEquals(listOf(joc, forcedSubs), selectWith(selector))
+        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, TrackPreferences(spokenLanguages = listOf("pl")))
+        assertEquals(TextChoice.Track(TrackRef(3, 1)), selection.text)
 
-        val off = forced.copy(text = TextChoice.Off)
+        val selector = newSelector()
+        selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
+        assertEquals(listOf(eac3Atmos, fullSubs), selectWith(selector))
+
+        val off = selection.copy(text = TextChoice.Off)
         selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, off))
         val picked = selectWith(selector)
-        assertEquals(joc, picked[0])
+        assertEquals(eac3Atmos, picked[0])
         assertNull(picked[1])
 
         // Turning a track back on after Off clears the disabled flag.
-        selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, forced))
-        assertEquals(forcedSubs, selectWith(selector)[1])
+        selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
+        assertEquals(fullSubs, selectWith(selector)[1])
     }
 
     @Test(expected = IllegalArgumentException::class)

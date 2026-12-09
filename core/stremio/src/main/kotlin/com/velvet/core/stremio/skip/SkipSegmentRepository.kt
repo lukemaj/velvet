@@ -1,6 +1,5 @@
 package com.velvet.core.stremio.skip
 
-import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegmentMerger
@@ -13,20 +12,20 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 
 /**
- * Asks every source at once, each under its own [perSourceTimeoutMs], adds the file's own
- * chapters, and merges the lot with [SkipSegmentMerger]. A source that times out or throws
+ * Asks every source at once, each under its own [perSourceTimeoutMs], and merges the answers with
+ * [SkipSegmentMerger]. Container chapters are not read yet: Media3 1.9.0 parses no MKV chapters
+ * (follow-up Issue); the merger already accepts them. A source that times out or throws
  * [SkipSourceException] is reported in [SkipSegments.failedSources] and the others still count.
  */
 class SkipSegmentRepository(
     private val sources: List<SkipSegmentSource>,
     private val perSourceTimeoutMs: Long = 4_000L,
 ) {
-    suspend fun load(query: SkipQuery, chapters: List<ContainerChapter> = emptyList()): SkipSegments = coroutineScope {
+    suspend fun load(query: SkipQuery): SkipSegments = coroutineScope {
         val results = sources.map { source ->
             async { source.source to fetchOrNull(source, query) }
         }.awaitAll()
-        val evidence = SkipSegmentMerger.chapterEvidence(chapters, query.knownDurationMs) +
-            results.flatMap { (_, found) -> found.orEmpty() }
+        val evidence = results.flatMap { (_, found) -> found.orEmpty() }
         SkipSegments(
             segments = SkipSegmentMerger.merge(evidence, query.knownDurationMs),
             failedSources = results.filter { (_, found) -> found == null }.map { it.first }.toSet(),

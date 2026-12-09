@@ -1,16 +1,13 @@
 package com.velvet.core.stremio.skip
 
-import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegment
 import com.velvet.core.model.skip.SkipSegmentType.CREDITS
 import com.velvet.core.model.skip.SkipSegmentType.INTRO
-import com.velvet.core.model.skip.SkipSegmentType.RECAP
 import com.velvet.core.model.skip.SkipSegments
 import com.velvet.core.model.skip.SkipSource
 import com.velvet.core.model.skip.SkipSource.ANI_SKIP
-import com.velvet.core.model.skip.SkipSource.CHAPTERS
 import com.velvet.core.model.skip.SkipSource.INTRO_DB
 import com.velvet.core.model.skip.SkipSource.THE_INTRO_DB
 import kotlinx.coroutines.CompletableDeferred
@@ -68,7 +65,7 @@ class SkipSegmentRepositoryTest {
     }
 
     @Test
-    fun episodeMergesSourcesAndChaptersAndReportsTheFailedOne() = runBlocking {
+    fun episodeMergesSourcesAndReportsTheFailedOne() = runBlocking {
         theIntroDb.respond(200, "theintrodb-episode.json")
         introDb.respond(200, "introdb-untimed.json")
         aniSkip.respond(500)
@@ -80,14 +77,12 @@ class SkipSegmentRepositoryTest {
                 anime = SkipQuery.AnimeEpisode(1, 1),
                 durationMs = 1_400_000,
             ),
-            chapters = listOf(ContainerChapter("Recap", 0), ContainerChapter("Episode", 20_000)),
         )
 
         assertEquals(
             SkipSegments(
                 segments = listOf(
                     SkipSegment(INTRO, 0, 23_346, THE_INTRO_DB),
-                    SkipSegment(RECAP, 0, 20_000, CHAPTERS),
                     SkipSegment(CREDITS, 1_332_115, 1_400_000, THE_INTRO_DB),
                 ),
                 failedSources = setOf(ANI_SKIP),

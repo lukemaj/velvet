@@ -1,23 +1,24 @@
 package com.velvet.core.model.tracks
 
 /**
- * Chooses the audio and subtitle track to start playback with. Rules follow
- * `allecsc/Stremio-Kai` `smart-track-selector/main.lua` (GPL-3.0, @a5a2a37):
+ * Chooses the audio and subtitle track to start playback with, by the rules the user set on
+ * Issue #7 (2026-12-09), which replace the Stremio-Kai rule set:
  *
- * - A per-series choice the viewer made by hand wins over preferences and over the variant rules
- *   (Kai `check_stored_preference`); tracks are matched by language and traits, not by id.
- * - Audio: the first preferred language that has a track; commentary and audio-description tracks
- *   only when that language has nothing else.
- * - Velvet addition (Spec #1): within the chosen language, a track the device can pass through
- *   beats one it must decode to PCM, so passthrough E-AC-3 JOC Atmos wins over TrueHD decoded by
- *   FFmpeg. Then more channels, then Atmos, then the container's default flag, then track order.
- * - Subtitles: [SubtitleMode.OFF] selects none; [SubtitleMode.FORCED_ONLY] selects only a forced
- *   track in the audio's language (Kai `select_forced_sub_only`); [SubtitleMode.PREFERRED_LANGUAGES]
- *   first tries that forced track when [TrackPreferences.forcedForNativeAudio] is on
- *   (Kai `select_forced_sub_for_native`), then full subtitles by language, preferring standard over
- *   SDH over commentary, then embedded over addon subtitles (Kai `is_better_score`).
+ * - A pick the viewer made by hand for this title (series or movie) wins: audio by its language,
+ *   subtitles by label, else by language and forced/SDH traits. A remembered subtitle that this
+ *   file does not have falls through to the rules below rather than to another variant.
+ * - Audio: the first language in [TrackPreferences.audioLanguages] the file offers. With none of
+ *   them present, the language of the file's default track.
+ * - Within that language: passthrough Atmos (E-AC-3 JOC or TrueHD) first, then the most channels,
+ *   then passthrough before decoding to PCM, the default flag and track order. Commentary and
+ *   audio-description tracks are never picked.
+ * - Subtitles, when the audio is in a spoken language (or its language is unknown): off, except a
+ *   forced track in the audio's language (signs, foreign dialogue).
+ * - Otherwise full subtitles in [TrackPreferences.subtitleLanguageByAudio] for that audio language,
+ *   else [TrackPreferences.subtitleLanguage]; when the file has neither, the first spoken language it
+ *   has. Standard before SDH, embedded before addon; commentary never.
  *
- * The result names tracks for the player to select; it never removes tracks from the list.
+ * The result names tracks for Media3's track selector to select; it never removes tracks.
  */
 object TrackSelectionEngine {
 
@@ -25,7 +26,7 @@ object TrackSelectionEngine {
         audio: List<AudioTrackCandidate>,
         text: List<TextTrackCandidate>,
         preferences: TrackPreferences,
-        memory: SeriesTrackMemory? = null,
+        memory: TitleTrackMemory? = null,
     ): TrackSelection {
         val chosenAudio = selectAudio(audio, preferences, memory)
         val audioChoice = chosenAudio?.let { AudioChoice.Track(it.ref) } ?: AudioChoice.PlayerDefault
@@ -33,93 +34,88 @@ object TrackSelectionEngine {
         return TrackSelection(audioChoice, textChoice)
     }
 
-    /** What to remember when the viewer picks [track] by hand. */
+    /** What to remember when the viewer picks subtitle [track] by hand, or turns subtitles off (null). */
     fun rememberSubtitle(track: TextTrackCandidate?): SubtitleMemory =
         if (track == null) {
             SubtitleMemory.Off
         } else {
             SubtitleMemory.Track(
-                language = LanguageCodes.primary(track.language),
+                language = LanguageCodes.normalize(track.language),
                 forced = track.isForced(),
                 hearingImpaired = track.isHearingImpaired(),
                 label = track.label,
             )
         }
 
-    fun rememberAudio(track: AudioTrackCandidate): String? = LanguageCodes.primary(track.language)
+    /** What to remember when the viewer picks audio [track] by hand: its language. */
+    fun rememberAudio(track: AudioTrackCandidate): String? = LanguageCodes.normalize(track.language)
 
     private fun selectAudio(
         tracks: List<AudioTrackCandidate>,
         preferences: TrackPreferences,
-        memory: SeriesTrackMemory?,
+        memory: TitleTrackMemory?,
     ): AudioTrackCandidate? {
-        if (tracks.isEmpty()) return null
+        val eligible = tracks.filter { it.isStandard() }
+        if (eligible.isEmpty()) return null
         val languages = listOfNotNull(memory?.audioLanguage) + preferences.audioLanguages
         for (language in languages) {
-            val pool = tracks.filter { LanguageCodes.same(it.language, language) }
+            val pool = eligible.filter { LanguageCodes.same(it.language, language) }
             if (pool.isNotEmpty()) return bestAudio(pool)
         }
-        // No preferred language present: stay in the language the container marks as default
-        // (or the first standard track's), but still pick the best way to play it.
-        val anchor = tracks.firstOrNull { it.isDefault && it.isStandard() }
-            ?: tracks.firstOrNull { it.isStandard() }
-            ?: tracks.first()
-        val anchorLanguage = LanguageCodes.primary(anchor.language)
-        return bestAudio(tracks.filter { LanguageCodes.primary(it.language) == anchorLanguage })
+        val anchor = eligible.firstOrNull { it.isDefault } ?: eligible.first()
+        val anchorLanguage = LanguageCodes.normalize(anchor.language)
+        return bestAudio(eligible.filter { LanguageCodes.normalize(it.language) == anchorLanguage })
     }
 
-    private fun bestAudio(pool: List<AudioTrackCandidate>): AudioTrackCandidate {
-        val standard = pool.filter { it.isStandard() }.ifEmpty { pool }
-        return standard.minWith(
-            compareBy<AudioTrackCandidate> { it.output != AudioOutput.PASSTHROUGH }
+    private fun bestAudio(pool: List<AudioTrackCandidate>): AudioTrackCandidate =
+        pool.minWith(
+            compareBy<AudioTrackCandidate> { !(it.isAtmos && it.output == AudioOutput.PASSTHROUGH) }
                 .thenByDescending { it.channelCount }
-                .thenBy { !it.isAtmos }
+                .thenBy { it.output != AudioOutput.PASSTHROUGH }
                 .thenBy { !it.isDefault }
                 .thenBy { it.ref },
         )
-    }
 
     private fun selectText(
         tracks: List<TextTrackCandidate>,
         audioLanguage: String?,
         preferences: TrackPreferences,
-        memory: SeriesTrackMemory?,
+        memory: TitleTrackMemory?,
     ): TextChoice {
         when (val remembered = memory?.subtitle) {
             SubtitleMemory.Off -> return TextChoice.Off
             is SubtitleMemory.Track -> rememberedText(tracks, remembered)?.let { return TextChoice.Track(it.ref) }
             null -> Unit
         }
-        val chosen = when (preferences.subtitleMode) {
-            SubtitleMode.OFF -> null
-            SubtitleMode.FORCED_ONLY -> forcedFor(tracks, audioLanguage)
-            SubtitleMode.PREFERRED_LANGUAGES ->
-                (if (preferences.forcedForNativeAudio) forcedFor(tracks, audioLanguage) else null)
-                    ?: preferredText(tracks, preferences.subtitleLanguages)
+        val spokenAudio = LanguageCodes.normalize(audioLanguage) == null ||
+            preferences.spoken.any { LanguageCodes.same(it, audioLanguage) }
+        val chosen = if (spokenAudio) {
+            tracks.filter { it.isForced() && LanguageCodes.same(it.language, audioLanguage) }.preferEmbedded { true }
+        } else {
+            val forAudio = preferences.subtitleLanguageByAudio.entries
+                .firstOrNull { (audio, _) -> LanguageCodes.same(audio, audioLanguage) }?.value
+            fullSubtitles(tracks, listOf(forAudio ?: preferences.subtitleLanguage) + preferences.spoken)
         }
         return chosen?.let { TextChoice.Track(it.ref) } ?: TextChoice.Off
     }
 
     private fun rememberedText(tracks: List<TextTrackCandidate>, memory: SubtitleMemory.Track): TextTrackCandidate? {
         val matching = tracks.filter {
-            LanguageCodes.primary(it.language) == LanguageCodes.primary(memory.language) &&
+            LanguageCodes.normalize(it.language) == LanguageCodes.normalize(memory.language) &&
                 it.isForced() == memory.forced
         }
         val label = memory.label.normalizedLabel()
         return matching.preferEmbedded { label.isNotEmpty() && it.label.normalizedLabel() == label }
-            ?: matching.preferEmbedded { it.isHearingImpaired() == memory.hearingImpaired }
-            ?: matching.preferEmbedded { true }
+            ?: matching.preferEmbedded { it.isHearingImpaired() == memory.hearingImpaired && !it.isCommentary() }
     }
 
-    private fun forcedFor(tracks: List<TextTrackCandidate>, audioLanguage: String?): TextTrackCandidate? =
-        tracks.filter { it.isForced() && LanguageCodes.same(it.language, audioLanguage) }.preferEmbedded { true }
-
-    private fun preferredText(tracks: List<TextTrackCandidate>, languages: List<String>): TextTrackCandidate? {
+    private fun fullSubtitles(tracks: List<TextTrackCandidate>, languages: List<String>): TextTrackCandidate? {
+        val eligible = tracks.filter { !it.isForced() && !it.isCommentary() }
         for (language in languages) {
-            val pool = tracks.filter { !it.isForced() && LanguageCodes.same(it.language, language) }
+            val pool = eligible.filter { LanguageCodes.same(it.language, language) }
             if (pool.isNotEmpty()) {
                 return pool.minWith(
-                    compareBy<TextTrackCandidate> { it.variantRank() }
+                    compareBy<TextTrackCandidate> { it.isHearingImpaired() }
                         .thenBy { it.external }
                         .thenBy { !it.isDefault }
                         .thenBy { it.ref },
@@ -143,15 +139,11 @@ object TrackSelectionEngine {
 
     private fun TextTrackCandidate.isForced(): Boolean = flaggedForced || "forced" in label.normalizedLabel()
 
+    private fun TextTrackCandidate.isCommentary(): Boolean = flaggedCommentary || "commentary" in label.normalizedLabel()
+
     private fun TextTrackCandidate.isHearingImpaired(): Boolean {
         val l = label.normalizedLabel()
         return flaggedHearingImpaired || "sdh" in l || "hearing impaired" in l || "hearing-impaired" in l
-    }
-
-    private fun TextTrackCandidate.variantRank(): Int = when {
-        flaggedCommentary || "commentary" in label.normalizedLabel() -> 2
-        isHearingImpaired() -> 1
-        else -> 0
     }
 
     private fun String?.normalizedLabel(): String = this?.trim()?.lowercase().orEmpty()

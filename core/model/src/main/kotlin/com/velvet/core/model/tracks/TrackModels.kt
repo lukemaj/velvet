@@ -21,7 +21,10 @@ data class AudioTrackCandidate(
     val flaggedCommentary: Boolean = false,
     val flaggedDescribesVideo: Boolean = false,
     val output: AudioOutput = AudioOutput.DECODED,
-    /** Dolby Atmos in E-AC-3 JOC, the only Atmos carriage the track format identifies. */
+    /**
+     * Dolby Atmos (E-AC-3 JOC or TrueHD). Media3 marks only MP4 E-AC-3 JOC by format; for MKV and
+     * TrueHD the adapter reads it from the track label.
+     */
     val isAtmos: Boolean = false,
     val channelCount: Int = 0,
 )
@@ -38,38 +41,31 @@ data class TextTrackCandidate(
     val external: Boolean = false,
 )
 
-enum class SubtitleMode {
-    /** Never select subtitles automatically. */
-    OFF,
-
-    /** Only a forced track in the audio's language (on-screen text, foreign dialogue). */
-    FORCED_ONLY,
-
-    /** Full subtitles in the first preferred language that has them. */
-    PREFERRED_LANGUAGES,
+/** The viewer's language settings (Issue #7, user decision 2026-12-09). */
+data class TrackPreferences(
+    /** Audio languages in priority order: the first one the file offers wins. */
+    val audioLanguages: List<String> = listOf("en", "pl"),
+    /** Languages the viewer speaks; null means the same as [audioLanguages]. */
+    val spokenLanguages: List<String>? = null,
+    /** Subtitles for audio in a language the viewer does not speak. */
+    val subtitleLanguage: String = "en",
+    /** Per audio language, the subtitle language to use instead of [subtitleLanguage] (e.g. "ko" to "en"). */
+    val subtitleLanguageByAudio: Map<String, String> = emptyMap(),
+) {
+    val spoken: List<String> get() = spokenLanguages ?: audioLanguages
 }
 
-data class TrackPreferences(
-    /** Audio languages in priority order (ISO 639-1 or 639-2 codes, or BCP 47 tags). */
-    val audioLanguages: List<String> = emptyList(),
-    /** Subtitle languages in priority order. */
-    val subtitleLanguages: List<String> = emptyList(),
-    val subtitleMode: SubtitleMode = SubtitleMode.PREFERRED_LANGUAGES,
-    /**
-     * In [SubtitleMode.PREFERRED_LANGUAGES], pick a forced track in the audio's language before
-     * full subtitles, so a viewer who understands the audio sees only the translated parts.
-     */
-    val forcedForNativeAudio: Boolean = true,
-)
-
-/** What the viewer last chose by hand for one series. A remembered choice outranks preferences. */
-data class SeriesTrackMemory(
+/**
+ * What the viewer last picked by hand for one title (a series or a movie). A remembered choice wins
+ * over the settings next time.
+ */
+data class TitleTrackMemory(
     val audioLanguage: String? = null,
     val subtitle: SubtitleMemory? = null,
 )
 
 sealed interface SubtitleMemory {
-    /** The viewer turned subtitles off for this series. */
+    /** The viewer turned subtitles off for this title. */
     data object Off : SubtitleMemory
 
     /** Tracks change id between episodes, so a choice is remembered by what it is. */

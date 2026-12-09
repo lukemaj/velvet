@@ -25,16 +25,27 @@ object LanguageCodes {
         putAll(bibliographic)
     }
 
-    /** The comparable primary language, or null for a missing or undetermined tag. */
-    fun primary(tag: String?): String? {
-        val subtag = tag?.trim()?.lowercase()?.split('-', '_')?.firstOrNull()
-        if (subtag.isNullOrEmpty() || subtag in undetermined) return null
-        val iso1 = if (subtag.length == 3) terminologyToIso1[subtag] ?: subtag else subtag
-        return legacy[iso1] ?: iso1
+    private data class Tag(val language: String, val script: String?)
+
+    private fun parse(tag: String?): Tag? {
+        val subtags = tag?.trim()?.lowercase()?.split('-', '_').orEmpty()
+        val first = subtags.firstOrNull()
+        if (first.isNullOrEmpty() || first in undetermined) return null
+        val iso1 = if (first.length == 3) terminologyToIso1[first] ?: first else first
+        val script = subtags.drop(1).firstOrNull { it.length == 4 && it.all(Char::isLetter) }
+        return Tag(legacy[iso1] ?: iso1, script)
     }
 
+    /**
+     * The comparable form: the ISO 639-1 language plus a script when the tag names one
+     * ("eng" and "en-US" give "en", "zh-Hant-TW" gives "zh-hant"), or null when undetermined.
+     */
+    fun normalize(tag: String?): String? = parse(tag)?.let { t -> t.script?.let { "${t.language}-$it" } ?: t.language }
+
+    /** Same language; a script, when both name one, must match too (Simplified vs Traditional). */
     fun same(left: String?, right: String?): Boolean {
-        val l = primary(left) ?: return false
-        return l == primary(right)
+        val l = parse(left) ?: return false
+        val r = parse(right) ?: return false
+        return l.language == r.language && (l.script == null || r.script == null || l.script == r.script)
     }
 }
