@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.12] - 2026-12-09
+
+### Changed
+
+- Resume saves start at the current source's first visible frame, so a start position is never saved over the real record
+
 ## [0.1.11] - 2026-12-09
 
 ### Changed

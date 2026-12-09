@@ -226,4 +226,40 @@ class ControllerWiringTest {
         // One bump retiring the failing player before the restart, one for the rebuild's release.
         assertEquals(before + 2, controller.playerGenerationForTest)
     }
+
+    @Test
+    fun nothingIsSavedBeforeTheFirstVisibleFrameThenSavesStampNow() {
+        // Saved on another source at 44:00; this open asks for 10:00 (as if source B's record won).
+        val store = PlaybackResumeStore(db.playbackResumeDao())
+        val other = com.velvet.core.model.PlaybackResumeRecord(
+            contentKey = "wiring", source = StreamSource.DirectHttp("http://127.0.0.1:9/a.mp4"),
+            positionMs = 2_640_000L, durationMs = 3_000_000L, updatedAtMs = 1L,
+        )
+        kotlinx.coroutines.runBlocking { store.save(other) }
+        started(request())
+        controller.seekTo(600_000L) // the player holds a start position, but no picture yet
+
+        controller.onStop() // Home before any frame was shown
+        Thread.sleep(300)
+        idle()
+        assertEquals("record untouched", other, kotlinx.coroutines.runBlocking { store.get("wiring") })
+
+        // After the first visible frame, saves are stamped now.
+        started(request())
+        controller.seekTo(600_000L)
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        controller.onHardwareFrameRendered(controller.playerGenerationForTest, System.nanoTime())
+        idle()
+        val before = System.currentTimeMillis()
+        controller.onStop()
+        val deadline = System.currentTimeMillis() + 5_000L
+        var saved = kotlinx.coroutines.runBlocking { store.get("wiring") }
+        while (saved?.updatedAtMs == 1L && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+            idle()
+            saved = kotlinx.coroutines.runBlocking { store.get("wiring") }
+        }
+        assertEquals(600_000L, saved?.positionMs)
+        assertTrue("stamped now", (saved?.updatedAtMs ?: 0L) >= before)
+    }
 }

@@ -170,6 +170,12 @@ class VelvetPlayerController(
     private var audioPlayoutStartNs: Long = -1L
     private var revealTimeoutRunnable: Runnable? = null
     private var windowStartNs: Long = -1L
+    /**
+     * Resume saves start at the current source's first visible frame. Before it the player only
+     * holds the requested start position, and saving that with a fresh timestamp would overwrite
+     * the real record (for example a longer position saved on another source).
+     */
+    private var resumeSaveArmed: Boolean = false
     private var windowClosedNs: Long = -1L
     private var startupTimelineLogged: Boolean = false
     private var coveredAfterFirstFrameMs: Double = -1.0
@@ -227,6 +233,7 @@ class VelvetPlayerController(
         }
 
         override fun videoVisible(visibleNs: Long) {
+            resumeSaveArmed = true
             // First moment video is on screen after the reveal (monotonic clock, as logcat -v monotonic).
             logRedacted(
                 "VIDEO_VISIBLE fixture=${currentRequest?.fixtureId} visibleMonoS=${TelemetryNumbers.fixed(visibleNs / 1e9, 3)} " +
@@ -726,6 +733,7 @@ class VelvetPlayerController(
     }
 
     private fun persistResumePositionNow(): Long? {
+        if (!resumeSaveArmed) return null
         val req = currentRequest ?: return null
         val exo = player ?: return null
         val pos = exo.currentPosition.coerceAtLeast(0L)
@@ -989,6 +997,7 @@ class VelvetPlayerController(
         windowClosed = false
         windowStartNs = -1L
         windowClosedNs = -1L
+        resumeSaveArmed = false
         tailCompleted = false
         lastSubtitleTrackAutoSelected = false
         lastAudioTrackAutoSelected = false
