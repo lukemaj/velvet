@@ -26,6 +26,7 @@ set -euo pipefail
 #   TARGET_BUFFER_MB=<int>         (default 0 -> formula default)
 #   SHOW_HUD=true|false            (default false during clean bench runs)
 #   OUT_DIR=<dir>                  (optional local output dir outside git)
+#   CAPTURE_POST_WINDOW_PNG=0|1    (optional post-window screencap into OUT_DIR)
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG="com.velvet.tv.debug"
@@ -42,12 +43,31 @@ WINDOW_AFTER_LAST_SEEK="${WINDOW_AFTER_LAST_SEEK:-false}"
 SELF_CHECK_INJECT_GAP_MS="${SELF_CHECK_INJECT_GAP_MS:-0}"
 TARGET_BUFFER_MB="${TARGET_BUFFER_MB:-0}"
 SHOW_HUD="${SHOW_HUD:-false}"
-TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 90))"
+TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
 
 "$SCRIPT_DIR/check-tv-idle.sh"
 
+TMP_LOG="$(mktemp)"
+TMP_INT_LOG="$(mktemp)"
+LOG_PID=""
+INT_PID=""
+cleanup() {
+  [[ -n "$LOG_PID" ]] && kill "$LOG_PID" 2>/dev/null || true
+  [[ -n "$INT_PID" ]] && kill "$INT_PID" 2>/dev/null || true
+  rm -f "$TMP_LOG" "$TMP_INT_LOG"
+}
+trap cleanup EXIT
+
 adb -s "$TV_ADB" shell am force-stop "$PKG" || true
 adb -s "$TV_ADB" logcat -c
+
+# Stream key tags so noisy system logs cannot rotate out Velvet or HDR/Dolby events on long runs.
+adb -s "$TV_ADB" logcat -v time VelvetTelemetry:I DolbyModule:D PictureManager2:D DispService:I THAL_Video:I '*:S' > "$TMP_LOG" 2>/dev/null &
+LOG_PID=$!
+
+# Stream interference and GC lines via single-process native logcat -e (cleanly killable, no pipeline hang).
+adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|velvet\.tv\.debug.*GC|system_server.*GC' > "$TMP_INT_LOG" 2>/dev/null &
+INT_PID=$!
 
 CMD=(adb -s "$TV_ADB" shell am start -W -n "$ACTIVITY"
   --es fixture_id "$FIXTURE_ID"
@@ -84,8 +104,10 @@ WINDOW_CLOSED_SEEN=0
 BENCH_DONE_SEEN=0
 SF_SUMMARY=""
 AUDIO_HAL_SUMMARY=""
+MEDIA_METRICS_SUMMARY=""
+INTERFERENCE_REPORT=""
+CONTAMINATED=0
 
-# Poll logcat lightly (no dumpsys during scored window!).
 while true; do
   NOW_TS="$(date +%s)"
   ELAPSED="$((NOW_TS - START_TS))"
@@ -94,17 +116,21 @@ while true; do
     break
   fi
 
-  LOGS="$(adb -s "$TV_ADB" logcat -d -s VelvetTelemetry:I 2>/dev/null || true)"
-  if [[ "$WINDOW_CLOSED_SEEN" -eq 0 ]] && echo "$LOGS" | grep -q "WINDOW_CLOSED fixture=${FIXTURE_ID}"; then
+  if [[ "$WINDOW_CLOSED_SEEN" -eq 0 ]] && grep -q "WINDOW_CLOSED fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
     WINDOW_CLOSED_SEEN=1
-    echo "WINDOW_CLOSED observed at +${ELAPSED}s; running post-window tail checks."
+    echo "WINDOW_CLOSED observed at +${ELAPSED}s; checking interference and running post-window tail checks."
 
-    # Check interference BEFORE our own post-window dumps/captures.
-    "$SCRIPT_DIR/check-interference.sh" || echo "WARNING: Run contaminated by external interference; must repeat."
+    # Stop interference stream BEFORE our own post-window dumps/captures so we never self-contaminate.
+    kill "$INT_PID" 2>/dev/null || true
+    wait "$INT_PID" 2>/dev/null || true
+    INT_PID=""
+    CONTAMINATED=0
+    INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
 
-    # Post-window tail checks (safe after scored window closes).
-    SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | grep -iE 'dataspace|hdr|dolby|MTK_DTV|SurfaceView' | head -n 30 || true)"
-    AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | grep -iE 'AUDIO_FORMAT_|underrun|xrun|Output thread|HAL format' | head -n 25 || true)"
+    SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk '/SurfaceView\[com\.velvet\.tv\.debug.*\(BLAST\)/{p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
+    # Secondary drop cross-check required by the spec; post-window only, never inside the scored window.
+    MEDIA_METRICS_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.metrics' 2>/dev/null | LC_ALL=C grep -E 'android.media.mediacodec\.(frames-rendered|frames-dropped|codec|mime)' | tail -n 8 || true)"
+    AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | LC_ALL=C awk '/^Output thread/{p=25} p>0{print;p--}' | LC_ALL=C grep -iE 'Output thread|HAL format|Processing format|Standby:|underrun|xrun|Frames written' | head -n 25 || true)"
 
     if [[ -n "${OUT_DIR:-}" && "${CAPTURE_POST_WINDOW_PNG:-0}" == "1" ]]; then
       mkdir -p "$OUT_DIR"
@@ -112,11 +138,15 @@ while true; do
     fi
   fi
 
-  if echo "$LOGS" | grep -q "BENCH_COMPLETE fixture=${FIXTURE_ID}"; then
+  if grep -q "BENCH_COMPLETE fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
     BENCH_DONE_SEEN=1
     break
   fi
-  if echo "$LOGS" | grep -q "PLAYER_ERROR fixture=${FIXTURE_ID}"; then
+  if grep -q "BENCH_INCOMPLETE fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
+    echo "BENCH_INCOMPLETE: scored window ended before its configured duration (fixture=${FIXTURE_ID})." >&2
+    break
+  fi
+  if grep -q "PLAYER_ERROR fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null; then
     echo "PLAYER_ERROR observed for fixture=${FIXTURE_ID}" >&2
     break
   fi
@@ -125,24 +155,37 @@ done
 
 # Single end-of-run dumpsys meminfo call only (never mid-run).
 MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo ${PKG}" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
-MEDIA_METRICS="$(adb -s "$TV_ADB" shell 'dumpsys media.metrics' 2>/dev/null | grep -E 'codec|frames-dropped|freeze-count' | tail -n 10 || true)"
+CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b | grep ${PKG}" 2>/dev/null | head -n 1 || true)"
 TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
+TELEMETRY_SUMMARY_LINE="$(grep "SUMMARY fixture=${FIXTURE_ID}" "$TMP_LOG" 2>/dev/null | tail -n 1 || true)"
+HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
 
-echo "=== SANITIZED RESULT: ${FIXTURE_ID} ==="
+echo "=== LOCAL RESULT (not sanitized; aggregate before publishing): ${FIXTURE_ID} ==="
 echo "MEMINFO: ${MEMINFO_LINE}"
+echo "CPU_TAIL: ${CPU_LINE}"
+echo "${INTERFERENCE_REPORT}"
+echo "SUMMARY_LINE: ${TELEMETRY_SUMMARY_LINE}"
 echo "TELEMETRY_JSON:"
 echo "$TELEMETRY_JSON"
+echo "HDR_SYSTEMUI_SUMMARY:"
+echo "$HDR_SYS_SUMMARY"
 echo "AUDIO_HAL_TAIL:"
 echo "$AUDIO_HAL_SUMMARY"
 echo "SURFACEFLINGER_TAIL:"
 echo "$SF_SUMMARY"
-echo "MEDIA_METRICS_SECONDARY:"
-echo "$MEDIA_METRICS"
+echo "MEDIA_METRICS_TAIL:"
+echo "${MEDIA_METRICS_SUMMARY:-}"
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
   printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
+  # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
+  grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
 fi
 
 adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+if [[ "$CONTAMINATED" -eq 1 ]]; then
+  echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
+  exit 3
+fi
 [[ "$BENCH_DONE_SEEN" -eq 1 ]]

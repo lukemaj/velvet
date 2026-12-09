@@ -5,6 +5,7 @@ import com.velvet.core.model.StreamSource
 import com.velvet.core.model.TelemetryRedactor
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -48,7 +49,7 @@ class RemoteServerException(
  * Stremio/stremio-video `src/withStreamingServer/createTorrent.js` @cba59fe.
  */
 class RemoteStreamingServerClient(
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = defaultHttpClient(),
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) {
     suspend fun resolveTorrent(
@@ -257,5 +258,12 @@ class RemoteStreamingServerClient(
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val PEER_SEARCH_MIN = 40
         const val PEER_SEARCH_MAX = 200
+
+        fun defaultHttpClient(): OkHttpClient =
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .build()
     }
 }
