@@ -357,4 +357,36 @@ class ControllerEngineTest {
         assertEquals(65 * minute, engine.startMeasuredMs)
         engine.release()
     }
+
+    @Test
+    fun aPlaceTakenFromARecordIsWrittenDownAsOldAsThatRecord() = runTest(UnconfinedTestDispatcher()) {
+        val key = resumeKey("movie:fixture", stream, null)
+        // This TV left the video at 44:00 on this source, at a time on record.
+        PlaybackResumeStore(rows).save(PlaybackResumeRecord(key, stream, positionMs = 44 * minute, durationMs = 65 * minute, updatedAtMs = 5_000L, lastResolvedUrl = null))
+        // The play is opened with nothing from the account, older still.
+        val engine = engine(Stub(), startMs = 0L, start = EngineStart.Opening(SavedPosition(0L, updatedAtMs = 1_000L)))
+        runCurrent()
+        assertEquals(44 * minute, engine.awaitStart())
+        assertEquals(5_000L, engine.startRecordAtMs)
+        val written = PlaybackResumeStore(rows).get(key)!!
+        assertEquals(44 * minute, written.positionMs)
+        assertEquals("choosing the place did not make it newer", 5_000L, written.updatedAtMs)
+        engine.release()
+
+        // A source with no record of its own starts from the account's, and is as old as that.
+        rows.clear()
+        val bare = engine(Stub(), startMs = 0L, start = EngineStart.Opening(SavedPosition(0L, updatedAtMs = 1_000L)))
+        runCurrent()
+        assertEquals(1_000L, bare.startRecordAtMs)
+        assertEquals(1_000L, PlaybackResumeStore(rows).get(key)!!.updatedAtMs)
+        bare.release()
+
+        // A play under way is where it is now.
+        rows.clear()
+        val before = System.currentTimeMillis()
+        val carrying = engine(Stub(), startMs = 0L, start = EngineStart.Continuing(44 * minute))
+        runCurrent()
+        assertTrue(PlaybackResumeStore(rows).get(key)!!.updatedAtMs >= before)
+        carrying.release()
+    }
 }

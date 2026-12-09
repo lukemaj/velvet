@@ -66,6 +66,9 @@ class PlayerStartReportTest {
 
         /** The length measured with the record this engine found to start from. */
         override var startMeasuredMs = 0L
+
+        /** When that record was saved. */
+        override var startRecordAtMs = 0L
         override val durationMs get() = measuredDurationMs.takeIf { it > 0L } ?: catalogMs
         override val decodingToPcm: Boolean? = null
         /** The player has buffered enough to play. That is not yet a picture. */
@@ -1434,7 +1437,8 @@ class PlayerStartReportTest {
         )
         runCurrent()
         engines.single().startMeasuredMs = 65 * minute
-        engines.single().decided.complete(65 * minute - 4_000L)
+        // Six seconds before the end: a place a play may be opened at, and ten seconds on is past the end.
+        engines.single().decided.complete(65 * minute - 6_000L)
         runCurrent()
         state.onRemoteKey(RemoteKey.FastForward)
         assertEquals(listOf(65 * minute), engines.single().seeks)
@@ -1501,5 +1505,74 @@ class PlayerStartReportTest {
         state.onStop()
         state.onStart()
         assertEquals("not weighed against that record: the jump is the viewer's", EngineStart.Continuing(10 * minute + 10_000L), starts.last())
+    }
+
+    @Test
+    fun thePlaceAnEngineChoseIsAsOldAsTheRecordItCameFrom() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        // Episode 1 was left at 44:00 on source A, and this TV has that on record for A. The
+        // account has since moved on to episode 2, so it holds no place for episode 1.
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            film.id, null, null, 1, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        // Source B has no record of its own. It starts from the account's nothing, saved long ago.
+        engines.single().startRecordAtMs = 1_000L
+        engines.single().decided.complete(0L)
+        runCurrent()
+        // B fails before any picture, and the viewer picks A.
+        engines.single().error = "ERROR_CODE_IO_UNSPECIFIED"
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+
+        // A opens the play with what B started from, as old as it was: A's own record of
+        // 44:00, saved since, is the newer one. Stamped now, B's nothing would have won.
+        assertEquals(EngineStart.Opening(SavedPosition(0L, updatedAtMs = 1_000L)), starts.last())
+    }
+
+    @Test
+    fun comingBackAfterTheStreamHadEndedGoesOnAsAfterAnyEnd() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90).copy(bingeGroup = "relay-4k"), torrent("b", 40))
+        val state = PlayerState(
+            "series:fixture", 1, 1, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        watchedTo(state, engines.single(), 65 * minute)
+        // The episode has run to its end. Before the screen has acted on that, Home is pressed.
+        engines.single().ended = true
+        state.onStop()
+        assertEquals("the stop settles the episode at its end", 65 * minute to 65 * minute, reports.last().let { it.positionMs to it.durationMs })
+
+        state.onStart()
+        runCurrent()
+        assertEquals("the stream is not started over at its end", 1, engines.size)
+        assertNull(state.failure)
+        assertEquals("the next episode follows, as after any end", listOf("next s1 e2"), asked)
+    }
+
+    @Test
+    fun comingBackToAStreamThatHadNotEndedStartsItOver() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            "series:fixture", 1, 1, 0, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        watchedTo(state, engines.single(), 44 * minute)
+        state.onStop()
+        state.onStart()
+        assertEquals(2, engines.size)
+        assertEquals(emptyList<String>(), asked)
     }
 }

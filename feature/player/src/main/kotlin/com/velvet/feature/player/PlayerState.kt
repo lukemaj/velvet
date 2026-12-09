@@ -286,7 +286,10 @@ class PlayerState(
             // back at the older one. Only the engine that opens the play has that choice: one
             // that carries the play on was told where it is. And a jump the viewer made while
             // it was choosing stands.
-            if (opensPlay && !handedIn.byViewer) handedIn = SavedPosition(chosen, System.currentTimeMillis(), measuredMs = started.startMeasuredMs)
+            // The place it chose is as old as the record it came from. Only a jump the viewer
+            // makes is of now; a choice stamped now would outrank the record another source
+            // has for this video, and send the viewer who picks that source back to the start.
+            if (opensPlay && !handedIn.byViewer) handedIn = SavedPosition(chosen, started.startRecordAtMs, measuredMs = started.startMeasuredMs)
             if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
         }
     }
@@ -534,8 +537,13 @@ class PlayerState(
             tryNextSource(mayTryAnother = !viewerChose)
             return
         }
-        advancing = true
         report(PlaybackMoment.Finished)
+        afterTheEnd()
+    }
+
+    // What follows the end of a title: the next episode of the same release, or leaving.
+    private fun afterTheEnd() {
+        advancing = true
         val loaded = item
         val played = source
         val s = season
@@ -712,11 +720,16 @@ class PlayerState(
     val chooseSourceLabel: String get() = if ((item?.sources?.size ?: 0) > 1) "Choose another source" else "Try this source again"
 
     private var stoppedAt: SavedPosition? = null
+    private var endedWhileLeaving = false
 
     fun onStop() {
         started = false
         val e = engine ?: return
         stoppedAt = carried()
+        // The stream had played to its end, and the app was left before that was acted on.
+        // The stop reported below settles the title where it stands, at its end.
+        val length = e.measuredDurationMs
+        endedWhileLeaving = e.hasPlayed && (e.ended || (length > 0L && e.positionMs() >= length))
         announceJob?.cancel()
         if (sessionOpen) report(PlaybackMoment.Stopped)
         e.onStop()
@@ -734,6 +747,14 @@ class PlayerState(
         }
         val from = stoppedAt ?: return
         stoppedAt = null
+        if (endedWhileLeaving) {
+            // Nothing is left to play. Starting the stream over at its end would only end it
+            // again without a picture, which reads as a source that failed. The title was
+            // finished: go on as after any end.
+            endedWhileLeaving = false
+            if (!advancing) afterTheEnd()
+            return
+        }
         if (engine?.endsOnStop == true) {
             startEngine(loaded, from)
             // The stream starts over playing. A Pause from before the app was left is over.

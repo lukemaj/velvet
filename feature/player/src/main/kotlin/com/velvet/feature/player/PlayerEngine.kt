@@ -51,6 +51,14 @@ interface PlayerEngine {
      */
     val startMeasuredMs: Long
 
+    /**
+     * When the record this engine starts from was saved. The place an engine
+     * chose is as old as the record it came from: choosing it does not make it
+     * newer than another source's record. Zero when it started from none.
+     * Known once [awaitStart] has returned.
+     */
+    val startRecordAtMs: Long
+
     /** True or false once the audio path is known; null before, or when it cannot be known. */
     val decodingToPcm: Boolean?
 
@@ -98,6 +106,7 @@ interface VideoOutput {
 class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : PlayerEngine {
     override val measuredDurationMs: Long get() = durationMs
     override val startMeasuredMs: Long = 0L
+    override val startRecordAtMs: Long = 0L
     override var playing by mutableStateOf(true)
         private set
     override var ended by mutableStateOf(false)
@@ -298,6 +307,8 @@ class ControllerEngine(
     override val measuredDurationMs: Long get() = reportedDurationMs
     override var startMeasuredMs: Long = 0L
         private set
+    override var startRecordAtMs: Long = 0L
+        private set
 
     // A jump asked for before the player can take it. It is where the viewer wants to be, so
     // it is the position this engine gives until the player is ready and is sent there.
@@ -338,7 +349,9 @@ class ControllerEngine(
                         null
                     }
                     val mine = local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs) }
-                    startMeasuredMs = newerRecord(mine, start.saved)?.measuredMs ?: 0L
+                    val chosen = newerRecord(mine, start.saved)
+                    startMeasuredMs = chosen?.measuredMs ?: 0L
+                    startRecordAtMs = chosen?.updatedAtMs ?: 0L
                     startPosition(mine, start.saved)
                 }
             }
@@ -353,7 +366,12 @@ class ControllerEngine(
                     PlaybackResumeRecord(
                         contentKey = contentKey, source = withoutCredentials(stream), positionMs = jumpedTo ?: startAt,
                         // Only a length read from the stream is kept. None has been yet.
-                        durationMs = 0L, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
+                        durationMs = 0L,
+                        // A place taken from a record is as old as that record: writing it down
+                        // here does not make it newer than what another source has on record.
+                        // A jump the viewer made, and the place a play under way stands at, are of now.
+                        updatedAtMs = if (jumpedTo == null && start is EngineStart.Opening) startRecordAtMs else System.currentTimeMillis(),
+                        lastResolvedUrl = null,
                     ),
                 )
             } catch (e: CancellationException) {
