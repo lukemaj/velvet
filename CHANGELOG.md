@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.32] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 19 test follow-ups: assert onPlayerRebuilt resets backward-jump baseline on PCM rebuild and attach MkvRetryTest AnalyticsListener before idle()
+
 ## [0.1.31] - 2026-12-09
 
 ### Changed

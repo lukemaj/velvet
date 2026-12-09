@@ -388,7 +388,6 @@ class MkvRetryTest {
                 telemetryEnabled = false,
             ),
         )
-        shadowOf(Looper.getMainLooper()).idle()
         val exo = controller.playerForTest!!
         exo.addListener(object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
@@ -406,6 +405,7 @@ class MkvRetryTest {
                 loadErrors += loadError
             }
         })
+        shadowOf(Looper.getMainLooper()).idle()
         waitFor {
             error != null || (
                 exo.duration > 0L &&

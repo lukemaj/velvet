@@ -459,7 +459,7 @@ class ControllerWiringTest {
     @Test
     fun httpGetCountsAccumulateAcrossAPcmRetryRebuildAndResetOnNewStart() {
         started(request(id = "run1"))
-        controller.transferListenerForTest!!.recordOpen(excluded = false, position = 0L)
+        controller.transferListenerForTest!!.recordOpen(excluded = false, position = 500_000L)
         assertEquals(1, controller.buildTelemetryReport().httpSummary.steadyStateOpens)
 
         val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
@@ -470,6 +470,15 @@ class ControllerWiringTest {
         val afterRebuild = controller.buildTelemetryReport().httpSummary
         assertEquals("steady GET before PCM retry survives rebuild", 1, afterRebuild.steadyStateOpens)
         assertEquals("total GETs accumulate across PCM retry", 1, afterRebuild.totalOpens)
+
+        // A steady open at a lower offset on the rebuilt player must not be miscounted as a
+        // backward jump against the retired player's lastEndOffsetBytes (500_000L).
+        controller.transferListenerForTest!!.recordOpen(excluded = false, position = 10_000L)
+        assertEquals(
+            "onPlayerRebuilt resets lastEndOffsetBytes so rebuilt player has no false backward jump",
+            0,
+            controller.buildTelemetryReport().httpSummary.backwardJumps,
+        )
 
         // A new bench run resets GET counts.
         started(request(id = "run2"))
