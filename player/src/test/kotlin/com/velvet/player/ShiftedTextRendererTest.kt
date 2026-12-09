@@ -48,6 +48,9 @@ class ShiftedTextRendererTest {
         private var formatSent = false
         private var next = 0
 
+        /** Samples starting after this are not loaded yet (the player buffers ahead, not to the end). */
+        var bufferedUntilUs = Long.MAX_VALUE
+
         fun seekTo(positionUs: Long) {
             next = samples.indexOfFirst { s -> s.durationMs == null || (s.startMs + s.durationMs) * 1000 > positionUs }
                 .let { if (it < 0) samples.size else it }
@@ -67,6 +70,7 @@ class ShiftedTextRendererTest {
                 buffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
                 return C.RESULT_BUFFER_READ
             }
+            if (samples[next].startMs * 1000 > bufferedUntilUs) return C.RESULT_NOTHING_READ
             val sample = samples[next++]
             val bytes = encoder.encode(
                 if (sample.text.isEmpty()) emptyList() else listOf(Cue.Builder().setText(sample.text).build()),
@@ -287,6 +291,43 @@ class ShiftedTextRendererTest {
         switchTo(english, CuesStream(english, srt).apply { seekTo(3_500_000) }, 3_500)
         renderer.render(3_500_000, 0)
         assertEquals(listOf("A", "B"), output.onScreen)
+    }
+
+    @Test
+    fun aLongPgsTrackStaysUnderTheCapAndASeekBackShowsTheRedeliveredCue() {
+        // 20 minutes of 1 s bitmap-sized cues (4 KB each, 4.8 MB in all) against a 64 KB cap.
+        val payload = "x".repeat(4_000)
+        val long = (0 until 1_200).map { Sample("S$it $payload", it * 1_000L, 1_000) }
+        val output = RecordingOutput()
+        val cap = 64L * 1024
+        val renderer = ShiftedTextRenderer(output, outputLooper = null, cueHistoryBytes = cap)
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE)
+        val stream = CuesStream(format, long)
+        renderer.init(0, PlayerId.UNSET, Clock.DEFAULT)
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, period)
+        renderer.setCurrentStreamFinal()
+        renderer.start()
+
+        fun shown() = output.onScreen.map { it.substringBefore(' ') }
+        var peak = 0L
+        for (second in 0 until 1_200) {
+            val positionUs = second * 1_000_000L + 500_000
+            stream.bufferedUntilUs = positionUs + 10_000_000 // ten seconds buffered ahead
+            renderer.render(positionUs, 0)
+            peak = maxOf(peak, renderer.heldBytes)
+            assertEquals("at $second s", listOf("S$second"), shown())
+        }
+        assertTrue("peak $peak over the $cap cap", peak <= cap)
+
+        // Seek back into the dropped range: the source delivers from the seek point again.
+        stream.seekTo(100_500_000)
+        stream.bufferedUntilUs = 110_500_000
+        renderer.resetPosition(100_500_000, false)
+        renderer.render(100_500_000, 0)
+        assertEquals(listOf("S100"), shown())
+        renderer.render(105_500_000, 0)
+        assertEquals(listOf("S105"), shown())
+        assertTrue("after the seek ${renderer.heldBytes} over the cap", renderer.heldBytes <= cap)
     }
 
     @Test

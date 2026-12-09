@@ -76,6 +76,24 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
         return next?.let { it + offsetUs }
     }
 
+    /**
+     * Removes and returns the earliest entry when it ended at or before [positionUs] with [offsetUs]
+     * applied, so it is off screen and behind the playhead; null otherwise. Removing from the front
+     * never changes how later entries end.
+     */
+    fun removeEarliestEndedBy(positionUs: Long, offsetUs: Long): Entry<T>? {
+        if (entries.isEmpty()) return null
+        val end = endOf(0) ?: return null
+        return if (end <= positionUs - offsetUs) entries.removeAt(0) else null
+    }
+
+    /**
+     * Removes and returns the latest entry when it starts after [timeUs] (renderer time, no offset);
+     * null otherwise. Used for entries read before a backward seek, which the source delivers again.
+     */
+    fun removeLatestStartingAfter(timeUs: Long): Entry<T>? =
+        if (entries.isNotEmpty() && entries.last().startUs > timeUs) entries.removeAt(entries.lastIndex) else null
+
     fun clear() = entries.clear()
 
     private fun covers(index: Int, t: Long): Boolean {
