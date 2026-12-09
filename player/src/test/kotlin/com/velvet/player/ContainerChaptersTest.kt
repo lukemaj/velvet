@@ -333,8 +333,12 @@ class ContainerChaptersTest {
         }
         assertEquals(
             listOf(
-                ContainerChapter("Opening", 0L, 40_000L),
-                ContainerChapter("Nested Sub", 5_000L, null),
+                ContainerChapter(
+                    "Opening",
+                    0L,
+                    40_000L,
+                    children = listOf(ContainerChapter("Nested Sub", 5_000L, null)),
+                ),
                 ContainerChapter(null, 40_000L, 120_000L),
             ),
             captured,
@@ -567,8 +571,12 @@ class ContainerChaptersTest {
         val chapters = extractMkvChaptersFromBytes(stream)
         assertEquals(
             listOf(
-                ContainerChapter("End Credits", 1_200_000L, 1_440_000L),
-                ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L),
+                ContainerChapter(
+                    "End Credits",
+                    1_200_000L,
+                    1_440_000L,
+                    children = listOf(ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L)),
+                ),
             ),
             chapters,
         )
@@ -607,8 +615,12 @@ class ContainerChaptersTest {
         val chapters = extractMkvChaptersFromBytes(stream)
         assertEquals(
             listOf(
-                ContainerChapter("Chapter 12", 1_080_000L, 1_440_000L),
-                ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L),
+                ContainerChapter(
+                    "Chapter 12",
+                    1_080_000L,
+                    1_440_000L,
+                    children = listOf(ContainerChapter("Mid-credits scene", 1_250_000L, 1_290_000L)),
+                ),
             ),
             chapters,
         )
@@ -684,6 +696,131 @@ class ContainerChaptersTest {
             emptyList<SkipSegment>(),
             SkipSegmentMerger.merge(
                 SkipSegmentMerger.chapterEvidence(epChapters, durationMs = 1_440_000L),
+                durationMs = 1_440_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun protectedPostCreditsSceneIsNotShortenedByNestedChapterWithOpenEndedChild() {
+        val ebmlHeader = ebmlElement(
+            0x1A45DFA3,
+            ebmlString(0x4282, "matroska") + ebmlUint(0x4287, 4),
+        )
+        // Post-Credits Scene 21:00..22:00 containing a 21:00..21:30 chapter with an open-ended child.
+        // Neither the nested chapter nor its child's parent-end bound (21:30) may shorten the
+        // 21:00..22:00 protected scene: no Skip Credits may appear before 22:00.
+        val openEndedGrandchild = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00, no ChapterTimeEnd
+                ebmlElement(0x80, ebmlString(0x85, "Dialogue")),
+        )
+        val innerChapter = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00
+                ebmlUint(0x92, 1_290_000_000_000L) + // 21:30
+                ebmlElement(0x80, ebmlString(0x85, "Part 1")) +
+                openEndedGrandchild,
+        )
+        val postCreditsScene = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) + // 21:00
+                ebmlUint(0x92, 1_320_000_000_000L) + // 22:00
+                ebmlElement(0x80, ebmlString(0x85, "Post-Credits Scene")) +
+                innerChapter,
+        )
+        val nestedStream = ebmlHeader + ebmlElement(0x18538067, ebmlElement(0x1043A770, ebmlElement(0x45B9, postCreditsScene)))
+        val nestedChapters = extractMkvChaptersFromBytes(nestedStream)
+
+        // Remote credits 21:00..24:00 must shift past the full 21:00..22:00 scene -> 22:00..24:00 (no skip at 21:30).
+        val remoteFromSceneStart = listOf(
+            com.velvet.core.model.skip.SkipEvidence.Segment(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                type = CREDITS,
+                startMs = 1_260_000L, // 21:00
+                endMs = 1_440_000L, // 24:00
+            ),
+        )
+        assertEquals(
+            listOf(
+                SkipSegment(CREDITS, 1_320_000L, 1_440_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB),
+            ),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(nestedChapters, durationMs = 1_440_000L) + remoteFromSceneStart,
+                durationMs = 1_440_000L,
+            ),
+        )
+
+        // Remote credits 20:00..24:00 must clip to the scene start 21:00 (never skip into or across 21:00..22:00).
+        val remoteBeforeScene = listOf(
+            com.velvet.core.model.skip.SkipEvidence.Segment(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                type = CREDITS,
+                startMs = 1_200_000L, // 20:00
+                endMs = 1_440_000L, // 24:00
+            ),
+        )
+        assertEquals(
+            listOf(
+                SkipSegment(CREDITS, 1_200_000L, 1_260_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB),
+            ),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(nestedChapters, durationMs = 1_440_000L) + remoteBeforeScene,
+                durationMs = 1_440_000L,
+            ),
+        )
+
+        // Same check when the 21:00..21:30 chapter with an open-ended child is a top-level sibling of Post-Credits Scene 21:00..22:00.
+        val plainPostCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) +
+                ebmlUint(0x92, 1_320_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Post-Credits Scene")),
+        )
+        val siblingStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, plainPostCredits + innerChapter)),
+        )
+        val siblingChapters = extractMkvChaptersFromBytes(siblingStream)
+        assertEquals(
+            listOf(
+                SkipSegment(CREDITS, 1_320_000L, 1_440_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB),
+            ),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(siblingChapters, durationMs = 1_440_000L) + remoteFromSceneStart,
+                durationMs = 1_440_000L,
+            ),
+        )
+
+        // Post-Credits Scene without explicit end (21:00..null) containing a nested child at 21:10..21:30
+        // followed by a top-level sibling at 22:00 still protects the full 21:00..22:00 span.
+        val openPostCredits = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_260_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Post-Credits Scene")) +
+                ebmlElement(
+                    0xB6,
+                    ebmlUint(0x91, 1_270_000_000_000L) +
+                        ebmlUint(0x92, 1_290_000_000_000L) +
+                        ebmlElement(0x80, ebmlString(0x85, "Subbeat")),
+                ),
+        )
+        val finalCreditsSibling = ebmlElement(
+            0xB6,
+            ebmlUint(0x91, 1_320_000_000_000L) +
+                ebmlElement(0x80, ebmlString(0x85, "Credits")),
+        )
+        val openSceneStream = ebmlHeader + ebmlElement(
+            0x18538067,
+            ebmlElement(0x1043A770, ebmlElement(0x45B9, openPostCredits + finalCreditsSibling)),
+        )
+        val openSceneChapters = extractMkvChaptersFromBytes(openSceneStream)
+        assertEquals(
+            listOf(
+                SkipSegment(CREDITS, 1_320_000L, 1_440_000L, CHAPTERS),
+            ),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(openSceneChapters, durationMs = 1_440_000L) + remoteFromSceneStart,
                 durationMs = 1_440_000L,
             ),
         )

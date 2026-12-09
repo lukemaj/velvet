@@ -104,51 +104,132 @@ object SkipSegmentMerger {
         else -> b
     }
 
+    private data class ChapterBoundary(
+        val startMs: Long,
+        val kind: ChapterKind?,
+    )
+
     /** Classifies container chapters by title; untitled or ordinary chapters say nothing. */
     fun chapterEvidence(chapters: List<ContainerChapter>, durationMs: Long?): List<SkipEvidence> {
-        val sorted = chapters.filter { it.startMs >= 0L }.sortedBy { it.startMs }
         val knownDuration = durationMs?.takeIf { it > 0 }
-        var nextIdx = 0
-        return sorted.mapIndexedNotNull { _, chapter ->
-            while (nextIdx < sorted.size && sorted[nextIdx].startMs <= chapter.startMs) {
-                nextIdx++
-            }
-            val nextChapter = sorted.getOrNull(nextIdx)
-            val nextStart = nextChapter?.startMs
-            val explicitEnd = chapter.endMs?.takeIf { it > chapter.startMs }
-            val boundedEnd = when {
-                explicitEnd != null && nextStart != null -> minOf(explicitEnd, nextStart)
-                explicitEnd != null -> explicitEnd
-                nextStart != null -> nextStart
-                else -> null
-            }
-            val inferredFromNext = explicitEnd == null && nextStart != null
-            when (val kind = classify(chapter.title)) {
-                null -> null
-                ChapterKind.Scene -> SkipEvidence.ProtectedScene(SkipSource.CHAPTERS, chapter.startMs, boundedEnd ?: knownDuration)
-                is ChapterKind.Skippable -> {
-                    val endMs = when (kind.type) {
-                        SkipSegmentType.INTRO, SkipSegmentType.RECAP -> {
-                            val end = boundedEnd ?: return@mapIndexedNotNull null
-                            if (inferredFromNext) {
-                                val nextKind = classify(nextChapter?.title)
-                                if (nextKind is ChapterKind.Skippable &&
-                                    (nextKind.type == SkipSegmentType.CREDITS || nextKind.type == SkipSegmentType.PREVIEW)
-                                ) {
-                                    return@mapIndexedNotNull null
-                                }
-                                if (end - chapter.startMs > MAX_INFERRED_INTRO_RECAP_MS) {
-                                    return@mapIndexedNotNull null
-                                }
-                            }
-                            end
-                        }
-                        SkipSegmentType.CREDITS, SkipSegmentType.PREVIEW -> boundedEnd ?: knownDuration
-                    }
-                    SkipEvidence.Segment(SkipSource.CHAPTERS, kind.type, chapter.startMs, endMs)
+        val allBoundaries = mutableListOf<ChapterBoundary>()
+        fun collectBoundaries(nodes: List<ContainerChapter>, parentEndMs: Long?) {
+            for (node in nodes) {
+                if (node.startMs < 0L) continue
+                if (parentEndMs != null && node.startMs >= parentEndMs) continue
+                allBoundaries += ChapterBoundary(node.startMs, classify(node.title))
+                val explicitEnd = node.endMs?.takeIf { it > node.startMs }
+                val childParentEnd = earlierEnd(explicitEnd, parentEndMs)
+                if (node.children.isNotEmpty()) {
+                    collectBoundaries(node.children, childParentEnd)
                 }
             }
         }
+        collectBoundaries(chapters, parentEndMs = null)
+        allBoundaries.sortBy { it.startMs }
+
+        val evidence = mutableListOf<SkipEvidence>()
+        fun walkLevel(siblings: List<ContainerChapter>, parentEndMs: Long?) {
+            val sorted = siblings
+                .filter { it.startMs >= 0L && (parentEndMs == null || it.startMs < parentEndMs) }
+                .sortedBy { it.startMs }
+            var nextSiblingIdx = 0
+            for (chapter in sorted) {
+                while (nextSiblingIdx < sorted.size && sorted[nextSiblingIdx].startMs <= chapter.startMs) {
+                    nextSiblingIdx++
+                }
+                val nextSibling = sorted.getOrNull(nextSiblingIdx)
+                val explicitEnd = chapter.endMs
+                    ?.takeIf { it > chapter.startMs }
+                    ?.let { if (parentEndMs != null) minOf(it, parentEndMs) else it }
+                val nextSiblingStart = nextSibling?.startMs
+                    ?.let { if (parentEndMs != null) minOf(it, parentEndMs) else it }
+                    ?.takeIf { it > chapter.startMs }
+                // Protection always wins: a ProtectedScene's extent comes only from its own bounds
+                // (explicit end, else next sibling at its own level, else its parent's end) and is
+                // never shortened by nested children or boundaries belonging to other atoms.
+                val ownLevelEnd = explicitEnd ?: nextSiblingStart ?: parentEndMs
+
+                when (val kind = classify(chapter.title)) {
+                    null -> Unit
+                    ChapterKind.Scene -> {
+                        evidence += SkipEvidence.ProtectedScene(
+                            SkipSource.CHAPTERS,
+                            chapter.startMs,
+                            ownLevelEnd ?: knownDuration,
+                        )
+                    }
+                    is ChapterKind.Skippable -> {
+                        // Skip spans can be shortened by any boundary strictly after startMs, plus
+                        // their own explicit end, next sibling, and enclosing parent's end.
+                        val boundaryIdx = firstBoundaryAfter(allBoundaries, chapter.startMs)
+                        val nextBoundaryStart = allBoundaries.getOrNull(boundaryIdx)?.startMs
+                        val skipEnd = earlierEnd(
+                            earlierEnd(explicitEnd, earlierEnd(nextSiblingStart, parentEndMs)),
+                            nextBoundaryStart,
+                        )
+                        val inferredEnd = explicitEnd == null
+                        val endMs = when (kind.type) {
+                            SkipSegmentType.INTRO, SkipSegmentType.RECAP -> {
+                                if (skipEnd == null) {
+                                    null
+                                } else if (inferredEnd) {
+                                    val endsAtCreditsOrPreview = nextBoundaryStart != null &&
+                                        skipEnd == nextBoundaryStart &&
+                                        hasCreditsOrPreviewAt(allBoundaries, boundaryIdx, nextBoundaryStart)
+                                    if (endsAtCreditsOrPreview || skipEnd - chapter.startMs > MAX_INFERRED_INTRO_RECAP_MS) {
+                                        null
+                                    } else {
+                                        skipEnd
+                                    }
+                                } else {
+                                    skipEnd
+                                }
+                            }
+                            SkipSegmentType.CREDITS, SkipSegmentType.PREVIEW -> skipEnd ?: knownDuration
+                        }
+                        if (endMs != null || kind.type == SkipSegmentType.CREDITS || kind.type == SkipSegmentType.PREVIEW) {
+                            evidence += SkipEvidence.Segment(SkipSource.CHAPTERS, kind.type, chapter.startMs, endMs)
+                        }
+                    }
+                }
+                if (chapter.children.isNotEmpty()) {
+                    // Scope the parent's end strictly to this chapter's own nested subtree.
+                    val childParentEnd = earlierEnd(explicitEnd, earlierEnd(nextSiblingStart, parentEndMs))
+                    walkLevel(chapter.children, childParentEnd)
+                }
+            }
+        }
+        walkLevel(chapters, parentEndMs = null)
+        return evidence
+    }
+
+    private fun firstBoundaryAfter(boundaries: List<ChapterBoundary>, startMs: Long): Int {
+        var lo = 0
+        var hi = boundaries.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (boundaries[mid].startMs <= startMs) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun hasCreditsOrPreviewAt(
+        boundaries: List<ChapterBoundary>,
+        firstIdx: Int,
+        startMs: Long,
+    ): Boolean {
+        var i = firstIdx
+        while (i < boundaries.size && boundaries[i].startMs == startMs) {
+            val kind = boundaries[i].kind
+            if (kind is ChapterKind.Skippable &&
+                (kind.type == SkipSegmentType.CREDITS || kind.type == SkipSegmentType.PREVIEW)
+            ) {
+                return true
+            }
+            i++
+        }
+        return false
     }
 
     private fun protectedScenes(

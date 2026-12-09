@@ -53,13 +53,14 @@ data class SkipSegment(
 )
 
 /**
- * A chapter from the container: its title, where it starts, and its explicit end when the
- * container provides one (for example Matroska `ChapterTimeEnd`).
+ * A chapter from the container: its title, where it starts, its explicit end when the container
+ * provides one (for example Matroska `ChapterTimeEnd`), and any nested sub-chapters.
  */
 data class ContainerChapter(
     val title: String?,
     val startMs: Long,
     val endMs: Long? = null,
+    val children: List<ContainerChapter> = emptyList(),
 )
 
 /** Cached Kitsu-to-MyAnimeList mapping; a null [malId] records a confirmed missing mapping. */

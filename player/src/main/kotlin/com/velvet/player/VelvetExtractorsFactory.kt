@@ -421,8 +421,7 @@ internal class TrackFlagsMatroskaExtractor(
         var hasExternalSegment: Boolean = false,
         var currentDisplay: ChapterDisplayDraft? = null,
         val displays: MutableList<ChapterDisplayDraft> = mutableListOf(),
-        val nestedChapters: MutableList<ContainerChapter> = mutableListOf(),
-        val parentEndBoundaries: MutableList<Long> = mutableListOf(),
+        val children: MutableList<ContainerChapter> = mutableListOf(),
     )
 
     private data class EditionDraft(
@@ -431,7 +430,6 @@ internal class TrackFlagsMatroskaExtractor(
         var ordered: Boolean = false,
         var referencesExternalSegment: Boolean = false,
         val chapters: MutableList<ContainerChapter> = mutableListOf(),
-        val parentEndBoundaries: MutableList<Long> = mutableListOf(),
     )
 
     private var inChapters = false
@@ -565,36 +563,19 @@ internal class TrackFlagsMatroskaExtractor(
                 if (!valid) return
                 val startMs = draft.startNs!! / 1_000_000L
                 val endMs = draft.endNs?.let { it / 1_000_000L }?.takeIf { it > startMs }
+                val boundedChildren = draft.children.mapNotNull { child ->
+                    clampChapterToBounds(child, startMs, endMs)
+                }
                 val chapter = ContainerChapter(
                     title = selectChapterTitle(draft.displays),
                     startMs = startMs,
                     endMs = endMs,
+                    children = boundedChildren,
                 )
-                // Nested atoms inherit their parent's bounds: clamp explicit ends and record the
-                // parent's end as a boundary so an open-ended nested atom never escapes its parent.
-                val boundedNested = draft.nestedChapters.mapNotNull { child ->
-                    val childStart = maxOf(child.startMs, startMs)
-                    if (endMs != null && childStart >= endMs) return@mapNotNull null
-                    val rawChildEnd = child.endMs
-                    val childEnd = if (endMs != null && rawChildEnd != null) minOf(rawChildEnd, endMs) else rawChildEnd
-                    if (childEnd != null && childEnd <= childStart) return@mapNotNull null
-                    child.copy(startMs = childStart, endMs = childEnd)
-                }
-                val boundedEndBoundaries = buildList {
-                    for (boundary in draft.parentEndBoundaries) {
-                        if (boundary > startMs && (endMs == null || boundary <= endMs)) add(boundary)
-                    }
-                    if (endMs != null && boundedNested.any { it.endMs == null }) add(endMs)
-                }
                 if (chapterStack.isEmpty()) {
                     currentEdition?.chapters?.add(chapter)
-                    currentEdition?.chapters?.addAll(boundedNested)
-                    currentEdition?.parentEndBoundaries?.addAll(boundedEndBoundaries)
                 } else {
-                    val parent = chapterStack.last()
-                    parent.nestedChapters.add(chapter)
-                    parent.nestedChapters.addAll(boundedNested)
-                    parent.parentEndBoundaries.addAll(boundedEndBoundaries)
+                    chapterStack.last().children.add(chapter)
                 }
             }
             ID_EDITION_ENTRY -> {
@@ -607,19 +588,7 @@ internal class TrackFlagsMatroskaExtractor(
                     !it.hidden && !(it.ordered && it.referencesExternalSegment) && it.chapters.isNotEmpty()
                 }
                 val chosen = eligible.firstOrNull { it.isDefault } ?: eligible.firstOrNull()
-                val result = if (chosen == null) {
-                    emptyList()
-                } else {
-                    val existingStarts = chosen.chapters.mapTo(HashSet()) { it.startMs }
-                    buildList(chosen.chapters.size + chosen.parentEndBoundaries.size) {
-                        addAll(chosen.chapters)
-                        for (boundaryMs in chosen.parentEndBoundaries) {
-                            if (existingStarts.add(boundaryMs)) {
-                                add(ContainerChapter(title = null, startMs = boundaryMs, endMs = null))
-                            }
-                        }
-                    }
-                }
+                val result = chosen?.chapters?.toList().orEmpty()
                 resetChapterDrafts()
                 if (result.isNotEmpty()) {
                     extractedChapters = result
@@ -634,6 +603,27 @@ internal class TrackFlagsMatroskaExtractor(
             }
             else -> super.endMasterElement(id)
         }
+    }
+
+    private fun clampChapterToBounds(
+        chapter: ContainerChapter,
+        minStartMs: Long,
+        maxEndMs: Long?,
+    ): ContainerChapter? {
+        val startMs = maxOf(chapter.startMs, minStartMs)
+        if (maxEndMs != null && startMs >= maxEndMs) return null
+        val rawEnd = chapter.endMs
+        val endMs = if (maxEndMs != null && rawEnd != null) minOf(rawEnd, maxEndMs) else rawEnd
+        if (endMs != null && endMs <= startMs) return null
+        val childMaxEnd = when {
+            endMs != null && maxEndMs != null -> minOf(endMs, maxEndMs)
+            endMs != null -> endMs
+            else -> maxEndMs
+        }
+        val clampedChildren = chapter.children.mapNotNull { child ->
+            clampChapterToBounds(child, startMs, childMaxEnd)
+        }
+        return chapter.copy(startMs = startMs, endMs = endMs, children = clampedChildren)
     }
 
     private fun resetChapterDrafts() {
