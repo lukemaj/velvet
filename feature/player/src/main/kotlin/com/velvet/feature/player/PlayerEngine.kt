@@ -44,6 +44,13 @@ interface PlayerEngine {
     /** The length read from the stream itself. Zero until it is, and for a stream that has none. */
     val measuredDurationMs: Long
 
+    /**
+     * The length that was measured with the record this engine starts from,
+     * this TV's or the account's. Zero when that record had none, and for an
+     * engine that carries a play on. Known once [awaitStart] has returned.
+     */
+    val startMeasuredMs: Long
+
     /** True or false once the audio path is known; null before, or when it cannot be known. */
     val decodingToPcm: Boolean?
 
@@ -90,6 +97,7 @@ interface VideoOutput {
  */
 class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : PlayerEngine {
     override val measuredDurationMs: Long get() = durationMs
+    override val startMeasuredMs: Long = 0L
     override var playing by mutableStateOf(true)
         private set
     override var ended by mutableStateOf(false)
@@ -288,6 +296,8 @@ class ControllerEngine(
     private var reportedDurationMs by mutableLongStateOf(0L)
     override val durationMs: Long get() = reportedDurationMs.takeIf { it > 0L } ?: fallbackDurationMs
     override val measuredDurationMs: Long get() = reportedDurationMs
+    override var startMeasuredMs: Long = 0L
+        private set
 
     // A jump asked for before the player can take it. It is where the viewer wants to be, so
     // it is the position this engine gives until the player is ready and is sent there.
@@ -327,16 +337,21 @@ class ControllerEngine(
                     } catch (e: Exception) {
                         null
                     }
-                    startPosition(local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs) }, start.saved)
+                    val mine = local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs) }
+                    startMeasuredMs = newerRecord(mine, start.saved)?.measuredMs ?: 0L
+                    startPosition(mine, start.saved)
                 }
             }
             // A jump the viewer made while the record was being read is where they want to
-            // be; a read that finishes late does not take them back.
-            if (pendingSeekMs == null) anchorPositionMs = startAt
+            // be; a read that finishes late does not take them back. What is written down
+            // for the source is the jump too: it was made first and is written second, and
+            // it is the viewer's intent that counts, not which of the two was written last.
+            val jumpedTo = pendingSeekMs
+            if (jumpedTo == null) anchorPositionMs = startAt
             try {
                 store.save(
                     PlaybackResumeRecord(
-                        contentKey = contentKey, source = withoutCredentials(stream), positionMs = startAt,
+                        contentKey = contentKey, source = withoutCredentials(stream), positionMs = jumpedTo ?: startAt,
                         // Only a length read from the stream is kept. None has been yet.
                         durationMs = 0L, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
                     ),

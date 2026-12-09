@@ -31,7 +31,17 @@ fun hiddenPollDelayMs(positionMs: Long, segments: List<SkipSegment>): Long {
  * same video as it was measured when the place was saved; zero when none was.
  * It is never a catalog's runtime, which can be off by a quarter of an hour.
  */
-data class SavedPosition(val positionMs: Long, val updatedAtMs: Long, val measuredMs: Long = 0L)
+data class SavedPosition(
+    val positionMs: Long,
+    val updatedAtMs: Long,
+    val measuredMs: Long = 0L,
+    /**
+     * The viewer jumped here in the play that is loading. It is not a record of
+     * where something was left: it is where they asked to be, and is taken as it
+     * is, two seconds in included.
+     */
+    val byViewer: Boolean = false,
+)
 
 /**
  * Where a play that is being opened starts. Two records may exist: the one
@@ -46,10 +56,13 @@ data class SavedPosition(val positionMs: Long, val updatedAtMs: Long, val measur
  * source switch, a retry, or the app coming back, starts where the play is.
  */
 fun startPosition(local: SavedPosition?, requested: SavedPosition?): Long {
-    val chosen = listOfNotNull(local, requested).maxByOrNull { it.updatedAtMs } ?: return 0L
+    val chosen = newerRecord(local, requested) ?: return 0L
     val worthResuming = chosen.positionMs >= 5_000L && (chosen.measuredMs <= 0L || chosen.positionMs < chosen.measuredMs - 5_000L)
     return if (worthResuming) chosen.positionMs else 0L
 }
+
+/** Of this TV's record and the account's, the one saved later. */
+fun newerRecord(local: SavedPosition?, requested: SavedPosition?): SavedPosition? = listOfNotNull(local, requested).maxByOrNull { it.updatedAtMs }
 
 /** How an engine is to start: by opening a play, or by carrying one on. */
 sealed interface EngineStart {

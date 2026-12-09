@@ -63,6 +63,9 @@ class PlayerStartReportTest {
 
         /** The length read from the stream itself, once it is. */
         override var measuredDurationMs = 0L
+
+        /** The length measured with the record this engine found to start from. */
+        override var startMeasuredMs = 0L
         override val durationMs get() = measuredDurationMs.takeIf { it > 0L } ?: catalogMs
         override val decodingToPcm: Boolean? = null
         /** The player has buffered enough to play. That is not yet a picture. */
@@ -1363,5 +1366,140 @@ class PlayerStartReportTest {
         chooseSecondSource(state)
         runCurrent()
         assertEquals(EngineStart.Continuing(3 * minute), starts.last())
+    }
+
+    @Test
+    fun aShorterCutSwitchedToPastItsEndIsAFailedSourceNotAFinishedTitle() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            "series:fixture", 1, 1, 0, data(reports, accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        watchedTo(state, engines.single(), 44 * minute)
+
+        // The viewer switches to another cut. It is 42 minutes long: told to start at 44:00,
+        // it is at its end at once, and has drawn nothing.
+        chooseSecondSource(state)
+        runCurrent()
+        engines.last().measuredDurationMs = 42 * minute
+        engines.last().ended = true
+        state.refresh()
+        runCurrent()
+
+        assertTrue("the episode is not reported finished", reports.none { it.moment == PlaybackMoment.Finished })
+        assertEquals("no next episode, and the player is not closed", emptyList<String>(), asked)
+        assertNull(state.engine)
+        assertTrue("the viewer chooses another source", state.menu.isOpen)
+    }
+
+    @Test
+    fun aJumpIsNeverHeldToTheCatalogsRuntimeAndARetryTakesItAsItIs() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        // The catalog says 52 minutes. This TV holds a newer record, 58:00 of a measured 65.
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 10 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().startMeasuredMs = 65 * minute
+        engines.single().decided.complete(58 * minute)
+        runCurrent()
+
+        // Fast Forward before any picture.
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertEquals("58:10, past the 52 minutes the catalog gives it", listOf(58 * minute + 10_000L), engines.single().seeks)
+
+        // The source shows nothing; the next one is tried, from where the viewer asked to be.
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(EngineStart.Continuing(58 * minute + 10_000L), starts.last())
+    }
+
+    @Test
+    fun aJumpIsHeldWithinTheLengthMeasuredWithTheRecordThePlayStartedFrom() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 10 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        engines.single().startMeasuredMs = 65 * minute
+        engines.single().decided.complete(65 * minute - 4_000L)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertEquals(listOf(65 * minute), engines.single().seeks)
+        // And again: the bound came with the record, and a jump does not lose it.
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertEquals(listOf(65 * minute, 65 * minute), engines.single().seeks)
+    }
+
+    @Test
+    fun withNoLengthMeasuredAJumpHasNoBoundUntilTheStreamGivesOne() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 51 * minute + 55_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, item, from, _, _ -> SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        engines.single().decided.complete(51 * minute + 55_000L)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertEquals("not stopped at the catalog's 52:00", listOf(52 * minute + 5_000L), engines.single().seeks)
+    }
+
+    @Test
+    fun aRewindToTwoSecondsInIsWhereTheRetryStartsNotTheBeginning() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 12_000L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(12_000L)
+        runCurrent()
+        // Resumed twelve seconds in; the viewer rewinds ten while it loads.
+        state.onRemoteKey(RemoteKey.Rewind)
+        assertEquals(2_000L, state.positionMs)
+
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        // A stored position two seconds in would be dropped as no resume point. This is not
+        // a stored position: the viewer asked for it.
+        assertEquals(EngineStart.Continuing(2_000L), starts.last())
+    }
+
+    @Test
+    fun aJumpMadeWhileLoadingIsWhereTheStreamStartsAfterHomeAndBack() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 10 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        engines.single().decided.complete(10 * minute)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.FastForward)
+        // The engine wrote its own record for this source a moment ago, at 10:00. Home, and back.
+        state.onStop()
+        state.onStart()
+        assertEquals("not weighed against that record: the jump is the viewer's", EngineStart.Continuing(10 * minute + 10_000L), starts.last())
     }
 }

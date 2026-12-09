@@ -1,5 +1,6 @@
 package com.velvet.tv.app
 
+import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.feature.player.reportsPlayer
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.core.model.PlaybackResumeRecord
@@ -64,7 +65,17 @@ class ControllerEngineTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
 
-    private val rows = TemporaryResumeRows()
+    /** This TV's records, counting how often one is looked up. */
+    private class CountingRows(private val held: TemporaryResumeRows = TemporaryResumeRows()) : PlaybackResumeDao by held {
+        var lookups = 0
+        override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? {
+            lookups++
+            return held.getByContentKey(contentKey)
+        }
+        fun clear() = held.clear()
+    }
+
+    private val rows = CountingRows()
     private val stream = StreamSource.DirectHttp(url = "https://example.invalid/file")
 
     private fun TestScope.engine(player: Stub, startMs: Long, catalogMs: Long = 7_200_000L, start: EngineStart = EngineStart.Opening(SavedPosition(startMs, 1_000L))) = ControllerEngine(
@@ -176,13 +187,16 @@ class ControllerEngineTest {
         val opening = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Opening(SavedPosition(58 * minute, 1_000L)))
         runCurrent()
         assertEquals(10 * minute, opening.awaitStart())
+        assertEquals("it looked this TV's record up", 1, rows.lookups)
         opening.release()
         PlaybackResumeStore(rows).save(record)
+        rows.lookups = 0
 
         // The play is at 58:00 of a 65 minute episode the catalog calls 52. A replacement starts.
         val engine = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Continuing(58 * minute))
         runCurrent()
         assertEquals("not the record, and not the start because 58:00 is past the catalog's end", 58 * minute, engine.awaitStart())
+        assertEquals("this TV's record was not looked up at all", 0, rows.lookups)
         assertEquals(58 * minute, engine.positionMs())
         engine.release()
     }
@@ -318,5 +332,29 @@ class ControllerEngineTest {
         unmeasured.release()
         runCurrent()
         assertEquals(0L, PlaybackResumeStore(rows).get(key)!!.durationMs)
+    }
+
+    @Test
+    fun whatIsWrittenDownForTheSourceIsTheViewersJumpNotThePlaceTheEngineFoundAfterIt() = runTest(StandardTestDispatcher()) {
+        val key = resumeKey("movie:fixture", stream, null)
+        // The engine is built; before its read of this TV's record has run, the viewer jumps.
+        val engine = engine(Stub(), startMs = 10 * minute)
+        engine.seekTo(10 * minute + 10_000L)
+        runCurrent()
+        // The engine then writes the source's record, later than the jump was made. It holds the jump.
+        assertEquals(10 * minute + 10_000L, PlaybackResumeStore(rows).get(key)!!.positionMs)
+        engine.release()
+    }
+
+    @Test
+    fun anOpeningEngineSaysWhichLengthWasMeasuredWithTheRecordItChose() = runTest(UnconfinedTestDispatcher()) {
+        val key = resumeKey("movie:fixture", stream, null)
+        // This TV's record is the newer one: 58:00 of a measured 65 minutes.
+        PlaybackResumeStore(rows).save(PlaybackResumeRecord(key, stream, positionMs = 58 * minute, durationMs = 65 * minute, updatedAtMs = System.currentTimeMillis() + 60_000L, lastResolvedUrl = null))
+        val engine = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Opening(SavedPosition(10 * minute, 1_000L, measuredMs = 48 * minute)))
+        runCurrent()
+        assertEquals(58 * minute, engine.awaitStart())
+        assertEquals(65 * minute, engine.startMeasuredMs)
+        engine.release()
     }
 }

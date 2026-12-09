@@ -198,6 +198,14 @@ class PlayerState(
             ?: item?.durationMs?.takeIf { it > 0L }
             ?: 0L
 
+    // The length a jump is held within: one that was measured, by the play or with the record
+    // it started from. Zero when there is none, and never the catalog's runtime.
+    private val measuredBoundMs: Long
+        get() = engine?.takeIf { it.hasPlayed }?.measuredDurationMs?.takeIf { it > 0L }
+            ?: measuredMs.takeIf { it > 0L }
+            ?: handedIn.measuredMs.takeIf { it > 0L }
+            ?: 0L
+
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         val e = engine ?: return
         // Before a play is open there is nothing to pause, resume or stop.
@@ -231,9 +239,6 @@ class PlayerState(
      */
     private var handedIn = SavedPosition(0L, 0L)
 
-    // The viewer has jumped since the current engine started, and it has shown nothing yet.
-    private var jumpedWhileLoading = false
-
     // The current engine is the one that opened the play.
     private var opensPlay = false
 
@@ -259,8 +264,7 @@ class PlayerState(
     // an engine that replaces this one starts from it.
     private fun jumped(e: PlayerEngine, toMs: Long) {
         if (e.hasPlayed) return
-        handedIn = SavedPosition(toMs, System.currentTimeMillis())
-        jumpedWhileLoading = true
+        handedIn = SavedPosition(toMs, System.currentTimeMillis(), measuredMs = handedIn.measuredMs, byViewer = true)
     }
 
     private var announceJob: Job? = null
@@ -282,7 +286,7 @@ class PlayerState(
             // back at the older one. Only the engine that opens the play has that choice: one
             // that carries the play on was told where it is. And a jump the viewer made while
             // it was choosing stands.
-            if (opensPlay && !jumpedWhileLoading) handedIn = SavedPosition(chosen, System.currentTimeMillis())
+            if (opensPlay && !handedIn.byViewer) handedIn = SavedPosition(chosen, System.currentTimeMillis(), measuredMs = started.startMeasuredMs)
             if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
         }
     }
@@ -423,8 +427,6 @@ class PlayerState(
         val next = untried(loaded, withinGroup = true).firstOrNull()
         if (!mayTryAnother || next == null || triedByItself.size >= SOURCE_TRIES) {
             // The play that was open ends here, as it does for any source that cannot start.
-            // Where it stands is kept for the source the viewer picks next.
-            handedIn = carried()
             notePicture()
             if (sessionOpen) report(PlaybackMoment.Stopped)
             announceJob?.cancel()
@@ -479,8 +481,9 @@ class PlayerState(
         engine?.release()
         problem = null
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
-        jumpedWhileLoading = false
-        opensPlay = !everShown
+        // A jump the viewer made is where they asked to be. It is not a record to be weighed
+        // against this TV's, nor a resume point to be dropped for being a few seconds in.
+        opensPlay = !everShown && !from.byViewer
         val start = if (opensPlay) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
         engine = engines.create(key, stream, loaded, start, subtitleIndex > 0, scope)
     }
@@ -524,7 +527,9 @@ class PlayerState(
         if (advancing) return
         // A stream that ends without ever having shown a picture did not play: the title is
         // not finished and the next episode is not due. It is a source that failed.
-        if (engine?.hasPlayed != true && !shownInThisPlay) {
+        // That goes for the engine that ended, whatever an earlier source of the play showed:
+        // a shorter cut switched to past its end has shown nothing of itself.
+        if (engine?.hasPlayed != true) {
             pictureJob?.cancel()
             tryNextSource(mayTryAnother = !viewerChose)
             return
@@ -586,9 +591,10 @@ class PlayerState(
 
     private fun seekBy(deltaMs: Long) {
         val e = engine ?: return
-        // Bounded by the play's length. A source that is still loading knows none, and that is
-        // no reason to send the viewer back to the start.
-        val length = durationMs
+        // Bounded by a length that was measured: the play's, or the one that came with the
+        // record it started from. A catalog's runtime is no bound, it can be a quarter of an
+        // hour short; and with nothing measured yet there is no bound until the stream says.
+        val length = measuredBoundMs
         val target = (positionMs + deltaMs).coerceAtLeast(0L).let { if (length > 0L) it.coerceAtMost(length) else it }
         e.seekTo(target)
         jumped(e, target)
