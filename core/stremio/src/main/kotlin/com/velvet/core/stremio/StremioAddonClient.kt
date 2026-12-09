@@ -28,6 +28,9 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -238,6 +241,32 @@ class StremioAddonClient(
             }
         }
         AddonFanOutResult(items = items, failures = failures)
+    }
+
+    /**
+     * Queries every eligible subtitle addon concurrently and emits each addon's subtitles as soon
+     * as it responds, so a slow or failing addon never delays or discards a faster addon's tracks.
+     */
+    fun fetchSubtitlesIncremental(
+        addons: List<AddonDescriptor>,
+        type: String,
+        id: String,
+        extra: Map<String, String> = emptyMap(),
+        perAddonTimeoutMs: Long = defaultTimeoutMs,
+    ): Flow<List<ExternalSubtitle>> = channelFlow {
+        val eligible = addons.filter { it.manifest.supportsResource("subtitles", type, id) }
+        for (addon in eligible) {
+            launch(Dispatchers.IO) {
+                val items = try {
+                    fetchSubtitles(addon, type, id, extra, perAddonTimeoutMs)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (items.isNotEmpty()) {
+                    send(items)
+                }
+            }
+        }
     }
 
     suspend fun searchCatalogsParallel(
@@ -628,13 +657,19 @@ class StremioAddonClient(
         val url = obj.str("url") ?: return null
         val id = obj.str("id") ?: TelemetryRedactor.hashToken(url)
         val lang = obj.str("lang") ?: "und"
+        val declared = SubtitleFormat.fromDeclaredFormat(obj.str("mimeType") ?: obj.str("format"))
+        val format = if (declared != SubtitleFormat.UNSUPPORTED) {
+            declared
+        } else {
+            SubtitleFormat.fromUrlOrExtension(url)
+        }
         return ExternalSubtitle(
             id = id,
             lang = lang,
             url = url,
             label = obj.str("label"),
             addonId = addonId,
-            format = SubtitleFormat.fromUrlOrExtension(url),
+            format = format,
         )
     }
 

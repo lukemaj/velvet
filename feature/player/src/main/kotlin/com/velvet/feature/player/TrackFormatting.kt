@@ -71,10 +71,8 @@ fun audioTrackMenuItem(track: LiveAudioTrack): MenuItem {
     }
     val extraLabel = customLabel?.takeIf { text ->
         lang != "Unknown" &&
-            !text.equals(lang, ignoreCase = true) &&
             role == null &&
-            !text.contains("atmos", ignoreCase = true) &&
-            (codec == null || !text.contains(codec, ignoreCase = true))
+            hasMeaningfulAudioExtra(text, lang, codec, channels)
     }
 
     val parts = buildList {
@@ -126,13 +124,7 @@ fun subtitleTrackMenuItem(track: LiveTextTrack): MenuItem {
 
     val extraLabel = customLabel?.takeIf { text ->
         lang != "Unknown" &&
-            !text.equals(lang, ignoreCase = true) &&
-            !text.equals("$lang (forced)", ignoreCase = true) &&
-            !text.equals("$lang forced", ignoreCase = true) &&
-            !text.equals("$lang sdh", ignoreCase = true) &&
-            !text.equals("forced", ignoreCase = true) &&
-            !text.equals("sdh", ignoreCase = true) &&
-            !text.equals("commentary", ignoreCase = true)
+            hasMeaningfulSubtitleExtra(text, lang, format)
     }
 
     val parts = buildList {
@@ -177,3 +169,45 @@ fun timingDisabledReason(track: LiveTextTrack?): String {
 
 private val FORCED_WORD = Regex("""\bforced\b""")
 private val NOT_FORCED = Regex("""\b(non|not|un)[\s-]?forced\b""")
+
+private fun hasMeaningfulSubtitleExtra(label: String, languageName: String, format: String?): Boolean {
+    var rest = stripToken(label, languageName)
+    // Also strip base language name without region/script suffix (e.g. "Portuguese" from "Portuguese (Brazil)").
+    val baseLang = languageName.substringBefore(" (").trim()
+    if (baseLang != languageName) rest = stripToken(rest, baseLang)
+    if (format != null) rest = stripToken(rest, format)
+    for (token in REDUNDANT_SUBTITLE_TOKENS) {
+        rest = stripToken(rest, token)
+    }
+    return rest.any { it.isLetterOrDigit() }
+}
+
+private fun hasMeaningfulAudioExtra(label: String, languageName: String, codec: String?, channels: String?): Boolean {
+    var rest = stripToken(label, languageName)
+    val baseLang = languageName.substringBefore(" (").trim()
+    if (baseLang != languageName) rest = stripToken(rest, baseLang)
+    if (codec != null) rest = stripToken(rest, codec)
+    if (channels != null) rest = stripToken(rest, channels)
+    for (token in REDUNDANT_AUDIO_TOKENS) {
+        rest = stripToken(rest, token)
+    }
+    return rest.any { it.isLetterOrDigit() }
+}
+
+private fun stripToken(text: String, token: String): String {
+    if (token.isBlank()) return text
+    return Regex("""(?i)(?<![A-Za-z0-9])${Regex.escape(token)}(?![A-Za-z0-9])""").replace(text, " ")
+}
+
+private val REDUNDANT_SUBTITLE_TOKENS = listOf(
+    "hearing impaired", "hearing-impaired", "forced", "sdh", "commentary",
+    "pgs", "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "tx3g", "vobsub", "dvb", "cc",
+    "subtitles", "subtitle", "subs", "addon", "full",
+)
+
+private val REDUNDANT_AUDIO_TOKENS = listOf(
+    "audio description", "descriptive", "commentary",
+    "dolby atmos", "atmos", "joc", "truehd", "dts-hd", "dts-hd ma", "dts:x", "dts",
+    "e-ac-3", "eac3", "ddp", "dd+", "ac-3", "ac3", "aac", "opus", "flac", "mp3", "vorbis", "pcm",
+    "7.1", "5.1", "2.0", "1.0", "surround", "stereo", "mono",
+)

@@ -121,8 +121,9 @@ class PreviewEngine(
     override val durationMs: Long,
     startPositionMs: Long,
     initialTracks: PlayerTracks = PlayerTracks(),
-    trackPreferences: TrackPreferences = TrackPreferences(),
+    private val trackPreferences: TrackPreferences = TrackPreferences(),
     titleTrackMemory: TitleTrackMemory? = null,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) : PlayerEngine {
     override val measuredDurationMs: Long get() = durationMs
     override val startMeasuredMs: Long = 0L
@@ -139,17 +140,18 @@ class PreviewEngine(
     override val video: VideoOutput? = null
     override var tracks by mutableStateOf(applyInitialSelection(initialTracks, trackPreferences, titleTrackMemory))
         private set
+    private var manualSubtitleChosen = titleTrackMemory?.subtitle != null
     var currentSubtitleOffsetMs by mutableLongStateOf(0L)
         private set
 
     private val startedAtMs = startPositionMs
     private var anchorPositionMs = startPositionMs
-    private var anchorClockMs = SystemClock.elapsedRealtime()
+    private var anchorClockMs = clock()
 
     override suspend fun awaitStart(): Long = startedAtMs
 
     override fun positionMs(): Long {
-        val pos = if (playing) anchorPositionMs + (SystemClock.elapsedRealtime() - anchorClockMs) else anchorPositionMs
+        val pos = if (playing) anchorPositionMs + (clock() - anchorClockMs) else anchorPositionMs
         if (pos >= durationMs && !ended) {
             ended = true
             playing = false
@@ -162,23 +164,41 @@ class PreviewEngine(
 
     override fun togglePlay() {
         anchorPositionMs = positionMs()
-        anchorClockMs = SystemClock.elapsedRealtime()
+        anchorClockMs = clock()
         if (!ended) playing = !playing
     }
 
     override fun seekTo(positionMs: Long) {
         anchorPositionMs = positionMs.coerceIn(0L, durationMs)
-        anchorClockMs = SystemClock.elapsedRealtime()
+        anchorClockMs = clock()
         if (anchorPositionMs < durationMs) ended = false
     }
 
     override fun setSubtitlesEnabled(enabled: Boolean) = Unit
 
     override fun selectAudioTrack(ref: TrackRef) {
-        tracks = tracks.copy(audio = tracks.audio.map { it.copy(selected = it.ref == ref) })
+        val picked = tracks.audio.firstOrNull { it.ref == ref } ?: return
+        val updatedText = if (!manualSubtitleChosen) {
+            val choice = TrackSelectionEngine.select(
+                audio = listOf(picked.candidate),
+                text = tracks.text.map { it.candidate },
+                preferences = trackPreferences,
+                memory = null,
+            ).text
+            tracks.text.map { track ->
+                track.copy(selected = (choice as? TextChoice.Track)?.ref == track.ref)
+            }
+        } else {
+            tracks.text
+        }
+        tracks = tracks.copy(
+            audio = tracks.audio.map { it.copy(selected = it.ref == ref) },
+            text = updatedText,
+        )
     }
 
     override fun selectSubtitleTrack(ref: TrackRef?) {
+        manualSubtitleChosen = true
         tracks = tracks.copy(text = tracks.text.map { it.copy(selected = it.ref == ref) })
     }
 
@@ -644,6 +664,7 @@ fun engineFactory(
     titleTrackMemory: () -> TitleTrackMemory? = { null },
 ): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
     if (stream != null && deps != null) {
+        val streamSubtitles = item.sources.firstOrNull { it.stream == stream }?.subtitles.orEmpty()
         ControllerEngine(
             deps = deps,
             titleKey = titleKey,
@@ -652,7 +673,7 @@ fun engineFactory(
             subtitlesEnabled = subtitlesEnabled,
             scope = scope,
             start = from,
-            externalSubtitles = item.externalSubtitles,
+            externalSubtitles = com.velvet.feature.api.mergeExternalSubtitles(streamSubtitles, item.externalSubtitles),
             trackPreferences = trackPreferences(),
             titleTrackMemory = titleTrackMemory(),
         )

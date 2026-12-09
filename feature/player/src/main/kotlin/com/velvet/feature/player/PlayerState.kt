@@ -39,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 interface PlayerNavigator {
     /** Removes that player from the stack, wherever it sits by now. */
@@ -524,7 +525,7 @@ class PlayerState(
         }
         engine?.release()
         problem = null
-        closeTiming(restoreFocus = false)
+        closePanelsAndRestoreFocus()
         subtitleOffsetMs = 0L
         lastSyncedOffsetKey = null
         lastSyncedOffsetEngine = null
@@ -546,6 +547,20 @@ class PlayerState(
     }
 
     private fun restZone(): String = if (segment != null) SKIP else TIMELINE
+
+    private fun closePanelsAndRestoreFocus() {
+        if (menu.isOpen) menu.close()
+        if (timingOpen) closeTiming(restoreFocus = false)
+        ensureVisibleFocus()
+    }
+
+    private fun ensureVisibleFocus() {
+        if (menu.isOpen || timingOpen) return
+        val zone = focus.zoneId
+        if (zone !in VISIBLE_HUD_ZONES || (zone == SKIP && segment == null)) {
+            focus.focus(restZone())
+        }
+    }
 
     /** Synchronizes duration-gated skip loading and per-track subtitle offsets with the active engine. */
     fun syncPlaybackMetadata() {
@@ -606,15 +621,24 @@ class PlayerState(
         lastSyncedOffsetKey = key
         lastSyncedOffsetEngine = e
         offsetEditedForKey = false
+        offsetLoadJob?.cancel()
+        val pending = latestOffsetByKey[key]
+        if (pending != null) {
+            subtitleOffsetMs = pending
+            e.setSubtitleOffsetMs(pending)
+            return
+        }
         // Immediately reset to 0 before the async lookup returns so a prior track/stream offset never leaks.
         subtitleOffsetMs = 0L
         e.setSubtitleOffsetMs(0L)
-        offsetLoadJob?.cancel()
         offsetLoadJob = scope.launch {
-            val saved = runCatching { data.subtitleOffsets.get(key) }.getOrDefault(0L)
+            val saved = offsetWriteMutex.withLock {
+                latestOffsetByKey[key] ?: runCatching { data.subtitleOffsets.get(key) }.getOrDefault(0L)
+            }
             if (engine === e && lastSyncedOffsetKey == key && !offsetEditedForKey) {
-                subtitleOffsetMs = saved
-                e.setSubtitleOffsetMs(saved)
+                val resolved = latestOffsetByKey[key] ?: saved
+                subtitleOffsetMs = resolved
+                e.setSubtitleOffsetMs(resolved)
             }
         }
     }
@@ -624,6 +648,7 @@ class PlayerState(
         if (now != segment) {
             segment = now
             if (now == null) {
+                lastPromptedSegment = null
                 dismissSkipPrompt()
                 if (focus.zoneId == SKIP) focus.focus(TIMELINE)
             }
@@ -778,10 +803,19 @@ class PlayerState(
     }
 
     private fun skipSegment() {
-        val s = segment ?: return
+        val pos = positionMs
+        val active = activeSegment(pos, skipSegments)
+        if (active == null || active.endMs <= pos) {
+            dismissSkipPrompt()
+            segment = active
+            if (active == null) lastPromptedSegment = null
+            if (focus.zoneId == SKIP) focus.focus(TIMELINE)
+            return
+        }
         dismissSkipPrompt()
-        engine?.seekTo(s.endMs)
-        engine?.let { jumped(it, s.endMs) }
+        segment = active
+        engine?.seekTo(active.endMs)
+        engine?.let { jumped(it, active.endMs) }
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
         focus.focus(TIMELINE)
@@ -814,6 +848,7 @@ class PlayerState(
         val memory = TrackSelectionEngine.rememberAudio(audioTracks.map { it.candidate }, picked.candidate)
         currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(audio = memory)
         persistScope.launch { runCatching { data.trackMemory.rememberAudio(titleId, memory) } }
+        syncSubtitleOffsetIfNeeded(force = true)
     }
 
     private fun openSubtitlesMenu() {
@@ -883,17 +918,15 @@ class PlayerState(
 
     private fun applySubtitleOffset(newMs: Long) {
         offsetEditedForKey = true
+        offsetLoadJob?.cancel()
         subtitleOffsetMs = newMs
         engine?.setSubtitleOffsetMs(newMs)
         val key = engine?.tracks?.selectedTextTrack?.takeIf { it.offsetAdjustable }?.let(::offsetKeyFor) ?: return
         latestOffsetByKey[key] = newMs
         persistScope.launch {
-            offsetWriteMutex.lock()
-            try {
-                val value = latestOffsetByKey[key] ?: return@launch
+            offsetWriteMutex.withLock {
+                val value = latestOffsetByKey[key] ?: return@withLock
                 runCatching { data.subtitleOffsets.set(key, value) }
-            } finally {
-                offsetWriteMutex.unlock()
             }
         }
     }
@@ -1020,6 +1053,7 @@ class PlayerState(
 
     fun onStop() {
         started = false
+        closePanelsAndRestoreFocus()
         val e = engine ?: return
         stoppedAt = carried()
         // The stream had played to its end, and the app was left before that was acted on.
@@ -1059,6 +1093,7 @@ class PlayerState(
             watchForPicture()
         }
         refresh()
+        ensureVisibleFocus()
         // The HUD came back up while the app was away; let it fade again.
         armHide()
     }
@@ -1074,6 +1109,9 @@ class PlayerState(
         if (sessionOpen) report(PlaybackMoment.Stopped)
         engine?.release()
         engine = null
+    }
+    private companion object {
+        val VISIBLE_HUD_ZONES = setOf(TIMELINE, OPTIONS, SKIP)
     }
 }
 

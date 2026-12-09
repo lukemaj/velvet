@@ -688,15 +688,30 @@ class RealData(
             val title = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val videoId = videoIdOf(meta, key, season, episode)
             val startedIn = epoch
-            // Fetch streams and addon subtitles in parallel; a slow subtitle addon never delays playback.
+            // Fetch streams and addon subtitles in parallel; each addon's subtitles are collected as
+            // they arrive so a slow addon (>4 s) never delays playback or discards a fast addon's tracks.
             val (found, externalSubs) = kotlinx.coroutines.coroutineScope {
                 val streamsJob = async { sources(titleId, season, episode) }
                 val subsJob = async(io) {
+                    val collected = mutableListOf<com.velvet.core.model.ExternalSubtitle>()
                     withTimeoutOrNull(SUBTITLES_WAIT_MS) {
                         inItsWord(key, startedIn, nothing = { it.isEmpty() }) { word ->
-                            runCatching { client.subtitles.getSubtitles(word, videoId).items }.getOrNull().orEmpty()
+                            try {
+                                client.subtitles.observeSubtitles(
+                                    type = word,
+                                    id = videoId,
+                                    perAddonTimeoutMs = SUBTITLES_WAIT_MS,
+                                ).collect { batch ->
+                                    if (batch.isNotEmpty()) collected += batch
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
+                            collected.toList()
                         }
-                    }.orEmpty()
+                    }
+                    collected.toList()
                 }
                 streamsJob.await() to subsJob.await()
             }

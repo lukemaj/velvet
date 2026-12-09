@@ -116,6 +116,8 @@ data class SourceOption(
     val bingeGroup: String? = stream?.bingeGroup,
     /** How many peers the addon says hold this torrent in full. Null when it does not say, and for a direct source. */
     val seeders: Int? = null,
+    /** Subtitles bundled alongside this specific stream by its stream addon. */
+    val subtitles: List<ExternalSubtitle> = emptyList(),
 ) {
     /** The size as the source list shows it. Empty when unknown. */
     val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()
@@ -186,4 +188,25 @@ fun formatRemaining(minutes: Int): String {
     val h = minutes / 60
     val m = minutes % 60
     return if (h == 0) "$m min left" else "$h h $m min left"
+}
+
+/**
+ * Merges a stream's own bundled subtitles with subtitle-addon lookup results, keeping the stream's
+ * own subtitles first and deduplicating identical URLs.
+ */
+fun mergeExternalSubtitles(
+    streamSubtitles: List<ExternalSubtitle>,
+    addonSubtitles: List<ExternalSubtitle>,
+): List<ExternalSubtitle> {
+    if (streamSubtitles.isEmpty()) return addonSubtitles
+    if (addonSubtitles.isEmpty()) return streamSubtitles
+    val seenUrls = HashSet<String>(streamSubtitles.size + addonSubtitles.size)
+    val merged = ArrayList<ExternalSubtitle>(streamSubtitles.size + addonSubtitles.size)
+    for (sub in streamSubtitles) {
+        if (seenUrls.add(sub.url.trim())) merged += sub
+    }
+    for (sub in addonSubtitles) {
+        if (seenUrls.add(sub.url.trim())) merged += sub
+    }
+    return merged
 }

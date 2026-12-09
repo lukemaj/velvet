@@ -346,4 +346,42 @@ class MappingTest {
         assertEquals("Skip credits", credits?.label)
         assertEquals(3_600_000L, credits?.endMs)
     }
+
+    @Test
+    fun streamSubtitlesAreCarriedOnSourceOptionAndMergedWithAddonSubtitles() {
+        val streamSub = com.velvet.core.model.ExternalSubtitle(
+            id = "s1",
+            lang = "en",
+            url = "https://stream.invalid/en.srt",
+            label = "Stream EN",
+        )
+        val duplicateUrlSub = com.velvet.core.model.ExternalSubtitle(
+            id = "addon-dup",
+            lang = "en",
+            url = "https://stream.invalid/en.srt",
+            addonId = "subs.addon",
+        )
+        val addonSub = com.velvet.core.model.ExternalSubtitle(
+            id = "s1",
+            lang = "pl",
+            url = "https://addon.invalid/pl.srt",
+            addonId = "subs.addon",
+        )
+        val stream = AddonStream(
+            addonId = "stream.addon",
+            addonName = "StreamAddon",
+            name = "1080p",
+            source = StreamSource.DirectHttp(url = "https://stream.invalid/video.mkv"),
+            subtitles = listOf(streamSub),
+        )
+
+        val option = stream.toSourceOption(0)
+        assertEquals(1, option.subtitles.size)
+        assertEquals("stream.addon", option.subtitles.single().addonId)
+
+        val merged = com.velvet.feature.api.mergeExternalSubtitles(option.subtitles, listOf(duplicateUrlSub, addonSub))
+        assertEquals(listOf("https://stream.invalid/en.srt", "https://addon.invalid/pl.srt"), merged.map { it.url })
+        assertEquals("stream subtitle keeps priority over duplicate URL", "stream.addon", merged[0].addonId)
+        assertEquals("same id from another URL is preserved", "subs.addon", merged[1].addonId)
+    }
 }

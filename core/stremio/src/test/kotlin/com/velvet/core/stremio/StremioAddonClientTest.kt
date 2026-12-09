@@ -265,6 +265,68 @@ class StremioAddonClientTest {
         assertEquals(listOf("Actor A", "Actor B"), meta!!.cast)
     }
 
+    @Test
+    fun parseSubtitleUsesDeclaredFormatAndMimeTypeForExtensionlessUrls() = kotlinx.coroutines.runBlocking {
+        fastServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/subtitles/movie/tt0009.json" -> MockResponse().setBody(
+                    """
+                    {
+                      "subtitles": [
+                        { "id": "vtt-fmt", "lang": "eng", "url": "https://subs.invalid/dl/1", "format": "webvtt" },
+                        { "id": "vtt-mime", "lang": "pol", "url": "https://subs.invalid/dl/2", "mimeType": "text/vtt; charset=utf-8" },
+                        { "id": "ass-fmt", "lang": "jpn", "url": "https://subs.invalid/dl/3", "format": "ass" },
+                        { "id": "unknown", "lang": "eng", "url": "https://subs.invalid/dl/4" }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val addon = subtitleAddon("subs.declared", fastServer.url("/manifest.json").toString())
+        val subs = client.fetchSubtitles(addon, "movie", "tt0009")
+        assertEquals(4, subs.size)
+        assertEquals(com.velvet.core.model.SubtitleFormat.WEBVTT, subs[0].format)
+        assertEquals(com.velvet.core.model.SubtitleFormat.WEBVTT, subs[1].format)
+        assertEquals(com.velvet.core.model.SubtitleFormat.SSA_ASS, subs[2].format)
+        assertEquals(com.velvet.core.model.SubtitleFormat.UNSUPPORTED, subs[3].format)
+    }
+
+    @Test
+    fun fetchSubtitlesIncrementalEmitsFastAddonBeforeSlowAddonTimesOut() = kotlinx.coroutines.runBlocking {
+        fastServer.enqueue(
+            MockResponse().setBody(
+                """{"subtitles":[{"id":"fast-1","lang":"eng","url":"https://fast.invalid/1.srt"}]}""",
+            ),
+        )
+        slowServer.enqueue(
+            MockResponse()
+                .setBodyDelay(5_000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .setBody("""{"subtitles":[{"id":"slow-1","lang":"pol","url":"https://slow.invalid/1.srt"}]}"""),
+        )
+        val fast = subtitleAddon("fast.subs", fastServer.url("/manifest.json").toString())
+        val slow = subtitleAddon("slow.subs", slowServer.url("/manifest.json").toString())
+
+        val collected = mutableListOf<com.velvet.core.model.ExternalSubtitle>()
+        kotlinx.coroutines.withTimeoutOrNull(400L) {
+            client.fetchSubtitlesIncremental(listOf(fast, slow), "movie", "tt0010", perAddonTimeoutMs = 5_000L)
+                .collect { collected += it }
+        }
+        assertEquals(listOf("fast-1"), collected.map { it.id })
+    }
+
+    private fun subtitleAddon(id: String, url: String) = AddonDescriptor(
+        transportUrl = url,
+        manifest = AddonManifest(
+            id = id,
+            version = "1.0.0",
+            name = id,
+            types = listOf("movie", "series"),
+            resources = listOf(ManifestResource("subtitles")),
+        ),
+    )
+
     private fun streamAddon(id: String, url: String) = AddonDescriptor(
         transportUrl = url,
         manifest = AddonManifest(

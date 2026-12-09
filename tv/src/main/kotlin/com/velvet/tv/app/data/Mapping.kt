@@ -331,6 +331,7 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
         stream = source,
         bingeGroup = behaviorHints.bingeGroup ?: source.bingeGroup,
         seeders = if (source is StreamSource.RemoteTorrent) seedersIn(text) else null,
+        subtitles = subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = addonId) else it },
     )
 }
 

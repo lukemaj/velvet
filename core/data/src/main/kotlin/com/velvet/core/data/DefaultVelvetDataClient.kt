@@ -3270,6 +3270,31 @@ class DefaultVelvetDataClient private constructor(
             return if (stillValid) result else AddonFanOutResult(emptyList())
         }
 
+        override fun observeSubtitles(
+            type: String,
+            id: String,
+            extra: Map<String, String>,
+            perAddonTimeoutMs: Long?,
+        ): Flow<List<ExternalSubtitle>> = kotlinx.coroutines.flow.flow {
+            val (startSession, addons) = runActor {
+                val s = readStremioSessionInActor()
+                if (s.isUnreadable) s to emptyList() else s to getInstalledAddonsInActor()
+            }
+            if (startSession.isUnreadable) return@flow
+            val upstream = if (perAddonTimeoutMs != null) {
+                addonClient.fetchSubtitlesIncremental(addons, type, id, extra, perAddonTimeoutMs)
+            } else {
+                addonClient.fetchSubtitlesIncremental(addons, type, id, extra)
+            }
+            upstream.collect { batch ->
+                val stillValid = runActor {
+                    val live = readStremioSessionInActor()
+                    !live.isUnreadable && live.key == startSession.key
+                }
+                if (stillValid && batch.isNotEmpty()) emit(batch)
+            }
+        }
+
         override suspend fun loadExternalSubtitle(subtitle: ExternalSubtitle): SubtitleParseResult =
             addonClient.fetchAndParseSubtitle(subtitle)
 

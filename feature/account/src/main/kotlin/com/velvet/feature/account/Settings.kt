@@ -1,5 +1,9 @@
 package com.velvet.feature.account
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -244,6 +248,13 @@ fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
                     }
                 }
             }
+        }
+        AnimatedVisibility(
+            visible = state.menu.isOpen,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+        ) {
+            Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black.copy(alpha = 0.78f)) })
         }
         PopupMenu(state.menu, state.focus, width = 760, Modifier.align(Alignment.TopStart).padding(start = 580.px, top = 240.px))
         TopBar(Tab.Settings, state.focus)

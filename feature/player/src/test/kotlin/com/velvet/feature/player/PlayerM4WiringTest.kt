@@ -61,6 +61,7 @@ class PlayerM4WiringTest {
         override var measuredDurationMs: Long = 0L,
         initialTracks: PlayerTracks = PlayerTracks(),
         var posMs: Long = 0L,
+        override val endsOnStop: Boolean = false,
     ) : PlayerEngine {
         override var playing: Boolean = true
         override var ended: Boolean = false
@@ -69,7 +70,6 @@ class PlayerM4WiringTest {
         override val decodingToPcm: Boolean? = null
         override var buffering: Boolean = false
         override var hasPlayed: Boolean = true
-        override val endsOnStop: Boolean = false
         override val error: String? = null
         override val video: VideoOutput? = null
         override var tracks: PlayerTracks = initialTracks
@@ -178,7 +178,7 @@ class PlayerM4WiringTest {
         engineFactory: (Int, StreamSource?) -> PlayerEngine,
         trackPrefs: InMemoryTrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
         trackMemory: InMemoryTrackMemoryRepository = InMemoryTrackMemoryRepository(),
-        offsets: InMemorySubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
+        offsets: com.velvet.feature.api.SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
         skipLoader: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
     ): PlayerState {
         var count = 0
@@ -456,5 +456,230 @@ class PlayerM4WiringTest {
         val tx3g = pgsTrack.copy(mimeType = MimeTypes.APPLICATION_TX3G)
         assertEquals("Not adjustable for tx3g tracks", timingDisabledReason(tx3g))
         assertEquals("Turn on subtitles to adjust timing", timingDisabledReason(null))
+    }
+
+    @Test
+    fun formattersNeverRepeatLanguageFormatOrChannelTokensInDetail() {
+        val enPgs = pgsTrack.copy(candidate = pgsTrack.candidate.copy(language = "en", label = "English PGS"))
+        val pgsItem = subtitleTrackMenuItem(enPgs)
+        assertEquals("English", pgsItem.label)
+        assertEquals("PGS", pgsItem.detail)
+
+        val signsAss = srtTrack.copy(
+            candidate = srtTrack.candidate.copy(language = "en", label = "Signs & Songs"),
+            mimeType = MimeTypes.TEXT_SSA,
+        )
+        val signsItem = subtitleTrackMenuItem(signsAss)
+        assertEquals("English", signsItem.label)
+        assertEquals("Signs & Songs · ASS", signsItem.detail)
+
+        val plAc3 = LiveAudioTrack(
+            ref = TrackRef(1, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(1, 0),
+                language = "pl",
+                label = "Polish 5.1",
+                output = AudioOutput.PASSTHROUGH,
+                channelCount = 6,
+                codec = MimeTypes.AUDIO_AC3,
+            ),
+            selected = false,
+        )
+        val audioItem = audioTrackMenuItem(plAc3)
+        assertEquals("Polish", audioItem.label)
+        assertEquals("AC-3 · 5.1", audioItem.detail)
+    }
+
+    @Test
+    fun offsetChangesSerializeWithTrackSwitchesMidSave() = runTest {
+        val writeGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val backing = HashMap<SubtitleOffsetKey, Long>()
+        val gatedOffsets = object : com.velvet.feature.api.SubtitleOffsetRepository {
+            override suspend fun get(key: SubtitleOffsetKey): Long = backing[key] ?: 0L
+            override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) {
+                writeGate.await()
+                backing[key] = offsetMs
+            }
+        }
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks)
+        val state = makePlayer(engineFactory = { _, _ -> engine }, offsets = gatedOffsets)
+        runCurrent()
+
+        // Open Subtitles menu -> Timing -> press Right (+100 ms) while storage write is suspended.
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Right, repeatCount = 0, heldForMs = 0L)
+        runCurrent()
+        assertEquals(100L, state.subtitleOffsetMs)
+        assertEquals(100L, engine.appliedOffsets.last())
+
+        // Close timing, switch to Polish addon track, then switch back to English track while set() is still suspended.
+        state.onRemoteKey(RemoteKey.Back)
+        state.onRemoteKey(RemoteKey.Enter) // Subtitles menu (focused on index 2 = English)
+        state.onRemoteKey(RemoteKey.Down)  // index 3 = Polish addon
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+
+        state.onRemoteKey(RemoteKey.Enter) // Subtitles menu (focused on index 3 = Polish)
+        state.onRemoteKey(RemoteKey.Up)    // index 2 = English
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+
+        // Renderer must immediately show +100 ms, never reverting to stale 0 ms from storage.
+        assertEquals(100L, state.subtitleOffsetMs)
+        assertEquals(100L, engine.appliedOffsets.last())
+
+        // Release suspended storage write: renderer and storage both agree on 100 ms.
+        writeGate.complete(Unit)
+        runCurrent()
+        val keyEn = SubtitleOffsetKey.of("series:tt0000001", "tt0000001:1:2", streamA, srtTrack.offsetTrackKey)
+        assertEquals(100L, backing[keyEn])
+        assertEquals(100L, state.subtitleOffsetMs)
+        assertEquals(100L, engine.appliedOffsets.last())
+    }
+
+    @Test
+    fun leavingAppWithTimingOrMenuOpenRestoresFocusToVisibleControlOnReturn() = runTest {
+        var created = 0
+        val state = makePlayer(
+            engineFactory = { _, _ ->
+                created++
+                FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks, endsOnStop = true)
+            },
+        )
+        runCurrent()
+        assertEquals(1, created)
+
+        // Open Timing panel, leave app (onStop), return (onStart).
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(state.timingOpen)
+        assertEquals(TIMING, state.focus.zoneId)
+
+        state.onStop()
+        state.onStart()
+        runCurrent()
+
+        assertEquals("engine rebuilt after endsOnStop", 2, created)
+        assertFalse("timing panel closed after backgrounding", state.timingOpen)
+        assertFalse("menu closed after backgrounding", state.menu.isOpen)
+        assertNull("focus trap cleared", state.focus.trap)
+        assertTrue("focus restored to a visible control", state.focus.zoneId in setOf(TIMELINE, OPTIONS, SKIP))
+
+        // Repeat with Subtitles menu open during onStop/onStart.
+        state.focus.focus(OPTIONS, 1)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(state.menu.isOpen)
+
+        state.onStop()
+        state.onStart()
+        runCurrent()
+
+        assertFalse("menu closed after backgrounding", state.menu.isOpen)
+        assertNull("focus trap cleared", state.focus.trap)
+        assertTrue("focus restored to a visible control", state.focus.zoneId in setOf(TIMELINE, OPTIONS, SKIP))
+    }
+
+    @Test
+    fun rewindingIntoSkippedSegmentShowsSkipButtonAgain() = runTest {
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks, posMs = 10_000L)
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = { listOf(SkipSegment(50_000L, 120_000L, "Skip intro")) },
+        )
+        runCurrent()
+
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        assertFalse(state.hudVisible)
+
+        // Enter intro, focus Skip, press Enter to skip past endMs.
+        engine.posMs = 55_000L
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(120_000L, engine.seeks.last())
+        assertFalse(state.skipPromptVisible)
+        assertNull(state.segment)
+
+        // Rewind back into the skipped intro with HUD hidden -> Skip button shows again.
+        engine.posMs = 60_000L
+        state.hiddenPoll()
+        assertTrue("rewinding into a skipped segment shows the Skip button again", state.skipPromptVisible)
+        assertEquals("Skip intro", state.segment?.label)
+    }
+
+    @Test
+    fun staleSkipButtonNeverSeeksBackwardWhenSegmentAlreadyEnded() = runTest {
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks, posMs = 10_000L)
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = { listOf(SkipSegment(50_000L, 120_000L, "Skip intro")) },
+        )
+        runCurrent()
+
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        assertFalse(state.hudVisible)
+
+        // Enter intro and focus the standalone Skip button.
+        engine.posMs = 55_000L
+        state.hiddenPoll()
+        state.onRemoteKey(RemoteKey.Up)
+        assertTrue(state.skipPromptVisible)
+        assertTrue(state.skipPromptFocused)
+
+        // Playback advances past the intro end before the next poll; pressing Enter must NOT seek backward.
+        engine.posMs = 125_000L
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue("stale Skip button must never seek backward", engine.seeks.isEmpty())
+        assertFalse(state.skipPromptVisible)
+        assertNull(state.segment)
+    }
+
+    @Test
+    fun previewEngineManualAudioSwitchRerunsSubtitleRuleUnlessManualSubChosen() {
+        val enAudio = sampleTracks.audio[0].copy(selected = false)
+        val jaAudio = LiveAudioTrack(
+            ref = TrackRef(1, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(1, 0),
+                language = "ja",
+                output = AudioOutput.DECODED,
+                channelCount = 2,
+                codec = MimeTypes.AUDIO_AAC,
+            ),
+            selected = false,
+        )
+        val enSub = srtTrack.copy(selected = false)
+        val preview = PreviewEngine(
+            durationMs = 3_600_000L,
+            startPositionMs = 0L,
+            initialTracks = PlayerTracks(audio = listOf(enAudio, jaAudio), text = listOf(enSub)),
+            trackPreferences = TrackPreferences(audioLanguages = listOf("en", "pl")),
+            clock = { 0L },
+        )
+        // Spoken English starts with subtitles off.
+        assertEquals(enAudio.ref, preview.tracks.audio.first { it.selected }.ref)
+        assertNull(preview.tracks.selectedTextTrack)
+
+        // Manual Japanese audio turns English subtitles on.
+        preview.selectAudioTrack(jaAudio.ref)
+        assertEquals(enSub.ref, preview.tracks.selectedTextTrack?.ref)
+
+        // Manual subtitle Off sticks across subsequent manual audio switches.
+        preview.selectSubtitleTrack(null)
+        preview.selectAudioTrack(enAudio.ref)
+        preview.selectAudioTrack(jaAudio.ref)
+        assertNull(preview.tracks.selectedTextTrack)
     }
 }

@@ -1,5 +1,9 @@
 package com.velvet.feature.account
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -129,7 +133,11 @@ class TrackSettingsState(
     val subtitle: String
         get() = when (page) {
             Page.Overview -> "Automatic audio and subtitle rules applied on every play"
-            Page.AudioLanguages -> "First available language plays. Press OK to reorder or remove."
+            Page.AudioLanguages -> if (prefs.audioLanguages.size > 1) {
+                "First available language plays. Press OK to reorder or remove."
+            } else {
+                "First available language plays. Add another language to reorder or remove."
+            }
             Page.SpokenLanguages -> "Subtitles stay off for spoken audio, except forced tracks."
             Page.SubtitleOverrides -> "Use a specific subtitle language when audio is in a language you do not speak."
         }
@@ -207,13 +215,15 @@ class TrackSettingsState(
 
     private fun audioLanguageRows(): List<SettingRow> {
         val languages = prefs.audioLanguages
+        val editable = languages.size > 1
         val itemRows = languages.mapIndexed { index, code ->
             val rank = when (index) {
                 0 -> "Primary audio language"
                 1 -> "Second choice"
                 else -> "Choice #${index + 1}"
             }
-            SettingRow("${index + 1}. ${LanguageCatalog.displayName(code)}", rank, "Edit") {
+            SettingRow("${index + 1}. ${LanguageCatalog.displayName(code)}", rank, if (editable) "Edit" else "") {
+                if (!editable) return@SettingRow
                 openLanguageActions(index = index, list = languages, allowRemoveLast = false) { updated, nextFocus ->
                     updatePrefs { it.copy(audioLanguages = updated) }
                     focus.focus(ROWS, nextFocus.coerceIn(0, rows.lastIndex))
@@ -296,7 +306,10 @@ class TrackSettingsState(
         }
         val addRow = SettingRow("Add override", "Choose subtitles for a specific audio language", "Add") {
             val available = LanguageCatalog.all.filter { opt ->
-                prefs.subtitleLanguageByAudio.keys.none { LanguageCodes.same(it, opt.code) }
+                val optFull = LanguageCodes.fullTag(opt.code) ?: opt.code.lowercase(Locale.ENGLISH)
+                prefs.subtitleLanguageByAudio.keys.none {
+                    (LanguageCodes.fullTag(it) ?: it.lowercase(Locale.ENGLISH)) == optFull
+                }
             }
             if (available.isEmpty()) return@SettingRow
             menu.open(
@@ -314,28 +327,37 @@ class TrackSettingsState(
         return itemRows + addRow
     }
 
+    private fun languagePickerOptions(current: String): Pair<List<LanguageCatalog.Option>, Int> {
+        val currentFull = LanguageCodes.fullTag(current) ?: current.trim().lowercase(Locale.ENGLISH)
+        val exactIndex = LanguageCatalog.all.indexOfFirst {
+            (LanguageCodes.fullTag(it.code) ?: it.code.lowercase(Locale.ENGLISH)) == currentFull
+        }
+        if (exactIndex >= 0) return LanguageCatalog.all to exactIndex
+        val custom = LanguageCatalog.Option(current, LanguageCatalog.displayName(current))
+        return (listOf(custom) + LanguageCatalog.all) to 0
+    }
+
     private fun pickDefaultSubtitleLanguage() {
-        val options = LanguageCatalog.all
-        val selected = options.indexOfFirst { LanguageCodes.same(it.code, prefs.subtitleLanguage) }.coerceAtLeast(0)
+        val current = prefs.subtitleLanguage
+        val (options, selected) = languagePickerOptions(current)
         menu.open(
             MenuModel("Default subtitle language", options.map { MenuItem(it.name) }, selected = selected) { index ->
-                val picked = options.getOrNull(index) ?: return@MenuModel
-                updatePrefs { it.copy(subtitleLanguage = picked.code) }
+                val codeToSave = if (index == selected) current else (options.getOrNull(index)?.code ?: return@MenuModel)
+                updatePrefs { it.copy(subtitleLanguage = codeToSave) }
             },
         )
     }
 
     private fun pickSubtitleLanguageForAudio(audioCode: String, currentSub: String) {
-        val options = LanguageCatalog.all
-        val selected = options.indexOfFirst { LanguageCodes.same(it.code, currentSub) }.coerceAtLeast(0)
+        val (options, selected) = languagePickerOptions(currentSub)
         menu.open(
             MenuModel(
                 title = "Subtitles for ${LanguageCatalog.displayName(audioCode)} audio",
                 items = options.map { MenuItem(it.name) },
                 selected = selected,
             ) { index ->
-                val picked = options.getOrNull(index) ?: return@MenuModel
-                updatePrefs { it.copy(subtitleLanguageByAudio = it.subtitleLanguageByAudio + (audioCode to picked.code)) }
+                val codeToSave = if (index == selected) currentSub else (options.getOrNull(index)?.code ?: return@MenuModel)
+                updatePrefs { it.copy(subtitleLanguageByAudio = it.subtitleLanguageByAudio + (audioCode to codeToSave)) }
             },
         )
     }
@@ -437,16 +459,31 @@ fun TrackSettingsScreen(state: TrackSettingsState, modifier: Modifier = Modifier
                     ListRow(
                         focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
                         modifier = Modifier.padding(top = 6.px).height(108.px)
-                            .zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
+                            .zoneItem(
+                                state.focus,
+                                ROWS,
+                                i,
+                                if (row.action.isNotBlank()) "${row.label}, ${row.action}" else row.label,
+                                row.value,
+                            ),
                     ) { ink, dim, _ ->
                         Column(Modifier.weight(1f)) {
                             VText(row.label, 28, weight = 700, color = ink, maxLines = 1)
                             VText(row.value, 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
                         }
-                        VText(row.action, 24, Modifier.padding(start = 20.px), weight = 600, color = dim, maxLines = 1)
+                        if (row.action.isNotBlank()) {
+                            VText(row.action, 24, Modifier.padding(start = 20.px), weight = 600, color = dim, maxLines = 1)
+                        }
                     }
                 }
             }
+        }
+        AnimatedVisibility(
+            visible = state.menu.isOpen,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+        ) {
+            Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black.copy(alpha = 0.78f)) })
         }
         PopupMenu(state.menu, state.focus, width = 760, Modifier.align(Alignment.TopStart).padding(start = 580.px, top = 220.px))
     }

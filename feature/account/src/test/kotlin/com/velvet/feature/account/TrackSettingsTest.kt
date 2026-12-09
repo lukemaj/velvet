@@ -141,4 +141,80 @@ class TrackSettingsTest {
         assertEquals(emptyMap<String, String>(), store.preferences.value.subtitleLanguageByAudio)
         assertEquals(0, state.focus.index)
     }
+
+    @Test
+    fun confirmingAlreadyCheckedRegionalLanguageKeepsFullBcp47Tag() = runTest {
+        val store = InMemoryTrackPreferencesRepository(
+            TrackPreferences(
+                audioLanguages = listOf("en", "pl"),
+                subtitleLanguage = "pt-br",
+                subtitleLanguageByAudio = mapOf("ja" to "pt-br", "ko" to "zh-hant-tw"),
+            ),
+        )
+        val state = TrackSettingsState(store, backgroundScope)
+        runCurrent()
+
+        // Default subtitle language (row 2): open picker -> already-checked row is "Portuguese (Brazil)", confirming keeps "pt-br".
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(state.menu.isOpen)
+        val defaultMenu = state.menu.menu!!
+        assertEquals("Portuguese (Brazil)", defaultMenu.items[defaultMenu.selected].label)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals("pt-br stays pt-br when confirmed", "pt-br", store.preferences.value.subtitleLanguage)
+
+        // Per-audio overrides (row 3): confirm both "pt-br" (catalog regional) and "zh-hant-tw" (custom regional) verbatim.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(TrackSettingsState.Page.SubtitleOverrides, state.page)
+
+        // First override: ja -> pt-br.
+        state.onRemoteKey(RemoteKey.Enter) // opens action menu
+        state.onRemoteKey(RemoteKey.Enter) // "Change subtitle language"
+        val jaMenu = state.menu.menu!!
+        assertEquals("Portuguese (Brazil)", jaMenu.items[jaMenu.selected].label)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals("pt-br", store.preferences.value.subtitleLanguageByAudio["ja"])
+
+        // Second override: ko -> zh-hant-tw.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter) // opens action menu
+        state.onRemoteKey(RemoteKey.Enter) // "Change subtitle language"
+        val koMenu = state.menu.menu!!
+        assertEquals(0, koMenu.selected)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals("zh-hant-tw", store.preferences.value.subtitleLanguageByAudio["ko"])
+    }
+
+    @Test
+    fun singleRemainingAudioLanguageOffersNoDeadEditAction() = runTest {
+        val store = InMemoryTrackPreferencesRepository(
+            TrackPreferences(audioLanguages = listOf("en", "pl")),
+        )
+        val state = TrackSettingsState(store, backgroundScope)
+        runCurrent()
+
+        // Enter Audio languages editor.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("Edit", state.rows[0].action)
+        assertEquals("Edit", state.rows[1].action)
+
+        // Remove Polish -> only English remains.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter) // Move up (0), Remove (1)
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+
+        assertEquals(listOf("en"), store.preferences.value.audioLanguages)
+        assertEquals("single audio language row has no dead Edit action", "", state.rows[0].action)
+
+        // Pressing Enter on the sole audio language row does not open a menu.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertFalse(state.menu.isOpen)
+    }
 }
