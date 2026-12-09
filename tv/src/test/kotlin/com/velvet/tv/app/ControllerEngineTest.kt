@@ -480,9 +480,9 @@ class ControllerEngineTest {
     }
 
     @Test
-    fun controllerEngineForwardsContainerChaptersFromControllerUiState() = runTest {
-        val stub = Stub()
-        val engine = engine(stub = stub)
+    fun controllerEngineForwardsContainerChaptersFromControllerUiState() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val engine = engine(player, startMs = 0L)
         runCurrent()
         assertEquals(emptyList<com.velvet.core.model.skip.ContainerChapter>(), engine.chapters)
 
@@ -490,7 +490,7 @@ class ControllerEngineTest {
             com.velvet.core.model.skip.ContainerChapter("Opening", 0L, 4_000L),
             com.velvet.core.model.skip.ContainerChapter("Episode", 4_000L, 20_000L),
         )
-        stub.state.value = PlayerUiState(
+        player.uiState.value = PlayerUiState(
             status = "READY",
             playbackState = Player.STATE_READY,
             durationMs = 20_000L,
