@@ -2478,12 +2478,13 @@ class VelvetDataIntegrationTest {
         assertEquals(1, completedRewatch.state.flaggedWatched)
         assertEquals("Second viewing after failed opening PUT must count twice", 2, completedRewatch.state.timesWatched)
 
-        // Case 3 (Lost-ack completion after established session): t=0 commits (resetPendingCommit=false),
-        // completion PUT at 75s stores timesWatched=3 & flaggedWatched=1 with lost ACK (502);
-        // later 90s tick sees remote flaggedWatched==1 and does NOT double-increment to 4!
+        // Case 3 (Restored Round 10 sequence): Rewatch whose opening PUT fails (503) AND completion
+        // PUT at 75s stores timesWatched=3 with a lost ACK (502); next write reconciles via exact
+        // _mtime write identity and MUST NOT double-increment timesWatched to 4!
         assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m2, 95_000L, dur))
+        failNextPut.set(true)
         clock.addAndGet(30_000L)
-        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 0L, dur, isNewPlaySession = true))
         loseNextPutAckAfterStore.set(true)
         clock.addAndGet(75_000L)
         assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m2, 75_000L, dur))
@@ -2492,7 +2493,25 @@ class VelvetDataIntegrationTest {
         val afterLostAckRewatch = client.library.observeItem(m2.id).first()!!
         assertEquals(90_000L, afterLostAckRewatch.state.timeWatchedMs)
         assertEquals(1, afterLostAckRewatch.state.flaggedWatched)
-        assertEquals("Lost-ack completion after established session must NOT double-increment timesWatched", 3, afterLostAckRewatch.state.timesWatched)
+        assertEquals("Lost-ack completion after failed opening PUT must NOT double-increment timesWatched", 3, afterLostAckRewatch.state.timesWatched)
+
+        // Also verify finishPlaybackSession immediately (15s later) reconciles lost-ACK completion via _mtime!
+        val m3 = MetaPreview("tt_r12_fin_ack", "movie", "Rewatch Lost Ack Then Finish")
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m3, 0L, dur, isNewPlaySession = true))
+        clock.addAndGet(75_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(m3, 75_000L, dur))
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m3, 95_000L, dur))
+        failNextPut.set(true)
+        clock.addAndGet(30_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m3, 0L, dur, isNewPlaySession = true))
+        loseNextPutAckAfterStore.set(true)
+        clock.addAndGet(75_000L)
+        assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(m3, 75_000L, dur))
+        clock.addAndGet(15_000L)
+        assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(m3, 90_000L, dur))
+        val afterLostAckFinish = client.library.observeItem(m3.id).first()!!
+        assertEquals(90_000L, afterLostAckFinish.state.timeWatchedMs)
+        assertEquals("Finish after lost-ACK completion on rewatch must NOT double-increment timesWatched", 2, afterLostAckFinish.state.timesWatched)
     }
 
     // --- Round 11: Explicit PlaySession state machine (GPT cases a, b, c) & Claude outage throttle past 70% ---
@@ -2651,6 +2670,130 @@ class VelvetDataIntegrationTest {
             clock.addAndGet(30_000L)
             assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieOutage, 100_000L, dur))
             assertEquals(1, client.library.observeItem(movieOutage.id).first()!!.state.timesWatched)
+        } finally {
+            metaServer.shutdown()
+        }
+    }
+
+    // --- Round 12: Ep2 baseline isolation, closed-session permanence across mark-unwatched, and completedInThisSession mutant killers ---
+
+    @Test
+    fun round12_ep2WatchTimeIsolation_duplicateFinishAfterMarkUnwatched_andCompletedFlagMutants() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val remoteById = Collections.synchronizedMap(mutableMapOf<String, String>())
+        val failNextGet = AtomicBoolean(false)
+        val getCount = AtomicInteger(0)
+        val putCount = AtomicInteger(0)
+
+        val metaServer = MockWebServer().apply { start() }
+        metaServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path?.contains("tt_r12_ep") == true -> MockResponse().setBody(
+                    """{"meta":{"id":"tt_r12_ep","type":"series","name":"Series Ep Isolation","videos":[{"id":"tt_r12_ep:1:1","season":1,"episode":1},{"id":"tt_r12_ep:1:2","season":1,"episode":2}]}}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/datastoreGet" -> {
+                        getCount.incrementAndGet()
+                        if (failNextGet.compareAndSet(true, false)) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            val matched = remoteById.entries.filter { (k, _) -> body.contains("\"$k\"") }.map { it.value }
+                            MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
+                        }
+                    }
+                    "/api/datastorePut" -> {
+                        putCount.incrementAndGet()
+                        val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
+                        val id = parsed?.jsonObject?.get("_id")?.toString()?.trim('"')
+                        if (id != null) remoteById[id] = parsed.toString()
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        try {
+            val addon = AddonDescriptor(transportUrl = metaServer.url("/manifest.json").toString(), manifest = AddonManifest("meta.r12", "1.0.0", "Meta R12", types = listOf("series"), resources = listOf(ManifestResource("meta"))))
+            db.installedAddonDao().insertAll(listOf(InstalledAddonEntity(addon.transportUrl, "meta.r12", 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())))
+
+            val dur = 100_000L
+
+            // GPT #2: Watch ep1 85s, ep2 opening GET fails, mark ep2 watched, finish ep2 at 10s ->
+            // ep2 MUST have 10s watch time (NOT 95s inherited from ep1!), 95s overall, 2 watches, 0 offset!
+            val series = MetaPreview("tt_r12_ep", "series", "Series Ep Isolation")
+            val ep1 = "tt_r12_ep:1:1"
+            val ep2 = "tt_r12_ep:1:2"
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(series, 0L, dur, videoId = ep1, isNewPlaySession = true))
+            clock.addAndGet(85_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(series, 85_000L, dur, videoId = ep1))
+            assertEquals(85_000L, client.library.observeItem(series.id).first()!!.state.timeWatchedMs)
+
+            failNextGet.set(true)
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Offline, client.library.recordPlaybackProgress(series, 0L, dur, videoId = ep2, isNewPlaySession = true))
+            assertEquals(LibraryWriteResult.Saved, client.library.markEpisodeWatched(series, videoId = ep2, watched = true))
+            clock.addAndGet(10_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(series, 10_000L, dur, videoId = ep2))
+            val ep2Res = client.library.observeItem(series.id).first()!!
+            assertEquals("ep2 must NOT inherit ep1's 85s watch time", 10_000L, ep2Res.state.timeWatchedMs)
+            assertEquals(95_000L, ep2Res.state.overallTimeWatchedMs)
+            assertEquals(2, ep2Res.state.timesWatched)
+            assertEquals(0L, ep2Res.state.timeOffsetMs)
+            assertEquals(ep2, ep2Res.state.videoId)
+
+            // GPT #3: Finish at 85%, mark unwatched, duplicate finish delivered again ->
+            // closed session stays closed (0 GETs/PUTs), timesWatched MUST remain 0 (NOT 1)!
+            val movieDup = MetaPreview("tt_r12_dup", "movie", "Duplicate Finish After Unwatch")
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieDup, 0L, dur, isNewPlaySession = true))
+            clock.addAndGet(85_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(movieDup, 85_000L, dur))
+            assertEquals(1, client.library.observeItem(movieDup.id).first()!!.state.timesWatched)
+            assertEquals(LibraryWriteResult.Saved, client.library.markWatched(movieDup, watched = false))
+            assertEquals(0, client.library.observeItem(movieDup.id).first()!!.state.timesWatched)
+
+            val getsBeforeDup = getCount.get()
+            val putsBeforeDup = putCount.get()
+            assertEquals(LibraryWriteResult.Saved, client.library.finishPlaybackSession(movieDup, 85_000L, dur))
+            assertEquals("Closed session must stay closed after mark-unwatched (0 GETs)", getsBeforeDup, getCount.get())
+            assertEquals("Closed session must stay closed after mark-unwatched (0 PUTs)", putsBeforeDup, putCount.get())
+            assertEquals("Duplicate finish after mark-unwatched must NOT re-increment timesWatched", 0, client.library.observeItem(movieDup.id).first()!!.state.timesWatched)
+
+            // Mutant killer A: Fails if `established.completedInThisSession = true` on commit is deleted!
+            val movieMutA = MetaPreview("tt_r12_mut_a", "movie", "Mutant A Commit Flag")
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieMutA, 0L, dur, isNewPlaySession = true))
+            clock.addAndGet(75_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieMutA, 75_000L, dur))
+            assertEquals(1, client.library.observeItem(movieMutA.id).first()!!.state.timesWatched)
+            // Clear remote flaggedWatched to 0 while session remains open; completedInThisSession MUST prevent a 2nd increment!
+            remoteById[movieMutA.id] = remoteById.getValue(movieMutA.id).replace("\"flaggedWatched\":1", "\"flaggedWatched\":0")
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieMutA, 85_000L, dur))
+            assertEquals(
+                "completedInThisSession set on commit must block second increment even if remote flaggedWatched cleared",
+                1,
+                client.library.observeItem(movieMutA.id).first()!!.state.timesWatched,
+            )
+
+            // Mutant killer B: Fails if establishment from remote flaggedWatched==1 starts completedInThisSession=false!
+            val movieMutB = MetaPreview("tt_r12_mut_b", "movie", "Mutant B Establish Flag")
+            remoteById[movieMutB.id] = """{"_id":"tt_r12_mut_b","name":"Mutant B Establish Flag","type":"movie","removed":false,"temp":false,"_ctime":"2025-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"video_id":"tt_r12_mut_b","timesWatched":1,"flaggedWatched":1,"timeOffset":75000,"timeWatched":75000,"overallTimeWatched":75000,"duration":100000}}"""
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieMutB, 75_000L, dur, isNewPlaySession = false))
+            // Clear remote flaggedWatched to 0 after establishment; established completedInThisSession==true MUST block 2nd increment!
+            remoteById[movieMutB.id] = remoteById.getValue(movieMutB.id).replace("\"flaggedWatched\":1", "\"flaggedWatched\":0")
+            clock.addAndGet(30_000L)
+            assertEquals(LibraryWriteResult.Saved, client.library.recordPlaybackProgress(movieMutB, 85_000L, dur))
+            assertEquals(
+                "Session established from remote flaggedWatched==1 must set completedInThisSession=true",
+                1,
+                client.library.observeItem(movieMutB.id).first()!!.state.timesWatched,
+            )
         } finally {
             metaServer.shutdown()
         }
