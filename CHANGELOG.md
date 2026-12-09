@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.26] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 15: MKV retry re-issues the extractor's pending seek (fixes the Cues-retry NPE at its cause), stream switch saves the outgoing position, read-ahead buffer cleared on open
+
 ## [0.1.25] - 2026-12-09
 
 ### Changed

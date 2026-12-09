@@ -307,7 +307,9 @@ class VelvetPlayerController(
         val providedResume = offered?.takeIf { it.contentKey == original.contentKey && it.source == original.source }
         val recordRejected = offered != null && providedResume == null
         val request = if (recordRejected) original.copy(resumeFromSaved = false) else original
-        releasePlayerInternal(saveResume = false)
+        // Save the outgoing stream's position first (a source switch of the same video then resumes
+        // there; the lookup reads through the save queue, so it sees this save).
+        releasePlayerInternal(saveResume = true)
         resetSessionMetrics(request)
 
         val safeFixtureId = TelemetryRedactor.sanitizeFixtureId(request.fixtureId)

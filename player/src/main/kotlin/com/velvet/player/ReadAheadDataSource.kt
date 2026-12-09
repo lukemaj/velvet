@@ -21,7 +21,12 @@ internal class ReadAheadDataSource(private val upstream: DataSource, chunkBytes:
 
     override fun addTransferListener(transferListener: TransferListener) = upstream.addTransferListener(transferListener)
 
-    override fun open(dataSpec: DataSpec): Long = upstream.open(dataSpec)
+    override fun open(dataSpec: DataSpec): Long {
+        // A new request never serves bytes buffered from a previous one.
+        start = 0
+        end = 0
+        return upstream.open(dataSpec)
+    }
 
     override fun read(target: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0

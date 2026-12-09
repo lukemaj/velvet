@@ -60,8 +60,14 @@ internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
-    /** The input of the current load; a new one means Media3 (re)opened the source. */
-    private var currentInput: ExtractorInput? = null
+    /**
+     * The byte position of a seek this extractor asked for (RESULT_SEEK) that has not been reached
+     * yet, or -1. When the open at that position fails, Media3 1.9.0's ProgressiveMediaPeriod
+     * retries at the previous input's position instead of the seek target, so the extractor would
+     * parse the wrong bytes (for a Matroska Cues seek: clusters whose tracks have no format yet,
+     * because MatroskaExtractor sends track formats only at the end of the Cues element).
+     */
+    private var pendingSeekPosition = C.INDEX_UNSET.toLong()
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
@@ -86,15 +92,16 @@ internal class MatroskaJocAndFormatGuardExtractor(
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         try {
-            if (input !== currentInput) {
-                // A new load: after a failed open (e.g. a timed-out request for an uncached piece)
-                // Media3 retries with reset sample queues, without an extractor seek or a read
-                // IOException. Re-send each track's format before its next sample, or Media3
-                // 1.9.0's SampleQueue.commitSample throws a NullPointerException.
-                if (currentInput != null) for (track in trackedOutputs) track.onExtractorSeek()
-                currentInput = input
+            if (pendingSeekPosition != C.INDEX_UNSET.toLong() && input.position != pendingSeekPosition) {
+                // A retried load resumed somewhere else: ask for the pending seek again.
+                seekPosition.position = pendingSeekPosition
+                Extractor.RESULT_SEEK
+            } else {
+                pendingSeekPosition = C.INDEX_UNSET.toLong()
+                val result = delegate.read(input, seekPosition)
+                if (result == Extractor.RESULT_SEEK) pendingSeekPosition = seekPosition.position
+                result
             }
-            delegate.read(input, seekPosition)
         } catch (e: IOException) {
             for (track in trackedOutputs) {
                 track.onExtractorSeek()
@@ -103,6 +110,8 @@ internal class MatroskaJocAndFormatGuardExtractor(
         }
 
     override fun seek(position: Long, timeUs: Long) {
+        // A player seek (or a reset to the start) supersedes the extractor's own pending seek.
+        pendingSeekPosition = C.INDEX_UNSET.toLong()
         for (track in trackedOutputs) {
             track.onExtractorSeek()
         }

@@ -65,10 +65,22 @@ class ReadAheadDataSourceTest {
         source.close()
 
         source.open(spec())
-        val big = ByteArray(ReadAheadDataSource.DEFAULT_CHUNK_BYTES)
+        val big = ByteArray(2 * ReadAheadDataSource.DEFAULT_CHUNK_BYTES)
         val before = upstream.reads
         val r = source.read(big, 0, big.size)
         assertEquals(1, upstream.reads - before)
+        assertTrue("a large read goes straight upstream (not capped at the buffer size): $r", r > ReadAheadDataSource.DEFAULT_CHUNK_BYTES)
         assertArrayEquals(data.copyOfRange(0, r), big.copyOfRange(0, r))
+    }
+
+    @Test
+    fun anOpenWithoutACloseStillDropsBufferedBytes() {
+        val source = ReadAheadDataSource(ByteArrayDataSource(data))
+        source.open(spec())
+        source.read(ByteArray(4), 0, 4) // buffer filled from 0
+        source.open(spec(position = 70_000)) // reopened without close()
+        val b = ByteArray(3)
+        source.read(b, 0, 3)
+        assertArrayEquals(data.copyOfRange(70_000, 70_003), b)
     }
 }

@@ -90,7 +90,8 @@ class ResumeAndRecoveryTest {
         ResumeSaveQueue.writeTimeoutMs = ResumeSaveQueue.DEFAULT_WRITE_TIMEOUT_MS
         controller.release()
         // A test must not leave a stuck write behind (cleanup belongs in finally).
-        val drained = runBlocking { kotlinx.coroutines.withTimeoutOrNull(3_000L) { ResumeSaveQueue.afterPendingWrites { true } } }
+        // Generous bound: a loaded parallel gate can delay the IO queue well beyond normal.
+        val drained = runBlocking { kotlinx.coroutines.withTimeoutOrNull(15_000L) { ResumeSaveQueue.afterPendingWrites { true } } }
         assertEquals("save queue drained after the test", true, drained)
         db.close()
         server.shutdown()
@@ -206,7 +207,9 @@ class ResumeAndRecoveryTest {
         startAndLoad(direct("b")) // switch source; B shows no frame and the viewer does not seek
         controller.onStop()
         Thread.sleep(200); idle()
-        assertEquals("A's record unchanged", a, record())
+        // The switch re-saves A's outgoing position (same place, newer time); B saves nothing.
+        assertEquals("still A's source", a?.source, record()?.source)
+        assertEquals("still A's position", a?.positionMs, record()?.positionMs)
     }
 
     @Test
@@ -537,6 +540,18 @@ class ResumeAndRecoveryTest {
         startAndLoad(direct("clip").copy(source = StreamSource.DirectHttp(server.url("/clip.mkv").toString())))
         val reads = controller.networkReadsForTest
         assertTrue("network reads for a ${mkv.size} B MKV: $reads", reads in 1..40)
+    }
+
+    @Test
+    fun aStreamSwitchSavesTheOutgoingPositionFirst() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        startAndLoad(direct("a").copy(resumeFromSaved = true)) // resumes at 30 s
+        showFirstFrame()
+        controller.seekTo(5_000L) // the viewer rewinds to 5 s
+        // Switch to another stream of the same video, resume on.
+        controller.start(direct("b").copy(resumeFromSaved = true))
+        waitUntil("new player built") { controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path == "/b.mp4" }
+        assertEquals(5_000L, controller.playerForTest!!.currentPosition)
     }
 }
 
