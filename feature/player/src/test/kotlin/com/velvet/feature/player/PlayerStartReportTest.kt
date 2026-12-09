@@ -80,8 +80,13 @@ class PlayerStartReportTest {
         override fun togglePlay() {
             playing = !playing
         }
+        val seeks = mutableListOf<Long>()
+
+        // As an engine that is loading does: it knows no length but the one it was told or
+        // has read, and holds a position within that.
         override fun seekTo(positionMs: Long) {
-            nowMs = positionMs
+            seeks += positionMs
+            nowMs = if (durationMs > 0L) positionMs.coerceAtMost(durationMs) else positionMs
         }
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
         override fun onStop() = Unit
@@ -94,6 +99,9 @@ class PlayerStartReportTest {
 
     /** When set, the lookup of a season's episodes waits here, as a slow addon makes it. */
     private var episodesGate: CompletableDeferred<Unit>? = null
+
+    /** The length the account measured for this video when it saved the position. Zero when it has none. */
+    private var accountMeasuredMs = 0L
 
     /** The runtime the catalog gives the title. Zero when it gives none. */
     private var catalogRuntimeMs = 7_200_000L
@@ -123,7 +131,7 @@ class PlayerStartReportTest {
                 listOf(SourceOption("n0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"))
             override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
-                title = film, episode = null, durationMs = catalogRuntimeMs, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L,
+                title = film, episode = null, durationMs = catalogRuntimeMs, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L, startMeasuredMs = accountMeasuredMs,
                 sources = offered ?: listOf(
                     SourceOption("s0", "4K", "", "", "", "Relay", bingeGroup = "relay-4k"),
                     // Plays through the streaming server.
@@ -1053,5 +1061,171 @@ class PlayerStartReportTest {
         runCurrent()
         state.release()
         assertEquals(65 * minute, reports.last().durationMs)
+    }
+
+    private fun episode(reports: MutableList<PlaybackReport>, engines: MutableList<SlowToDecideEngine>, starts: MutableList<EngineStart>, scope: kotlinx.coroutines.CoroutineScope) = PlayerState(
+        film.id, null, null, 0, data(reports, accountPositionMs = 0L), nav, scope, deps = null,
+        engines = { _, _, item, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { it.catalogMs = item.durationMs; engines += it } },
+        serverMissing = { false },
+    )
+
+    // The first source shows its picture, is measured at 65 minutes, and has played to [atMs].
+    private fun kotlinx.coroutines.test.TestScope.watchedTo(state: PlayerState, engine: SlowToDecideEngine, atMs: Long) {
+        engine.decided.complete(0L)
+        engine.measuredDurationMs = 65 * minute
+        engine.pictureShown = true
+        engine.nowMs = atMs
+        runCurrent()
+        state.refresh()
+    }
+
+    @Test
+    fun onlyTheEngineThatOpensThePlayChoosesWhereToStartTheRestCarryItOn() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        // First watch. The catalog says 52 minutes; the stream is 65.
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = episode(reports, engines, starts, backgroundScope)
+        runCurrent()
+        assertTrue("the engine that opens the play may choose", starts.single() is EngineStart.Opening)
+        watchedTo(state, engines.single(), 58 * minute)
+
+        // A source switch at 58:00, past the catalog's end.
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals(EngineStart.Continuing(58 * minute), starts.last())
+
+        // Home, and back.
+        state.onStop()
+        state.onStart()
+        assertEquals(EngineStart.Continuing(58 * minute), starts.last())
+        assertEquals(3, starts.size)
+        assertEquals("the stop when the app was left: 58 of 65 minutes", 58 * minute to 65 * minute, reports.last { it.moment == PlaybackMoment.Stopped }.let { it.positionMs to it.durationMs })
+    }
+
+    @Test
+    fun aRetryCarriesThePlayOnToo() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 54 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(54 * minute)
+        runCurrent()
+        advanceTimeBy(NO_PICTURE_MS + 1)
+        assertEquals(EngineStart.Continuing(54 * minute), starts.last())
+    }
+
+    @Test
+    fun untilTheReplacementShowsAPictureThePlaysPositionIsNotTheLoadingEngines() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = episode(reports, engines, mutableListOf(), backgroundScope)
+        runCurrent()
+        watchedTo(state, engines.single(), 44 * minute)
+
+        chooseSecondSource(state)
+        runCurrent()
+        // The replacement is another cut, 42 minutes long, and holds its position within that.
+        engines.last().measuredDurationMs = 42 * minute
+        engines.last().nowMs = 42 * minute
+        engines.last().decided.complete(42 * minute)
+        runCurrent()
+        state.refresh()
+        assertEquals("the timeline shows where the play is", 44 * minute, state.shownPositionMs)
+        assertEquals("against the play's length", 65 * minute, state.durationMs)
+
+        state.release()
+        val stop = reports.last()
+        assertEquals("44:00 of 65: 67 percent", 44 * minute to 65 * minute, stop.positionMs to stop.durationMs)
+    }
+
+    @Test
+    fun aJumpMadeWhileTheReplacementIsStillChoosingItsStartStands() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        catalogRuntimeMs = 0L
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = episode(reports, engines, mutableListOf(), backgroundScope)
+        runCurrent()
+        watchedTo(state, engines.single(), 44 * minute)
+
+        chooseSecondSource(state)
+        runCurrent()
+        state.onRemoteKey(RemoteKey.FastForward)
+        // Only now does the replacement finish reading its own record and say where it starts.
+        engines.last().decided.complete(44 * minute)
+        runCurrent()
+        assertEquals(44 * minute + 10_000L, state.positionMs)
+        assertEquals("what is reported for the switch is where the viewer jumped to", 44 * minute + 10_000L, reports.last().positionMs)
+
+        state.release()
+        assertEquals(44 * minute + 10_000L, reports.last().positionMs)
+    }
+
+    @Test
+    fun aJumpPastTheCatalogsRuntimeWhileAReplacementLoadsIsKept() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        // The catalog says 52 minutes. The play was measured at 65 and stands at 60:00.
+        catalogRuntimeMs = 52 * minute
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = episode(reports, engines, mutableListOf(), backgroundScope)
+        runCurrent()
+        watchedTo(state, engines.single(), 60 * minute)
+
+        chooseSecondSource(state)
+        runCurrent()
+        assertEquals("the loading engine knows only the catalog's 52 minutes", 52 * minute, engines.last().durationMs)
+        state.onRemoteKey(RemoteKey.FastForward)
+
+        assertEquals("the engine is asked for 60:10, within the play's 65 minutes", listOf(60 * minute + 10_000L), engines.last().seeks)
+        state.refresh()
+        assertEquals("and the timeline stands there, not at the 52 the engine can hold", 60 * minute + 10_000L, state.shownPositionMs)
+        assertEquals(65 * minute, state.durationMs)
+        state.release()
+        assertEquals(60 * minute + 10_000L to 65 * minute, reports.last().let { it.positionMs to it.durationMs })
+    }
+
+    @Test
+    fun theEngineThatOpensThePlayIsGivenTheAccountsPositionWithTheLengthMeasuredForIt() = runTest {
+        val starts = mutableListOf<EngineStart>()
+        catalogRuntimeMs = 52 * minute
+        accountMeasuredMs = 65 * minute
+        offered = listOf(torrent("a", 90))
+        PlayerState(
+            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 58 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs) },
+            serverMissing = { false },
+        )
+        runCurrent()
+        assertEquals(EngineStart.Opening(SavedPosition(58 * minute, 1_000L, measuredMs = 65 * minute)), starts.single())
+    }
+
+    @Test
+    fun aJumpMadeBeforeTheFirstEngineHasChosenItsStartStandsToo() = runTest {
+        val reports = mutableListOf<PlaybackReport>()
+        val engines = mutableListOf<SlowToDecideEngine>()
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, 0, data(reports, accountPositionMs = 10 * minute), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false }, sourceChosenByViewer = true,
+        )
+        runCurrent()
+        state.onRemoteKey(RemoteKey.FastForward)
+        // The engine's read of this TV's record comes back only now, with an older place.
+        engines.single().decided.complete(10 * minute)
+        runCurrent()
+        assertEquals(10 * minute + 10_000L, state.positionMs)
+        assertEquals("the play is reported as starting where the viewer jumped to", 10 * minute + 10_000L, reports.single().positionMs)
     }
 }

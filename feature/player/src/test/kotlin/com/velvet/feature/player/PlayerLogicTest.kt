@@ -51,27 +51,33 @@ class PlayerLogicTest {
 
     @Test
     fun aFreshTvResumesWhereTheAccountLeftOff() {
-        assertEquals(5_310_000L, startPosition(local = null, requested = SavedPosition(5_310_000L, 1_000L), durationMs = film))
+        assertEquals(5_310_000L, startPosition(local = null, requested = SavedPosition(5_310_000L, 1_000L, measuredMs = film)))
     }
 
     @Test
     fun theNewerRecordWinsWhicheverSideItIsOn() {
         val local = SavedPosition(600_000L, updatedAtMs = 2_000L)
         // Watched further on another device since: the account is newer.
-        assertEquals(5_310_000L, startPosition(local, SavedPosition(5_310_000L, updatedAtMs = 3_000L), film))
+        assertEquals(5_310_000L, startPosition(local, SavedPosition(5_310_000L, updatedAtMs = 3_000L, measuredMs = film)))
         // This TV played last: its own record stands.
-        assertEquals(600_000L, startPosition(local, SavedPosition(5_310_000L, updatedAtMs = 1_000L), film))
+        assertEquals(600_000L, startPosition(local, SavedPosition(5_310_000L, updatedAtMs = 1_000L, measuredMs = film)))
         // A rewind on another device is also newer, and is respected.
-        assertEquals(120_000L, startPosition(local, SavedPosition(120_000L, updatedAtMs = 3_000L), film))
+        assertEquals(120_000L, startPosition(local, SavedPosition(120_000L, updatedAtMs = 3_000L, measuredMs = film)))
     }
 
     @Test
     fun aPositionAtTheVeryStartOrEndIsNotAResumePoint() {
-        assertEquals(0L, startPosition(null, SavedPosition(2_000L, 1L), film))
-        assertEquals(0L, startPosition(null, SavedPosition(film - 2_000L, 1L), film))
-        assertEquals(0L, startPosition(null, null, film))
-        // Duration not known yet: the position is still used.
-        assertEquals(60_000L, startPosition(null, SavedPosition(60_000L, 1L), 0L))
+        assertEquals(0L, startPosition(null, SavedPosition(2_000L, 1L, measuredMs = film)))
+        assertEquals(0L, startPosition(null, SavedPosition(film - 2_000L, 1L, measuredMs = film)))
+        assertEquals(0L, startPosition(null, null))
+        // The end is the end of the length measured with that record, and of nothing else.
+        // A record with no measured length has no end to be near: its position is used,
+        // however far on it is and whatever a catalog says the title runs.
+        assertEquals(60_000L, startPosition(null, SavedPosition(60_000L, 1L)))
+        assertEquals(film - 2_000L, startPosition(null, SavedPosition(film - 2_000L, 1L)))
+        // Each record is held to its own length: the newer one's, which is the one chosen.
+        val shortCut = SavedPosition(2_500_000L, updatedAtMs = 5L, measuredMs = 2_520_000L)
+        assertEquals("58 minutes of 65, though another cut of it is 42 long", 3_480_000L, startPosition(shortCut, SavedPosition(3_480_000L, updatedAtMs = 9L, measuredMs = 3_900_000L)))
     }
 
     @Test
@@ -131,6 +137,6 @@ class PlayerLogicTest {
         // One that played knows where the viewer is, as of now.
         assertEquals(SavedPosition(1_900_000L, 9_000L), carriedPosition(1_900_000L, engineHasPlayed = true, opened = opened, nowMs = 9_000L))
         // And the next source then resumes there, even with an older record of its own.
-        assertEquals(1_800_000L, startPosition(local = null, requested = carriedPosition(0L, false, opened, 9_000L), durationMs = 7_200_000L))
+        assertEquals(1_800_000L, startPosition(local = null, requested = carriedPosition(0L, false, opened, 9_000L)))
     }
 }

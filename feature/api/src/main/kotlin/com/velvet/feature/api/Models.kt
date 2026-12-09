@@ -134,6 +134,12 @@ data class PlaybackItem(
     val startPositionMs: Long,
     /** When [startPositionMs] was recorded. Zero when unknown, which makes any local position newer. */
     val startPositionAtMs: Long = 0L,
+    /**
+     * The length of this same video as it was measured when [startPositionMs]
+     * was saved. Zero when none was. Not the catalog's runtime, which
+     * [durationMs] falls back on.
+     */
+    val startMeasuredMs: Long = 0L,
     val sources: List<SourceOption>,
     val audioTracks: List<TrackOption>,
     val subtitleTracks: List<TrackOption>,

@@ -686,6 +686,7 @@ class RealData(
                 durationMs = saved?.durationMs?.takeIf { it > 0L } ?: (title.runtimeMinutes ?: 0) * 60_000L,
                 startPositionMs = saved?.timeOffsetMs ?: 0L,
                 startPositionAtMs = if (saved != null) saved.lastWatchedEpochMs ?: item.mtimeEpochMs else 0L,
+                startMeasuredMs = saved?.durationMs?.takeIf { it > 0L } ?: 0L,
                 sources = found,
                 audioTracks = emptyList(),
                 subtitleTracks = listOf(TrackOption("Off"), TrackOption("On", "The stream's own subtitles")),

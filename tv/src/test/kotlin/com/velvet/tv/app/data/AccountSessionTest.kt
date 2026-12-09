@@ -1128,4 +1128,19 @@ class AccountSessionTest {
         assertEquals(emptyList<Any>(), f.real.data.titles.sources("series:tt9000101", 1, 1))
         assertEquals(listOf("series", "show"), f.streamsAskedWith)
     }
+
+    @Test
+    fun aSavedPositionComesWithTheLengthTheAccountMeasuredForThatVideo() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        // The account holds this film 45 minutes in, and measured it at 128 minutes.
+        val held = f.real.data.titles.playback("movie:tt9000001", null, null)!!
+        assertEquals(2_700_000L, held.startPositionMs)
+        assertEquals(7_680_000L, held.startMeasuredMs)
+
+        // A title the account has never played has neither.
+        val fresh = f.real.data.titles.playback("series:tt9000101", 1, 1)!!
+        assertEquals(0L, fresh.startPositionMs)
+        assertEquals("the catalog's runtime is not passed off as a measured length", 0L, fresh.startMeasuredMs)
+    }
 }

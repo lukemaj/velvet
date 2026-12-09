@@ -205,7 +205,7 @@ class PlayerState(
         }
         if (e.hasPlayed) shownInThisPlay = true
         noteLength()
-        lastProgressReportMs = e.positionMs()
+        lastProgressReportMs = positionMs
         data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, durationMs, seeked, played = shownInThisPlay))
     }
 
@@ -214,10 +214,27 @@ class PlayerState(
     private var startWhenVisible: SavedPosition? = null
 
     /**
-     * The position the current engine was started with: the account's and when it
-     * was saved, or after a source switch the spot the viewer was at then.
+     * Where the play stands while the current engine has shown no picture: the
+     * account's position when the title was opened, the place the first engine
+     * chose, the spot the viewer was at when the source was switched, or a jump
+     * made since. It is the play's position until a picture is up.
      */
     private var handedIn = SavedPosition(0L, 0L)
+
+    // The viewer has jumped since the current engine started, and it has shown nothing yet.
+    private var jumpedWhileLoading = false
+
+    // The current engine is the one that opened the play.
+    private var opensPlay = false
+
+    /**
+     * Where the play is. The play owns this, as it owns its length: an engine
+     * is asked only once it has shown a picture. One that is still loading knows
+     * where it was told to start, may bound that by a stream that is shorter
+     * than the play was, and may read a record of its own a moment later; none
+     * of that is where the viewer is.
+     */
+    val positionMs: Long get() = engine?.takeIf { it.hasPlayed }?.positionMs() ?: handedIn.positionMs
 
     /**
      * Where the engine that replaces the current one starts. An engine that has
@@ -230,8 +247,10 @@ class PlayerState(
     // A jump the viewer makes while the source still loads is where they want to be. The engine
     // has shown nothing, so it is not asked where the viewer is; the jump is kept here, and
     // an engine that replaces this one starts from it.
-    private fun jumped(e: PlayerEngine) {
-        if (!e.hasPlayed) handedIn = SavedPosition(e.positionMs(), System.currentTimeMillis())
+    private fun jumped(e: PlayerEngine, toMs: Long) {
+        if (e.hasPlayed) return
+        handedIn = SavedPosition(toMs, System.currentTimeMillis())
+        jumpedWhileLoading = true
     }
 
     private var announceJob: Job? = null
@@ -250,8 +269,10 @@ class PlayerState(
             if (engine !== started) return@launch
             // Where this engine really starts, which may be a newer spot this TV holds than the
             // account's. An engine that replaces it before any picture starts there too, not
-            // back at the older one.
-            handedIn = SavedPosition(chosen, System.currentTimeMillis())
+            // back at the older one. Only the engine that opens the play has that choice: one
+            // that carries the play on was told where it is. And a jump the viewer made while
+            // it was choosing stands.
+            if (opensPlay && !jumpedWhileLoading) handedIn = SavedPosition(chosen, System.currentTimeMillis())
             if (sessionOpen) report(PlaybackMoment.Progress, seeked = true) else report(PlaybackMoment.Started)
         }
     }
@@ -292,7 +313,7 @@ class PlayerState(
             problem = loaded.problem
             if (problem != null) return@launch
             if (continuesBinge) bingeGroup = loaded.sources.getOrNull(sourceIndex)?.bingeGroup
-            val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs)
+            val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs, measuredMs = loaded.startMeasuredMs)
             handedIn = from
             if (!started) {
                 // The lookup finished after the viewer left for the launcher. Playing now
@@ -305,7 +326,7 @@ class PlayerState(
     }
 
     private fun begin(loaded: PlaybackItem, from: SavedPosition) {
-        startEngine(loaded, from)
+        startEngine(loaded, from, opening = true)
         if (problem != null) return
         engine?.let(::announce)
         watchForPicture()
@@ -420,7 +441,10 @@ class PlayerState(
         refresh()
     }
 
-    private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
+    // [opening] is true for the engine that opens the play, which may find a newer place on
+    // this TV and starts a title that was at its end over. Every other engine carries the
+    // play on from exactly where it is.
+    private fun startEngine(loaded: PlaybackItem, from: SavedPosition, opening: Boolean = false) {
         val stream = loaded.sources.getOrNull(sourceIndex)?.stream
         if (stream is StreamSource.RemoteTorrent && serverMissing()) {
             // This source plays through the streaming server, and none is set. Nothing will
@@ -437,7 +461,10 @@ class PlayerState(
         problem = null
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         handedIn = from
-        engine = engines.create(key, stream, loaded, from, subtitleIndex > 0, scope)
+        jumpedWhileLoading = false
+        opensPlay = opening
+        val start = if (opening) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
+        engine = engines.create(key, stream, loaded, start, subtitleIndex > 0, scope)
     }
 
     private fun restZone(): String = if (segment != null) SKIP else TIMELINE
@@ -445,7 +472,7 @@ class PlayerState(
     /** Reads the engine into what the HUD draws. Called once a second while it shows. */
     fun refresh() {
         val e = engine ?: return
-        val pos = e.positionMs()
+        val pos = positionMs
         shownPositionMs = pos
         val now = activeSegment(pos, item?.skipSegments.orEmpty())
         if (now != segment) {
@@ -462,7 +489,7 @@ class PlayerState(
      */
     fun hiddenPoll(): Long {
         val e = engine ?: return HIDDEN_POLL_MS
-        val pos = e.positionMs()
+        val pos = positionMs
         val segments = item?.skipSegments.orEmpty()
         if (e.ended) {
             onEnded()
@@ -537,8 +564,9 @@ class PlayerState(
         // Bounded by the play's length. A source that is still loading knows none, and that is
         // no reason to send the viewer back to the start.
         val length = durationMs
-        e.seekTo((e.positionMs() + deltaMs).coerceAtLeast(0L).let { if (length > 0L) it.coerceAtMost(length) else it })
-        jumped(e)
+        val target = (positionMs + deltaMs).coerceAtLeast(0L).let { if (length > 0L) it.coerceAtMost(length) else it }
+        e.seekTo(target)
+        jumped(e, target)
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
     }
@@ -546,7 +574,7 @@ class PlayerState(
     private fun skipSegment() {
         val s = segment ?: return
         engine?.seekTo(s.endMs)
-        engine?.let(::jumped)
+        engine?.let { jumped(it, s.endMs) }
         report(PlaybackMoment.Progress, seeked = true)
         refresh()
         focus.focus(TIMELINE)

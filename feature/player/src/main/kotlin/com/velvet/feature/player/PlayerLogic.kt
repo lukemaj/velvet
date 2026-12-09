@@ -26,20 +26,42 @@ fun hiddenPollDelayMs(positionMs: Long, segments: List<SkipSegment>): Long {
     return if (near) HIDDEN_POLL_NEAR_SEGMENT_MS else HIDDEN_POLL_MS
 }
 
-/** A place playback was left, and when. */
-data class SavedPosition(val positionMs: Long, val updatedAtMs: Long)
+/**
+ * A place playback was left, and when. [measuredMs] is the length of that
+ * same video as it was measured when the place was saved; zero when none was.
+ * It is never a catalog's runtime, which can be off by a quarter of an hour.
+ */
+data class SavedPosition(val positionMs: Long, val updatedAtMs: Long, val measuredMs: Long = 0L)
 
 /**
- * Where playback starts. Two records may exist: the one this TV kept for this
- * exact source, and the one handed in (the account's, or the spot the viewer
- * is at when switching source). The newer one wins, so watching further on
- * another device is not undone by an old local record. A position in the
- * first or last five seconds is not a resume point: start from the beginning.
+ * Where a play that is being opened starts. Two records may exist: the one
+ * this TV kept for this exact source, and the account's. The newer one wins,
+ * so watching further on another device is not undone by an old local record.
+ * A position in the first five seconds is not a resume point, and neither is
+ * one in the last five seconds of the length measured with that record: such
+ * a play starts from the beginning. A record with no measured length has no
+ * known end to be near.
+ *
+ * This is for opening a play only. An engine that continues one, after a
+ * source switch, a retry, or the app coming back, starts where the play is.
  */
-fun startPosition(local: SavedPosition?, requested: SavedPosition?, durationMs: Long): Long {
+fun startPosition(local: SavedPosition?, requested: SavedPosition?): Long {
     val chosen = listOfNotNull(local, requested).maxByOrNull { it.updatedAtMs } ?: return 0L
-    val worthResuming = chosen.positionMs >= 5_000L && (durationMs <= 0L || chosen.positionMs < durationMs - 5_000L)
+    val worthResuming = chosen.positionMs >= 5_000L && (chosen.measuredMs <= 0L || chosen.positionMs < chosen.measuredMs - 5_000L)
     return if (worthResuming) chosen.positionMs else 0L
+}
+
+/** How an engine is to start: by opening a play, or by carrying one on. */
+sealed interface EngineStart {
+    val positionMs: Long
+
+    /** A play opens. The engine may find a newer place this TV holds, and starts over a title that was at its end. */
+    data class Opening(val saved: SavedPosition) : EngineStart {
+        override val positionMs: Long get() = saved.positionMs
+    }
+
+    /** The play is already under way: the engine starts exactly at [positionMs], which is where the play is. */
+    data class Continuing(override val positionMs: Long) : EngineStart
 }
 
 /**

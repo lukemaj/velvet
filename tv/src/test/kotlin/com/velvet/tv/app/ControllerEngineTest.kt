@@ -1,5 +1,8 @@
 package com.velvet.tv.app
 
+import com.velvet.feature.player.resumeKey
+import com.velvet.feature.player.EngineStart
+import com.velvet.core.storage.PlaybackResumeEntity
 import android.content.Context
 import android.view.SurfaceView
 import androidx.media3.common.Player
@@ -53,11 +56,14 @@ class ControllerEngineTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
 
-    private fun TestScope.engine(player: Stub, startMs: Long, catalogMs: Long = 7_200_000L) = ControllerEngine(
-        PlaybackDeps(context, resumeRows = { TemporaryResumeRows() }, serverConfig = { null }, background = backgroundScope),
-        titleKey = "movie:fixture", stream = StreamSource.DirectHttp(url = "https://example.invalid/file"),
+    private val rows = TemporaryResumeRows()
+    private val stream = StreamSource.DirectHttp(url = "https://example.invalid/file")
+
+    private fun TestScope.engine(player: Stub, startMs: Long, catalogMs: Long = 7_200_000L, start: EngineStart = EngineStart.Opening(SavedPosition(startMs, 1_000L))) = ControllerEngine(
+        PlaybackDeps(context, resumeRows = { rows }, serverConfig = { null }, background = backgroundScope),
+        titleKey = "movie:fixture", stream = stream,
         fallbackDurationMs = catalogMs, subtitlesEnabled = false, scope = backgroundScope,
-        requested = SavedPosition(startMs, 1_000L), controllers = { player },
+        start = start, controllers = { player },
     )
 
     @Test
@@ -146,6 +152,88 @@ class ControllerEngineTest {
         player.uiState.value = player.uiState.value.copy(positionMs = 54 * minute + 500L)
         runCurrent()
         assertEquals(1, player.seeks.size)
+        engine.release()
+    }
+
+    private val minute = 60_000L
+
+    @Test
+    fun anEngineThatCarriesAPlayOnStartsWhereThePlayIsWhateverElseIsOnRecord() = runTest(UnconfinedTestDispatcher()) {
+        // This TV holds a newer record for the source, ten minutes in.
+        rows.upsert(PlaybackResumeEntity(resumeKey("movie:fixture", stream, null), "{}", 10 * minute, 42 * minute, System.currentTimeMillis() + 60_000L, null))
+        // The play is at 58:00 of a 65 minute episode the catalog calls 52. A replacement starts.
+        val engine = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Continuing(58 * minute))
+        runCurrent()
+        assertEquals("not the record, and not the start because 58:00 is past the catalog's end", 58 * minute, engine.awaitStart())
+        assertEquals(58 * minute, engine.positionMs())
+        engine.release()
+    }
+
+    @Test
+    fun aPlayBeingOpenedStartsOverOnlyAtTheEndOfTheLengthMeasuredWithItsPosition() = runTest(UnconfinedTestDispatcher()) {
+        // The account says 58:00, of an episode it measured at 65 minutes. The catalog says 52.
+        val resumed = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Opening(SavedPosition(58 * minute, 1_000L, measuredMs = 65 * minute)))
+        runCurrent()
+        assertEquals(58 * minute, resumed.awaitStart())
+        resumed.release()
+        rows.clear()
+
+        // Two seconds from the end of those 65 minutes is the end: start over.
+        val over = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Opening(SavedPosition(65 * minute - 2_000L, 1_000L, measuredMs = 65 * minute)))
+        runCurrent()
+        assertEquals(0L, over.awaitStart())
+        over.release()
+        rows.clear()
+
+        // With no length measured there is no end to be near.
+        val unmeasured = engine(Stub(), startMs = 0L, catalogMs = 52 * minute, start = EngineStart.Opening(SavedPosition(52 * minute - 2_000L, 1_000L)))
+        runCurrent()
+        assertEquals(52 * minute - 2_000L, unmeasured.awaitStart())
+        unmeasured.release()
+    }
+
+    @Test
+    fun aSeekGoesStraightToAPlayerThatExistsAlsoWhileItBuffers() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val engine = engine(player, startMs = 0L)
+        runCurrent()
+        // The player is built and preparing: not ready, and it can already be sent somewhere.
+        player.uiState.value = PlayerUiState(status = "PREPARING", playbackState = Player.STATE_BUFFERING)
+        runCurrent()
+        engine.seekTo(5 * minute)
+        assertEquals(listOf(5 * minute), player.seeks)
+
+        // Mid-play, rebuffering after a picture: the same.
+        player.uiState.value = PlayerUiState(status = "READY", playbackState = Player.STATE_READY, positionMs = 5 * minute, durationMs = 65 * minute)
+        player.uiState.value = PlayerUiState(status = "BUFFERING", playbackState = Player.STATE_BUFFERING, positionMs = 6 * minute, durationMs = 65 * minute)
+        runCurrent()
+        engine.seekTo(20 * minute)
+        assertEquals(listOf(5 * minute, 20 * minute), player.seeks)
+        engine.release()
+    }
+
+    @Test
+    fun aJumpMadeBeforeThereIsAPlayerIsHeldWithinTheStreamOnceItsLengthIsKnown() = runTest(UnconfinedTestDispatcher()) {
+        val player = Stub()
+        val engine = engine(player, startMs = 0L, catalogMs = 0L, start = EngineStart.Continuing(44 * minute))
+        runCurrent()
+        engine.seekTo(44 * minute + 10_000L)
+        assertEquals(emptyList<Long>(), player.seeks)
+        // This cut of the episode turns out to be 42 minutes long.
+        player.uiState.value = PlayerUiState(status = "READY", playbackState = Player.STATE_READY, positionMs = 42 * minute, durationMs = 42 * minute)
+        runCurrent()
+        assertEquals(listOf(42 * minute), player.seeks)
+        engine.release()
+    }
+
+    @Test
+    fun aRecordReadThatFinishesAfterAJumpDoesNotTakeTheViewerBack() = runTest(StandardTestDispatcher()) {
+        val player = Stub()
+        // The engine has been built; its read of this TV's record has not run yet.
+        val engine = engine(player, startMs = 44 * minute)
+        engine.seekTo(44 * minute + 10_000L)
+        runCurrent()
+        assertEquals(44 * minute + 10_000L, engine.positionMs())
         engine.release()
     }
 }

@@ -223,8 +223,8 @@ class ControllerEngine(
     private val fallbackDurationMs: Long,
     subtitlesEnabled: Boolean,
     scope: CoroutineScope,
-    /** A position from outside this TV's store: the account's, or where the viewer is when switching source. */
-    private val requested: SavedPosition? = null,
+    /** Whether this engine opens a play, at the account's position or a newer one this TV holds, or carries one on. */
+    private val start: EngineStart = EngineStart.Opening(SavedPosition(0L, 0L)),
     /** Builds the player underneath. The app's is Milestone 1's controller. */
     controllers: (PlaybackResumeStore) -> StreamController = { velvetController(deps, it) },
 ) : PlayerEngine, VideoOutput {
@@ -260,7 +260,10 @@ class ControllerEngine(
 
     // The controller reports position every few seconds; between reports the
     // engine advances it by the clock.
-    private var anchorPositionMs = requested?.positionMs ?: 0L
+    private var anchorPositionMs = start.positionMs
+
+    // The player has been built. From then on it takes seeks itself, ready or not.
+    private var playerBuilt = false
     private var anchorClockMs = SystemClock.elapsedRealtime()
     private var ready = false
     private var actuallyPlaying = true
@@ -279,20 +282,30 @@ class ControllerEngine(
             // resumes from it. The app's store keeps no address or header, so the controller
             // resolves the source afresh every time.
             // A failed read or write only costs the saved position. A cancelled one ends the start.
-            val local = try {
-                store.get(contentKey)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                null
+            val startAt = when (start) {
+                // The play is under way and knows where it is. This TV's record for the source
+                // is not asked: it could only be older than the play itself.
+                is EngineStart.Continuing -> start.positionMs
+                is EngineStart.Opening -> {
+                    val local = try {
+                        store.get(contentKey)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    startPosition(local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs) }, start.saved)
+                }
             }
-            val start = startPosition(local?.let { SavedPosition(it.positionMs, it.updatedAtMs) }, requested, fallbackDurationMs)
-            anchorPositionMs = start
+            // A jump the viewer made while the record was being read is where they want to
+            // be; a read that finishes late does not take them back.
+            if (pendingSeekMs == null) anchorPositionMs = startAt
             try {
                 store.save(
                     PlaybackResumeRecord(
-                        contentKey = contentKey, source = withoutCredentials(stream), positionMs = start,
-                        durationMs = local?.durationMs ?: fallbackDurationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
+                        contentKey = contentKey, source = withoutCredentials(stream), positionMs = startAt,
+                        // Only a length read from the stream is kept. None has been yet.
+                        durationMs = 0L, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
                     ),
                 )
             } catch (e: CancellationException) {
@@ -303,7 +316,7 @@ class ControllerEngine(
             // Released while the record was read or written: no player is built.
             ensureActive()
             if (stopped) return@launch
-            chosenStart.complete(start)
+            chosenStart.complete(startAt)
             controller.start(
                 PlaybackRequest(
                     fixtureId = "app",
@@ -317,13 +330,17 @@ class ControllerEngine(
             controller.uiState.collect { ui ->
                 if (ui.durationMs > 0L) reportedDurationMs = ui.durationMs
                 val nowReady = ui.playbackState == Player.STATE_READY
+                if (ui.status != "IDLE" || ui.playbackState != Player.STATE_IDLE) playerBuilt = true
                 val pending = pendingSeekMs
                 if (pending != null) {
-                    // The player's own position is where it started, not where the viewer asked
-                    // to be. Once it can seek it is sent there.
+                    // A jump asked for before there was a player. The player's own position is
+                    // where it started, not where the viewer asked to be; once it is ready, and
+                    // the stream's length is known to hold the jump within, it is sent there.
                     if (nowReady) {
+                        val target = if (reportedDurationMs > 0L) pending.coerceAtMost(reportedDurationMs) else pending
                         pendingSeekMs = null
-                        controller.seekTo(pending)
+                        anchorPositionMs = target
+                        controller.seekTo(target)
                     }
                 } else if (ui.positionMs > 0L || ready) {
                     anchorPositionMs = ui.positionMs
@@ -383,8 +400,14 @@ class ControllerEngine(
         anchorPositionMs = positionMs.coerceAtLeast(0L).let { if (reportedDurationMs > 0L) it.coerceAtMost(reportedDurationMs) else it }
         anchorClockMs = SystemClock.elapsedRealtime()
         ended = false
-        // A player that is not ready drops a seek. The jump waits for it.
-        if (ready) controller.seekTo(anchorPositionMs) else pendingSeekMs = anchorPositionMs
+        // A player that exists takes the seek itself, while it buffers too. Before there is
+        // one the seek would be dropped, so it waits for the player.
+        if (playerBuilt) {
+            pendingSeekMs = null
+            controller.seekTo(anchorPositionMs)
+        } else {
+            pendingSeekMs = anchorPositionMs
+        }
     }
 
     override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
@@ -414,7 +437,8 @@ class ControllerEngine(
         if (hasPlayed) {
             val record = PlaybackResumeRecord(
                 contentKey = contentKey, source = withoutCredentials(stream), positionMs = positionMs(),
-                durationMs = durationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
+                // The stream's own length, not the catalog's runtime: it says where this video ends.
+                durationMs = reportedDurationMs, updatedAtMs = System.currentTimeMillis(), lastResolvedUrl = null,
             )
             deps.background.launch { runCatching { store.save(record) } }
         }
@@ -450,11 +474,11 @@ class RememberingResumeDao(private val rows: PlaybackResumeDao) : PlaybackResume
 
 /** Builds the engine for one source. The app's builds real playback; a test hands in its own. */
 fun interface EngineFactory {
-    fun create(titleKey: String, stream: StreamSource?, item: com.velvet.feature.api.PlaybackItem, from: SavedPosition, subtitlesEnabled: Boolean, scope: CoroutineScope): PlayerEngine
+    fun create(titleKey: String, stream: StreamSource?, item: com.velvet.feature.api.PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: CoroutineScope): PlayerEngine
 }
 
 /** Real playback for a source with a stream, when the app provided what it needs; otherwise the preview clock. */
 fun engineFactory(deps: PlaybackDeps?): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
-    if (stream != null && deps != null) ControllerEngine(deps, titleKey, stream, item.durationMs, subtitlesEnabled, scope, requested = from)
+    if (stream != null && deps != null) ControllerEngine(deps, titleKey, stream, item.durationMs, subtitlesEnabled, scope, start = from)
     else PreviewEngine(item.durationMs, from.positionMs)
 }
