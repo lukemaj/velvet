@@ -14,7 +14,11 @@ import androidx.media3.datasource.TransferListener
  * this every one of those is a full HTTP data source read with its transfer callbacks.
  */
 @OptIn(UnstableApi::class)
-internal class ReadAheadDataSource(private val upstream: DataSource, chunkBytes: Int = DEFAULT_CHUNK_BYTES) : DataSource {
+internal class ReadAheadDataSource(
+    private val upstream: DataSource,
+    chunkBytes: Int = DEFAULT_CHUNK_BYTES,
+    private val onReset: (() -> Unit)? = null,
+) : DataSource {
     private val buffer = ByteArray(chunkBytes)
     private var start = 0
     private var end = 0
@@ -25,6 +29,7 @@ internal class ReadAheadDataSource(private val upstream: DataSource, chunkBytes:
         // A new request never serves bytes buffered from a previous one.
         start = 0
         end = 0
+        onReset?.invoke()
         return upstream.open(dataSpec)
     }
 
@@ -52,6 +57,7 @@ internal class ReadAheadDataSource(private val upstream: DataSource, chunkBytes:
         // Buffered bytes belong to the closed request: a reopen (seek) must not serve them.
         start = 0
         end = 0
+        onReset?.invoke()
         upstream.close()
     }
 

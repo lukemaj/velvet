@@ -38,14 +38,14 @@ class RedactedTransferListener(
 
     @Synchronized
     override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
-        // Counted on transfer start once HTTP connection actually opens.
-    }
-
-    @Synchronized
-    override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        // Count every network open attempt, including opens that fail with HTTP 5xx or timeout
+        // before onTransferStart() fires, so retried seeks cannot hide extra GETs.
         if (!isNetwork) return
         recordOpen(isExcludedWindow(), dataSpec.position)
     }
+
+    @Synchronized
+    override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
 
     /** Counts one network open at byte [position]; [excluded] is true inside a seek/switch exclusion. */
     @Synchronized

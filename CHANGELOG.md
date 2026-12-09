@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.27] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 16: preserve seek target directly across failed opens without extra GET, count failed HTTP opens in seek GETs, carry stream-switch position in memory, and verify selected-track buffering past seek-back and mid-cluster interruptions
+
 ## [0.1.26] - 2026-12-09
 
 ### Changed

@@ -25,7 +25,6 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -307,9 +306,11 @@ class VelvetPlayerController(
         val providedResume = offered?.takeIf { it.contentKey == original.contentKey && it.source == original.source }
         val recordRejected = offered != null && providedResume == null
         val request = if (recordRejected) original.copy(resumeFromSaved = false) else original
-        // Save the outgoing stream's position first (a source switch of the same video then resumes
-        // there; the lookup reads through the save queue, so it sees this save).
-        releasePlayerInternal(saveResume = true)
+        val outgoingContentKey = currentRequest?.contentKey
+        // Save the outgoing stream's position to Room, and carry it in memory to the new start when
+        // switching streams of the same content (no Room round-trip or 2 s lookup deadline).
+        val outgoingSavedPos = releasePlayerInternal(saveResume = true)
+        val carriedPositionMs = if (outgoingContentKey == request.contentKey) outgoingSavedPos else null
         resetSessionMetrics(request)
 
         val safeFixtureId = TelemetryRedactor.sanitizeFixtureId(request.fixtureId)
@@ -331,18 +332,16 @@ class VelvetPlayerController(
         val flow = StartFlow(
             guard = sessionGuard,
             lookupResume = {
-                val record = if (providedResume != null) {
-                    providedResume
-                } else if (sanitizedRequest.resumeFromSaved) {
-                    // Reads through the save queue: a save queued just before (leave, reopen) is seen.
-                    readResumeRecord(sanitizedRequest.contentKey)
-                } else {
-                    null
+                val positionMs = when {
+                    providedResume != null -> providedResume.positionMs
+                    !sanitizedRequest.resumeFromSaved -> null
+                    carriedPositionMs != null -> carriedPositionMs
+                    else -> readResumeRecord(sanitizedRequest.contentKey)?.positionMs
                 }
                 markStartup("resumeLookup")
-                record
+                positionMs
             },
-            resolveUrl = { savedRecord ->
+            resolveUrl = { _ ->
                 when {
                     // The resume record supplies only the position; the stream URL always comes from
                     // the requested source (a stored URL may belong to another source).
@@ -350,14 +349,14 @@ class VelvetPlayerController(
                     else -> resolveFreshStreamUrl(sanitizedRequest)
                 }
             },
-            build = { url, savedRecord ->
+            build = { url, startPositionMs ->
                 markStartup("urlResolved")
                 currentResolvedUrl = url
                 buildAndStartExoPlayer(
                     // currentRequest carries choices made while resolving (subtitle toggle).
                     request = currentRequest ?: sanitizedRequest,
                     streamUrl = url,
-                    startPositionMs = (savedRecord?.positionMs ?: 0L).also { sessionStartPositionMs = it },
+                    startPositionMs = (startPositionMs ?: 0L).also { sessionStartPositionMs = it },
                     forcePcm = false,
                 )
             },
@@ -406,10 +405,7 @@ class VelvetPlayerController(
 
         val httpFactory = OkHttpDataSource.Factory(abortable)
             .setTransferListener(xfer)
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, VelvetExtractorsFactory())
-            // Extractors read element headers a few bytes at a time; serve those from memory.
-            .setDataSourceFactory(ReadAheadDataSource.Factory(httpFactory))
-            .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
+        val mediaSourceFactory = createVelvetMediaSourceFactory(httpFactory)
 
         val observingCodecFactory = ObservingMediaCodecAdapterFactory(
             context = appContext,
@@ -1107,8 +1103,8 @@ class VelvetPlayerController(
         pendingCooldownRunnable = null
     }
 
-    private fun releasePlayerInternal(saveResume: Boolean) {
-        if (saveResume) persistResumePositionNow()
+    private fun releasePlayerInternal(saveResume: Boolean): Long? {
+        val savedPositionMs = if (saveResume) persistResumePositionNow() else null
         resumeSaverJob?.cancel()
         resumeSaverJob = null
         scheduleJob?.cancel()
@@ -1117,6 +1113,7 @@ class VelvetPlayerController(
         windowTimerJob = null
         cancelPendingCooldown()
         releasePlayerOnly()
+        return savedPositionMs
     }
 
     private fun releasePlayerOnly() {
@@ -1165,6 +1162,7 @@ class VelvetPlayerController(
     internal val scoredWindowStartNsForTest: Long get() = windowStartNs
     internal val cueCounterForTest: SubtitleCueCounter get() = cueCounter
     internal val networkReadsForTest: Long get() = transferListener?.networkReads() ?: 0L
+    internal val opensPerSeekForTest: List<Int> get() = transferListener?.opensPerSeek().orEmpty()
     internal val subtitleCuesObservedForTest: Int get() = subtitleCuesObserved
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
 

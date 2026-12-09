@@ -9,6 +9,10 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableBitArray
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.source.BundledExtractorsAdapter
+import androidx.media3.exoplayer.source.ProgressiveMediaExtractor
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.Ac3Util
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
@@ -20,15 +24,19 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mkv.MatroskaExtractor
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Wraps Media3's [DefaultExtractorsFactory] to fix two Matroska playback issues on Google TV:
+ * Wraps Media3's [DefaultExtractorsFactory] to fix Matroska playback issues on Google TV:
  * 1. [MatroskaExtractor] tags all `A_EAC3` tracks as `audio/eac3` because Matroska lacks an MP4
  *    `dec3` box; sniffing the first E-AC-3 syncframe via [Ac3Util.parseAc3SyncframeInfo] upgrades
  *    Dolby Atmos JOC streams to `audio/eac3-joc` so the Audio HAL opens `AUDIO_FORMAT_E_AC3_JOC`.
- * 2. When a transient HTTP timeout causes `ProgressiveMediaPeriod` to reset `SampleQueue`
- *    (clearing `upstreamFormat`) and retry via `Extractor.seek()`, re-emitting each track's last
- *    [Format] prevents Media3 1.9.0's `SampleQueue.commitSample` `NullPointerException`.
+ * 2. Re-emits each track's last [Format] before its next sample after `seek()` or a read
+ *    `IOException`, preventing Media3 1.9.0's `SampleQueue.commitSample` `NullPointerException`
+ *    when a retry resets `SampleQueue` (`upstreamFormat == null`).
+ *
+ * Failed `open()` retries on extractor or viewer seeks are handled at the [ProgressiveMediaExtractor]
+ * layer by [createVelvetMediaSourceFactory].
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
@@ -55,19 +63,73 @@ internal class VelvetExtractorsFactory(
         }
 }
 
+/**
+ * Builds a [ProgressiveMediaSource.Factory] backed by [ReadAheadDataSource] whose extractor
+ * reports [C.INDEX_UNSET] after `DataSource.open()` or `close()` until `init()` binds a new input.
+ *
+ * Media3 1.9.0's `ProgressiveMediaPeriod$ExtractingLoadable.load()` overwrites
+ * `positionHolder.position` in its `finally` block with `getCurrentInputPosition()` whenever it
+ * differs from [C.INDEX_UNSET]. Because `BundledExtractorsAdapter` keeps the previous load's
+ * closed `ExtractorInput`, a failed `open()` (HTTP 5xx, header timeout) at a seek target (an
+ * extractor `RESULT_SEEK` such as Matroska Cues, or a viewer seek) replaces that target with the
+ * previous load's position. Returning [C.INDEX_UNSET] until `init()` succeeds keeps
+ * `positionHolder.position` at the seek target so Media3 retries it directly without an extra open
+ * at the old position.
+ */
+@OptIn(UnstableApi::class)
+internal fun createVelvetMediaSourceFactory(
+    upstreamDataSourceFactory: DataSource.Factory,
+    extractorsFactory: ExtractorsFactory = VelvetExtractorsFactory(),
+): ProgressiveMediaSource.Factory {
+    val pendingInputActive = ThreadLocal<AtomicBoolean>()
+    val dataSourceFactory = DataSource.Factory {
+        val inputActive = AtomicBoolean(false)
+        pendingInputActive.set(inputActive)
+        // Extractors read element headers a few bytes at a time; serve those from memory.
+        ReadAheadDataSource(upstreamDataSourceFactory.createDataSource()) {
+            inputActive.set(false)
+        }
+    }
+    val progressiveExtractorFactory = ProgressiveMediaExtractor.Factory {
+        val inputActive = pendingInputActive.get()?.also { pendingInputActive.remove() } ?: AtomicBoolean(false)
+        OpenGuardedProgressiveMediaExtractor(BundledExtractorsAdapter(extractorsFactory), inputActive)
+    }
+    return ProgressiveMediaSource.Factory(dataSourceFactory, progressiveExtractorFactory)
+        .setLoadErrorHandlingPolicy(FailFastExpiredUrlLoadErrorHandlingPolicy())
+}
+
+@OptIn(UnstableApi::class)
+internal class OpenGuardedProgressiveMediaExtractor(
+    private val delegate: ProgressiveMediaExtractor,
+    private val inputActive: AtomicBoolean,
+) : ProgressiveMediaExtractor by delegate {
+
+    override fun init(
+        dataReader: DataReader,
+        uri: Uri,
+        responseHeaders: MutableMap<String, MutableList<String>>,
+        position: Long,
+        length: Long,
+        output: ExtractorOutput,
+    ) {
+        delegate.init(dataReader, uri, responseHeaders, position, length, output)
+        inputActive.set(true)
+    }
+
+    override fun getCurrentInputPosition(): Long =
+        if (inputActive.get()) delegate.getCurrentInputPosition() else C.INDEX_UNSET.toLong()
+
+    override fun release() {
+        inputActive.set(false)
+        delegate.release()
+    }
+}
+
 @OptIn(UnstableApi::class)
 internal class MatroskaJocAndFormatGuardExtractor(
     private val delegate: Extractor,
 ) : Extractor {
     private val trackedOutputs = mutableListOf<Eac3JocAndFormatGuardTrackOutput>()
-    /**
-     * The byte position of a seek this extractor asked for (RESULT_SEEK) that has not been reached
-     * yet, or -1. When the open at that position fails, Media3 1.9.0's ProgressiveMediaPeriod
-     * retries at the previous input's position instead of the seek target, so the extractor would
-     * parse the wrong bytes (for a Matroska Cues seek: clusters whose tracks have no format yet,
-     * because MatroskaExtractor sends track formats only at the end of the Cues element).
-     */
-    private var pendingSeekPosition = C.INDEX_UNSET.toLong()
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
@@ -92,16 +154,7 @@ internal class MatroskaJocAndFormatGuardExtractor(
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int =
         try {
-            if (pendingSeekPosition != C.INDEX_UNSET.toLong() && input.position != pendingSeekPosition) {
-                // A retried load resumed somewhere else: ask for the pending seek again.
-                seekPosition.position = pendingSeekPosition
-                Extractor.RESULT_SEEK
-            } else {
-                pendingSeekPosition = C.INDEX_UNSET.toLong()
-                val result = delegate.read(input, seekPosition)
-                if (result == Extractor.RESULT_SEEK) pendingSeekPosition = seekPosition.position
-                result
-            }
+            delegate.read(input, seekPosition)
         } catch (e: IOException) {
             for (track in trackedOutputs) {
                 track.onExtractorSeek()
@@ -110,8 +163,6 @@ internal class MatroskaJocAndFormatGuardExtractor(
         }
 
     override fun seek(position: Long, timeUs: Long) {
-        // A player seek (or a reset to the start) supersedes the extractor's own pending seek.
-        pendingSeekPosition = C.INDEX_UNSET.toLong()
         for (track in trackedOutputs) {
             track.onExtractorSeek()
         }

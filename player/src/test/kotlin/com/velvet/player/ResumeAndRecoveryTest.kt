@@ -553,5 +553,64 @@ class ResumeAndRecoveryTest {
         waitUntil("new player built") { controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path == "/b.mp4" }
         assertEquals(5_000L, controller.playerForTest!!.currentPosition)
     }
+
+    @Test
+    fun aStreamSwitchCarriesTheOutgoingPositionInMemoryWhenTheRoomSaveIsSlow() {
+        runBlocking { store.save(seeded.copy(positionMs = 30_000L, durationMs = 60_000L)) }
+        // The switch-time save takes 2.8 s (past the 2 s lookup deadline).
+        val realDao = db.playbackResumeDao()
+        val getCallsDuringSwitch = java.util.concurrent.atomic.AtomicInteger(0)
+        val switchStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        useStore(object : com.velvet.core.storage.PlaybackResumeDao by realDao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) {
+                if (switchStarted.get()) kotlinx.coroutines.delay(2_800L)
+                realDao.upsert(entity)
+            }
+
+            override suspend fun getByContentKey(contentKey: String): com.velvet.core.storage.PlaybackResumeEntity? {
+                if (switchStarted.get()) getCallsDuringSwitch.incrementAndGet()
+                return realDao.getByContentKey(contentKey)
+            }
+        })
+
+        startAndLoad(direct("a").copy(resumeFromSaved = true)) // resumes at 30 s
+        showFirstFrame()
+        controller.seekTo(5_000L) // rewind to 5 s
+
+        switchStarted.set(true)
+        controller.start(direct("b").copy(resumeFromSaved = true))
+        // Advance the main looper clock in 100 ms steps: a Room lookup would hit its 2 s deadline
+        // before the 2.8 s save lands and fall back to the stale 30 s row.
+        var advancedMs = 0L
+        val realDeadline = System.currentTimeMillis() + 10_000L
+        while (
+            controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path != "/b.mp4" &&
+            System.currentTimeMillis() < realDeadline
+        ) {
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            advancedMs += 100
+            Thread.sleep(10)
+        }
+        assertEquals("/b.mp4", controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path)
+        assertEquals("new stream starts at the carried 5 s position", 5_000L, controller.playerForTest!!.currentPosition)
+        assertEquals("no Room read during same-content switch", 0, getCallsDuringSwitch.get())
+        assertTrue("built without waiting on the 2 s lookup deadline (${advancedMs} ms)", advancedMs < VelvetPlayerController.RESUME_LOOKUP_DEADLINE_MS)
+        // The outgoing save still lands in Room in the background.
+        assertEquals(5_000L, waitForRecord("background save lands at 5 s") { it?.positionMs == 5_000L }?.positionMs)
+    }
+
+    @Test
+    fun aSwitchToDifferentContentReadsItsOwnRoomRecord() {
+        runBlocking {
+            store.save(seeded.copy(contentKey = "movie-a", positionMs = 30_000L, durationMs = 60_000L))
+            store.save(seeded.copy(contentKey = "movie-b", positionMs = 42_000L, durationMs = 60_000L))
+        }
+        startAndLoad(direct("a", key = "movie-a").copy(resumeFromSaved = true))
+        showFirstFrame()
+        controller.seekTo(5_000L)
+        controller.start(direct("b", key = "movie-b").copy(resumeFromSaved = true))
+        waitUntil("movie-b built") { controller.playerForTest?.currentMediaItem?.localConfiguration?.uri?.path == "/b.mp4" }
+        assertEquals("other content uses its own Room position", 42_000L, controller.playerForTest!!.currentPosition)
+    }
 }
 
