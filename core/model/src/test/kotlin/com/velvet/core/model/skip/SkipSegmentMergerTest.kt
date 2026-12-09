@@ -704,4 +704,53 @@ class SkipSegmentMergerTest {
             SkipSegmentMerger.merge(SkipSegmentMerger.chapterEvidence(sharedSubMsEnd, 1_440_000), 1_440_000),
         )
     }
+
+    @Test
+    fun guardedSkipTargetMsCapsSeekAtEarliestProtectedStartAtOrAfterPosition() {
+        // Caps at earliest protected start strictly after position.
+        assertEquals(
+            1_380_000L,
+            SkipSegmentMerger.guardedSkipTargetMs(
+                positionMs = 1_270_000L,
+                segmentEndMs = 1_440_000L,
+                protectedStartsMs = listOf(1_410_000L, 1_380_000L),
+            ),
+        )
+        // Protected start before position is already behind the viewer and ignored.
+        assertEquals(
+            1_440_000L,
+            SkipSegmentMerger.guardedSkipTargetMs(
+                positionMs = 1_390_000L,
+                segmentEndMs = 1_440_000L,
+                protectedStartsMs = listOf(1_380_000L),
+            ),
+        )
+        // Protected start equal to current position blocks the skip completely (returns null).
+        assertEquals(
+            null,
+            SkipSegmentMerger.guardedSkipTargetMs(
+                positionMs = 1_380_000L,
+                segmentEndMs = 1_440_000L,
+                protectedStartsMs = listOf(1_380_000L),
+            ),
+        )
+        // Protected start after segment end leaves segment end unchanged.
+        assertEquals(
+            1_320_000L,
+            SkipSegmentMerger.guardedSkipTargetMs(
+                positionMs = 1_270_000L,
+                segmentEndMs = 1_320_000L,
+                protectedStartsMs = listOf(1_380_000L),
+            ),
+        )
+        // protectedSceneStartsMs includes both declared protected scenes and gaps between remote credits.
+        val starts = SkipSegmentMerger.protectedSceneStartsMs(
+            listOf(
+                seg(THE_INTRO_DB, CREDITS, 1_200_000, 1_250_000),
+                seg(THE_INTRO_DB, CREDITS, 1_280_000, 1_350_000),
+                scene(CHAPTERS, 1_380_000, 1_410_000),
+            ),
+        )
+        assertEquals(listOf(1_250_000L, 1_380_000L), starts)
+    }
 }

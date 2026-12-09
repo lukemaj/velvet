@@ -63,6 +63,36 @@ object SkipSegmentMerger {
         return segment.copy(endMs = end)
     }
 
+    /**
+     * Collects the start timestamp (ms) of every protected scene from [evidence], including both
+     * declared [SkipEvidence.ProtectedScene]s and gaps between credits spans of a remote source.
+     */
+    fun protectedSceneStartsMs(evidence: List<SkipEvidence>): List<Long> {
+        val otherCut = evidence.any { it is SkipEvidence.OtherCut }
+        val segments = evidence.filterIsInstance<SkipEvidence.Segment>()
+            .filterNot { otherCut && it.source == SkipSource.INTRO_DB && it.type == SkipSegmentType.CREDITS }
+        return protectedScenes(evidence, segments).map { it.startMs }.distinct()
+    }
+
+    /**
+     * Final seek-time guard shared by every skip path (normal, pending refresh, and pre-skip sync).
+     * Caps [segmentEndMs] at the earliest known protected scene start at or after [positionMs],
+     * returning null when no forward seek target remains clear of protected scenes.
+     */
+    fun guardedSkipTargetMs(
+        positionMs: Long,
+        segmentEndMs: Long,
+        protectedStartsMs: List<Long>,
+    ): Long? {
+        if (segmentEndMs <= positionMs) return null
+        val earliestProtected = protectedStartsMs
+            .asSequence()
+            .filter { it >= positionMs }
+            .minOrNull()
+        val target = if (earliestProtected != null) minOf(segmentEndMs, earliestProtected) else segmentEndMs
+        return target.takeIf { it > positionMs }
+    }
+
     private fun mergeType(ofType: List<SkipSegment>): List<SkipSegment> {
         val chapters = ofType.filter { it.source == SkipSource.CHAPTERS }
         val bestRemoteSource = SkipSource.entries.firstOrNull { s ->

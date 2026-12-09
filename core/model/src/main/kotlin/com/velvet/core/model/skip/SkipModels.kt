@@ -123,4 +123,6 @@ data class SkipSegments(
     val segments: List<SkipSegment>,
     /** Sources that failed (network, HTTP error, bad body); their absence is not "no segments". */
     val failedSources: Set<SkipSource> = emptySet(),
+    /** Start timestamps (ms) of protected scenes known from all evidence in this lookup. */
+    val protectedStartsMs: List<Long> = emptyList(),
 )

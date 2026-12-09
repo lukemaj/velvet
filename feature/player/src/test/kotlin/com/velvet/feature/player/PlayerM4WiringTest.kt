@@ -1913,4 +1913,135 @@ class PlayerM4WiringTest {
         refreshGate.cancel()
         refreshGate2.cancel()
     }
+
+    @Test
+    fun pendingChapterRefreshNeverSkipsOverRemoteProtectedSceneAndSeekGuardCapsTarget() = runTest {
+        // Round-11 reproduction: 24-minute episode where the first lookup has an intro (0..90s)
+        // and a remote protected scene at 23:00 (1_380_000 ms). When an open-ended End Credits
+        // chapter at 21:00 (1_260_000 ms) arrives and the refreshed lookup is still pending,
+        // pressing Skip at 21:10 (1_270_000 ms) must NEVER seek to 24:00 (1_440_000 ms).
+        val remoteEvidence = listOf(
+            com.velvet.core.model.skip.SkipEvidence.Segment(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                type = SkipSegmentType.INTRO,
+                startMs = 0L,
+                endMs = 90_000L,
+            ),
+            com.velvet.core.model.skip.SkipEvidence.ProtectedScene(
+                source = com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+                startMs = 1_380_000L, // 23:00
+                endMs = 1_410_000L, // 23:30
+            ),
+        )
+        fun mergeUi(query: SkipQuery): List<SkipSegment> {
+            val chapterEv = SkipSegmentMerger.chapterEvidence(query.chapters, query.durationMs)
+            return SkipSegmentMerger.merge(remoteEvidence + chapterEv, query.durationMs).mapNotNull { seg ->
+                val end = seg.endMs ?: query.durationMs
+                if (end <= seg.startMs) return@mapNotNull null
+                val label = when (seg.type) {
+                    SkipSegmentType.INTRO -> "Skip intro"
+                    SkipSegmentType.RECAP -> "Skip recap"
+                    SkipSegmentType.CREDITS -> "Skip credits"
+                    SkipSegmentType.PREVIEW -> "Skip preview"
+                }
+                SkipSegment(seg.startMs, end, label)
+            }
+        }
+
+        val refreshGate = kotlinx.coroutines.CompletableDeferred<List<SkipSegment>>()
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 1_270_000L } // 21:10
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader { query ->
+                if (query.chapters.isEmpty()) {
+                    mergeUi(query)
+                } else {
+                    refreshGate.await()
+                }
+            },
+        )
+        runCurrent()
+        assertEquals(listOf(SkipSegment(0L, 90_000L, "Skip intro")), state.skipSegments)
+
+        // Hide HUD before chapters arrive.
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        assertFalse(state.hudVisible)
+
+        // Open-ended End Credits at 21:00 arrives; refreshed lookup is pending.
+        engine.chapters = listOf(ContainerChapter.fromMs("End Credits", startMs = 1_260_000L))
+        state.hiddenPoll()
+        runCurrent()
+
+        // Pressing remote keys while the refreshed lookup is pending must NOT jump to 24:00.
+        assertFalse("new credits skip must stay unavailable while refresh is pending", state.skipPromptVisible)
+        assertNull(state.segment)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(
+            "must never seek past protected scene at 23:00 during pending refresh (was ${engine.posMs})",
+            engine.posMs <= 1_380_000L,
+        )
+        assertEquals(1_270_000L, engine.posMs)
+        // Resume playback if Enter toggled play/pause on TIMELINE so the HUD auto-hides again.
+        if (!engine.playing) state.onRemoteKey(RemoteKey.Play)
+
+        // Once the refreshed lookup finishes, Skip Credits is bounded by 23:00 and seeks to 23:00.
+        refreshGate.complete(mergeUi(SkipQuery(imdbId = "tt0000001", durationMs = 1_440_000L, chapters = engine.chapters)))
+        runCurrent()
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        assertEquals(SkipSegment(1_260_000L, 1_380_000L, "Skip credits"), state.segment)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_380_000L, engine.posMs)
+
+        // Part B: Seek-time protected-start guard caps ANY skip target at the earliest known
+        // protected scene start (both via hidden-HUD prompt and visible HUD SKIP zone, and even
+        // when a segment's own endMs was unclipped at 24:00).
+        val guardedEngine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 1_270_000L } // 21:10
+        val guardedState = makePlayer(
+            engineFactory = { _, _ -> guardedEngine },
+            skipLoader = SkipSegmentLoader.withProtected {
+                com.velvet.feature.api.LoadedSkipSegments(
+                    segments = listOf(SkipSegment(1_260_000L, 1_440_000L, "Skip credits")),
+                    protectedStartsMs = listOf(1_380_000L), // 23:00
+                )
+            },
+        )
+        runCurrent()
+        // Normal HUD SKIP zone path: navigate TIMELINE -> OPTIONS -> SKIP and press Enter.
+        // Seek must land at 23:00 (protected start), never 24:00.
+        assertTrue(guardedState.hudVisible)
+        guardedState.onRemoteKey(RemoteKey.Up)
+        guardedState.onRemoteKey(RemoteKey.Up)
+        assertEquals(SKIP, guardedState.focus.zoneId)
+        guardedState.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_380_000L, guardedEngine.posMs)
+
+        // Pressing Skip right at the protected start (23:00) must not advance past 23:00.
+        guardedState.refresh()
+        val seeksAtProtected = guardedEngine.seeks.size
+        if (guardedState.focus.zoneId == SKIP) {
+            guardedState.onRemoteKey(RemoteKey.Enter)
+        }
+        assertEquals(1_380_000L, guardedEngine.posMs)
+        assertEquals(seeksAtProtected, guardedEngine.seeks.size)
+
+        // Pre-skip sync path: standalone Skip prompt is focused while HUD is hidden; a protected
+        // chapter at 22:30 (1_350_000 ms) arrives on the engine right before Enter without
+        // syncPlaybackMetadata() having run yet, and skipSegment() caps the seek target at 22:30.
+        guardedEngine.posMs = 1_270_000L
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        guardedState.hiddenPoll()
+        assertTrue(guardedState.skipPromptVisible)
+        guardedState.onRemoteKey(RemoteKey.Up)
+        assertTrue(guardedState.skipPromptFocused)
+        guardedEngine.chapters = listOf(ContainerChapter.fromMs("Post-Credits Scene", startMs = 1_350_000L))
+        guardedState.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_350_000L, guardedEngine.posMs)
+    }
 }

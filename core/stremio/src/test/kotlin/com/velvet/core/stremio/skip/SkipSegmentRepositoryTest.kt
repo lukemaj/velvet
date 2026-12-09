@@ -71,7 +71,10 @@ class SkipSegmentRepositoryTest {
         val result = repository().load(SkipQuery("tt0000002", durationMs = 7_600_000))
 
         assertEquals(
-            SkipSegments(listOf(SkipSegment(CREDITS, 7_039_000, 7_512_000, THE_INTRO_DB))),
+            SkipSegments(
+                segments = listOf(SkipSegment(CREDITS, 7_039_000, 7_512_000, THE_INTRO_DB)),
+                protectedStartsMs = listOf(7_512_000L, 7_540_000L),
+            ),
             result,
         )
         assertEquals(0, aniSkip.requestCount)
@@ -184,10 +187,11 @@ class SkipSegmentRepositoryTest {
         )
         assertEquals(
             SkipSegments(
-                listOf(
+                segments = listOf(
                     SkipSegment(INTRO, 0, 90_000, CHAPTERS),
                     SkipSegment(CREDITS, 1_200_000, 1_300_000, CHAPTERS),
                 ),
+                protectedStartsMs = listOf(1_300_000L),
             ),
             chaptersOnly,
         )
@@ -211,10 +215,11 @@ class SkipSegmentRepositoryTest {
         )
         assertEquals(
             SkipSegments(
-                listOf(
+                segments = listOf(
                     SkipSegment(INTRO, 5_000, 23_346, CHAPTERS),
                     SkipSegment(CREDITS, 1_332_115, 1_360_000, THE_INTRO_DB),
                 ),
+                protectedStartsMs = listOf(1_360_000L),
             ),
             merged,
         )

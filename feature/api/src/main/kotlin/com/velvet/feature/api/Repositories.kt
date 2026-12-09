@@ -221,9 +221,26 @@ class InMemorySubtitleOffsetRepository : SubtitleOffsetRepository {
     }
 }
 
+/** Result of loading skip segments, including any protected scene starts that no skip may cross. */
+data class LoadedSkipSegments(
+    val segments: List<SkipSegment>,
+    val protectedStartsMs: List<Long> = emptyList(),
+)
+
 /** Loads merged skip segments once the stream's real duration is known. */
 fun interface SkipSegmentLoader {
     suspend fun load(query: SkipQuery): List<SkipSegment>
+
+    suspend fun loadWithProtected(query: SkipQuery): LoadedSkipSegments =
+        LoadedSkipSegments(segments = load(query))
+
+    companion object {
+        fun withProtected(loader: suspend (SkipQuery) -> LoadedSkipSegments): SkipSegmentLoader =
+            object : SkipSegmentLoader {
+                override suspend fun load(query: SkipQuery): List<SkipSegment> = loader(query).segments
+                override suspend fun loadWithProtected(query: SkipQuery): LoadedSkipSegments = loader(query)
+            }
+    }
 }
 
 /** The set a feature screen is handed. */

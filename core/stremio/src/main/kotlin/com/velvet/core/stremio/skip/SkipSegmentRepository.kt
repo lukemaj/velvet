@@ -32,6 +32,7 @@ class SkipSegmentRepository(
         SkipSegments(
             segments = SkipSegmentMerger.merge(evidence, query.durationMs),
             failedSources = results.filter { (_, found) -> found == null }.map { it.first }.toSet(),
+            protectedStartsMs = SkipSegmentMerger.protectedSceneStartsMs(evidence),
         )
     }
 
