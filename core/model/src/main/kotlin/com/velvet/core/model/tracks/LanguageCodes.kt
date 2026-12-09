@@ -15,11 +15,11 @@ object LanguageCodes {
         "mac" to "mk", "mao" to "mi", "may" to "ms", "per" to "fa", "rum" to "ro", "slo" to "sk",
         "tib" to "bo", "wel" to "cy",
     )
-    private val legacy = mapOf("iw" to "he", "in" to "id", "ji" to "yi")
+    private val legacy = mapOf("iw" to "he", "in" to "id", "ji" to "yi", "nb" to "no", "nn" to "no")
 
-    /** Individual languages that stand for their macrolanguage: Mandarin is "zh", Standard Arabic "ar". */
-    private val macrolanguageDefault = mapOf("cmn" to "zh", "arb" to "ar")
-    private val undetermined = setOf("und", "mis", "mul", "zxx", "qaa")
+    /** Individual languages that stand for their macrolanguage: Mandarin is "zh", Standard Arabic "ar", Norwegian "no". */
+    private val macrolanguageDefault = mapOf("cmn" to "zh", "arb" to "ar", "nob" to "no", "nno" to "no")
+    private val undetermined = setOf("und", "mis", "mul", "zxx", "qaa", "xx", "zz")
 
     private val terminologyToIso1: Map<String, String> = buildMap {
         for (code in Locale.getISOLanguages()) {
@@ -27,6 +27,39 @@ object LanguageCodes {
             if (!iso3.isNullOrEmpty()) put(iso3, legacy[code] ?: code)
         }
         putAll(bibliographic)
+        put("nob", "no")
+        put("nno", "no")
+        put("nor", "no")
+    }
+
+    private val validLanguageCodes: Set<String> = buildSet {
+        for (code in Locale.getISOLanguages()) {
+            add(legacy[code] ?: code)
+        }
+        add("yue")
+        add("fil")
+    }
+
+    private val englishNameToCode: Map<String, String> = buildMap {
+        for (code in Locale.getISOLanguages()) {
+            val canonical = legacy[code] ?: code
+            val display = Locale(code).getDisplayLanguage(Locale.ENGLISH).trim().lowercase(Locale.ENGLISH)
+            if (display.isNotEmpty() && display != code) put(display, canonical)
+        }
+        put("mandarin", "zh")
+        put("cantonese", "yue")
+        put("norwegian", "no")
+        put("norwegian bokmål", "no")
+        put("norwegian bokmal", "no")
+        put("norwegian nynorsk", "no")
+        put("bokmål", "no")
+        put("bokmal", "no")
+        put("nynorsk", "no")
+        put("castilian", "es")
+        put("farsi", "fa")
+        put("flemish", "nl")
+        put("filipino", "fil")
+        put("tagalog", "tl")
     }
 
     /** A parsed BCP 47 tag: the individual language, script, region and variants, lowercase. */
@@ -77,6 +110,27 @@ object LanguageCodes {
      * ("eng" and "en-US" give "en", "zh-Hant-TW" gives "zh-hant"), or null when undetermined.
      */
     fun normalize(tag: String?): String? = parse(tag)?.let { t -> t.script?.let { "${t.language}-$it" } ?: t.language }
+
+    /**
+     * Strict normalizer for external metadata fields (`spoken_language`, `language`,
+     * `originalLanguage`). Accepts ISO 639-1/2/BCP-47 codes and full English language names
+     * (e.g. `"Japanese"` -> `"ja"`, `"Norwegian"` / `"nb"` / `"nn"` / `"nor"` -> `"no"`), and
+     * returns null for blanks, `"und"`, TMDB `"xx"`, `"n/a"`, or any unrecognized string.
+     */
+    fun normalizeMetadata(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        for (segment in raw.split(',', '/', ';')) {
+            val trimmed = segment.trim()
+            if (trimmed.isEmpty()) continue
+            val lower = trimmed.lowercase(Locale.ENGLISH)
+            englishNameToCode[lower]?.let { return it }
+            val parsed = parse(trimmed) ?: continue
+            if (parsed.language in validLanguageCodes) {
+                return parsed.script?.let { "${parsed.language}-$it" } ?: parsed.language
+            }
+        }
+        return null
+    }
 
     /**
      * The full comparable tag: individual language, script, region and variants ("pt-BR" gives

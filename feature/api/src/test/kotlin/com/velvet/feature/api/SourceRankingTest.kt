@@ -292,20 +292,25 @@ class SourceRankingTest {
     fun japaneseOriginal1080pSourceBeats4kRussianOnlyDub() {
         val rus4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "12 GB").copy(languages = setOf("ru"))
         val unmarked4k = torrent("4K", "HDR10", "E-AC-3 5.1", "10 GB")
+        val bareMulti4k = torrent("4K", "Dolby Vision", "E-AC-3 5.1", "11 GB").copy(
+            languages = parseSourceLanguages("Anime.S01E01.2160p.Dual.Audio.Multi.mkv"),
+        )
         val jpn1080 = torrent("1080p", "", "AAC 2.0", "1.4 GB").copy(languages = setOf("ja"))
-        val dual1080 = torrent("1080p", "HDR10", "E-AC-3 5.1", "3.0 GB").copy(multiAudio = true)
+        val dualWithJpn1080 = torrent("1080p", "HDR10", "E-AC-3 5.1", "3.0 GB").copy(
+            languages = parseSourceLanguages("Anime.S01E01.1080p.Dual.Audio.ENG.JPN.mkv"),
+        )
 
-        // Marked Japanese / Dual Audio outrank unmarked, which outranks Russian-only 4K.
+        // Marked Japanese beats 4K Russian-only dub and beats unmarked / bare Multi 4K.
         assertEquals(
             "1080p Japanese beats 4K Russian-only dub",
             1,
             defaultSourceIndex(listOf(rus4k, jpn1080), runtimeMs = 0L, originalLanguage = "ja"),
         )
-        // Quality order applies within the original-language group (Dual Audio 1080p HDR10 > JPN 1080p SDR),
-        // unmarked sits in the middle, and Russian-only 4K ranks last.
+        // Confirmed Japanese (dualWithJpn1080 > jpn1080) outranks unmarked (bareMulti4k > unmarked4k),
+        // which outranks Russian-only 4K.
         assertEquals(
-            listOf(3, 2, 1, 0),
-            rankedSourceIndices(listOf(rus4k, unmarked4k, jpn1080, dual1080), runtimeMs = 0L, originalLanguage = "ja"),
+            listOf(4, 3, 2, 1, 0),
+            rankedSourceIndices(listOf(rus4k, unmarked4k, bareMulti4k, jpn1080, dualWithJpn1080), runtimeMs = 0L, originalLanguage = "ja"),
         )
         // Playability gates (min seeders, bitrate cap) still outrank language.
         val unsharedJpn = jpn1080.copy(seeders = 2)
@@ -369,17 +374,32 @@ class SourceRankingTest {
     }
 
     @Test
-    fun sourceLanguageParserReadsTagsFlagsDualAudioAndIgnoresSubtitlesOrTitleWords() {
-        assertEquals(SourceLanguages(setOf("ru"), false), parseSourceLanguages("Torrentio 4K\nShow.S01E01.2160p.RUS.mkv\n🇷🇺"))
-        assertEquals(SourceLanguages(setOf("ja"), false), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [JPN] 🇯🇵"))
-        assertEquals(SourceLanguages(setOf("de"), false), parseSourceLanguages("Das.Leben.der.Anderen.720p.German.DL 🇩🇪"))
-        assertEquals(SourceLanguages(setOf("en", "ja"), true), parseSourceLanguages("Anime.1080p.Dual-Audio.mkv 🇬🇧 / 🇯🇵"))
-        assertEquals(SourceLanguages(emptySet(), true), parseSourceLanguages("Anime.S01E01.1080p.BluRay.Dual.Audio.x265"))
-        assertEquals(SourceLanguages(setOf("it"), false), parseSourceLanguages("Film.2024.1080p.ITA.WEB-DL 🇮🇹"))
-        // Subtitle markers and ordinary title/codec words must not produce bogus audio languages.
-        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [EngSub] [Multi-Subs]"))
-        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("La.Casa.de.Papel.S01E01.1080p.WEB-DL.Real-Debrid"))
-        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("It.2017.2160p.UHD.BluRay.HDR10.DTS-HD.MA.mkv"))
-        assertEquals(SourceLanguages(emptySet(), false), parseSourceLanguages("Anime.S01E01.1080p.VOSTFR.mkv"))
+    fun sourceLanguageParserIsConservativeAndCountsAudioOnly() {
+        assertEquals(setOf("ru"), parseSourceLanguages("Torrentio 4K\nShow.S01E01.2160p.RUS.mkv\n🇷🇺"))
+        assertEquals(setOf("ja"), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [JPN] 🇯🇵"))
+        assertEquals(setOf("de"), parseSourceLanguages("Das.Leben.der.Anderen.720p.German.DL 🇩🇪"))
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("Anime.1080p.Dual-Audio.mkv 🇬🇧 / 🇯🇵"))
+        assertEquals(setOf("it"), parseSourceLanguages("Film.2024.1080p.ITA.WEB-DL 🇮🇹"))
+        // Bare Multi / Dual Audio without explicit language stays unmarked (emptySet).
+        assertEquals(emptySet<String>(), parseSourceLanguages("Anime.S01E01.1080p.BluRay.Dual.Audio.Multi.x265"))
+        // Norwegian variants unify to "no".
+        assertEquals(setOf("no"), parseSourceLanguages("Film.2024.1080p.NOR.mkv"))
+        assertEquals(setOf("no"), parseSourceLanguages("Film.2024.1080p.NOB.mkv"))
+        assertEquals(setOf("no"), parseSourceLanguages("Film.2024.1080p.NNO.mkv"))
+        assertEquals(setOf("no"), parseSourceLanguages("Film.2024.1080p.Norwegian.mkv 🇳🇴"))
+        // Ambiguous title/rip tokens (UK, BR, mixed-case Vie/Ron/Por) must NOT false-positive.
+        assertEquals(emptySet<String>(), parseSourceLanguages("The.Office.UK.S01E01.1080p.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.2020.1080p.BR-Rip.x264.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("La.Vie.en.Rose.2007.1080p.BluRay.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Ron.s.Gone.Wrong.2021.2160p.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("La.Casa.de.Papel.S01E01.1080p.WEB-DL.Real-Debrid"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("It.2017.2160p.UHD.BluRay.HDR10.DTS-HD.MA.mkv"))
+        // Subtitle sections, flags in subtitle sections, and forward/reversed subtitle qualifiers are ignored.
+        assertEquals(setOf("ru"), parseSourceLanguages("Audio: RUS | Subtitles: JPN"))
+        assertEquals(setOf("ru"), parseSourceLanguages("Audio: 🇷🇺 | Subtitles: 🇯🇵 🇬🇧"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.SUB.ENG.mkv"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Movie.1080p.Subs: EN, RU"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("[SubsPlease] Anime - 01 (1080p) [EngSub] [Multi-Subs]"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Anime.S01E01.1080p.VOSTFR.mkv"))
     }
 }

@@ -107,7 +107,6 @@ internal fun MetaPreview.toTitle(): Title {
         originalLanguage = resolveOriginalLanguage(
             mdbListLanguage = mdbListRatings?.originalLanguage,
             metaLanguage = originalLanguage,
-            country = country,
         ),
         poster = poster ?: artFallback("poster", id),
         posterShowsName = true,
@@ -362,85 +361,20 @@ internal fun AddonStream.toSourceOption(index: Int): SourceOption {
         bingeGroup = behaviorHints.bingeGroup ?: source.bingeGroup,
         seeders = if (source is StreamSource.RemoteTorrent) seedersIn(text) else null,
         subtitles = subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = addonId) else it },
-        languages = sourceLangs.languages,
-        multiAudio = sourceLangs.multiAudio,
+        languages = sourceLangs,
     )
 }
 
 /**
- * Resolves a title's normalized ISO 639-1 original language:
- * 1. MDBList `spoken_language`/`language` (authoritative TMDB/IMDb code),
- * 2. Stremio meta addon `originalLanguage`/`language` (code or English language name),
- * 3. Unambiguous primary country from Cinemeta `country` (multi-language countries stay null).
+ * Resolves a title's normalized ISO 639-1 original language strictly from explicit metadata:
+ * MDBList `spoken_language`/`language`, else Stremio meta addon `originalLanguage`/`language`.
+ * Unknown or unrecognized values stay null (never guessed from country).
  */
 internal fun resolveOriginalLanguage(
     mdbListLanguage: String?,
     metaLanguage: String?,
-    country: String?,
-): String? {
-    LanguageCodes.normalize(mdbListLanguage)?.let { return it }
-    parseLanguageNameOrCode(metaLanguage)?.let { return it }
-    return primaryCountryToLanguage(country)
-}
-
-private fun parseLanguageNameOrCode(raw: String?): String? {
-    val first = raw?.split(',', '/', ';')?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    ENGLISH_LANGUAGE_NAME_TO_CODE[first.lowercase()]?.let { return it }
-    return LanguageCodes.normalize(first)
-}
-
-private fun primaryCountryToLanguage(country: String?): String? {
-    val first = country?.split(',', '/', ';')?.firstOrNull()?.trim()?.lowercase() ?: return null
-    return UNAMBIGUOUS_COUNTRY_TO_LANGUAGE[first]
-}
-
-private val ENGLISH_LANGUAGE_NAME_TO_CODE: Map<String, String> = mapOf(
-    "japanese" to "ja", "german" to "de", "english" to "en", "french" to "fr",
-    "italian" to "it", "spanish" to "es", "portuguese" to "pt", "polish" to "pl",
-    "russian" to "ru", "korean" to "ko", "chinese" to "zh", "mandarin" to "zh",
-    "cantonese" to "yue", "ukrainian" to "uk", "turkish" to "tr", "dutch" to "nl",
-    "swedish" to "sv", "norwegian" to "nb", "danish" to "da", "finnish" to "fi",
-    "czech" to "cs", "hungarian" to "hu", "greek" to "el", "romanian" to "ro",
-    "hebrew" to "he", "arabic" to "ar", "hindi" to "hi", "thai" to "th",
-    "vietnamese" to "vi", "indonesian" to "id", "croatian" to "hr", "slovak" to "sk",
-    "bulgarian" to "bg", "serbian" to "sr",
-)
-
-// Only countries with one clear primary film/TV language; multi-language countries (Belgium,
-// Switzerland, Canada, India, Singapore, etc.) intentionally stay null (unknown).
-private val UNAMBIGUOUS_COUNTRY_TO_LANGUAGE: Map<String, String> = mapOf(
-    "japan" to "ja", "jp" to "ja",
-    "germany" to "de", "west germany" to "de", "east germany" to "de", "austria" to "de", "de" to "de",
-    "united states" to "en", "usa" to "en", "us" to "en", "united kingdom" to "en", "uk" to "en",
-    "gb" to "en", "australia" to "en", "new zealand" to "en", "ireland" to "en",
-    "france" to "fr", "fr" to "fr",
-    "italy" to "it", "it" to "it",
-    "spain" to "es", "mexico" to "es", "argentina" to "es", "colombia" to "es", "chile" to "es", "peru" to "es",
-    "brazil" to "pt", "portugal" to "pt",
-    "poland" to "pl", "pl" to "pl",
-    "russia" to "ru", "soviet union" to "ru", "ru" to "ru",
-    "south korea" to "ko", "korea" to "ko", "kr" to "ko",
-    "china" to "zh", "taiwan" to "zh",
-    "ukraine" to "uk",
-    "turkey" to "tr",
-    "netherlands" to "nl",
-    "sweden" to "sv",
-    "norway" to "nb",
-    "denmark" to "da",
-    "finland" to "fi",
-    "czech republic" to "cs", "czechia" to "cs", "czechoslovakia" to "cs",
-    "hungary" to "hu",
-    "greece" to "el",
-    "romania" to "ro",
-    "israel" to "he",
-    "thailand" to "th",
-    "vietnam" to "vi",
-    "indonesia" to "id",
-    "croatia" to "hr",
-    "slovakia" to "sk",
-    "bulgaria" to "bg",
-    "serbia" to "sr",
-)
+): String? = LanguageCodes.normalizeMetadata(mdbListLanguage)
+    ?: LanguageCodes.normalizeMetadata(metaLanguage)
 
 private val SEEDERS = Regex("(?:\\uD83D\\uDC64|\\bseed(?:er)?s?\\b:?)\\s*(\\d+)", I)
 

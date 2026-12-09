@@ -471,45 +471,38 @@ class MappingTest {
     }
 
     @Test
-    fun originalLanguageResolvesFromMdbListThenMetaThenCinemetaCountryAndStreamsCarryLanguageTags() {
-        // 1. MDBList originalLanguage wins over Cinemeta country.
+    fun originalLanguageResolvesOnlyFromExplicitMetadataAndStreamsCarryAudioLanguages() {
+        // 1. MDBList originalLanguage wins over meta language.
         val fromMdbList = MetaItem(
             id = "tt2560140",
             type = "series",
             name = "Anime",
-            country = "United States",
+            originalLanguage = "en",
             mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
         ).toTitle()
         assertEquals("ja", fromMdbList.originalLanguage)
 
-        // 2. Meta addon originalLanguage wins over Cinemeta country when MDBList is absent.
-        val fromMetaLang = MetaItem(
-            id = "tt0405094",
-            type = "movie",
-            name = "German Film",
-            country = "France",
-            originalLanguage = "de",
-        ).toTitle()
-        assertEquals("de", fromMetaLang.originalLanguage)
+        // 2. Meta addon originalLanguage (code or full name) is used when MDBList is absent.
+        assertEquals("de", MetaItem(id = "tt0405094", type = "movie", name = "German Film", originalLanguage = "de").toTitle().originalLanguage)
+        assertEquals("ja", MetaItem(id = "tt1", type = "series", name = "Anime", originalLanguage = "Japanese").toTitle().originalLanguage)
+        assertEquals("no", MetaItem(id = "tt2", type = "movie", name = "Nordic", originalLanguage = "nb").toTitle().originalLanguage)
+        assertEquals("no", MetaItem(id = "tt3", type = "movie", name = "Nordic 2", originalLanguage = "Norwegian").toTitle().originalLanguage)
 
-        // 3. Cinemeta unambiguous primary country maps when MDBList/meta language are absent.
-        assertEquals("ja", MetaItem(id = "tt1", type = "series", name = "A", country = "Japan").toTitle().originalLanguage)
-        assertEquals("de", MetaItem(id = "tt2", type = "movie", name = "B", country = "Germany, France").toTitle().originalLanguage)
-        assertEquals("en", MetaItem(id = "tt3", type = "movie", name = "C", country = "United States").toTitle().originalLanguage)
-        // Multi-language countries stay unknown (null) rather than guessing wrong.
-        assertNull(MetaItem(id = "tt4", type = "movie", name = "D", country = "Belgium").toTitle().originalLanguage)
-        assertNull(MetaItem(id = "tt5", type = "movie", name = "E", country = "Switzerland").toTitle().originalLanguage)
+        // 3. Unknown/placeholder metadata stays null (never guessed from country).
+        assertNull(MetaItem(id = "tt4", type = "movie", name = "Unknown").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt5", type = "movie", name = "TMDB xx", originalLanguage = "xx").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt6", type = "movie", name = "Und", originalLanguage = "und").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt7", type = "movie", name = "Junk", originalLanguage = "not-a-lang").toTitle().originalLanguage)
 
-        // 4. AddonStream.toSourceOption carries parsed audio languages and multiAudio flag.
+        // 4. AddonStream.toSourceOption carries conservatively parsed audio languages.
         val rusStream = AddonStream(
             addonId = "torrentio",
             addonName = "Torrentio",
             name = "Torrentio\n4K",
-            description = "Anime.S01E01.2160p.RUS.mkv\n🇷🇺",
+            description = "Audio: RUS | Subtitles: JPN",
             source = StreamSource.RemoteTorrent("a".repeat(40), 0),
         ).toSourceOption(0)
         assertEquals(setOf("ru"), rusStream.languages)
-        assertFalse(rusStream.multiAudio)
 
         val jpnStream = AddonStream(
             addonId = "torrentio",
@@ -519,6 +512,5 @@ class MappingTest {
             source = StreamSource.RemoteTorrent("b".repeat(40), 0),
         ).toSourceOption(1)
         assertEquals(setOf("ja"), jpnStream.languages)
-        assertFalse(jpnStream.multiAudio)
     }
 }

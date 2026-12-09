@@ -2,12 +2,14 @@ package com.velvet.tv.app.data
 
 import com.velvet.core.model.MdbListRatings
 import com.velvet.core.model.TraktRating
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -64,5 +66,41 @@ class RatingsFreshnessTest {
         )
         assertEquals("must call getTraktRating again rather than short-circuiting", 2, traktCalls)
         assertEquals("must call getMdbListRatings again rather than short-circuiting", 2, mdbCalls)
+    }
+
+    @Test
+    fun playbackDoesNotWaitOnMdbListAndUsesAlreadyCachedOriginalLanguageOnly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fixture = adapter(backgroundScope, dispatcher)
+        var mdbCalls = 0
+        val neverReturns = CompletableDeferred<MdbListRatings?>()
+        fixture.mdbListRatingsProvider = { _, _ ->
+            mdbCalls++
+            neverReturns.await()
+        }
+        runCurrent()
+
+        // Cold playback must complete immediately without calling or waiting on MDBList (0 ms delay).
+        val titleId = "movie:tt9000001"
+        val startVirtualMs = testScheduler.currentTime
+        val cold = fixture.real.data.titles.playback(titleId, null, null)
+        assertNotNull(cold)
+        assertEquals("playback must not call MDBList", 0, mdbCalls)
+        assertEquals("playback must not wait on an MDBList timeout", 0L, testScheduler.currentTime - startVirtualMs)
+        assertNull(cold!!.title.originalLanguage)
+
+        // Once Details / Home ratings lookup caches originalLanguage, playback reads it with zero extra MDBList calls.
+        fixture.mdbListRatingsProvider = { _, _ ->
+            mdbCalls++
+            MdbListRatings(originalLanguage = "ja")
+        }
+        val enriched = fixture.real.data.titles.ratings(titleId)
+        assertEquals("ja", enriched?.originalLanguage)
+        assertEquals(1, mdbCalls)
+
+        val warm = fixture.real.data.titles.playback(titleId, null, null)
+        assertNotNull(warm)
+        assertEquals("ja", warm!!.title.originalLanguage)
+        assertEquals("warm playback must reuse cached language with zero extra MDBList calls", 1, mdbCalls)
     }
 }

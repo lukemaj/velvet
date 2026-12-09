@@ -724,6 +724,10 @@ class RealData(
             val imdb = com.velvet.feature.api.formatImdbRating(mdbRatings?.imdb) ?: cinemetaImdb
             val metacritic = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.metacritic)
             val fetchedAtMs = listOfNotNull(traktRating?.fetchedAtMs, mdbRatings?.fetchedAtMs).minOrNull()
+            val originalLanguage = resolveOriginalLanguage(
+                mdbListLanguage = mdbRatings?.originalLanguage,
+                metaLanguage = resolvedMeta?.originalLanguage ?: cachedPreview?.originalLanguage,
+            )
             val result = com.velvet.feature.api.TitleRatings(
                 trakt = trakt,
                 traktVotes = votes,
@@ -732,8 +736,9 @@ class RealData(
                 imdb = imdb,
                 metacritic = metacritic,
                 fetchedAtMs = fetchedAtMs,
+                originalLanguage = originalLanguage,
             )
-            return result.takeIf { it.chips().isNotEmpty() }
+            return result.takeIf { it.chips().isNotEmpty() || it.originalLanguage != null }
         }
 
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {
@@ -763,11 +768,22 @@ class RealData(
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
             val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
+            // Never wait on MDBList to start playback: use original language only if already cached
+            // on the meta item or preview (for example from Details or Home ratings enrichment).
+            val cachedLang = resolveOriginalLanguage(
+                mdbListLanguage = meta?.mdbListRatings?.originalLanguage ?: previews[key.titleId]?.mdbListRatings?.originalLanguage,
+                metaLanguage = meta?.originalLanguage ?: previews[key.titleId]?.originalLanguage,
+            )
+            val title = if (cachedLang != null && cachedLang != baseTitle.originalLanguage) {
+                baseTitle.copy(originalLanguage = cachedLang)
+            } else {
+                baseTitle
+            }
             val videoId = videoIdOf(meta, key, season, episode)
             val startedIn = epoch
-            // Fetch streams, addon subtitles, and (when not already cached) MDBList original language
-            // in parallel; a slow addon or MDBList lookup never delays playback.
-            val (found, externalSubs, mdbForLang) = kotlinx.coroutines.coroutineScope {
+            // Fetch streams and addon subtitles in parallel; each addon's subtitles are collected as
+            // they arrive so a slow addon (>4 s) never delays playback or discards a fast addon's tracks.
+            val (found, externalSubs) = kotlinx.coroutines.coroutineScope {
                 val streamsJob = async { sources(titleId, season, episode) }
                 val subsJob = async(io) {
                     val collected = mutableListOf<com.velvet.core.model.ExternalSubtitle>()
@@ -790,27 +806,8 @@ class RealData(
                     }
                     collected.toList()
                 }
-                val mdbJob = async(io) {
-                    val existing = meta?.mdbListRatings ?: previews[key.titleId]?.mdbListRatings
-                    if (existing?.originalLanguage != null) {
-                        existing
-                    } else {
-                        withTimeoutOrNull(2_000L) {
-                            runCatching { client.meta.getMdbListRatings(addonType(key), key.id) }.getOrNull()
-                        }
-                    }
-                }
-                Triple(streamsJob.await(), subsJob.await(), mdbJob.await())
+                streamsJob.await() to subsJob.await()
             }
-            if (mdbForLang != null) {
-                commit(startedIn) {
-                    metas[key.titleId]?.let { m -> metas[key.titleId] = m.copy(mdbListRatings = mdbForLang) }
-                    previews[key.titleId]?.let { p -> previews[key.titleId] = p.copy(mdbListRatings = mdbForLang) }
-                }
-            }
-            val title = mdbForLang?.originalLanguage?.let { lang ->
-                baseTitle.copy(originalLanguage = lang)
-            } ?: baseTitle
             val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }
             val ep = if (season != null && episode != null) episodesOf(meta?.videos.orEmpty(), season).firstOrNull { it.number == episode } else null

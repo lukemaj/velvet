@@ -166,7 +166,8 @@ class MdbListClient(
     internal fun parseRatingsResponse(body: String): MdbListRatings? {
         if (body.isBlank()) return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
-        val originalLanguage = LanguageCodes.normalize(root.str("spoken_language") ?: root.str("language"))
+        val originalLanguage = LanguageCodes.normalizeMetadata(root.str("spoken_language"))
+            ?: LanguageCodes.normalizeMetadata(root.str("language"))
         val ratings = root["ratings"] as? JsonArray
 
         var trakt: Double? = null

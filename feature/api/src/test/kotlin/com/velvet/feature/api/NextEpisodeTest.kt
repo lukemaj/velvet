@@ -43,6 +43,31 @@ class NextEpisodeTest {
     }
 
     @Test
+    fun autoplayRanksSameBingeGroupCandidatesByOriginalLanguageBeforeTakingFirst() {
+        val previous = source("ep1", "anime-pack")
+        val rusDubSameGroup = source("ep2-rus", "anime-pack").copy(languages = setOf("ru"))
+        val unmarkedSameGroup = source("ep2-unmarked", "anime-pack")
+        val jpnSameGroup = source("ep2-jpn", "anime-pack").copy(languages = setOf("ja"))
+        val jpnOtherGroup = source("ep2-other", "other-pack").copy(languages = setOf("ja"))
+
+        assertEquals(
+            "Japanese candidate in same binge group beats earlier Russian dub and unmarked",
+            "ep2-jpn",
+            autoplaySource(previous, listOf(jpnOtherGroup, rusDubSameGroup, unmarkedSameGroup, jpnSameGroup), originalLanguage = "ja")?.id,
+        )
+        assertEquals(
+            "without Japanese candidate, unmarked in same group beats Russian dub",
+            "ep2-unmarked",
+            autoplaySource(previous, listOf(rusDubSameGroup, unmarkedSameGroup), originalLanguage = "ja")?.id,
+        )
+        assertEquals(
+            "unknown originalLanguage preserves first match in binge group",
+            "ep2-rus",
+            autoplaySource(previous, listOf(rusDubSameGroup, jpnSameGroup), originalLanguage = null)?.id,
+        )
+    }
+
+    @Test
     fun runtimeAndRemainingLabels() {
         assertEquals("52 min", formatRuntime(52))
         assertEquals("2 h 02 min", formatRuntime(122))

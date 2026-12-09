@@ -22,6 +22,8 @@ data class TitleRatings(
     val metacritic: Int? = null,
     /** Earliest original fetch timestamp (epoch ms) among the returned remote ratings, when known. */
     val fetchedAtMs: Long? = null,
+    /** Normalized original/spoken language (e.g. `"ja"`, `"de"`, `"no"`), when known from MDBList/meta. */
+    val originalLanguage: String? = null,
 ) {
     /**
      * Quiet chip labels in user-preferred order:
@@ -48,6 +50,7 @@ data class TitleRatings(
             imdb = other.imdb ?: imdb,
             metacritic = other.metacritic ?: metacritic,
             fetchedAtMs = other.fetchedAtMs ?: fetchedAtMs,
+            originalLanguage = other.originalLanguage ?: originalLanguage,
         )
     }
 }
@@ -198,10 +201,8 @@ data class SourceOption(
     val seeders: Int? = null,
     /** Subtitles bundled alongside this specific stream by its stream addon. */
     val subtitles: List<ExternalSubtitle> = emptyList(),
-    /** Audio languages stated in the source's addon name, title, or description (ISO 639-1). */
+    /** Audio languages stated in the source's addon name, title, or description (normalized ISO 639-1). */
     val languages: Set<String> = emptySet(),
-    /** True when the source states Dual Audio / Multi Audio (without being Multi-Subs). */
-    val multiAudio: Boolean = false,
 ) {
     /** The size as the source list shows it. Empty when unknown. */
     val sizeLabel: String get() = sizeBytes?.let(::formatBytes).orEmpty()

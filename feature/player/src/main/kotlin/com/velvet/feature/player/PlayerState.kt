@@ -764,7 +764,7 @@ class PlayerState(
                 ?: seasonAfter(current, data.titles.details(titleId)?.seasons.orEmpty())
                     ?.let { following -> firstEpisodeOf(following, data.titles.episodes(titleId, following).map { it.number }) }
             val candidates = if (next != null) data.titles.sources(titleId, next.season, next.episode) else emptyList()
-            val pick = if (next != null) autoplaySource(played, candidates) else null
+            val pick = if (next != null) autoplaySource(played, candidates, loaded.title.originalLanguage) else null
             // Autoplay only continues the same binge group; otherwise the viewer chooses.
             // And only in front of a viewer: if the app left the screen while the next episode
             // was looked up, nothing starts playing behind the launcher.

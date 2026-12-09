@@ -105,7 +105,15 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> nav.play(titleId, current?.first, current?.second, sourceIndex.takeIf { sourcesLoaded }, sourceChosen = sourcesLoaded && pickedHere)
+                        // Hand Play a fixed index only when the viewer manually picked one here;
+                        // otherwise let PlayerState rank with the latest remembered pick and language.
+                        0 -> nav.play(
+                            titleId,
+                            current?.first,
+                            current?.second,
+                            sourceIndex.takeIf { sourcesLoaded && pickedHere },
+                            sourceChosen = sourcesLoaded && pickedHere,
+                        )
                         1 -> openSheet()
                         // The buttons show what the data layer holds, so a change that was not
                         // kept leaves them as they were; the viewer is told why.
@@ -205,11 +213,37 @@ class DetailsState(
             focus.focus(BUTTONS, 0)
             loadSources()
             scope.launch {
-                val enriched = runCatching { data.titles.ratings(titleId) }.getOrNull() ?: return@launch
+                val enriched = try {
+                    data.titles.ratings(titleId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                } ?: return@launch
                 val currentDetails = details ?: return@launch
                 val merged = currentDetails.title.ratings.mergeWith(enriched)
-                if (merged != currentDetails.title.ratings) {
-                    details = currentDetails.copy(title = currentDetails.title.copy(ratings = merged))
+                val nextLanguage = enriched.originalLanguage ?: currentDetails.title.originalLanguage
+                val languageChanged = nextLanguage != currentDetails.title.originalLanguage
+                if (merged != currentDetails.title.ratings || languageChanged) {
+                    details = currentDetails.copy(
+                        title = currentDetails.title.copy(
+                            ratings = merged,
+                            originalLanguage = nextLanguage,
+                        ),
+                    )
+                }
+                if (languageChanged && sourcesLoaded && !pickedHere && sources.isNotEmpty()) {
+                    val cur = current
+                    val runtimeMs = catalogRuntimeMs(
+                        details?.title,
+                        cur?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second } },
+                    )
+                    sourceIndex = chooseSource(
+                        sources,
+                        data.sourcePicks.pickFor(titleId),
+                        runtimeMs,
+                        originalLanguage = nextLanguage,
+                    )
                 }
             }
             data.titles.watch(titleId).collect(::follow)

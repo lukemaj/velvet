@@ -144,7 +144,6 @@ data class MetaPreview(
     val traktRating: Double? = null,
     val traktVotes: Int? = null,
     val mdbListRatings: MdbListRatings? = null,
-    val country: String? = null,
     val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
 ) {
@@ -191,7 +190,6 @@ data class MetaItem(
     val traktRatingFetchedAtMs: Long? = null,
     val mdbListRatings: MdbListRatings? = null,
     val mdbListFetchedAtMs: Long? = null,
-    val country: String? = null,
     val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
     val cast: List<String> = emptyList(),
@@ -214,7 +212,6 @@ data class MetaItem(
         traktRating = traktRating,
         traktVotes = traktVotes,
         mdbListRatings = mdbListRatings,
-        country = country,
         originalLanguage = originalLanguage,
         genres = genres,
     )

@@ -269,4 +269,29 @@ class MdbListClientTest {
         assertNotNull("waiting caller must take over and receive real ratings", followerResult)
         assertEquals(88, followerResult!!.rtCritics)
     }
+
+    @Test
+    fun parseOriginalLanguageNormalizesSpokenAndLanguageSeparatelyAndRejectsInvalidCodes() {
+        val client = MdbListClient(apiBaseUrl = server.url("/").toString().trimEnd('/'))
+
+        assertEquals(
+            "blank spoken_language falls through to full-name language",
+            "ja",
+            client.parseRatingsResponse("""{"spoken_language":"   ","language":"Japanese"}""")?.originalLanguage,
+        )
+        assertEquals(
+            "TMDB xx spoken_language falls through to language",
+            "de",
+            client.parseRatingsResponse("""{"spoken_language":"xx","language":"de"}""")?.originalLanguage,
+        )
+        assertEquals(
+            "und spoken_language falls through to Norwegian nb -> no",
+            "no",
+            client.parseRatingsResponse("""{"spoken_language":"und","language":"nb"}""")?.originalLanguage,
+        )
+        assertNull(
+            "TMDB xx with no valid fallback returns null",
+            client.parseRatingsResponse("""{"spoken_language":"xx","language":"unknown"}"""),
+        )
+    }
 }

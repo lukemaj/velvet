@@ -2,12 +2,6 @@ package com.velvet.feature.api
 
 import com.velvet.core.model.tracks.LanguageCodes
 
-/** Audio language cues parsed from a stream source's addon name, title, description, and filename. */
-data class SourceLanguages(
-    val languages: Set<String> = emptySet(),
-    val multiAudio: Boolean = false,
-)
-
 private val FLAG_TO_LANGUAGE: Map<String, String> = mapOf(
     "\uD83C\uDDEF\uD83C\uDDF5" to "ja", // 🇯🇵
     "\uD83C\uDDE9\uD83C\uDDEA" to "de", // 🇩🇪
@@ -32,7 +26,7 @@ private val FLAG_TO_LANGUAGE: Map<String, String> = mapOf(
     "\uD83C\uDDF9\uD83C\uDDF7" to "tr", // 🇹🇷
     "\uD83C\uDDF3\uD83C\uDDF1" to "nl", // 🇳🇱
     "\uD83C\uDDF8\uD83C\uDDEA" to "sv", // 🇸🇪
-    "\uD83C\uDDF3\uD83C\uDDF4" to "nb", // 🇳🇴
+    "\uD83C\uDDF3\uD83C\uDDF4" to "no", // 🇳🇴
     "\uD83C\uDDE9\uD83C\uDDF0" to "da", // 🇩🇰
     "\uD83C\uDDEB\uD83C\uDDEE" to "fi", // 🇫🇮
     "\uD83C\uDDE8\uD83C\uDDFF" to "cs", // 🇨🇿
@@ -51,116 +45,178 @@ private val FLAG_TO_LANGUAGE: Map<String, String> = mapOf(
     "\uD83C\uDDF7\uD83C\uDDF8" to "sr", // 🇷🇸
 )
 
-// Subtitle-only markers (e.g. EngSub, Multi-Subs, VOSTFR) describe subtitles, not dubbed audio.
-private val SUBTITLE_QUALIFIER = Regex(
-    """(?i)(?<![A-Za-z])(?:(?:multi|dual|eng(?:lish)?|rus(?:sian)?|fre(?:nch)?|fra|ger(?:man)?|deu|spa(?:nish)?|esp|ita(?:lian)?|pol(?:ish)?|por(?:tuguese)?|jpn|jap|japanese|kor(?:ean)?|chi(?:nese)?|ukr(?:ainian)?|tur(?:kish)?|dut(?:ch)?|swe(?:dish)?|nor(?:wegian)?|dan(?:ish)?|fin(?:nish)?|cze(?:ch)?|hun(?:garian)?|gre(?:ek)?|ara(?:bic)?|heb(?:rew)?|hin(?:di)?|soft|hard)[\s._-]*subs?(?:bed|titles?)?|vostfr)(?![A-Za-z])""",
+// Explicit subtitle sections (e.g. `Subtitles: JPN`, `Subs: EN, RU`, `Subtitles: 🇯🇵`) are
+// stripped before scanning flags or tokens so subtitle languages are never counted as audio.
+private val SUBTITLE_SECTION = Regex(
+    """(?i)(?<![\p{L}\d])sub(?:title)?s?\s*[:=]\s*[^|\n\r•·\uD83D\uDCBE\uD83D\uDC64\u2699]+""",
 )
 
-private val DUAL_OR_MULTI_AUDIO = Regex(
-    """(?i)(?<![A-Za-z])(?:dual[\s._-]*audio|multi[\s._-]*audio|multi)(?![A-Za-z])""",
+private val LANG_SUB_TOKEN =
+    """(?:multi|dual|eng(?:lish)?|en|rus(?:sian)?|ru|fre(?:nch)?|fra|fr|ger(?:man)?|deu|de|spa(?:nish)?|esp|es|ita(?:lian)?|it|pol(?:ish)?|pl|por(?:tuguese)?|pt|jpn|jap|ja|jp|japanese|kor(?:ean)?|ko|kr|chi(?:nese)?|zho|zh|ukr(?:ainian)?|ua|tur(?:kish)?|tr|dut(?:ch)?|nld|nl|swe(?:dish)?|sv|nor(?:wegian)?|nob|nno|no|nb|nn|dan(?:ish)?|da|fin(?:nish)?|fi|cze(?:ch)?|ces|cs|hun(?:garian)?|hu|gre(?:ek)?|ell|el|ara(?:bic)?|ar|heb(?:rew)?|he|hin(?:di)?|hi|tha(?:i)?|th|vie(?:tnamese)?|vi|ind(?:onesian)?|id|ron|rum|ro|soft|hard)"""
+
+// Forward inline subtitle qualifiers (`EngSub`, `Multi-Subs`, `VOSTFR`).
+private val SUBTITLE_QUALIFIER_FORWARD = Regex(
+    """(?i)(?<![\p{L}\d])(?:$LANG_SUB_TOKEN[\s._-]*subs?(?:bed|titles?)?|vostfr)(?![\p{L}\d])""",
 )
 
-// Unambiguous 3-letter tags and full language names (case-insensitive, word/delimiter-bounded).
-private val CASE_INSENSITIVE_AUDIO_TOKENS: Map<String, String> = mapOf(
-    "jpn" to "ja", "jap" to "ja", "japanese" to "ja",
-    "rus" to "ru", "russian" to "ru",
-    "ger" to "de", "deu" to "de", "german" to "de", "deutsch" to "de",
-    "eng" to "en", "english" to "en",
-    "ita" to "it", "italian" to "it", "italiano" to "it",
-    "fre" to "fr", "fra" to "fr", "french" to "fr", "francais" to "fr", "français" to "fr", "truefrench" to "fr", "vff" to "fr", "vfq" to "fr",
-    "esp" to "es", "spanish" to "es", "espanol" to "es", "español" to "es", "castellano" to "es", "latino" to "es",
-    "por" to "pt", "portuguese" to "pt", "portugues" to "pt", "português" to "pt",
-    "pol" to "pl", "polish" to "pl", "polski" to "pl", "lektor" to "pl",
-    "kor" to "ko", "korean" to "ko",
-    "zho" to "zh", "cmn" to "zh", "chinese" to "zh", "mandarin" to "zh", "cantonese" to "yue",
-    "ukr" to "uk", "ukrainian" to "uk",
-    "tur" to "tr", "turkish" to "tr",
-    "nld" to "nl", "dut" to "nl", "dutch" to "nl",
-    "swe" to "sv", "swedish" to "sv",
-    "norwegian" to "nb",
+// Reversed inline subtitle qualifiers (`SUB.ENG`, `Sub-JPN`, `Subs_RU`).
+private val SUBTITLE_QUALIFIER_REVERSED = Regex(
+    """(?i)(?<![\p{L}\d])subs?(?:bed|titles?)?[\s._-]+$LANG_SUB_TOKEN(?![\p{L}\d])""",
+)
+
+// Explicit `Audio: ...` sections where 2-letter codes (`EN`, `JA`, `RU`, `NO`) are unambiguously audio.
+private val AUDIO_SECTION = Regex(
+    """(?i)(?<![\p{L}\d])audio\s*[:=]\s*([^|\n\r•·\uD83D\uDCBE\uD83D\uDC64\u2699]+)""",
+)
+
+// Full language names (case-insensitive, separator-bounded).
+private val FULL_LANGUAGE_NAMES: Map<String, String> = mapOf(
+    "japanese" to "ja",
+    "russian" to "ru",
+    "german" to "de", "deutsch" to "de",
+    "english" to "en",
+    "italian" to "it", "italiano" to "it",
+    "french" to "fr", "francais" to "fr", "français" to "fr", "truefrench" to "fr",
+    "spanish" to "es", "espanol" to "es", "español" to "es", "castellano" to "es", "latino" to "es",
+    "portuguese" to "pt", "portugues" to "pt", "português" to "pt",
+    "polish" to "pl", "polski" to "pl", "lektor" to "pl",
+    "korean" to "ko",
+    "chinese" to "zh", "mandarin" to "zh", "cantonese" to "yue",
+    "ukrainian" to "uk",
+    "turkish" to "tr",
+    "dutch" to "nl",
+    "swedish" to "sv",
+    "norwegian" to "no", "bokmal" to "no", "bokmål" to "no", "nynorsk" to "no",
     "danish" to "da",
     "finnish" to "fi",
-    "cze" to "cs", "ces" to "cs", "czech" to "cs",
-    "hun" to "hu", "hungarian" to "hu",
-    "gre" to "el", "ell" to "el", "greek" to "el",
-    "ron" to "ro", "romanian" to "ro",
-    "heb" to "he", "hebrew" to "he",
-    "ara" to "ar", "arabic" to "ar",
-    "hin" to "hi", "hindi" to "hi",
-    "tha" to "th", "thai" to "th",
-    "vie" to "vi", "vietnamese" to "vi",
+    "czech" to "cs",
+    "hungarian" to "hu",
+    "greek" to "el",
+    "romanian" to "ro",
+    "hebrew" to "he",
+    "arabic" to "ar",
+    "hindi" to "hi",
+    "thai" to "th",
+    "vietnamese" to "vi",
     "indonesian" to "id",
-    "hrv" to "hr", "croatian" to "hr",
-    "slk" to "sk", "slo" to "sk", "slovak" to "sk",
-    "bul" to "bg", "bulgarian" to "bg",
-    "srp" to "sr", "serbian" to "sr",
+    "croatian" to "hr",
+    "slovak" to "sk",
+    "bulgarian" to "bg",
+    "serbian" to "sr",
 )
 
-// Ambiguous short codes (e.g. "spa", "nor", "fin", "dan", "rum", "ind", "chi", "de", "fr", "ru", "jp", "pl", "kr", "es", "pt")
-// are accepted ONLY in ALL-CAPS so ordinary movie title words ("La Casa de Papel", "It", "Dan") never false-positive.
-private val UPPERCASE_ONLY_AUDIO_TOKENS: Map<String, String> = mapOf(
-    "SPA" to "es", "NOR" to "nb", "FIN" to "fi", "DAN" to "da",
-    "RUM" to "ro", "IND" to "id", "CHI" to "zh",
-    "JP" to "ja", "JA" to "ja", "RU" to "ru", "DE" to "de",
-    "FR" to "fr", "ES" to "es", "PT" to "pt", "PL" to "pl",
-    "KR" to "ko", "KO" to "ko", "CN" to "zh", "ZH" to "zh",
-    "UA" to "uk", "UK" to "uk", "TR" to "tr", "NL" to "nl",
-    "CZ" to "cs", "HU" to "hu", "GR" to "el", "RO" to "ro",
-    "BR" to "pt", "EN" to "en",
+// Strict ALL-CAPS 3-letter ISO/release tags only so mixed-case title words (`Vie`, `Ron`, `Por`,
+// `Dan`, `Fin`, `Nor`, `Spa`, `Rum`, `Ind`, `Chi`) never false-positive.
+private val UPPERCASE_THREE_LETTER_TAGS: Map<String, String> = mapOf(
+    "JPN" to "ja", "JAP" to "ja",
+    "RUS" to "ru",
+    "GER" to "de", "DEU" to "de",
+    "ENG" to "en",
+    "ITA" to "it",
+    "FRE" to "fr", "FRA" to "fr", "VFF" to "fr", "VFQ" to "fr",
+    "SPA" to "es", "ESP" to "es",
+    "POR" to "pt",
+    "POL" to "pl",
+    "KOR" to "ko",
+    "CHI" to "zh", "ZHO" to "zh", "CMN" to "zh", "YUE" to "yue",
+    "UKR" to "uk",
+    "TUR" to "tr",
+    "NLD" to "nl", "DUT" to "nl",
+    "SWE" to "sv",
+    "NOR" to "no", "NOB" to "no", "NNO" to "no",
+    "DAN" to "da",
+    "FIN" to "fi",
+    "CZE" to "cs", "CES" to "cs",
+    "HUN" to "hu",
+    "GRE" to "el", "ELL" to "el",
+    "RON" to "ro", "RUM" to "ro",
+    "HEB" to "he",
+    "ARA" to "ar",
+    "HIN" to "hi",
+    "THA" to "th",
+    "VIE" to "vi",
+    "IND" to "id",
+    "HRV" to "hr",
+    "SLK" to "sk", "SLO" to "sk",
+    "BUL" to "bg",
+    "SRP" to "sr",
 )
 
-private val WORD_TOKEN = Regex("""[\p{L}]+""")
+// 2-letter ALL-CAPS ISO codes recognized ONLY inside explicit `Audio:` sections (`Audio: EN, JA`).
+// `UK` and `BR` are intentionally excluded everywhere (`The.Office.UK`, `BR-Rip`).
+private val AUDIO_SECTION_TWO_LETTER_TAGS: Map<String, String> = mapOf(
+    "EN" to "en", "JA" to "ja", "JP" to "ja", "DE" to "de", "FR" to "fr",
+    "ES" to "es", "IT" to "it", "PT" to "pt", "PL" to "pl", "RU" to "ru",
+    "KO" to "ko", "KR" to "ko", "ZH" to "zh", "CN" to "zh", "NO" to "no",
+    "NB" to "no", "NN" to "no", "SV" to "sv", "DA" to "da", "FI" to "fi",
+    "NL" to "nl", "CS" to "cs", "SK" to "sk", "HU" to "hu", "RO" to "ro",
+    "EL" to "el", "HE" to "he", "AR" to "ar", "HI" to "hi", "TH" to "th",
+    "VI" to "vi", "ID" to "id", "UA" to "uk", "TR" to "tr", "HR" to "hr",
+    "BG" to "bg", "SR" to "sr",
+)
+
+// Separator-bounded word tokens (not touching letters or digits).
+private val BOUNDED_WORD = Regex("""(?<![\p{L}\d])([\p{L}]+)(?![\p{L}\d])""")
 
 /**
- * Extracts audio language tags and multi/dual-audio cues from a source's addon name, stream title,
- * description, and filename. Subtitle markers (`EngSub`, `Multi-Subs`, `VOSTFR`) and ordinary title
- * words (`La Casa de Papel`, `It`) are ignored.
+ * Conservatively extracts explicit audio languages (normalized ISO 639-1, Norwegian unified as
+ * `"no"`) from a source's addon name, stream title, description, and filename.
+ *
+ * Subtitle sections (`Subtitles: JPN`, `Subs: EN, RU`, flags inside subtitle sections) and inline
+ * subtitle qualifiers (`EngSub`, `SUB.ENG`, `Multi-Subs`, `VOSTFR`) are stripped before scanning.
+ * Ambiguous tokens (`UK`, `BR`, mixed-case `Vie`/`Ron`/`Por`, bare `Multi`/`Dual Audio`) return no
+ * language so the source stays unmarked rather than misclassified.
  */
-fun parseSourceLanguages(text: String): SourceLanguages {
-    if (text.isBlank()) return SourceLanguages()
+fun parseSourceLanguages(text: String): Set<String> {
+    if (text.isBlank()) return emptySet()
+    val audioOnly = SUBTITLE_QUALIFIER_REVERSED.replace(
+        SUBTITLE_QUALIFIER_FORWARD.replace(
+            SUBTITLE_SECTION.replace(text, " "),
+            " ",
+        ),
+        " ",
+    )
     val found = LinkedHashSet<String>()
     for ((flag, lang) in FLAG_TO_LANGUAGE) {
-        if (flag in text) found += lang
+        if (flag in audioOnly) found += lang
     }
-    val cleaned = SUBTITLE_QUALIFIER.replace(text, " ")
-    val multiAudio = DUAL_OR_MULTI_AUDIO.containsMatchIn(cleaned)
-    for (match in WORD_TOKEN.findAll(cleaned)) {
-        val raw = match.value
-        val lower = raw.lowercase()
-        val ci = CASE_INSENSITIVE_AUDIO_TOKENS[lower]
-        if (ci != null) {
-            found += ci
-        } else if (raw.length in 2..3 && raw.all { it in 'A'..'Z' }) {
-            UPPERCASE_ONLY_AUDIO_TOKENS[raw]?.let { found += it }
+    for (section in AUDIO_SECTION.findAll(audioOnly)) {
+        for (match in BOUNDED_WORD.findAll(section.groupValues[1])) {
+            val raw = match.groupValues[1]
+            if (raw.length == 2 && raw.all { it in 'A'..'Z' }) {
+                AUDIO_SECTION_TWO_LETTER_TAGS[raw]?.let { found += it }
+            }
         }
     }
-    return SourceLanguages(languages = found, multiAudio = multiAudio)
+    for (match in BOUNDED_WORD.findAll(audioOnly)) {
+        val raw = match.groupValues[1]
+        val full = FULL_LANGUAGE_NAMES[raw.lowercase()]
+        if (full != null) {
+            found += full
+        } else if (raw.length == 3 && raw.all { it in 'A'..'Z' }) {
+            UPPERCASE_THREE_LETTER_TAGS[raw]?.let { found += it }
+        }
+    }
+    return found
 }
 
 /**
  * Language preference tier for a source relative to the title's [originalLanguage] (higher wins):
  *
  * - Unknown [originalLanguage]: `0` for every source (ranking unchanged from quality-only order).
- * - English-original (`"en"`): unmarked sources and sources marked English or Dual/Multi Audio all
- *   share the top tier (`2`), because standard English releases rarely carry an explicit `ENG` tag;
- *   only sources marked strictly with non-English dubs (`RUS`, `ITA`, etc.) rank below (`0`).
- * - Non-English-original (e.g. `"ja"`, `"de"`):
- *   - `2`: explicitly marked with [originalLanguage], or Dual/Multi Audio (unless listing only
- *     conflicting non-original languages).
- *   - `1`: no language marker at all (possibly original; ranks below marked original and above
- *     other-language-only dubs).
+ * - English-original (`"en"`): unmarked sources (including bare `Multi`/`Dual Audio`) and sources
+ *   marked English share tier `2`, because standard English releases rarely carry an explicit `ENG`
+ *   tag; only sources marked strictly with non-English dubs (`RUS`, `ITA`, etc.) rank at `0`.
+ * - Non-English-original (e.g. `"ja"`, `"de"`, `"no"`):
+ *   - `2`: explicitly marked with [originalLanguage] (including `Dual Audio [ENG+JPN]`).
+ *   - `1`: no explicit audio language marker (unmarked, including bare `Multi` / `Dual Audio`):
+ *     possibly original, ranks below confirmed original and above other-language-only dubs.
  *   - `0`: marked only with other languages (e.g. Russian dub of a Japanese anime, or English-only
  *     dub of a German movie).
  */
 internal fun sourceLanguageRank(source: SourceOption, originalLanguage: String?): Int {
     val orig = LanguageCodes.normalize(originalLanguage) ?: return 0
-    val hasOrig = source.languages.any { LanguageCodes.same(it, orig) }
-    if (hasOrig) return 2
-    if (source.multiAudio) {
-        return if (source.languages.isEmpty()) 2 else 1
-    }
-    if (source.languages.isEmpty()) {
-        return if (orig == "en") 2 else 1
-    }
+    if (source.languages.any { LanguageCodes.same(it, orig) }) return 2
+    if (source.languages.isEmpty()) return if (orig == "en") 2 else 1
     return 0
 }
