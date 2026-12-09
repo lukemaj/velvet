@@ -195,25 +195,26 @@ class AccountSessionTest {
     }
 
     @Test
-    fun aWatchlistChangeIsAnsweredByWhatTheListShowsAfterwards() = runTest {
+    fun aWatchlistChangeThatWasNotSavedLeavesTheListAsItWasAndSaysWhy() = runTest {
         val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
         val watch = f.real.data.watchState
         val id = "movie:tt7777777"
         assertFalse(id in watch.watchlist.value)
 
-        // Lost outright: the list is unchanged and the viewer is told.
         f.watchlist.answer = WatchlistToggleResult.Offline
         val lost = watch.setOnWatchlist(id, true)
+        assertEquals(WriteOutcome.NotSaved, lost)
         assertEquals("Not saved, no connection", lost.notice)
+        assertFalse("the title is not shown on the watchlist", id in watch.watchlist.value)
+
+        f.watchlist.answer = WatchlistToggleResult.NotSaved("credentials_unreadable")
+        assertEquals("Not saved", watch.setOnWatchlist(id, true).notice)
         assertFalse(id in watch.watchlist.value)
 
-        // Trakt took it, the account's own list could not be reached: the title is on the
-        // list the screen shows, so "not saved" would be untrue.
-        f.watchlist.changesTheListAnyway = true
-        val partly = watch.setOnWatchlist(id, true)
+        // The same call, saved, does put it there.
+        f.watchlist.answer = null
+        assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(id, true))
         assertTrue(id in watch.watchlist.value)
-        assertEquals(WriteOutcome.PartlySaved, partly)
-        assertEquals("Saved on Trakt only, no connection to Stremio", partly.notice)
 
         // Queued for Trakt is its own message.
         f.watchlist.answer = WatchlistToggleResult.QueuedOffline

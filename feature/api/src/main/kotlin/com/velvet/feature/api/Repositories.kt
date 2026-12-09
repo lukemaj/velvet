@@ -47,9 +47,6 @@ enum class WriteOutcome {
     /** Turned down for another reason, and nothing was kept. */
     Refused,
 
-    /** Trakt took the change; the account's own list could not be reached. The screen shows the change. */
-    PartlySaved,
-
     /** Trakt has no such title, so its watchlist cannot hold it. */
     NotOnTrakt,
 }
@@ -61,7 +58,6 @@ val WriteOutcome.notice: String?
         WriteOutcome.WillSyncLater -> "Will sync to Trakt"
         WriteOutcome.NotSaved -> "Not saved, no connection"
         WriteOutcome.Refused -> "Not saved"
-        WriteOutcome.PartlySaved -> "Saved on Trakt only, no connection to Stremio"
         WriteOutcome.NotOnTrakt -> "Trakt does not list this title"
     }
 

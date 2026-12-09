@@ -315,13 +315,9 @@ class RealData(
         // saved (or, for Trakt, queued). So a failed change leaves the screen as it was.
         override suspend fun setOnWatchlist(titleId: String, on: Boolean): WriteOutcome {
             val preview = previewFor(titleId) ?: return WriteOutcome.Refused
-            return write {
-                val outcome = watchlistOutcome(client.watchlist.toggleWatchlist(preview, on))
-                // The data layer may have changed Trakt and then failed to reach the account's
-                // own list. The screen then shows the change, so "not saved" would be untrue.
-                val failed = outcome == WriteOutcome.NotSaved || outcome == WriteOutcome.Refused
-                if (failed && client.watchlist.observeIsOnWatchlist(preview.id).first() == on) WriteOutcome.PartlySaved else outcome
-            }
+            // The data layer writes the account's own list first and Trakt only after that was
+            // saved, so one answer covers both: a failure means nothing changed anywhere.
+            return write { watchlistOutcome(client.watchlist.toggleWatchlist(preview, on)) }
         }
 
         override suspend fun setWatched(titleId: String, watched: Boolean): WriteOutcome {

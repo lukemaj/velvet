@@ -77,17 +77,11 @@ internal class RecordingLibrary(private val real: LibraryRepository) : LibraryRe
 }
 
 internal class SteeredWatchlist(private val real: WatchlistRepository) : WatchlistRepository by real {
-    /** When set, a toggle is answered with this. */
+    /** When set, a toggle is answered with this and changes nothing. */
     var answer: WatchlistToggleResult? = null
 
-    /** Whether a toggle answered with [answer] still changes the list, as a change that reached Trakt only does. */
-    var changesTheListAnyway = false
-
-    override suspend fun toggleWatchlist(item: MetaPreview, add: Boolean, explicitIds: TraktMediaIds?): WatchlistToggleResult {
-        val forced = answer ?: return real.toggleWatchlist(item, add, explicitIds)
-        if (changesTheListAnyway) real.toggleWatchlist(item, add, explicitIds)
-        return forced
-    }
+    override suspend fun toggleWatchlist(item: MetaPreview, add: Boolean, explicitIds: TraktMediaIds?): WatchlistToggleResult =
+        answer ?: real.toggleWatchlist(item, add, explicitIds)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
