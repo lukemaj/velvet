@@ -263,6 +263,7 @@ private fun RowSection(state: HomeState, row: HomeRow, top: Int, above: Boolean,
             is HomeRow.ContinueWatching -> CardRow(
                 row.items, state.focus, zone, state.rowState(row.id), itemWidth = 400, key = { it.title.id }, label = { it.title.name },
                 modifier = Modifier.padding(top = 22.px),
+                progress = { item -> item.progress.takeIf { it.remainingMinutes != null }?.fraction },
             ) { item, _, focused, after -> ContinueCard(item, focused, after) }
 
             is HomeRow.Posters -> CardRow(

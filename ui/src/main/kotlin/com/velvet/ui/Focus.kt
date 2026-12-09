@@ -32,10 +32,12 @@ import androidx.compose.ui.node.ObserverModifierNode
 import androidx.compose.ui.node.SemanticsModifierNode
 import androidx.compose.ui.node.invalidateSemantics
 import androidx.compose.ui.node.observeReads
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.focused
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
@@ -55,8 +57,14 @@ fun ZoneFocus.focusedState(zone: String, index: Int): State<Boolean> =
  * name, that it is a button, whether the remote is on it, and how to press it.
  * Focus here is plain state, so without this TalkBack would see nothing move.
  */
-fun Modifier.zoneItem(focus: ZoneFocus, zone: String, index: Int, label: String, state: String? = null): Modifier =
-    this then ZoneItemElement(focus, zone, index, label, state)
+fun Modifier.zoneItem(
+    focus: ZoneFocus,
+    zone: String,
+    index: Int,
+    label: String,
+    state: String? = null,
+    progress: Float? = null,
+): Modifier = this then ZoneItemElement(focus, zone, index, label, state, progress)
 
 private data class ZoneItemElement(
     val focus: ZoneFocus,
@@ -64,8 +72,9 @@ private data class ZoneItemElement(
     val index: Int,
     val label: String,
     val state: String?,
+    val progress: Float?,
 ) : ModifierNodeElement<ZoneItemNode>() {
-    override fun create() = ZoneItemNode(focus, zone, index, label, state)
+    override fun create() = ZoneItemNode(focus, zone, index, label, state, progress)
 
     override fun update(node: ZoneItemNode) {
         node.focus = focus
@@ -73,6 +82,7 @@ private data class ZoneItemElement(
         node.index = index
         node.label = label
         node.state = state
+        node.progress = progress
         node.watchFocus()
         node.invalidateSemantics()
     }
@@ -82,6 +92,12 @@ private data class ZoneItemElement(
  * One node per item and nothing composed. It watches whether the remote is on
  * its item and asks for new semantics only when that changes, so moving focus
  * touches the two items involved and no others.
+ *
+ * Clears descendant semantics instead of merging them: Compose's Android
+ * accessibility delegate reads the unmerged tree and splits a merging node that
+ * has semantic descendants (such as BasicText) into non-clickable, non-focusable
+ * fake child nodes for role and contentDescription. Clearing descendants makes
+ * every zone item a single clickable, focusable Button node with its label.
  */
 private class ZoneItemNode(
     var focus: ZoneFocus,
@@ -89,10 +105,12 @@ private class ZoneItemNode(
     var index: Int,
     var label: String,
     var state: String?,
+    var progress: Float?,
 ) : Modifier.Node(), SemanticsModifierNode, ObserverModifierNode {
     private var isFocused = false
 
-    override val shouldMergeDescendantSemantics: Boolean get() = true
+    override val shouldClearDescendantSemantics: Boolean get() = true
+    override val shouldMergeDescendantSemantics: Boolean get() = false
 
     override fun onAttach() = watchFocus()
 
@@ -111,6 +129,7 @@ private class ZoneItemNode(
         focused = isFocused
         selected = isFocused
         state?.let { stateDescription = it }
+        progress?.let { progressBarRangeInfo = ProgressBarRangeInfo(it.coerceIn(0f, 1f), 0f..1f) }
         onClick {
             focus.focus(zone, index)
             focus.act()

@@ -21,6 +21,12 @@ data class RemoteServerConfig private constructor(
             require(scheme == "http" || scheme == "https") {
                 "Remote server URL must use http or https scheme"
             }
+            require(!trimmed.substringAfter("://", "").contains("://")) {
+                "Remote server URL must not contain a nested scheme"
+            }
+            require(!uri.rawAuthority.orEmpty().endsWith(":")) {
+                "Remote server URL must not end authority with an empty port"
+            }
             require(!uri.host.isNullOrBlank()) {
                 "Remote server URL must include a host"
             }

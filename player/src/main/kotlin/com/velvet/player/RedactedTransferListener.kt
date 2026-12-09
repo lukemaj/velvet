@@ -26,22 +26,41 @@ class RedactedTransferListener(
     private var networkReads: Long = 0L
     private var lastEndOffsetBytes: Long = -1L
     private val opensPerSeek = mutableListOf<Int>()
+    private var rebuilt: Boolean = false
+    private val rebuiltOpensPerExclusion = mutableListOf<Int>()
 
-    /** Resets stream-offset tracking on a player rebuild (PCM retry) while keeping all run totals. */
+    /**
+     * Resets stream-offset tracking on a player rebuild (PCM retry) while keeping all run totals.
+     * Subsequent exclusion-window opens are counted in [rebuiltOpensPerExclusion] instead of
+     * polluting [opensPerSeek] from the pre-rebuild session.
+     */
     @Synchronized
     internal fun onPlayerRebuilt() {
         lastEndOffsetBytes = -1L
+        rebuilt = true
+        rebuiltOpensPerExclusion.add(0)
     }
 
     /** Starts counting network opens for a new seek or track switch (spec: <= 1 per seek/switch). */
     @Synchronized
     internal fun onSeekOrSwitchStarted() {
-        opensPerSeek.add(0)
+        if (rebuilt) {
+            rebuiltOpensPerExclusion.add(0)
+        } else {
+            opensPerSeek.add(0)
+        }
     }
 
-    /** Network opens made during each seek/switch exclusion window, in seek order. */
+    /** Network opens made during each pre-rebuild seek/switch exclusion window, in seek order. */
     @Synchronized
     internal fun opensPerSeek(): List<Int> = opensPerSeek.toList()
+
+    /**
+     * Network opens made during the PCM-retry rebuild exclusion window and any subsequent
+     * seek/switch exclusion windows after rebuild, in order.
+     */
+    @Synchronized
+    internal fun rebuiltOpensPerExclusion(): List<Int> = rebuiltOpensPerExclusion.toList()
 
     /**
      * OkHttp network interceptor that counts every HTTP request actually sent on the wire,
@@ -65,9 +84,15 @@ class RedactedTransferListener(
     @Synchronized
     internal fun recordOpen(excluded: Boolean, position: Long) {
         totalOpens++
-        // Opens inside a seek/switch exclusion belong to that seek; steady opens are counted separately.
-        if (excluded && opensPerSeek.isNotEmpty()) {
-            opensPerSeek[opensPerSeek.lastIndex] = opensPerSeek.last() + 1
+        // Opens inside an exclusion window belong to either the active rebuilt bucket or the active seek.
+        if (excluded) {
+            if (rebuilt) {
+                if (rebuiltOpensPerExclusion.isNotEmpty()) {
+                    rebuiltOpensPerExclusion[rebuiltOpensPerExclusion.lastIndex] = rebuiltOpensPerExclusion.last() + 1
+                }
+            } else if (opensPerSeek.isNotEmpty()) {
+                opensPerSeek[opensPerSeek.lastIndex] = opensPerSeek.last() + 1
+            }
         }
         if (excluded) {
             excludedOpens++
@@ -115,6 +140,7 @@ class RedactedTransferListener(
         backwardJumps = backwardJumps,
         maxBackwardJumpBytes = maxBackwardJumpBytes,
         totalBytesTransferred = totalBytesTransferred,
+        pcmRetryExclusionOpens = rebuiltOpensPerExclusion.toList(),
     )
 
     companion object {

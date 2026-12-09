@@ -1016,19 +1016,22 @@ class AccountSessionTest {
         assertTrue("movie:tt9000001" in f.real.data.watchState.watched.value)
 
         // C takes B's place with no stretch of nobody in between, and C's list and library are still being read.
+        // Switching accounts during a pending wipe disconnects B's Trakt and runs settle retries before admitting C.
         f.watchlist.arrives.value = false
         f.library.arrives.value = false
         f.account.value = signedInAs("user-c")
+        advanceTimeBy(10_000L)
         runCurrent()
 
         assertTrue(f.real.accountKnown)
         assertEquals("B's bookmarks are not shown as C's", emptySet<String>(), f.real.data.watchState.watchlist.value)
         assertEquals("nor B's watched marks", emptySet<String>(), f.real.data.watchState.watched.value)
 
-        // Once C's own list has been read it is shown.
+        // Once C's own list has been read it is shown (B's Trakt was disconnected on switch, so B's item is gone).
+        f.fake.watchlist.toggleWatchlist(MetaPreview("tt7654325", "movie", "C's Film"), add = true)
         f.watchlist.arrives.value = true
         runCurrent()
-        assertTrue(f.real.data.watchState.watchlist.value.isNotEmpty())
+        assertEquals(setOf("movie:tt7654325"), f.real.data.watchState.watchlist.value)
     }
 
 
@@ -1142,5 +1145,79 @@ class AccountSessionTest {
         val fresh = f.real.data.titles.playback("series:tt9000101", 1, 1)!!
         assertEquals(0L, fresh.startPositionMs)
         assertEquals("the catalog's runtime is not passed off as a measured length", 0L, fresh.startMeasuredMs)
+    }
+
+    @Test
+    fun traktConnectedDuringFailingWipeIsDisconnectedBeforeANewViewerAfterUnreadableCredentials() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val stored = Stored().apply { fails = true }
+        val f = Fixture(backgroundScope, dispatcher, local = stored)
+        // A signs out: logout and Trakt disconnect succeed, but the wipe keeps failing.
+        f.real.signOut()
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(AccountOwner.WIPE_DUE, f.owner.scope)
+        val disconnectsBeforeB = f.signOutCalls.count { it.startsWith("disconnectTrakt") }
+
+        // B is let in to browse while only the wipe is due (and may connect Trakt during this session).
+        f.account.value = signedInAs("user-b")
+        runCurrent()
+        assertTrue("B may browse while only the wipe is due", f.real.accountKnown)
+        assertFalse("stores stay shut until wipe finishes", f.real.localStoresOpen)
+
+        // B's credentials become unreadable, then C signs in while Trakt cannot be reached.
+        f.account.value = noUser
+        runCurrent()
+        f.traktCannotBeReached = true
+        f.account.value = signedInAs("user-c")
+        advanceTimeBy(10_000L)
+        runCurrent()
+
+        assertTrue(
+            "B's Trakt must be disconnected before C is admitted",
+            f.signOutCalls.count { it.startsWith("disconnectTrakt") } > disconnectsBeforeB,
+        )
+        assertFalse("C must not be admitted while B's Trakt is still connected", f.real.accountKnown)
+        assertEquals(RealData.Gate.FinishingSignOut, f.real.gate.value)
+
+        // Once Trakt disconnects and the wipe works, C is admitted and the stores open.
+        f.traktCannotBeReached = false
+        stored.fails = false
+        f.real.retryPending()
+        runCurrent()
+        assertTrue("C is admitted after Trakt disconnect and wipe", f.real.accountKnown)
+        assertTrue("stores open only after wipe succeeds", f.real.localStoresOpen)
+        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
+    }
+
+    @Test
+    fun coldStartWithPendingBoundaryShowsFinishingSignOutBeforeFirstSettleCompletes() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = InMemoryAccountOwner().apply { scope = AccountOwner.TRAKT_DUE }
+        val traktGate = CompletableDeferred<Unit>()
+        // Create the fixture with Trakt disconnect held open so the first settle attempt stays in flight.
+        val stored = Stored()
+        val f = Fixture(backgroundScope, dispatcher, local = stored, owner = owner, startAs = signedInAs("user-a"))
+        // Even better: test with a fresh RealData whose Trakt disconnect is suspended from the start.
+        val heldOwner = InMemoryAccountOwner().apply { scope = AccountOwner.TRAKT_DUE }
+        val heldFixture = object {
+            val real: RealData
+            init {
+                val base = Fixture(backgroundScope, dispatcher, local = Stored(), owner = InMemoryAccountOwner(), startAs = signedInAs("user-a"))
+                base.traktGate = traktGate
+                real = RealData(base.client, backgroundScope, io = dispatcher, work = dispatcher, local = Stored(), owner = heldOwner)
+            }
+        }
+        runCurrent()
+        assertEquals(
+            "cold start with TRAKT_DUE must show FinishingSignOut immediately while first settle runs",
+            RealData.Gate.FinishingSignOut,
+            heldFixture.real.gate.value,
+        )
+        traktGate.complete(Unit)
+        runCurrent()
+        assertEquals(RealData.Gate.SignedIn, heldFixture.real.gate.value)
+        // Silence unused local warning on f.
+        assertEquals(RealData.Gate.SignedIn, f.real.gate.value)
     }
 }

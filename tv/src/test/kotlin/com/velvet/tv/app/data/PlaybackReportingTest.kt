@@ -278,23 +278,23 @@ class PlaybackReportingTest {
         val send = f.real.data.playback
         send.report(report(PlaybackMoment.Started, 0L))
         // Another play of the same title took this one's place, on this TV or by a second player.
-        f.library.answers += LibraryWriteResult.NotSaved("play_session_closed")
+        f.library.answers += LibraryWriteResult.PlaySessionClosed
         send.report(report(PlaybackMoment.Progress, 40_000L))
         send.report(report(PlaybackMoment.Progress, 80_000L))
         send.report(report(PlaybackMoment.Paused, 90_000L))
         send.report(report(PlaybackMoment.Stopped, 90_000L))
 
         assertEquals(
-            listOf("record pos=0 seek=false", "record pos=40000 seek=false -> NotSaved(reason=play_session_closed)"),
+            listOf("record pos=0 seek=false", "record pos=40000 seek=false -> PlaySessionClosed"),
             f.library.calls,
         )
         assertEquals("it is not an error, and the viewer is not told of one", emptyList<String>(), said)
 
         // The same when it is the stop itself that finds the play closed.
         send.report(report(PlaybackMoment.Started, 0L))
-        f.library.answers += LibraryWriteResult.NotSaved("play_session_closed")
+        f.library.answers += LibraryWriteResult.PlaySessionClosed
         send.report(report(PlaybackMoment.Stopped, 30_000L))
-        assertEquals("finish pos=30000 -> NotSaved(reason=play_session_closed)", f.library.calls.last())
+        assertEquals("finish pos=30000 -> PlaySessionClosed", f.library.calls.last())
         assertEquals(emptyList<String>(), said)
     }
 

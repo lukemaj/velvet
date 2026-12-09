@@ -60,6 +60,8 @@ data class HttpTransferSummary(
     val backwardJumps: Int = 0,
     val maxBackwardJumpBytes: Long = 0L,
     val totalBytesTransferred: Long = 0L,
+    /** Report-only network opens per exclusion window after a one-shot PCM retry rebuild. */
+    val pcmRetryExclusionOpens: List<Int> = emptyList(),
 )
 
 @Serializable

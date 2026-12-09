@@ -1061,6 +1061,17 @@ class RealData(
     // declared above, and must not run before every one of them exists.
     init {
         scope.launch(io) {
+            // Surface a persisted blocking boundary right away so cold start shows the finishing
+            // screen instead of staying on Starting while the first settle runs or waits.
+            val onRecord = Pending.entries.firstOrNull { it.marker == owner.scope }
+            if (onRecord?.keepsEveryoneOut == true) {
+                boundary.withLock {
+                    if (pending == null) {
+                        pending = onRecord
+                        publishGate()
+                    }
+                }
+            }
             var first = true
             // Only who is signed in matters here: every report is reduced to that. The same user
             // reported again, with a newer sync time or anything else changed, changes nothing below.
@@ -1085,6 +1096,7 @@ class RealData(
             if (pending != null) {
                 val wasSigningOut = pending == Pending.SignOut
                 session.value = AccountSession(epoch, signedIn = false)
+                if (pending?.keepsEveryoneOut == true) publishGate()
                 settleNow()
                 // A sign-out that has just gone through leaves this report out of date: it may
                 // still name the account that was signed out. The data layer reports again.
@@ -1120,6 +1132,14 @@ class RealData(
                 settleNow()
                 if (pending?.keepsEveryoneOut == true) return
             }
+        } else if (ownerAfterWipe != null && ownerAfterWipe != now) {
+            // Another account already browsed while the wipe was pending and may have connected
+            // Trakt. Disconnect Trakt before letting this new account in.
+            hide()
+            begin(Pending.Trakt, newOwner = now)
+            publishGate()
+            settleNow()
+            if (pending?.keepsEveryoneOut == true) return
         } else {
             // Only the wipe is still due. This account is let in to browse, with the stores shut,
             // and is the one the TV will be recorded for once the wipe is done.

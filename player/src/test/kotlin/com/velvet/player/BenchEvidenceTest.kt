@@ -125,4 +125,32 @@ class BenchEvidenceTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun pcmRetryRebuildDoesNotPollutePriorSeekOpensAndCountsRebuiltExclusionsSeparately() {
+        val listener = RedactedTransferListener(isExcludedWindow = { true })
+        // Initial player: one seek with 1 open.
+        listener.onSeekOrSwitchStarted()
+        listener.recordOpen(excluded = true, position = 10_000L)
+        assertEquals(listOf(1), listener.opensPerSeek())
+
+        // One-shot PCM retry rebuilds the player: restart exclusion opens 1 GET, then steady open,
+        // then two seek/switch exclusions on the rebuilt player (2 GETs and 1 GET).
+        listener.onPlayerRebuilt()
+        listener.recordOpen(excluded = true, position = 10_000L)
+        listener.recordOpen(excluded = false, position = 12_000L)
+        listener.onSeekOrSwitchStarted()
+        listener.recordOpen(excluded = true, position = 50_000L)
+        listener.recordOpen(excluded = true, position = 50_500L)
+        listener.onSeekOrSwitchStarted()
+        listener.recordOpen(excluded = true, position = 80_000L)
+
+        assertEquals("initial player's seekOpens must not be polluted by rebuilt player", listOf(1), listener.opensPerSeek())
+        assertEquals(
+            "rebuilt player restart and post-rebuild seeks must be counted separately",
+            listOf(1, 2, 1),
+            listener.rebuiltOpensPerExclusion(),
+        )
+        assertEquals(listOf(1, 2, 1), listener.snapshot().pcmRetryExclusionOpens)
+    }
 }

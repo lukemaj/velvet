@@ -167,16 +167,33 @@ class StremioAddonClient(
         return SubtitleParser.parseExternal(rawContent = raw, hintedFormat = subtitle.format)
     }
 
+    private fun resolveAddonType(
+        manifest: AddonManifest,
+        resourceName: String,
+        requestedType: String,
+        id: String,
+    ): String? {
+        if (manifest.supportsResource(resourceName, requestedType, id)) return requestedType
+        val alternate = when (requestedType.trim().lowercase()) {
+            "series" -> "show"
+            "show" -> "series"
+            else -> null
+        } ?: return null
+        return if (manifest.supportsResource(resourceName, alternate, id)) alternate else null
+    }
+
     suspend fun fetchMetaParallel(
         addons: List<AddonDescriptor>,
         type: String,
         id: String,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
     ): MetaItem? = supervisorScope {
-        val eligible = addons.filter { it.manifest.supportsResource("meta", type, id) }
-        val deferred = eligible.map { addon ->
+        val eligible = addons.mapNotNull { addon ->
+            resolveAddonType(addon.manifest, "meta", type, id)?.let { addon to it }
+        }
+        val deferred = eligible.map { (addon, addonType) ->
             async(Dispatchers.IO) {
-                runCatching { fetchMeta(addon, type, id, perAddonTimeoutMs) }.getOrNull()
+                runCatching { fetchMeta(addon, addonType, id, perAddonTimeoutMs) }.getOrNull()
             }
         }
         deferred.awaitAll().firstOrNull { it != null }
@@ -188,11 +205,13 @@ class StremioAddonClient(
         id: String,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
     ): AddonFanOutResult<AddonStream> = supervisorScope {
-        val eligible = addons.filter { it.manifest.supportsResource("stream", type, id) }
-        val results = eligible.map { addon ->
+        val eligible = addons.mapNotNull { addon ->
+            resolveAddonType(addon.manifest, "stream", type, id)?.let { addon to it }
+        }
+        val results = eligible.map { (addon, addonType) ->
             async(Dispatchers.IO) {
                 val outcome = try {
-                    Result.success(fetchStreams(addon, type, id, perAddonTimeoutMs))
+                    Result.success(fetchStreams(addon, addonType, id, perAddonTimeoutMs))
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
@@ -219,11 +238,13 @@ class StremioAddonClient(
         extra: Map<String, String> = emptyMap(),
         perAddonTimeoutMs: Long = defaultTimeoutMs,
     ): AddonFanOutResult<ExternalSubtitle> = supervisorScope {
-        val eligible = addons.filter { it.manifest.supportsResource("subtitles", type, id) }
-        val results = eligible.map { addon ->
+        val eligible = addons.mapNotNull { addon ->
+            resolveAddonType(addon.manifest, "subtitles", type, id)?.let { addon to it }
+        }
+        val results = eligible.map { (addon, addonType) ->
             async(Dispatchers.IO) {
                 val outcome = try {
-                    Result.success(fetchSubtitles(addon, type, id, extra, perAddonTimeoutMs))
+                    Result.success(fetchSubtitles(addon, addonType, id, extra, perAddonTimeoutMs))
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
@@ -254,11 +275,13 @@ class StremioAddonClient(
         extra: Map<String, String> = emptyMap(),
         perAddonTimeoutMs: Long = defaultTimeoutMs,
     ): Flow<List<ExternalSubtitle>> = channelFlow {
-        val eligible = addons.filter { it.manifest.supportsResource("subtitles", type, id) }
-        for (addon in eligible) {
+        val eligible = addons.mapNotNull { addon ->
+            resolveAddonType(addon.manifest, "subtitles", type, id)?.let { addon to it }
+        }
+        for ((addon, addonType) in eligible) {
             launch(Dispatchers.IO) {
                 val items = try {
-                    fetchSubtitles(addon, type, id, extra, perAddonTimeoutMs)
+                    fetchSubtitles(addon, addonType, id, extra, perAddonTimeoutMs)
                 } catch (_: Exception) {
                     emptyList()
                 }

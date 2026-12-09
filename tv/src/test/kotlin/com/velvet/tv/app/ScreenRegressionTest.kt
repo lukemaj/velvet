@@ -208,8 +208,8 @@ class ScreenRegressionTest {
                 state.onRemoteKey(RemoteKey.Enter) // select season 0
                 compose.waitForIdle()
 
-                compose.onNodeWithText("Specials").assertExists()
-                compose.onNodeWithText("Season 0").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Specials").assertExists()
+                compose.onNodeWithContentDescription("Season 0").assertDoesNotExist()
             }
         } finally {
             scope.cancel()

@@ -316,6 +316,69 @@ class StremioAddonClientTest {
         assertEquals(listOf("fast-1"), collected.map { it.id })
     }
 
+    @Test
+    fun parallelQueriesAskEachAddonInItsOwnSeriesOrShowWord() = runTest {
+        fastServer.enqueue(
+            MockResponse().setBody(
+                """{"streams":[{"name":"Series Stream","url":"https://cdn.example/s1.mkv"}]}""",
+            ),
+        )
+        slowServer.enqueue(
+            MockResponse().setBody(
+                """{"streams":[{"name":"Show Stream","url":"https://cdn.example/s2.mkv"}]}""",
+            ),
+        )
+        val seriesAddon = AddonDescriptor(
+            transportUrl = fastServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(
+                id = "addon.series",
+                version = "1.0.0",
+                name = "Series Addon",
+                types = listOf("series"),
+                resources = listOf(ManifestResource("stream"), ManifestResource("meta"), ManifestResource("subtitles")),
+            ),
+        )
+        val showAddon = AddonDescriptor(
+            transportUrl = slowServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(
+                id = "addon.show",
+                version = "1.0.0",
+                name = "Show Addon",
+                types = listOf("show"),
+                resources = listOf(ManifestResource("stream"), ManifestResource("meta"), ManifestResource("subtitles")),
+            ),
+        )
+
+        val streams = client.fetchStreamsParallel(listOf(seriesAddon, showAddon), "series", "tt1234567:1:1")
+        assertEquals(listOf("Series Stream", "Show Stream"), streams.items.map { it.name })
+        assertEquals("/stream/series/tt1234567:1:1.json", fastServer.takeRequest().path)
+        assertEquals("/stream/show/tt1234567:1:1.json", slowServer.takeRequest().path)
+
+        slowServer.enqueue(
+            MockResponse().setBody(
+                """{"meta":{"id":"tt1234567","type":"show","name":"Show Meta"}}""",
+            ),
+        )
+        val meta = client.fetchMetaParallel(listOf(showAddon), "series", "tt1234567")
+        assertEquals("Show Meta", meta?.name)
+        assertEquals("/meta/show/tt1234567.json", slowServer.takeRequest().path)
+
+        fastServer.enqueue(
+            MockResponse().setBody(
+                """{"subtitles":[{"id":"sub-series","lang":"eng","url":"https://cdn.example/a.srt"}]}""",
+            ),
+        )
+        slowServer.enqueue(
+            MockResponse().setBody(
+                """{"subtitles":[{"id":"sub-show","lang":"pol","url":"https://cdn.example/b.srt"}]}""",
+            ),
+        )
+        val subs = client.fetchSubtitlesParallel(listOf(seriesAddon, showAddon), "series", "tt1234567:1:1")
+        assertEquals(listOf("sub-series", "sub-show"), subs.items.map { it.id })
+        assertEquals("/subtitles/series/tt1234567:1:1.json", fastServer.takeRequest().path)
+        assertEquals("/subtitles/show/tt1234567:1:1.json", slowServer.takeRequest().path)
+    }
+
     private fun subtitleAddon(id: String, url: String) = AddonDescriptor(
         transportUrl = url,
         manifest = AddonManifest(

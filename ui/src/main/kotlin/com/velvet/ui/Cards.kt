@@ -59,6 +59,7 @@ fun <T> CardRow(
     label: (T) -> String,
     modifier: Modifier = Modifier,
     gap: Int = 28,
+    progress: (T) -> Float? = { null },
     card: @Composable (item: T, index: Int, focused: Boolean, after: Boolean) -> Unit,
 ) {
     RowScroll(focus, zone, state, itemWidth + gap)
@@ -72,7 +73,7 @@ fun <T> CardRow(
         itemsIndexed(items, key = { _, item -> key(item) }) { index, item ->
             val focused by focus.focusedState(zone, index)
             val after by remember(focus, zone, index) { derivedStateOf { focus.zoneId == zone && focus.index < index } }
-            Box(cardRowItemModifier(focus, zone, index, label(item), focused)) { card(item, index, focused, after) }
+            Box(cardRowItemModifier(focus, zone, index, label(item), focused, progress(item))) { card(item, index, focused, after) }
         }
     }
 }
@@ -84,7 +85,8 @@ internal fun cardRowItemModifier(
     index: Int,
     label: String,
     focused: Boolean,
-): Modifier = Modifier.zIndex(if (focused) 1f else 0f).zoneItem(focus, zone, index, label)
+    progress: Float? = null,
+): Modifier = Modifier.zIndex(if (focused) 1f else 0f).zoneItem(focus, zone, index, label, progress = progress)
 
 @Composable
 private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int) {
