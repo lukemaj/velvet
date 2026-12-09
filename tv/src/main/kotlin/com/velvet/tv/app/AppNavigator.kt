@@ -206,6 +206,7 @@ class AppNavigator(
         episode: Int?,
         selectedSource: SourceOption?,
         sourceChosen: Boolean,
+        previousSources: List<SourceOption>,
     ) = push {
         PlayerState(
             titleId,
@@ -218,6 +219,7 @@ class AppNavigator(
             playbackDeps,
             sourceChosenByViewer = sourceChosen,
             initialSource = selectedSource,
+            initialSources = previousSources,
             initiallyStarted = started,
         )
     }
