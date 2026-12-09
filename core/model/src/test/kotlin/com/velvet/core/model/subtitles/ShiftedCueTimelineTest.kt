@@ -51,6 +51,16 @@ class ShiftedCueTimelineTest {
     }
 
     @Test
+    fun overlappingCuesComeOutInStockMedia3Order() {
+        // A 59 s sign and a 3 s line starting together: the longer first, as MergingCuesResolver does.
+        val t = timeline(listOf(Sample("line", 10_000, 3_000), Sample("sign", 10_000, 59_000)))
+        assertEquals(listOf("sign", "line"), t.activeAt(11_000_000, 0).flatMap { it.cues })
+        // Earlier start first even when shorter; equal start and length keep the order read.
+        val u = timeline(listOf(Sample("late", 2_000, 50_000), Sample("early", 1_000, 2_000), Sample("x", 1_000, 2_000)))
+        assertEquals(listOf("early", "x", "late"), u.activeAt(2_500_000, 0).flatMap { it.cues })
+    }
+
+    @Test
     fun anOffsetChangeChangesTheCueOnScreenWithoutRereading() {
         val t = timeline(overlapping)
         val before = t.activeAt(3_500_000, 0)

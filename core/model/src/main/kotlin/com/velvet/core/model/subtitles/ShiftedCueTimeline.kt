@@ -27,6 +27,9 @@ class ShiftedCueTimeline<T> {
     /** The latest end held, to tell without a scan whether anything is still to come. */
     private var maxEndUs = Long.MIN_VALUE
 
+    /** Set when the entry with the latest end was removed; recomputed once, on the next query. */
+    private var maxEndStale = false
+
     val size: Int get() = entries.size
 
     /** Start times of the entries held, in order. */
@@ -48,11 +51,11 @@ class ShiftedCueTimeline<T> {
         val entry = Entry(startUs, endUs, cues)
         entries.add(index, entry)
         if (durationUs > WINDOW_US) long += entry
-        if (endUs > maxEndUs) maxEndUs = endUs
+        if (!maxEndStale && endUs > maxEndUs) maxEndUs = endUs
         return true
     }
 
-    /** Entries on screen at [positionUs] with [offsetUs] applied, in start order. */
+    /** Entries on screen at [positionUs] with [offsetUs] applied, in stock Media3's display order. */
     fun activeAt(positionUs: Long, offsetUs: Long): List<Entry<T>> {
         val t = positionUs - offsetUs
         val active = ArrayList<Entry<T>>()
@@ -64,12 +67,20 @@ class ShiftedCueTimeline<T> {
             i++
         }
         for (entry in long) if (entry.startUs <= t && t < entry.endUs) active += entry
-        if (active.size > 1) active.sortBy { it.startUs }
+        // Stock Media3's order (MergingCuesResolver): earlier start first, then the longer cue,
+        // then the order read.
+        if (active.size > 1) active.sortWith(compareBy<Entry<T>> { it.startUs }.thenByDescending { it.endUs - it.startUs })
         return active
     }
 
     /** Whether any cue held is still on screen or still to come at [positionUs] with [offsetUs]. */
-    fun hasCuesAfter(positionUs: Long, offsetUs: Long): Boolean = maxEndUs > positionUs - offsetUs
+    fun hasCuesAfter(positionUs: Long, offsetUs: Long): Boolean {
+        if (maxEndStale) {
+            maxEndUs = entries.maxOfOrNull { it.endUs } ?: Long.MIN_VALUE
+            maxEndStale = false
+        }
+        return maxEndUs > positionUs - offsetUs
+    }
 
     /**
      * Entries that ended at or before [positionUs] with [offsetUs] applied, so off screen and behind
@@ -92,7 +103,7 @@ class ShiftedCueTimeline<T> {
             if (entries[i] === entry) {
                 entries.removeAt(i)
                 if (entry.endUs - entry.startUs > WINDOW_US) long.remove(entry)
-                if (entry.endUs == maxEndUs) maxEndUs = entries.maxOfOrNull { it.endUs } ?: Long.MIN_VALUE
+                if (entry.endUs == maxEndUs) maxEndStale = true
                 return true
             }
             i++
@@ -104,6 +115,7 @@ class ShiftedCueTimeline<T> {
         entries.clear()
         long.clear()
         maxEndUs = Long.MIN_VALUE
+        maxEndStale = false
     }
 
     /** Index of the first entry starting at or after [timeUs] (binary search). */

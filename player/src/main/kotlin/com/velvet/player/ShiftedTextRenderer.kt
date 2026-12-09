@@ -52,7 +52,10 @@ import com.velvet.core.model.subtitles.ShiftedCueTimeline
  * stream only once it fits, after dropping, in order, other tracks (least recently used), cues read
  * before a seek back (reading on delivers them again), and the current track's cues that ended
  * longest ago. The last 60 s behind the shifted playhead stay unless a cue due within 5 s would not
- * fit otherwise. Cues on screen are never dropped.
+ * fit otherwise. Each cue counts its encoded size plus [CUE_OVERHEAD_BYTES] for the objects that hold
+ * it. A cue on screen is not dropped while it is on screen, except one read before a seek back that
+ * reading has not reached again (under a negative offset it can be on screen); reading on delivers
+ * it again.
  *
  * Limits: after a seek into a range whose cues were dropped, a cue that started before the
  * container's seek point may stay blank until the next cue, as with Media3's own renderer. An
@@ -136,8 +139,7 @@ class ShiftedTextRenderer(
 
     // Seeks keep the timeline: cues read before a seek stay available to any offset, and the
     // source does not deliver again a cue that ended before the seek position. Re-delivered cues
-    // are not added twice. A cue whose end was not read yet is removed: it cannot show after the
-    // jump at any offset; if the source delivers it again it runs until its own end.
+    // are not added twice (every merge-mode cue carries its own end).
     override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
         inputEnded = false
         current?.readUntilUs = positionUs
@@ -200,7 +202,7 @@ class ShiftedTextRenderer(
                     }
                     inputBuffer.flip()
                     val data = inputBuffer.data!!
-                    val size = data.limit().toLong()
+                    val size = data.limit().toLong() + CUE_OVERHEAD_BYTES
                     // A cue due within seconds must be read even if the text minute has to give.
                     val due = inputBuffer.timeUs <= positionUs - offsetUs + DUE_SOON_US
                     if (heldBytes + size > cueHistoryBytes) enforceBudget(positionUs, size, keepTextMinute = !due)
@@ -259,7 +261,7 @@ class ShiftedTextRenderer(
         }
         val track = current ?: return
         fun drop(entry: ShiftedCueTimeline.Entry<EncodedCues>) {
-            val size = entry.cues.sumOf { it.bytes.size.toLong() }
+            val size = entry.cues.sumOf { it.bytes.size.toLong() + CUE_OVERHEAD_BYTES }
             track.bytes -= size
             total -= size
         }
@@ -329,6 +331,12 @@ class ShiftedTextRenderer(
 
         /** Encoded cue history kept for all text tracks together. */
         const val MAX_CUE_HISTORY_BYTES = 16L * 1024 * 1024
+
+        /**
+         * Memory a held cue costs beyond its encoded bytes: the timeline entry, its list, the
+         * encoded wrapper and the byte array header (about 30 references and headers).
+         */
+        const val CUE_OVERHEAD_BYTES = 128L
 
         /** Text cue history always kept behind the shifted playhead, for offset changes. */
         const val TEXT_HISTORY_KEPT_US = 60_000_000L

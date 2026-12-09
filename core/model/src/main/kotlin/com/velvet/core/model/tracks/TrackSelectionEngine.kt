@@ -47,7 +47,7 @@ object TrackSelectionEngine {
             SubtitleMemory.Off
         } else {
             SubtitleMemory.Track(
-                language = LanguageCodes.normalize(track.language),
+                language = LanguageCodes.fullTag(track.language),
                 forced = track.isForced(),
                 hearingImpaired = track.isHearingImpaired(),
                 label = track.label,
@@ -60,7 +60,7 @@ object TrackSelectionEngine {
     /** What to remember when the viewer picks audio [track] by hand from [tracks]. */
     fun rememberAudio(tracks: List<AudioTrackCandidate>, track: AudioTrackCandidate): AudioMemory =
         AudioMemory(
-            language = LanguageCodes.normalize(track.language),
+            language = LanguageCodes.fullTag(track.language),
             codec = track.codec,
             channelCount = track.channelCount,
             label = track.label,
@@ -90,20 +90,31 @@ object TrackSelectionEngine {
     }
 
     private fun rememberedAudio(tracks: List<AudioTrackCandidate>, memory: AudioMemory): AudioTrackCandidate? {
-        // Only tracks of the same kind: a normal pick never comes back as commentary or description.
-        val sameKind = tracks.filter { LanguageCodes.normalize(it.language) == memory.language && it.role() == memory.role }
         val label = memory.label.normalizedLabel()
         val tiers: List<(AudioTrackCandidate) -> Boolean> = listOf(
             { it.codec == memory.codec && it.channelCount == memory.channelCount && it.label.normalizedLabel() == label },
             { it.codec == memory.codec && it.channelCount == memory.channelCount },
             { it.channelCount == memory.channelCount },
         )
-        for (tier in tiers) {
-            val hits = sameKind.filter(tier)
-            // Among identical tracks, the position the viewer picked.
-            if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
+        // The full tag first (pt-BR is not pt-PT), the base language only as a fallback; only tracks
+        // of the same role, so a normal pick never comes back as commentary or description.
+        for (sameLanguage in sameLanguageFirstFull(tracks, memory.language) { it.language }) {
+            val sameKind = sameLanguage.filter { it.role() == memory.role }
+            for (tier in tiers) {
+                val hits = sameKind.filter(tier)
+                // Among identical tracks, the position the viewer picked.
+                if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
+            }
+            tracks.getOrNull(memory.ordinal)?.takeIf { it in sameKind }?.let { return it }
         }
-        return tracks.getOrNull(memory.ordinal)?.takeIf { it in sameKind }
+        return null
+    }
+
+    /** Tracks whose full tag equals [remembered], then those sharing only its base language. */
+    private fun <C> sameLanguageFirstFull(tracks: List<C>, remembered: String?, language: (C) -> String?): List<List<C>> {
+        val full = tracks.filter { LanguageCodes.fullTag(language(it)) == LanguageCodes.fullTag(remembered) }
+        val base = tracks.filter { it !in full && LanguageCodes.baseLanguage(language(it)) == LanguageCodes.baseLanguage(remembered) }
+        return listOf(full, base)
     }
 
     private fun bestAudio(pool: List<AudioTrackCandidate>): AudioTrackCandidate =
@@ -141,12 +152,6 @@ object TrackSelectionEngine {
     }
 
     private fun rememberedText(tracks: List<TextTrackCandidate>, memory: SubtitleMemory.Track): TextTrackCandidate? {
-        val matching = tracks.filter {
-            LanguageCodes.normalize(it.language) == LanguageCodes.normalize(memory.language) &&
-                it.isForced() == memory.forced &&
-                it.isHearingImpaired() == memory.hearingImpaired &&
-                it.isCommentary() == memory.commentary
-        }
         val label = memory.label.normalizedLabel()
         val sameLabel: (TextTrackCandidate) -> Boolean = { label.isNotEmpty() && it.label.normalizedLabel() == label }
         val tiers: List<(TextTrackCandidate) -> Boolean> = listOf(
@@ -155,9 +160,17 @@ object TrackSelectionEngine {
             { it.external == memory.external },
             { true },
         )
-        for (tier in tiers) {
-            val hits = matching.filter(tier)
-            if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
+        // The full tag first (zh-Hant is not zh-Hans), the base language only as a fallback.
+        for (sameLanguage in sameLanguageFirstFull(tracks, memory.language) { it.language }) {
+            val matching = sameLanguage.filter {
+                it.isForced() == memory.forced &&
+                    it.isHearingImpaired() == memory.hearingImpaired &&
+                    it.isCommentary() == memory.commentary
+            }
+            for (tier in tiers) {
+                val hits = matching.filter(tier)
+                if (hits.isNotEmpty()) return hits.firstOrNull { tracks.indexOf(it) == memory.ordinal } ?: hits.first()
+            }
         }
         return null
     }

@@ -42,6 +42,21 @@ object LanguageCodes {
      */
     fun normalize(tag: String?): String? = parse(tag)?.let { t -> t.script?.let { "${t.language}-$it" } ?: t.language }
 
+    /**
+     * The full comparable tag: the ISO 639-1 language with the script and region subtags the tag
+     * names ("pt-BR" gives "pt-br", "zh-Hant-TW" gives "zh-hant-tw", "spa-419" gives "es-419"), or
+     * null when undetermined. A remembered pick is matched on this first.
+     */
+    fun fullTag(tag: String?): String? {
+        val subtags = tag?.trim()?.lowercase()?.split('-', '_').orEmpty()
+        val base = parse(tag) ?: return null
+        val rest = subtags.drop(1).filter { it.isNotEmpty() && (it.length == 4 && it.all(Char::isLetter) || it.length == 2 && it.all(Char::isLetter) || it.length == 3 && it.all(Char::isDigit)) }
+        return (listOf(base.language) + rest).joinToString("-")
+    }
+
+    /** The primary language only ("pt-BR" and "pt-PT" both give "pt"): the fallback match. */
+    fun baseLanguage(tag: String?): String? = parse(tag)?.language
+
     /** Same language; a script, when both name one, must match too (Simplified vs Traditional). */
     fun same(left: String?, right: String?): Boolean {
         val l = parse(left) ?: return false

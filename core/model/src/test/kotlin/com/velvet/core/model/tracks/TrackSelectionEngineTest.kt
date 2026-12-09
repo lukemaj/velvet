@@ -193,6 +193,18 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(AudioMemory("en", EAC3, 6, "Alternate mix", role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase(
+            "a remembered pt-BR pick matches pt-BR before position, not pt-PT",
+            listOf(audio(0, "pt-PT", codec = AC3), audio(1, "pt-BR", codec = AC3)),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("pt-br", AC3, 6, null, role = AudioRole.STANDARD, ordinal = 0)),
+        ),
+        AudioCase(
+            "a remembered pt-BR pick falls back to pt-PT when the file has no pt-BR",
+            listOf(audio(0, "en", codec = AC3), audio(1, "pt-PT", codec = AC3)),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("pt-br", AC3, 6, null, role = AudioRole.STANDARD, ordinal = 0)),
+        ),
+        AudioCase(
             "position is the last resort within the remembered language",
             listOf(audio(0, "en", channels = 6), audio(1, "en", channels = 2)),
             pick(1),
@@ -369,6 +381,27 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English", commentary = true)),
         ),
         TextCase(
+            "a remembered zh-Hant pick matches zh-Hant before position",
+            "ja",
+            listOf(sub(0, "zh-Hans", label = "Chinese"), sub(1, "zh-Hant", label = "Chinese")),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("zh-hant", forced = false, hearingImpaired = false, label = "Chinese", ordinal = 0)),
+        ),
+        TextCase(
+            "a remembered es-419 pick matches es-419, not es-ES",
+            "ja",
+            listOf(sub(0, "es-ES"), sub(1, "es-419")),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("es-419", forced = false, hearingImpaired = false, label = null, ordinal = 0)),
+        ),
+        TextCase(
+            "a remembered es-419 pick falls back to es-ES when the file has no es-419",
+            "ja",
+            listOf(sub(0, "en"), sub(1, "es-ES")),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("es-419", forced = false, hearingImpaired = false, label = null, ordinal = 0)),
+        ),
+        TextCase(
             "identical subtitle tracks: the position the viewer picked",
             "ja",
             listOf(sub(0, "en", label = "English"), sub(1, "en", label = "English")),
@@ -462,5 +495,10 @@ class TrackSelectionEngineTest {
             Triple("eng", "en-GB", true), Triple(null, "en", false), Triple("und", "und", false),
         )
         pairs.forEach { (a, b, same) -> assertEquals("same($a, $b)", same, LanguageCodes.same(a, b)) }
+        val full = mapOf("pt-BR" to "pt-br", "por" to "pt", "zh-Hant-TW" to "zh-hant-tw", "spa-419" to "es-419", "en_US" to "en-us", "und" to null)
+        full.forEach { (input, expected) -> assertEquals("fullTag($input)", expected, LanguageCodes.fullTag(input)) }
+        // A manual pick remembers the full tag.
+        assertEquals("pt-br", TrackSelectionEngine.rememberAudio(listOf(audio(0, "pt-BR")), audio(0, "pt-BR")).language)
+        assertEquals("zh-hant", (TrackSelectionEngine.rememberSubtitle(listOf(sub(0, "zh-Hant")), sub(0, "zh-Hant")) as SubtitleMemory.Track).language)
     }
 }
