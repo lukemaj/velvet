@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-09
+
+### Changed
+
+- Milestone 2: forward-merge feat/m1-player-proof (8264cfd, v0.1.32) into M2
+
+## [0.2.0] - 2026-12-09
+
+### Added
+
+- Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
+
 ## [0.1.32] - 2026-12-09
 
 ### Changed

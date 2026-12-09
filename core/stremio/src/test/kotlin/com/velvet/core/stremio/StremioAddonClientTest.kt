@@ -1,0 +1,278 @@
+package com.velvet.core.stremio
+
+import com.velvet.core.model.AddonDescriptor
+import com.velvet.core.model.AddonManifest
+import com.velvet.core.model.ManifestCatalog
+import com.velvet.core.model.ManifestCatalogExtra
+import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.SeriesInfo
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.SubtitleFormat
+import com.velvet.core.model.SubtitleParseResult
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class StremioAddonClientTest {
+    private lateinit var fastServer: MockWebServer
+    private lateinit var slowServer: MockWebServer
+    private lateinit var failingServer: MockWebServer
+    private lateinit var client: StremioAddonClient
+
+    @Before
+    fun setUp() {
+        fastServer = MockWebServer().apply { start() }
+        slowServer = MockWebServer().apply { start() }
+        failingServer = MockWebServer().apply { start() }
+        client = StremioAddonClient()
+    }
+
+    @After
+    fun tearDown() {
+        fastServer.shutdown()
+        slowServer.shutdown()
+        failingServer.shutdown()
+    }
+
+    @Test
+    fun parseSeriesInfoFromVideoId_handlesImdbTmdbAndAnimeKitsuIdsCorrectly() {
+        assertEquals(SeriesInfo(season = 2, episode = 5), client.parseSeriesInfoFromVideoId("tt1234567:2:5"))
+        assertEquals(SeriesInfo(season = 1, episode = 4), client.parseSeriesInfoFromVideoId("tmdb:99999:1:4"))
+        assertEquals(SeriesInfo(season = null, episode = 7), client.parseSeriesInfoFromVideoId("kitsu:12345:7"))
+        assertEquals(SeriesInfo(season = null, episode = 12), client.parseSeriesInfoFromVideoId("mal:888:12"))
+        assertNull(client.parseSeriesInfoFromVideoId("kitsu:12345"))
+        assertNull(client.parseSeriesInfoFromVideoId("tt1234567"))
+    }
+
+    @Test
+    fun fetchManifest_parsesShortAndFullResourcesAndCatalogs() = runTest {
+        fastServer.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "id": "org.velvet.test.addon",
+                  "version": "1.2.3",
+                  "name": "Test Addon",
+                  "types": ["movie", "series"],
+                  "idPrefixes": ["tt"],
+                  "resources": [
+                    "catalog",
+                    { "name": "meta", "types": ["movie"], "idPrefixes": ["tt"] },
+                    { "name": "stream", "types": ["movie", "series"] },
+                    "subtitles"
+                  ],
+                  "catalogs": [
+                    {
+                      "type": "movie",
+                      "id": "top",
+                      "name": "Top Movies",
+                      "extra": [
+                        { "name": "search", "isRequired": false },
+                        { "name": "genre", "options": ["Action", "Sci-Fi"] }
+                      ]
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val manifest = client.fetchManifest(fastServer.url("/manifest.json").toString())
+        assertEquals("org.velvet.test.addon", manifest.id)
+        assertTrue(manifest.supportsResource("meta", "movie", "tt12345"))
+        assertFalse(manifest.supportsResource("meta", "series", "tt12345"))
+        assertTrue(manifest.supportsResource("stream", "series", "tt12345:1:1"))
+        assertTrue(manifest.catalogs.single().supportsSearch())
+    }
+
+    @Test
+    fun fetchStreamsParallel_honorsBehaviorHintsPerAddonTimeoutsAndAllowlistedErrorCodes() = runTest {
+        val syntheticInfoHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("velvet-test-remote-torrent-fixture".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(40)
+        fastServer.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "streams": [
+                    {
+                      "name": "Direct 4K",
+                      "title": "HDR10+ Direct",
+                      "url": "https://cdn.example.invalid/video.mkv",
+                      "behaviorHints": {
+                        "notWebReady": true,
+                        "bingeGroup": "group-hdr-4k",
+                        "proxyHeaders": {
+                          "request": {
+                            "Authorization": "Bearer secret-stream-header",
+                            "Referer": "https://ref.example.invalid/"
+                          }
+                        }
+                      },
+                      "subtitles": [
+                        {
+                          "id": "inline_en",
+                          "lang": "eng",
+                          "url": "https://cdn.example.invalid/sub.vtt"
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Remote Torrent",
+                      "infoHash": "$syntheticInfoHash",
+                      "fileIdx": 2,
+                      "sources": ["tracker:udp://tracker.example.invalid:80"],
+                      "behaviorHints": {
+                        "bingeGroup": "group-remote-torrent"
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        slowServer.enqueue(
+            MockResponse()
+                .setBody("""{"streams":[]}""")
+                .setBodyDelay(2_000L, TimeUnit.MILLISECONDS),
+        )
+        failingServer.enqueue(MockResponse().setResponseCode(503).setBody("private-upstream-error-text"))
+
+        val addons = listOf(
+            streamAddon("fast.addon", fastServer.url("/manifest.json").toString()),
+            streamAddon("slow.addon", slowServer.url("/manifest.json").toString()),
+            streamAddon("fail.addon", failingServer.url("/manifest.json").toString()),
+        )
+
+        val result = client.fetchStreamsParallel(
+            addons = addons,
+            type = "series",
+            id = "tt1234567:2:5",
+            perAddonTimeoutMs = 300L,
+        )
+
+        assertEquals(2, result.items.size)
+        assertEquals(2, result.failures.size)
+        assertTrue(result.failures.any { it.addonId == "slow.addon" && it.timedOut && it.errorCode == "timeout" })
+        assertTrue(result.failures.any { it.addonId == "fail.addon" && !it.timedOut && it.errorCode == "http_503" })
+        assertTrue(result.failures.none { it.errorCode.contains("private-upstream") })
+
+        val direct = result.items[0]
+        val directSrc = direct.source as StreamSource.DirectHttp
+        assertTrue(directSrc.notWebReady)
+        assertEquals("group-hdr-4k", directSrc.bingeGroup)
+        assertEquals("Bearer secret-stream-header", directSrc.requestHeaders["Authorization"])
+        assertFalse(direct.toString().contains("secret-stream-header"))
+        assertEquals(SubtitleFormat.WEBVTT, direct.subtitles.single().format)
+
+        val remote = result.items[1]
+        val remoteSrc = remote.source as StreamSource.RemoteTorrent
+        assertEquals(2, remoteSrc.fileIdx)
+        assertEquals(2, remoteSrc.seriesInfo?.season)
+        assertEquals(5, remoteSrc.seriesInfo?.episode)
+        assertEquals("group-remote-torrent", remoteSrc.bingeGroup)
+    }
+
+    @Test
+    fun fetchSubtitlesAndCatalogSearchAndMetaWorkInParallel() = runTest {
+        fastServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path!!.startsWith("/subtitles/") -> MockResponse().setBody(
+                    """
+                    {
+                      "subtitles": [
+                        { "id": "s1", "lang": "eng", "url": "${fastServer.url("/files/en.srt")}" },
+                        { "id": "s2", "lang": "pol", "url": "${fastServer.url("/files/pl.bin")}" }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                request.path == "/files/en.srt" -> MockResponse().setBody(
+                    "1\n00:00:02,000 --> 00:00:05,000\nHello world\n",
+                )
+                request.path == "/files/pl.bin" -> MockResponse().setBody("BAD\u0000DATA")
+                request.path!!.startsWith("/catalog/movie/top/search=") -> MockResponse().setBody(
+                    """
+                    {
+                      "metas": [
+                        { "id": "tt0001", "type": "movie", "name": "Orbit", "imdbRating": 8.1 }
+                      ]
+                    }
+                    """.trimIndent(),
+                )
+                request.path == "/meta/movie/tt0001.json" -> MockResponse().setBody(
+                    """
+                    {
+                      "meta": {
+                        "id": "tt0001",
+                        "type": "movie",
+                        "name": "Orbit",
+                        "cast": ["Actor A", "Actor B"],
+                        "videos": []
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val addon = AddonDescriptor(
+            transportUrl = fastServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(
+                id = "all.in.one",
+                version = "1.0.0",
+                name = "All",
+                types = listOf("movie"),
+                resources = listOf(ManifestResource("catalog"), ManifestResource("meta"), ManifestResource("subtitles")),
+                catalogs = listOf(
+                    ManifestCatalog(
+                        type = "movie",
+                        id = "top",
+                        extra = listOf(ManifestCatalogExtra("search")),
+                    ),
+                ),
+            ),
+        )
+
+        val subs = client.fetchSubtitlesParallel(listOf(addon), "movie", "tt0001")
+        assertEquals(2, subs.items.size)
+        val parsedSrt = client.fetchAndParseSubtitle(subs.items[0])
+        assertTrue(parsedSrt is SubtitleParseResult.Supported)
+        assertEquals("Hello world", (parsedSrt as SubtitleParseResult.Supported).track.cuesAt(3_000L).single().text)
+
+        val parsedUnsupported = client.fetchAndParseSubtitle(subs.items[1])
+        assertTrue(parsedUnsupported is SubtitleParseResult.UnsupportedGraceful)
+
+        val search = client.searchCatalogsParallel(listOf(addon), "Orbit")
+        assertEquals(1, search.items.size)
+        assertEquals("tt0001", search.items.single().id)
+
+        val meta = client.fetchMetaParallel(listOf(addon), "movie", "tt0001")
+        assertNotNull(meta)
+        assertEquals(listOf("Actor A", "Actor B"), meta!!.cast)
+    }
+
+    private fun streamAddon(id: String, url: String) = AddonDescriptor(
+        transportUrl = url,
+        manifest = AddonManifest(
+            id = id,
+            version = "1.0.0",
+            name = id,
+            types = listOf("movie", "series"),
+            resources = listOf(ManifestResource("stream")),
+        ),
+    )
+}
