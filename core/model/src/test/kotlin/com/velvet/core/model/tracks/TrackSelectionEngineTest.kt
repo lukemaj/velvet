@@ -221,6 +221,16 @@ class TrackSelectionEngineTest {
             pick(1),
         ),
         AudioCase(
+            "equal channels: TrueHD before DTS-HD",
+            listOf(audio(0, "en", channels = 8, codec = DTS), audio(1, "en", channels = 8, codec = TRUEHD)),
+            pick(1),
+        ),
+        AudioCase(
+            "equal channels: DTS before AC-3",
+            listOf(audio(0, "en", codec = AC3), audio(1, "en", codec = DTS_CORE)),
+            pick(1),
+        ),
+        AudioCase(
             "equal channels: AC-3 before AAC",
             listOf(audio(0, "en", channels = 2, codec = AAC), audio(1, "en", channels = 2, codec = AC3)),
             pick(1),

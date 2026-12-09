@@ -22,8 +22,8 @@ data class AudioTrackCandidate(
     val flaggedDescribesVideo: Boolean = false,
     val output: AudioOutput = AudioOutput.DECODED,
     /**
-     * Dolby Atmos (E-AC-3 JOC or TrueHD), from the stream: Velvet's Matroska guard sniffs the first
-     * E-AC-3 syncframe and TrueHD major sync; a label naming Atmos also counts.
+     * Dolby Atmos as known when tracks are chosen: an MP4 E-AC-3 JOC format, or "atmos"/"joc"
+     * anywhere in the label (MKV and TrueHD carry no Atmos format until the stream plays).
      */
     val isAtmos: Boolean = false,
     val channelCount: Int = 0,

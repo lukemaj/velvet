@@ -107,6 +107,17 @@ class Media3TrackSelectionTest {
     }
 
     @Test
+    fun atmosLabelsRunTogetherStillCount() {
+        val labels = listOf("DDPAtmos", "Atmos7.1", "TrueHD.Atmos", "DD+JOC 5.1", "Dolby Digital Plus 5.1", null)
+        val groups = labels.mapIndexed { i, label ->
+            val format = Format.Builder().setId("a$i").setSampleMimeType(MimeTypes.AUDIO_E_AC3).setLanguage("en").setChannelCount(6).setLabel(label).build()
+            Tracks.Group(TrackGroup("a$i", format), false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(false))
+        }
+        val audio = Media3TrackSelection.candidates(Tracks(groups), ::passthrough).audio
+        assertEquals(listOf(true, true, true, true, false, false), audio.map { it.isAtmos })
+    }
+
+    @Test
     fun unsupportedTracksAreNotCandidates() {
         val partly = Tracks(
             trackGroups.mapIndexed { i, g ->

@@ -98,7 +98,8 @@ object Media3TrackSelection {
         return builder.build()
     }
 
-    private val ATMOS_LABEL = Regex("""\b(atmos|joc)\b""", RegexOption.IGNORE_CASE)
+    // A substring, not a word: labels run it together ("DDPAtmos", "Atmos7.1", "TrueHD.Atmos").
+    private val ATMOS_LABEL = Regex("""atmos|joc""", RegexOption.IGNORE_CASE)
 
     private fun Tracks.overrideFor(ref: TrackRef, type: Int): TrackSelectionOverride {
         val group = groups.getOrNull(ref.groupIndex)

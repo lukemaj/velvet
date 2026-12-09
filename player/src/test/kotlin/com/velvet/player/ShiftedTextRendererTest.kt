@@ -379,6 +379,43 @@ class ShiftedTextRendererTest {
     }
 
     @Test
+    fun anUnfinishedBitmapCueIsGoneAfterASeekAtAnyOffsetAndOnASeekBack() {
+        val pgsCues = listOf(Sample("A", 5_000, null), Sample("", 5_700, null), Sample("B", 20_000, null))
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE, source = MimeTypes.APPLICATION_PGS)
+
+        // +2 s offset, seek to 18 s: A, read before the jump without its clear, must not show at
+        // 18.5 s (shifted time 16.5 s).
+        val laterStream = CuesStream(format, pgsCues).apply { bufferedUntilUs = 5_500_000 }
+        val laterOut = RecordingOutput()
+        val later = started(format, laterStream, cap = MAX_CAP, output = laterOut)
+        later.handleMessage(ShiftedTextRenderer.MSG_SET_SUBTITLE_OFFSET_MS, 2_000L)
+        later.render(7_200_000, 0)
+        assertEquals(listOf("A"), laterOut.onScreen)
+        laterStream.seekToFirstStartingAtOrAfter(18_000_000)
+        laterStream.bufferedUntilUs = Long.MAX_VALUE
+        later.resetPosition(18_000_000, false)
+        later.render(18_500_000, 0)
+        assertEquals(emptyList<String>(), laterOut.onScreen)
+        later.render(22_500_000, 0)
+        assertEquals(listOf("B"), laterOut.onScreen)
+
+        // Zero offset, seek to 18 s, then back to 12 s where the container delivers nothing before
+        // B: A must not come back.
+        val backStream = CuesStream(format, pgsCues).apply { bufferedUntilUs = 5_500_000 }
+        val backOut = RecordingOutput()
+        val back = started(format, backStream, cap = MAX_CAP, output = backOut)
+        back.render(5_200_000, 0)
+        backStream.seekToFirstStartingAtOrAfter(18_000_000)
+        backStream.bufferedUntilUs = Long.MAX_VALUE
+        back.resetPosition(18_000_000, false)
+        back.render(18_000_000, 0)
+        backStream.seekToFirstStartingAtOrAfter(12_000_000)
+        back.resetPosition(12_000_000, false)
+        back.render(12_000_000, 0)
+        assertEquals("A must not come back at 12 s", emptyList<String>(), backOut.onScreen)
+    }
+
+    @Test
     fun evictionRunsInBatchesAndDropsTheCuesFurthestBehindFirst() {
         val payload = "x".repeat(4_000)
         val long = (0 until 1_200).map { Sample("S$it $payload", it * 1_000L, 1_000) }

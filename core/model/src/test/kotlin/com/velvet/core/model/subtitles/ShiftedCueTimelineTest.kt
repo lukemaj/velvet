@@ -120,6 +120,21 @@ class ShiftedCueTimelineTest {
         assertEquals(listOf("D2"), merge.startingAfter(2_000_000).flatMap { it.cues })
     }
 
+    @Test
+    fun theCueThatEndedLongestAgoIsEvictedFirstEvenWhenItStartedLater() {
+        // A long cue started first but ended last; the short one started later but ended long ago.
+        val t = timeline(MERGE, listOf(Sample("long", 0, 50_000), Sample("short", 10_000, 2_000)))
+        assertEquals(listOf("short", "long"), t.endedBy(60_000_000, 0).flatMap { it.cues })
+    }
+
+    @Test
+    fun aSeekRemovesOnlyEntriesWhoseEndIsUnknown() {
+        val t = timeline(REPLACE, listOf(Sample("A", 1_000, null), Sample("B", 3_000, 1_000), Sample("C", 5_000, null)))
+        assertEquals(listOf("C"), t.removeOpenEntries().flatMap { it.cues })
+        assertEquals(listOf("A"), t.activeAt(2_000_000, 0).flatMap { it.cues })
+        assertEquals(emptyList<String>(), t.activeAt(6_000_000, 0).flatMap { it.cues })
+    }
+
     private data class Change(val name: String, val mode: ShiftedCueTimeline.Mode, val samples: List<Sample>, val positionMs: Long, val offsetMs: Long, val expectedMs: Long?)
 
     @Test

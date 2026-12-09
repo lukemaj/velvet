@@ -26,8 +26,12 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
         val endUs: Long?,
         val cues: List<T>,
     ) {
-        /** Where the entry ended when the next one, which ended it, was removed. */
-        internal var cutUs: Long? = null
+        /**
+         * Where the entry ended when the next one, which ended it, was removed (evicted, or dropped
+         * at a seek by [removeOpenEntries]). It records only that end; a seek itself never shortens
+         * an entry.
+         */
+        internal var endedByRemovedNextUs: Long? = null
     }
 
     private val entries = ArrayList<Entry<T>>()
@@ -43,12 +47,7 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
      */
     fun add(startUs: Long, durationUs: Long?, cues: List<T>): Boolean {
         val entry = Entry(startUs, durationUs?.let { startUs + it }, cues)
-        val held = entries.firstOrNull { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }
-        if (held != null) {
-            // Delivered again (the source read past it after a seek): it runs on as read, not cut.
-            held.cutUs = null
-            return false
-        }
+        if (entries.any { it.startUs == entry.startUs && it.endUs == entry.endUs && it.cues == cues }) return false
         // Samples arrive in start order; keep that order if one arrives late.
         var index = entries.size
         while (index > 0 && entries[index - 1].startUs > startUs) index--
@@ -89,23 +88,28 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
 
     /**
      * Entries that ended at or before [positionUs] with [offsetUs] applied, so off screen and behind
-     * the playhead, wherever they are in the timeline, earliest first (one linear pass, no sort). A
-     * long-running entry does not shield later ones that already ended.
+     * the playhead, wherever they are in the timeline, the one that ended longest ago first. A
+     * long-running entry does not shield later ones that already ended. One sort per call; the
+     * renderer calls it once per eviction pass, which frees a batch.
      */
     fun endedBy(positionUs: Long, offsetUs: Long): List<Entry<T>> {
         val t = positionUs - offsetUs
-        return entries.indices.filter { i -> endOf(i)?.let { it <= t } == true }.map { entries[it] }
+        return entries.indices
+            .mapNotNull { i -> endOf(i)?.takeIf { it <= t }?.let { end -> end to entries[i] } }
+            .sortedBy { it.first }
+            .map { it.second }
     }
 
     /**
-     * After a seek to [timeUs] (renderer time): entries whose end is still unknown (the next sample,
-     * which ends them, was not read) end there, so a retained bitmap cue is not shown again across
-     * the jump. An entry the source delivers again is restored.
+     * After a seek: removes the entries whose end is still unknown (the sample that ends them was
+     * not read before the jump), so they cannot show at any position or offset afterwards, nor come
+     * back on a seek back. One the source delivers again is added again and runs until its own end.
+     * Returns the removed entries.
      */
-    fun endOpenEntriesAt(timeUs: Long) {
-        for (i in entries.indices) {
-            if (entries[i].startUs < timeUs && endOf(i) == null) entries[i].cutUs = timeUs
-        }
+    fun removeOpenEntries(): List<Entry<T>> {
+        val open = entries.indices.filter { endOf(it) == null }.map { entries[it] }
+        open.forEach { remove(it) }
+        return open
     }
 
     /** Entries starting after [timeUs] (renderer time, no offset), latest first. */
@@ -118,7 +122,7 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
     fun remove(entry: Entry<T>): Boolean {
         val index = entries.indexOf(entry)
         if (index < 0) return false
-        if (index > 0) entries[index - 1].let { previous -> previous.cutUs = endOf(index - 1) }
+        if (index > 0) entries[index - 1].let { previous -> previous.endedByRemovedNextUs = endOf(index - 1) }
         entries.removeAt(index)
         return true
     }
@@ -140,6 +144,6 @@ class ShiftedCueTimeline<T>(var mode: Mode = Mode.MERGE) {
             Mode.REPLACE -> listOfNotNull(entry.endUs, nextStart).minOrNull()
             Mode.MERGE -> entry.endUs ?: nextStart
         }
-        return listOfNotNull(end, entry.cutUs).minOrNull()
+        return listOfNotNull(end, entry.endedByRemovedNextUs).minOrNull()
     }
 }

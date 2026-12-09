@@ -75,20 +75,28 @@ class TrackAnnouncementTest {
 
         private fun wrap(extractor: Extractor): Extractor = object : Extractor {
             var consumed = 0L
+            var reading: ExtractorInput? = null
+            var readStart = 0L
             override fun sniff(input: ExtractorInput) = extractor.sniff(input)
             override fun init(output: ExtractorOutput) = extractor.init(
                 object : ExtractorOutput {
                     override fun track(id: Int, type: Int): TrackOutput = output.track(id, type)
                     override fun endTracks() {
-                        if (consumedAtAnnounce < 0) consumedAtAnnounce = consumed
+                        // Measured inside the callback: bytes of earlier reads plus this read so far.
+                        val inProgress = reading?.let { it.position - readStart }?.coerceAtLeast(0) ?: 0L
+                        if (consumedAtAnnounce < 0) consumedAtAnnounce = consumed + inProgress
                         output.endTracks()
                     }
                     override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
                 },
             )
             override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
-                val before = input.position
-                return extractor.read(input, seekPosition).also { consumed += (input.position - before).coerceAtLeast(0) }
+                reading = input
+                readStart = input.position
+                return extractor.read(input, seekPosition).also {
+                    consumed += (input.position - readStart).coerceAtLeast(0)
+                    reading = null
+                }
             }
             override fun seek(position: Long, timeUs: Long) = extractor.seek(position, timeUs)
             override fun release() = extractor.release()
