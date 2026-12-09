@@ -8084,4 +8084,167 @@ class VelvetDataIntegrationTest {
             owned.closeActor()
         }
     }
+
+    @Test
+    fun issue16_directToggleQueuedBehindSameItemWriteReturnsSessionChangedOnAccountSwitchWithZeroWritesUnderB(): Unit = runBlocking {
+        val prefsName = "issue16_r10_wait_switch_${System.nanoTime()}"
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validU1Enc = requireNotNull(prefs.getString("stremio_user_enc", null))
+
+        val putEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val releasePut = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val pauseNextPut = AtomicBoolean(false)
+        val putAuthKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/login" -> MockResponse().setBody(
+                        """{"result":{"authKey":"auth_u2","user":{"_id":"u2","email":"u2@example.invalid"}}}""",
+                    )
+                    "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
+                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                    "/api/datastorePut" -> {
+                        val authMatch = Regex(""""authKey"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1) ?: "unknown"
+                        putAuthKeys.add(authMatch)
+                        if (pauseNextPut.compareAndSet(true, false)) {
+                            putEntered.get()?.countDown()
+                            releasePut.get()?.await(10, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody("""{"result":[]}""")
+                }
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> MockResponse().setResponseCode(201)
+                    .setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                "/sync/watchlist/remove" -> MockResponse().setResponseCode(200)
+                    .setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                else -> MockResponse().setResponseCode(200).setBody("[]")
+            }
+        }
+
+        val owned = newClientOn(store)
+        try {
+            // --- Subcase A: Account A queues direct toggle behind same-item write; B signs in while waiting -> SessionChanged, zero PUTs under B ---
+            val movieA = MetaPreview("tt8880001", "movie", "Queued Switch Movie")
+            val enteredA = CountDownLatch(1)
+            val releaseA = CountDownLatch(1)
+            putEntered.set(enteredA)
+            releasePut.set(releaseA)
+            pauseNextPut.set(true)
+
+            val inFlightWriteA = async(Dispatchers.IO) { owned.library.markWatched(movieA, watched = true) }
+            assertTrue("in-flight write for A must pause in datastorePut", enteredA.await(5, TimeUnit.SECONDS))
+
+            // Start direct toggle under Account A; it queues on inFlightLibraryWrites[movieA.id].
+            val queuedToggleA = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movieA, add = true) }
+            kotlinx.coroutines.delay(100)
+
+            // Switch to Account B while A's toggle is waiting on the same-item write gate.
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseA.countDown()
+
+            inFlightWriteA.await()
+            val resultA = queuedToggleA.await()
+            assertEquals(
+                "direct toggle started under A must return SessionChanged after switching to B while queued",
+                WatchlistToggleResult.SessionChanged,
+                resultA,
+            )
+            assertFalse(
+                "Account A's queued toggle must NEVER send a Stremio PUT using Account B's authKey; puts=$putAuthKeys",
+                putAuthKeys.contains("auth_u2"),
+            )
+            assertTrue(
+                "Account B must have no watchlist bookmark from A's queued toggle",
+                owned.watchlist.observeWatchlist().first().none { it.id == movieA.id },
+            )
+
+            // --- Subcase B: Preserve unreadable-credential semantics during wait (no account switch) ---
+            store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+            store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+            store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+            // Re-pin validU1Enc after re-saving u1 session.
+            val freshU1Enc = requireNotNull(prefs.getString("stremio_user_enc", null))
+            // Run one readable call so the client adopts u1 cleanly.
+            val movieB = MetaPreview("tt8880002", "movie", "Queued Unreadable Movie")
+            putAuthKeys.clear()
+            val enteredB = CountDownLatch(1)
+            val releaseB = CountDownLatch(1)
+            putEntered.set(enteredB)
+            releasePut.set(releaseB)
+            pauseNextPut.set(true)
+
+            val inFlightWriteB = async(Dispatchers.IO) { owned.library.markWatched(movieB, watched = true) }
+            assertTrue(enteredB.await(5, TimeUnit.SECONDS))
+
+            val queuedToggleB = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movieB, add = true) }
+            kotlinx.coroutines.delay(100)
+
+            // Stremio credentials glitch unreadable during wait with NO account switch or sign-out.
+            prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
+            releaseB.countDown()
+            inFlightWriteB.await()
+
+            assertEquals(
+                "unreadable credentials without session change must defer as QueuedOffline, not SessionChanged",
+                WatchlistToggleResult.QueuedOffline,
+                queuedToggleB.await(),
+            )
+            prefs.edit().putString("stremio_user_enc", freshU1Enc).commit()
+            val flushB = owned.account.flushOfflineQueue()
+            assertEquals(1, flushB.succeeded)
+            assertTrue(owned.watchlist.observeWatchlist().first().any { it.id == movieB.id })
+
+            // --- Subcase C: Signed-out toggle queued behind an in-flight write rejects switch to B, and works when still signed out ---
+            owned.account.disconnectTrakt()
+            val movieC = MetaPreview("tt8880003", "movie", "Queued SignedOut Switch Movie")
+            putAuthKeys.clear()
+            val enteredC = CountDownLatch(1)
+            val releaseC = CountDownLatch(1)
+            putEntered.set(enteredC)
+            releasePut.set(releaseC)
+            pauseNextPut.set(true)
+
+            val inFlightWriteC = async(Dispatchers.IO) { owned.library.markWatched(movieC, watched = true) }
+            assertTrue(enteredC.await(5, TimeUnit.SECONDS))
+
+            // Sign out so the new direct toggle originates while SignedOut, then wait on the in-flight write.
+            owned.account.signOutStremio()
+            val queuedSignedOutToggle = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movieC, add = true) }
+            kotlinx.coroutines.delay(100)
+
+            // Now B signs in while the signed-out toggle is waiting: must return SessionChanged with zero PUTs under B!
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseC.countDown()
+            inFlightWriteC.await()
+            assertEquals(
+                "signed-out toggle waiting on gate must return SessionChanged when B signs in",
+                WatchlistToggleResult.SessionChanged,
+                queuedSignedOutToggle.await(),
+            )
+            assertFalse(
+                "signed-out toggle must never write under B's authKey; puts=$putAuthKeys",
+                putAuthKeys.contains("auth_u2"),
+            )
+
+            // And when remaining signed out, a direct toggle succeeds locally with zero remote PUTs.
+            owned.account.signOutStremio()
+            putAuthKeys.clear()
+            val movieD = MetaPreview("tt8880004", "movie", "Still SignedOut Movie")
+            assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(movieD, add = true))
+            assertTrue("signed-out toggle sends zero Stremio PUTs", putAuthKeys.isEmpty())
+            assertTrue(validU1Enc.isNotEmpty())
+        } finally {
+            owned.closeActor()
+        }
+    }
 }

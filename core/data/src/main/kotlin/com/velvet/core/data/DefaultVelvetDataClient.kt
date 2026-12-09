@@ -3237,20 +3237,64 @@ class DefaultVelvetDataClient private constructor(
 
             // 1. Validate sessions and Trakt mapping inside the actor WITHOUT mutating Room yet
             //    so an offline/failed Stremio write leaves Room 100% unchanged!
-            //    Direct toggles serialize against any in-flight Stremio write for this item so a
-            //    concurrent deferred toggle cannot race an older in-flight PUT or be deleted by it.
+            //    Direct toggles pin their originating Stremio/Trakt ownership BEFORE waiting on any
+            //    in-flight Stremio write for this item so an account switch during the wait returns
+            //    SessionChanged with zero writes under the new account, while preserving unreadable-
+            //    credential and signed-out semantics when no session change occurred.
+            var directOriginCaptured = false
+            var pinnedDirectStremioKey: StremioSessionKey? = null
+            var pinnedDirectStremioGen = 0L
+            var pinnedDirectStremioOwner: IntentOwnerSnapshot? = null
+            var pinnedDirectTraktKey: TraktSessionKey? = null
+            var pinnedDirectTraktGen = 0L
+
             var resolvedPlan: TogglePlan? = null
             while (resolvedPlan == null) {
                 val step = runActor {
+                    val now = clockMs()
+                    val stremioSession = readStremioSessionInActor()
+                    val traktSession = readTraktSessionInActor()
                     if (deferredRowId == null) {
+                        if (!directOriginCaptured) {
+                            directOriginCaptured = true
+                            pinnedDirectStremioKey = stremioSession.key
+                            pinnedDirectStremioGen = stremioSessionGen
+                            pinnedDirectStremioOwner = currentIntentOwnerSnapshotInActor()
+                            pinnedDirectTraktKey = traktSession.key
+                            pinnedDirectTraktGen = traktSessionGen
+                        } else {
+                            val stremioChanged = stremioSessionGen != pinnedDirectStremioGen ||
+                                (
+                                    !stremioSession.isUnreadable && (
+                                        (pinnedDirectStremioKey != null && stremioSession.key != pinnedDirectStremioKey) ||
+                                            (
+                                                pinnedDirectStremioOwner?.known == true &&
+                                                    (stremioSession as? StremioSessionState.SignedIn)?.userId != pinnedDirectStremioOwner.userId
+                                                )
+                                        )
+                                    )
+                            val traktChanged = traktSessionGen != pinnedDirectTraktGen ||
+                                (
+                                    !traktSession.isUnreadable &&
+                                        pinnedDirectTraktKey != null &&
+                                        traktSession.key != pinnedDirectTraktKey
+                                    )
+                            if (stremioChanged || traktChanged) {
+                                return@runActor TogglePlanStep.Ready(
+                                    TogglePlan(
+                                        sessionChanged = true,
+                                        stremioSession = stremioSession,
+                                        traktSession = traktSession,
+                                        traktMutation = null,
+                                    ),
+                                )
+                            }
+                        }
                         val busyGate = inFlightLibraryWrites[item.id]
                         if (busyGate != null) {
                             return@runActor TogglePlanStep.WaitOn(busyGate)
                         }
                     }
-                    val now = clockMs()
-                    val stremioSession = readStremioSessionInActor()
-                    val traktSession = readTraktSessionInActor()
                     if (traktSession.isUnreadable) {
                         return@runActor TogglePlanStep.Ready(
                             TogglePlan(
@@ -3485,7 +3529,7 @@ class DefaultVelvetDataClient private constructor(
             try {
             val stremioResult = executeOnlineStremioLibraryWrite(
                 itemId = item.id,
-                expectedSessionKey = requiredStremioKey ?: plan.stremioSession.key,
+                expectedSessionKey = requiredStremioKey ?: pinnedDirectStremioKey ?: plan.stremioSession.key,
                 expectedType = item.type,
                 beforeRemoteCheckInActor = { _, _ ->
                     if (deferredRowId != null &&
