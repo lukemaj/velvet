@@ -2044,4 +2044,73 @@ class PlayerM4WiringTest {
         guardedState.onRemoteKey(RemoteKey.Enter)
         assertEquals(1_350_000L, guardedEngine.posMs)
     }
+
+    @Test
+    fun failedChapterRefreshCutsSegmentAtKnownProtectedStartSoNoSkipIsOfferedInsideScene() = runTest {
+        // Round-12 reproduction: 24-minute episode with a known remote protected scene (23:00..23:30).
+        // Lookup 1 returns intro + protected start 23:00. When an open-ended End Credits chapter at
+        // 21:00 arrives and the refreshed lookup suffers HTTP 503 (falling back to chapter-only
+        // 21:00..24:00 with no remote protected starts), the credits segment itself must be cut at
+        // 23:00: Skip at 21:10 lands at 23:00, and at 23:10 no Skip button is offered and pressing
+        // remote keys leaves playback at 23:10 (never jumping to 24:00).
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 1_270_000L } // 21:10
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader.withProtected { query ->
+                if (query.chapters.isEmpty()) {
+                    com.velvet.feature.api.LoadedSkipSegments(
+                        segments = listOf(SkipSegment(0L, 90_000L, "Skip intro")),
+                        protectedStartsMs = listOf(1_380_000L), // 23:00
+                    )
+                } else {
+                    // Simulates HTTP 503 from remote source: chapter-only credits 21:00..24:00.
+                    com.velvet.feature.api.LoadedSkipSegments(
+                        segments = listOf(SkipSegment(1_260_000L, 1_440_000L, "Skip credits")),
+                        protectedStartsMs = emptyList(),
+                    )
+                }
+            },
+        )
+        runCurrent()
+
+        // End Credits chapter arrives; refreshed lookup returns chapter-only 21:00..24:00 (503).
+        engine.chapters = listOf(ContainerChapter.fromMs("End Credits", startMs = 1_260_000L))
+        state.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(
+            listOf(SkipSegment(1_260_000L, 1_380_000L, "Skip credits")),
+            state.skipSegments,
+        )
+
+        // Skip Credits at 21:10 lands at 23:00.
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_380_000L, engine.posMs)
+
+        // Playback advances to 23:10 (inside the 23:00..23:30 protected scene): no Skip offered,
+        // and neither hidden-HUD nor HUD keys may jump to 24:00.
+        engine.posMs = 1_390_000L
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertNull("no Skip segment may stay active past the 23:00 cut", state.segment)
+        assertFalse("no standalone Skip prompt may show at 23:10", state.skipPromptVisible)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_390_000L, engine.posMs)
+
+        // Also check HUD path at 23:10: SKIP zone has count 0, pressing Up/Up/Enter stays at 23:10.
+        if (!engine.playing) state.onRemoteKey(RemoteKey.Play)
+        state.refresh()
+        assertNull(state.segment)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Up)
+        assertTrue("HUD focus must not land on SKIP at 23:10", state.focus.zoneId != SKIP)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(1_390_000L, engine.posMs)
+    }
 }

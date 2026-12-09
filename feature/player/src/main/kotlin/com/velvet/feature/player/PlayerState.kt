@@ -391,7 +391,7 @@ class PlayerState(
                 return@launch nav.close(this@PlayerState)
             }
             item = withLatestOriginalLanguage(loaded)
-            skipSegments = loaded.skipSegments
+            setGuardedSkipSegments(loaded.skipSegments)
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             if (released || !isActive) return@launch
             // Re-read the cached original language after the suspending track-memory lookup so
@@ -719,7 +719,7 @@ class PlayerState(
         loadedProtectedStartsMs = emptyList()
         lastPromptedSegment = null
         dismissSkipPrompt()
-        skipSegments = current.skipSegments
+        setGuardedSkipSegments(current.skipSegments)
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         // A jump the viewer made is where they asked to be. It is not a record to be weighed
         // against this TV's, nor a resume point to be dropped for being a few seconds in.
@@ -758,7 +758,9 @@ class PlayerState(
         val chapters = e.chapters
         if (dur <= 0L) {
             if (skipSegments.isNotEmpty() && chapters != loadedSkipChapters) {
-                skipSegments = reconcilePendingSkipSegments(skipSegments, chapters, durationMs = 0L, loadedProtectedStartsMs)
+                setGuardedSkipSegments(
+                    reconcilePendingSkipSegments(skipSegments, chapters, durationMs = 0L, allKnownProtectedStartsMs()),
+                )
                 updateActiveSegment(positionMs)
             }
             return
@@ -783,7 +785,9 @@ class PlayerState(
         skipLoadJob?.cancel()
         // Never leave a wider stale remote-only segment active while a chapter/duration refresh is pending.
         if (skipSegments.isNotEmpty()) {
-            skipSegments = reconcilePendingSkipSegments(skipSegments, chapters, dur, loadedProtectedStartsMs)
+            setGuardedSkipSegments(
+                reconcilePendingSkipSegments(skipSegments, chapters, dur, allKnownProtectedStartsMs()),
+            )
             updateActiveSegment(positionMs)
         }
         val query = SkipQuery(
@@ -795,14 +799,49 @@ class PlayerState(
             chapters = chapters,
         )
         skipLoadJob = scope.launch {
-            val fetched = runCatching { data.skipSegments.loadWithProtected(query) }.getOrNull() ?: return@launch
+            val fetched = runCatching { data.skipSegments.loadWithProtected(query) }.getOrNull()
             if (engine !== e) return@launch
+            if (fetched == null) {
+                setGuardedSkipSegments(skipSegments)
+                updateActiveSegment(positionMs)
+                return@launch
+            }
             if (fetched.protectedStartsMs.isNotEmpty()) {
                 loadedProtectedStartsMs = (loadedProtectedStartsMs + fetched.protectedStartsMs).distinct()
             }
-            if (fetched.segments.isNotEmpty() || loaded.skipSegments.isEmpty()) {
-                skipSegments = fetched.segments
-                updateActiveSegment(positionMs)
+            val nextSegments = if (fetched.segments.isNotEmpty() || loaded.skipSegments.isEmpty()) {
+                fetched.segments
+            } else {
+                skipSegments
+            }
+            setGuardedSkipSegments(nextSegments)
+            updateActiveSegment(positionMs)
+        }
+    }
+
+    /**
+     * Shapes [raw] against all currently known protected scene starts: cuts every segment's end at
+     * the earliest known protected start at or after its own start and drops any remainder so no
+     * Skip button is ever offered past a protected scene start.
+     */
+    private fun setGuardedSkipSegments(raw: List<SkipSegment>) {
+        skipSegments = guardSkipSegments(raw, allKnownProtectedStartsMs())
+    }
+
+    private fun guardSkipSegments(
+        segments: List<SkipSegment>,
+        protectedStartsMs: List<Long>,
+    ): List<SkipSegment> {
+        if (segments.isEmpty() || protectedStartsMs.isEmpty()) return segments
+        return segments.mapNotNull { seg ->
+            val guardedEnd = SkipSegmentMerger.guardedSkipTargetMs(seg.startMs, seg.endMs, protectedStartsMs)
+                ?: return@mapNotNull null
+            if (guardedEnd - seg.startMs < SkipSegmentMerger.MIN_SEGMENT_MS) {
+                null
+            } else if (guardedEnd == seg.endMs) {
+                seg
+            } else {
+                seg.copy(endMs = guardedEnd)
             }
         }
     }
@@ -1129,6 +1168,7 @@ class PlayerState(
 
     private fun skipSegment() {
         syncPlaybackMetadata()
+        setGuardedSkipSegments(skipSegments)
         val pos = positionMs
         val active = activeSegment(pos, skipSegments)
         val targetMs = active?.let {
