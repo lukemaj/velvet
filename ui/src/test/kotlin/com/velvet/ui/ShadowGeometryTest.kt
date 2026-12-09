@@ -30,6 +30,16 @@ class ShadowGeometryTest {
     }
 
     @Test
+    fun playerPillOmitsVerticalStraightRunAndMatchesSymmetricPad() {
+        val spec = shadowPatchSpec(widthPx = 150f, heightPx = 72f, cornerPx = 36f, blurPx = 16)
+        assertEquals(36, spec.cornerPx)
+        assertEquals(32, spec.pad)
+        assertTrue(spec.sliceX * 2 <= 150 + spec.pad * 2)
+        assertEquals(spec.pad + 36, spec.sliceY)
+        assertTrue(spec.sliceY * 2 <= 72 + spec.pad * 2)
+    }
+
+    @Test
     fun circleButtonClampsCornerAndFitsBothAxes() {
         val spec = shadowPatchSpec(widthPx = 76f, heightPx = 76f, cornerPx = 50f, blurPx = 16)
         assertEquals(38, spec.cornerPx)
