@@ -78,12 +78,27 @@ class KitsuEdgeMalResolver(
 
             val root = body.parseObject()
             val data = root["data"] as? JsonArray ?: throw SkipSourceException("kitsu malformed body")
-            val malId = data.firstNotNullOfOrNull { element ->
-                val attrs = (element as? JsonObject)?.objectOrNull("attributes") ?: return@firstNotNullOfOrNull null
-                val site = (attrs["externalSite"] as? JsonPrimitive)?.content?.trim()
-                if (site != MAL_ANIME_SITE) return@firstNotNullOfOrNull null
+            var malId: Long? = null
+            var sawMalformed = false
+            for (element in data) {
+                val attrs = (element as? JsonObject)?.objectOrNull("attributes")
+                val site = (attrs?.get("externalSite") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                if (attrs == null || site.isNullOrEmpty()) {
+                    sawMalformed = true
+                    continue
+                }
+                if (site != MAL_ANIME_SITE) continue
                 val rawId = (attrs["externalId"] as? JsonPrimitive)?.content?.trim()
-                rawId?.toLongOrNull()?.takeIf { it >= 1L }
+                val parsed = rawId?.toLongOrNull()?.takeIf { it >= 1L }
+                if (parsed != null) {
+                    malId = parsed
+                    break
+                } else {
+                    sawMalformed = true
+                }
+            }
+            if (malId == null && sawMalformed) {
+                throw SkipSourceException("kitsu malformed mapping")
             }
             writeCache(kitsuId, malId)
             malId

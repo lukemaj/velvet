@@ -49,5 +49,11 @@ class KitsuPlaybackSkipTest {
         assertNotNull(s2e3)
         assertEquals(200L, s2e3!!.kitsuId)
         assertEquals(3, s2e3.kitsuEpisode)
+
+        // When the addon's episode list lacks season 2 ep 4, do not fall back to season 1's Kitsu id (100).
+        val s2e4 = real.data.titles.playback("series:kitsu:100", season = 2, episode = 4)
+        assertNotNull(s2e4)
+        assertNull(s2e4!!.kitsuId)
+        assertNull(s2e4.kitsuEpisode)
     }
 }

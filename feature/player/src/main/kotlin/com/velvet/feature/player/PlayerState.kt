@@ -7,7 +7,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.skip.ContainerChapter
+import com.velvet.core.model.skip.SkipEvidence
 import com.velvet.core.model.skip.SkipQuery
+import com.velvet.core.model.skip.SkipSegmentMerger
+import com.velvet.core.model.skip.SkipSegmentType
+import com.velvet.core.model.skip.SkipSource
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.subtitles.SubtitleOffsetSteps
 import com.velvet.core.model.tracks.LiveAudioTrack
@@ -753,8 +757,14 @@ class PlayerState(
         val e = engine ?: return
         val loaded = item ?: return
         val dur = e.measuredDurationMs
-        if (dur <= 0L) return
         val chapters = e.chapters
+        if (dur <= 0L) {
+            if (skipSegments.isNotEmpty() && chapters != loadedSkipChapters) {
+                skipSegments = reconcilePendingSkipSegments(skipSegments, chapters, durationMs = 0L)
+                updateActiveSegment(positionMs)
+            }
+            return
+        }
         if (e === loadedSkipEngine && dur == loadedSkipDurationMs && chapters == loadedSkipChapters) return
         val ep = if (season != null && episode != null) SkipQuery.Episode(season!!, episode!!) else null
         val anime = loaded.malId?.let { SkipQuery.AnimeEpisode(it, episode ?: 1) }
@@ -773,6 +783,11 @@ class PlayerState(
         loadedSkipDurationMs = dur
         loadedSkipChapters = chapters
         skipLoadJob?.cancel()
+        // Never leave a wider stale remote-only segment active while a chapter/duration refresh is pending.
+        if (skipSegments.isNotEmpty()) {
+            skipSegments = reconcilePendingSkipSegments(skipSegments, chapters, dur)
+            updateActiveSegment(positionMs)
+        }
         val query = SkipQuery(
             imdbId = loaded.imdbId,
             episode = ep,
@@ -789,6 +804,52 @@ class PlayerState(
                 updateActiveSegment(positionMs)
             }
         }
+    }
+
+    private fun reconcilePendingSkipSegments(
+        existing: List<SkipSegment>,
+        chapters: List<ContainerChapter>,
+        durationMs: Long,
+    ): List<SkipSegment> {
+        val knownDur = durationMs.takeIf { it > 0L }
+        val typedEvidence = mutableListOf<SkipEvidence>()
+        val untyped = mutableListOf<SkipSegment>()
+        for (seg in existing) {
+            val type = skipSegmentTypeOf(seg.label)
+            if (type != null) {
+                typedEvidence += SkipEvidence.Segment(
+                    source = SkipSource.THE_INTRO_DB,
+                    type = type,
+                    startMs = seg.startMs,
+                    endMs = seg.endMs,
+                )
+            } else {
+                val clampedEnd = if (knownDur != null) minOf(seg.endMs, knownDur) else seg.endMs
+                if (clampedEnd > seg.startMs) untyped += seg.copy(endMs = clampedEnd)
+            }
+        }
+        val chapterEv = SkipSegmentMerger.chapterEvidence(chapters, knownDur)
+        val merged = SkipSegmentMerger.merge(typedEvidence + chapterEv, knownDur).mapNotNull { seg ->
+            val end = seg.endMs ?: knownDur ?: return@mapNotNull null
+            if (end <= seg.startMs) return@mapNotNull null
+            SkipSegment(startMs = seg.startMs, endMs = end, label = skipSegmentLabelOf(seg.type))
+        }
+        return (merged + untyped).sortedBy { it.startMs }
+    }
+
+    private fun skipSegmentTypeOf(label: String): SkipSegmentType? = when (label.trim().lowercase()) {
+        "skip intro" -> SkipSegmentType.INTRO
+        "skip recap" -> SkipSegmentType.RECAP
+        "skip credits" -> SkipSegmentType.CREDITS
+        "skip preview" -> SkipSegmentType.PREVIEW
+        else -> null
+    }
+
+    private fun skipSegmentLabelOf(type: SkipSegmentType): String = when (type) {
+        SkipSegmentType.INTRO -> "Skip intro"
+        SkipSegmentType.RECAP -> "Skip recap"
+        SkipSegmentType.CREDITS -> "Skip credits"
+        SkipSegmentType.PREVIEW -> "Skip preview"
     }
 
     private fun offsetKeyFor(track: LiveTextTrack): SubtitleOffsetKey? {
@@ -864,9 +925,10 @@ class PlayerState(
     }
 
     private fun showSkipPrompt(active: SkipSegment) {
+        val keepFocus = skipPromptVisible && skipPromptFocused && lastPromptedSegment?.label == active.label
         lastPromptedSegment = active
         skipPromptVisible = true
-        skipPromptFocused = false
+        skipPromptFocused = keepFocus
         armSkipPromptHide()
     }
 
@@ -1025,6 +1087,7 @@ class PlayerState(
     }
 
     private fun skipSegment() {
+        syncPlaybackMetadata()
         val pos = positionMs
         val active = activeSegment(pos, skipSegments)
         if (active == null || active.endMs <= pos) {

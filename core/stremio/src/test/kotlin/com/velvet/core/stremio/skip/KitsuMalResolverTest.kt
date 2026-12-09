@@ -121,6 +121,33 @@ class KitsuMalResolverTest {
     }
 
     @Test
+    fun malformedMalMappingEntryThrowsAndIsNotNegativeCached() = runBlocking {
+        val cache = InMemoryKitsuMalCache()
+        val resolver = KitsuEdgeMalResolver(http = http, cache = cache, baseUrl = base())
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"1","type":"mappings","attributes":{"externalSite":"myanimelist/anime","externalId":"not-a-number"}}]}""",
+            ),
+        )
+        assertFails { resolver.resolveMalId(12L) }
+        assertNull("malformed MAL entry must not write a negative cache row", cache.get(12L))
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"data":[{"id":"1","type":"mappings","attributes":{"externalSite":"myanimelist/anime","externalId":"0"}}]}""",
+            ),
+        )
+        assertFails { resolver.resolveMalId(12L) }
+        assertNull(cache.get(12L))
+
+        // Subsequent clean response succeeds immediately without waiting for the 7-day negative TTL.
+        server.enqueue(MockResponse().setResponseCode(200).setBody(fixture("kitsu-mapping-found.json")))
+        assertEquals(21L, resolver.resolveMalId(12L))
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
     fun concurrentLookupsForSameKitsuIdCoalesceIntoOneRequest() = runBlocking {
         server.enqueue(
             MockResponse()

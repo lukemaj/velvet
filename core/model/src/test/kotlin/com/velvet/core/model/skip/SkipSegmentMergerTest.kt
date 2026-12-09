@@ -321,8 +321,8 @@ class SkipSegmentMergerTest {
 
     @Test
     fun overlappingChapterAndRemoteUseConservativeIntersectionAndNeverSkipIntoContent() {
-        // Gemini's INTRO case: chapters Opening 0..90s + Episode 90s vs remote INTRO 10..100s ->
-        // conservative intersection starts at max(0, 10s) and ends at min(90s, 100s) = 90s, NEVER 100s.
+        // Overlapping INTRO: chapters Opening 0..90s + Episode 90s vs remote INTRO 10..100s ->
+        // conservative intersection starts at max(0, 10s) and ends at min(90s, 100s) = 90s, never 100s.
         val introChapters = listOf(
             ContainerChapter("Opening", startMs = 0),
             ContainerChapter("Episode", startMs = 90_000),
@@ -335,7 +335,7 @@ class SkipSegmentMergerTest {
             ),
         )
 
-        // Gemini's CREDITS case: End Credits 21:00..22:30 -> Preview 22:30 vs remote 21:10..22:40 ->
+        // Overlapping CREDITS: End Credits 21:00..22:30 -> Preview 22:30 vs remote 21:10..22:40 ->
         // ends at 22:30 (never skips 10 s into Preview), starts at 21:10.
         val creditsChapters = listOf(
             ContainerChapter("Episode", startMs = 0),
@@ -366,12 +366,30 @@ class SkipSegmentMergerTest {
                 1_440_000,
             ),
         )
+
+        // Sub-second overlap (< MIN_SEGMENT_MS) between chapter and remote is dropped cleanly.
+        assertEquals(
+            emptyList<SkipSegment>(),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(introChapters, 1_440_000) + seg(ANI_SKIP, INTRO, 89_500, 180_000),
+                1_440_000,
+            ),
+        )
+
+        // Disjoint same-type chapter and remote never union into two skips; one segment stays.
+        assertEquals(
+            listOf(out(INTRO, 0, 90_000, CHAPTERS)),
+            SkipSegmentMerger.merge(
+                SkipSegmentMerger.chapterEvidence(introChapters, 1_440_000) + seg(ANI_SKIP, INTRO, 120_000, 210_000),
+                1_440_000,
+            ),
+        )
     }
 
     @Test
     fun inferredIntroOrRecapIsDroppedBeforeCreditsOrPreviewAndCappedAtThreeMinutes() {
-        // gpt's case: Opening at 0:00 followed directly by End Credits at 21:00 with NO remote
-        // source -> Opening must be dropped (not skip 21 minutes into the episode).
+        // Opening at 0:00 followed directly by End Credits at 21:00 with no remote source ->
+        // Opening must be dropped instead of skipping 21 minutes into the episode.
         val openingThenCredits = listOf(
             ContainerChapter("Opening", startMs = 0),
             ContainerChapter("End Credits", startMs = 1_260_000),

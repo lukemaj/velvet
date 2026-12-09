@@ -88,7 +88,7 @@ object SkipSegmentMerger {
         val sorted = chapters.filter { it.startMs >= 0L }.sortedBy { it.startMs }
         val knownDuration = durationMs?.takeIf { it > 0 }
         return sorted.mapIndexedNotNull { i, chapter ->
-            val nextChapter = sorted.getOrNull(i + 1)
+            val nextChapter = sorted.drop(i + 1).firstOrNull { it.startMs > chapter.startMs }
             val nextStart = nextChapter?.startMs
             val explicitEnd = chapter.endMs?.takeIf { it > chapter.startMs }
             val boundedEnd = when {

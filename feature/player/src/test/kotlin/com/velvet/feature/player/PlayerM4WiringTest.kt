@@ -1840,4 +1840,77 @@ class PlayerM4WiringTest {
         assertEquals("released PlayerState must never construct an engine after trackMemory.get()", 0, enginesCreated)
         assertNull(player.engine)
     }
+
+    @Test
+    fun skipDuringPendingChapterRefreshUsesConservativeEndAndNeverSeeksPastChapter() = runTest {
+        val refreshGate = kotlinx.coroutines.CompletableDeferred<List<SkipSegment>>()
+        var loadCalls = 0
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 15_000L }
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader { query ->
+                loadCalls++
+                if (query.chapters.isEmpty()) {
+                    listOf(SkipSegment(0L, 120_000L, "Skip intro"))
+                } else {
+                    refreshGate.await()
+                }
+            },
+        )
+        runCurrent()
+        assertEquals(1, loadCalls)
+        assertEquals(SkipSegment(0L, 120_000L, "Skip intro"), state.segment)
+
+        // Hide HUD and show the Skip prompt while remote intro (0..2:00) is active.
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+
+        // Container chapters arrive saying Opening ends at 1:30 (90s), while remote said 2:00 (120s).
+        engine.chapters = listOf(
+            ContainerChapter("Opening", startMs = 0L),
+            ContainerChapter("Episode", startMs = 90_000L),
+        )
+        state.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(2, loadCalls)
+        assertEquals("active segment must tighten to 90s while refresh is pending", 90_000L, state.segment?.endMs)
+
+        // Pressing Skip during the pending refresh must seek to 1:30 (90s), never 2:00 (120s).
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("Skip must land at chapter end (90s), never stale remote end (120s)", 90_000L, engine.posMs)
+
+        // Also check when playback is already past the chapter end (95s) when chapters arrive and
+        // the viewer presses Skip before syncPlaybackMetadata() has even run.
+        val engine2 = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 95_000L }
+        val refreshGate2 = kotlinx.coroutines.CompletableDeferred<List<SkipSegment>>()
+        val state2 = makePlayer(
+            engineFactory = { _, _ -> engine2 },
+            skipLoader = SkipSegmentLoader { query ->
+                if (query.chapters.isEmpty()) {
+                    listOf(SkipSegment(0L, 120_000L, "Skip intro"))
+                } else {
+                    refreshGate2.await()
+                }
+            },
+        )
+        runCurrent()
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state2.hiddenPoll()
+        assertTrue(state2.skipPromptVisible)
+        engine2.chapters = listOf(
+            ContainerChapter("Opening", startMs = 0L),
+            ContainerChapter("Episode", startMs = 90_000L),
+        )
+        state2.onRemoteKey(RemoteKey.Up)
+        state2.onRemoteKey(RemoteKey.Enter)
+        assertEquals("must not seek past 95s when chapter already ended intro at 90s", 95_000L, engine2.posMs)
+        assertNull(state2.segment)
+
+        refreshGate.cancel()
+        refreshGate2.cancel()
+    }
 }

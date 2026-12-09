@@ -359,11 +359,13 @@ class MappingTest {
             com.velvet.core.model.skip.SkipQuery.KitsuEpisode(200L, 3),
             kitsuEpisodeOf(videoId = "kitsu:200:3", contentId = "kitsu:100"),
         )
-        // Four-part synthesized fallback `kitsu:<id>:<season>:<episode>` picks the episode, not season.
-        assertEquals(
-            com.velvet.core.model.skip.SkipQuery.KitsuEpisode(55L, 12),
-            kitsuEpisodeOf(videoId = "kitsu:55:2:12", contentId = "kitsu:55"),
-        )
+        // Four-part synthesized fallback `kitsu:<id>:<season>:<episode>` means the addon lacked an
+        // exact episode mapping; return null rather than reusing another season's Kitsu id.
+        assertNull(kitsuEpisodeOf(videoId = "kitsu:100:2:4", contentId = "kitsu:100", fallbackEpisode = 4))
+        assertNull(kitsuEpisodeOf(videoId = "kitsu:55:2:12", contentId = "kitsu:55"))
+        // Never fall back to a series-level contentId when videoId is non-Kitsu or an episode was requested without videoId.
+        assertNull(kitsuEpisodeOf(videoId = "tt1234567:2:4", contentId = "kitsu:100", fallbackEpisode = 4))
+        assertNull(kitsuEpisodeOf(videoId = null, contentId = "kitsu:100", fallbackEpisode = 4))
         // Bare movie/OVA id defaults to fallbackEpisode or 1.
         assertEquals(
             com.velvet.core.model.skip.SkipQuery.KitsuEpisode(99L, 1),

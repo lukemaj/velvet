@@ -406,7 +406,6 @@ fun seedersIn(text: String): Int? = SEEDERS.find(text)?.groupValues?.get(1)?.toI
 private val IMDB_ID_PREFIX = Regex("^(tt[0-9]{7,})(?::|$)")
 private val MAL_ID_PREFIX = Regex("^mal:([0-9]+)(?::|$)", RegexOption.IGNORE_CASE)
 private val KITSU_EPISODE = Regex("^kitsu:([0-9]+):([0-9]+)$", RegexOption.IGNORE_CASE)
-private val KITSU_SEASON_EPISODE = Regex("^kitsu:([0-9]+):[0-9]+:([0-9]+)$", RegexOption.IGNORE_CASE)
 private val KITSU_SERIES = Regex("^kitsu:([0-9]+)$", RegexOption.IGNORE_CASE)
 
 /** Extracts an IMDb id (`tt...`) from a Stremio content or video id. Null when absent. */
@@ -418,30 +417,32 @@ fun malIdOf(id: String?): Long? = id?.trim()?.let { MAL_ID_PREFIX.find(it)?.grou
 /**
  * Extracts a Kitsu anime id and episode number from a Stremio video or content id.
  *
- * Checks [videoId] before [contentId] because multi-season Kitsu addons often assign a distinct
- * Kitsu id per season on each video (`kitsu:<seasonKitsuId>:<episode>`). Also handles bare
- * `kitsu:<id>` (movies/OVAs, defaulting to [fallbackEpisode] or 1) and the four-part fallback
- * `kitsu:<id>:<season>:<episode>` when episode metadata was missing.
+ * Requires an exact episode id (`kitsu:<seasonKitsuId>:<episode>`) or an explicit bare id
+ * (`kitsu:<id>` for movies/OVAs). Never parses synthesized four-part fallback ids
+ * (`kitsu:<seriesId>:<season>:<episode>`) and never falls back to a series-level [contentId] when
+ * an episode mapping was missing, so a missing season-2 episode never reuses season 1's Kitsu id.
  */
 fun kitsuEpisodeOf(
     videoId: String?,
     contentId: String? = null,
     fallbackEpisode: Int? = null,
-): SkipQuery.KitsuEpisode? = parseKitsuId(videoId, fallbackEpisode) ?: parseKitsuId(contentId, fallbackEpisode)
+): SkipQuery.KitsuEpisode? {
+    val rawVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
+    if (rawVideoId != null) {
+        return parseKitsuId(rawVideoId, fallbackEpisode)
+    }
+    if (fallbackEpisode != null) return null
+    val rawContentId = contentId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return parseKitsuId(rawContentId, fallbackEpisode = null)
+}
 
-private fun parseKitsuId(raw: String?, fallbackEpisode: Int?): SkipQuery.KitsuEpisode? {
-    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    KITSU_EPISODE.matchEntire(trimmed)?.let { match ->
+private fun parseKitsuId(raw: String, fallbackEpisode: Int?): SkipQuery.KitsuEpisode? {
+    KITSU_EPISODE.matchEntire(raw)?.let { match ->
         val id = match.groupValues[1].toLongOrNull()?.takeIf { it >= 1L } ?: return null
         val ep = match.groupValues[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
         return SkipQuery.KitsuEpisode(kitsuId = id, episode = ep)
     }
-    KITSU_SEASON_EPISODE.matchEntire(trimmed)?.let { match ->
-        val id = match.groupValues[1].toLongOrNull()?.takeIf { it >= 1L } ?: return null
-        val ep = match.groupValues[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-        return SkipQuery.KitsuEpisode(kitsuId = id, episode = ep)
-    }
-    KITSU_SERIES.matchEntire(trimmed)?.let { match ->
+    KITSU_SERIES.matchEntire(raw)?.let { match ->
         val id = match.groupValues[1].toLongOrNull()?.takeIf { it >= 1L } ?: return null
         val ep = fallbackEpisode?.takeIf { it >= 0 } ?: 1
         return SkipQuery.KitsuEpisode(kitsuId = id, episode = ep)

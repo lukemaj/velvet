@@ -226,22 +226,45 @@ private fun parseNeroChplPayload(data: ByteArray, start: Int, end: Int): List<Co
     if (count == 0) return emptyList()
     val chapters = ArrayList<ContainerChapter>(count)
     repeat(count) {
-        if (pos + 9 > end) return chapters
+        if (pos + 8 > end) return chapters
         val ts100ns = readBeLong(data, pos)
         pos += 8
+        if (pos >= end) {
+            if (ts100ns >= 0L) {
+                chapters += ContainerChapter(title = null, startMs = ts100ns / 10_000L)
+            }
+            return chapters
+        }
         val titleLen = data[pos++].toInt() and 0xFF
-        if (pos + titleLen > end) return chapters
+        if (pos + titleLen > end) {
+            if (ts100ns >= 0L) {
+                chapters += ContainerChapter(title = null, startMs = ts100ns / 10_000L)
+            }
+            return chapters
+        }
         var trimmedEnd = pos + titleLen
         while (trimmedEnd > pos && data[trimmedEnd - 1] == 0.toByte()) {
             trimmedEnd--
         }
-        val title = String(data, pos, trimmedEnd - pos, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+        val title = decodeUtf8OrNull(data, pos, trimmedEnd - pos)
         pos += titleLen
         if (ts100ns >= 0L) {
             chapters += ContainerChapter(title = title, startMs = ts100ns / 10_000L)
         }
     }
     return chapters
+}
+
+private fun decodeUtf8OrNull(data: ByteArray, offset: Int, length: Int): String? {
+    if (length <= 0) return null
+    val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+    return try {
+        decoder.decode(java.nio.ByteBuffer.wrap(data, offset, length)).toString().trim().takeIf { it.isNotEmpty() }
+    } catch (_: java.nio.charset.CharacterCodingException) {
+        null
+    }
 }
 
 private const val TYPE_CHPL = 0x6368706C // "chpl"
