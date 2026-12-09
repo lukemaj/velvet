@@ -22,6 +22,8 @@ data class TitleRatings(
     val metacritic: Int? = null,
     /** Earliest original fetch timestamp (epoch ms) among the returned remote ratings, when known. */
     val fetchedAtMs: Long? = null,
+    /** Normalized original/spoken language (e.g. `"ja"`, `"de"`, `"no"`), when known from MDBList/meta. */
+    val originalLanguage: String? = null,
 ) {
     /**
      * Quiet chip labels in user-preferred order:
@@ -48,6 +50,7 @@ data class TitleRatings(
             imdb = other.imdb ?: imdb,
             metacritic = other.metacritic ?: metacritic,
             fetchedAtMs = other.fetchedAtMs ?: fetchedAtMs,
+            originalLanguage = other.originalLanguage ?: originalLanguage,
         )
     }
 }
@@ -109,6 +112,8 @@ data class Title(
     val badges: List<String> = emptyList(),
     /** Public review ratings shown as quiet chips ("IMDb 9.3", "Trakt 8.7"). */
     val ratings: TitleRatings = TitleRatings(),
+    /** Normalized ISO 639-1 original language (e.g. `"ja"`, `"de"`), or null when unknown. */
+    val originalLanguage: String? = null,
     val poster: String? = null,
     /** A real poster carries the title in its artwork, so cards draw no wordmark over it. */
     val posterShowsName: Boolean = false,
@@ -196,6 +201,8 @@ data class SourceOption(
     val bingeGroup: String? = stream?.bingeGroup,
     /** How many peers the addon says hold this torrent in full. Null when it does not say, and for a direct source. */
     val seeders: Int? = null,
+    /** Audio languages stated in the source's addon name, title, or description (normalized ISO 639-1). */
+    val languages: Set<String> = emptySet(),
     /** Stable non-URL identity hash so refreshing an expired direct URL finds the same source after reordering. */
     val refreshKey: String? = null,
     /** External subtitle tracks advertised by addons for this stream. */

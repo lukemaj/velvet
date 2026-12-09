@@ -902,4 +902,802 @@ class PlayerM4WiringTest {
 
         assertNull("manual picks after account switch must not persist to the new account", persisted.get("series:tt0000001"))
     }
+
+    @Test
+    fun playerUsesLatestCachedOriginalLanguageForInitialPickAndNextEpisodeAutoplay() = runTest {
+        val rus4k = SourceOption(
+            id = "rus-4k",
+            quality = "4K",
+            dynamicRange = "Dolby Vision",
+            audio = "E-AC-3 5.1 Atmos",
+            sizeBytes = 12_000_000_000L,
+            addonName = "AddonA",
+            stream = streamA,
+            bingeGroup = "anime-pack",
+            languages = setOf("ru"),
+        )
+        val jpn1080 = SourceOption(
+            id = "jpn-1080",
+            quality = "1080p",
+            dynamicRange = "",
+            audio = "AAC 2.0",
+            sizeBytes = 1_400_000_000L,
+            addonName = "AddonB",
+            stream = streamB,
+            bingeGroup = "anime-pack",
+            languages = setOf("ja"),
+        )
+        val ep1Item = PlaybackItem(
+            title = Title("series:tt9999001", "Anime Fixture", TitleKind.Series, originalLanguage = null),
+            episode = Episode(1, 1, "Episode 1"),
+            durationMs = 1_440_000L,
+            startPositionMs = 0L,
+            sources = listOf(rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999001:1:1",
+            imdbId = "tt9999001",
+        )
+        val ep2Sources = listOf(
+            rus4k.copy(id = "ep2-rus"),
+            jpn1080.copy(id = "ep2-jpn"),
+        )
+
+        var cachedLang: String? = null
+        val playbackGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val playNextCalls = mutableListOf<List<Any>>()
+
+        fun buildData(waitForGate: Boolean) = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> =
+                    listOf(Episode(1, 1, "Episode 1"), Episode(1, 2, "Episode 2"))
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
+                    if (episode == 2) ep2Sources else ep1Item.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem {
+                    if (waitForGate) playbackGate.await()
+                    return ep1Item
+                }
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
+                playNextCalls += listOf(titleId, season, episode, sourceIndex)
+            }
+            override fun notAvailable(what: String) = Unit
+        }
+
+        // Part 1: Playback starts before Details finishes language lookup. Language caches while
+        // playback() is in flight, and playback() still returns originalLanguage == null.
+        val initialPlayer = PlayerState(
+            titleId = ep1Item.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = null,
+            data = buildData(waitForGate = true),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ -> FakeEngine(measuredDurationMs = 1_440_000L) },
+        )
+        runCurrent()
+        cachedLang = "ja"
+        playbackGate.complete(Unit)
+        runCurrent()
+
+        assertEquals("ja", initialPlayer.item?.title?.originalLanguage)
+        assertEquals(
+            "initial automatic pick uses latest cached original language (1080p Japanese over 4K Russian)",
+            "jpn-1080",
+            initialPlayer.source?.id,
+        )
+
+        // Part 2: Episode 1 started cold (originalLanguage == null), and language caches before
+        // episode 1 ends. Next-episode autoplay must read the latest cached language.
+        cachedLang = null
+        val coldEngine = FakeEngine(measuredDurationMs = 1_440_000L)
+        val coldPlayer = PlayerState(
+            titleId = ep1Item.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = buildData(waitForGate = false),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ -> coldEngine },
+        )
+        runCurrent()
+        assertNull(coldPlayer.item?.title?.originalLanguage)
+
+        cachedLang = "ja"
+        coldEngine.ended = true
+        coldPlayer.refresh()
+        runCurrent()
+
+        assertEquals(
+            "next-episode autoplay uses latest cached original language (index 1 = ep2-jpn)",
+            listOf(listOf(ep1Item.title.id, 1, 2, 1)),
+            playNextCalls,
+        )
+    }
+
+    @Test
+    fun retryAndSourceSwitchCarryLatestCachedOriginalLanguageIntoEngine() = runTest {
+        val enAudio = LiveAudioTrack(
+            ref = TrackRef(0, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(0, 0),
+                language = "en",
+                label = "English 5.1",
+                output = AudioOutput.PASSTHROUGH,
+                channelCount = 6,
+                codec = MimeTypes.AUDIO_E_AC3,
+            ),
+            selected = false,
+        )
+        val jaAudio = LiveAudioTrack(
+            ref = TrackRef(1, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(1, 0),
+                language = "ja",
+                label = "Japanese 5.1",
+                output = AudioOutput.PASSTHROUGH,
+                channelCount = 6,
+                codec = MimeTypes.AUDIO_E_AC3,
+            ),
+            selected = false,
+        )
+        val enSub = LiveTextTrack(
+            ref = TrackRef(2, 0),
+            candidate = TextTrackCandidate(ref = TrackRef(2, 0), language = "en", label = "English"),
+            selected = false,
+            offsetAdjustable = true,
+            offsetTrackKey = "embedded:en",
+        )
+        val dualAudioTracks = PlayerTracks(audio = listOf(enAudio, jaAudio), text = listOf(enSub))
+        val trackPrefs = InMemoryTrackPreferencesRepository(
+            TrackPreferences(audioLanguages = listOf("en", "pl"), subtitleLanguage = "en"),
+        )
+
+        val unmarked4k = SourceOption(
+            id = "unmarked-4k",
+            quality = "4K",
+            dynamicRange = "Dolby Vision",
+            audio = "E-AC-3 5.1 Atmos",
+            sizeBytes = 12_000_000_000L,
+            addonName = "AddonA",
+            stream = streamA,
+        )
+        val rus4k = SourceOption(
+            id = "rus-4k",
+            quality = "4K",
+            dynamicRange = "HDR10",
+            audio = "E-AC-3 5.1",
+            sizeBytes = 10_000_000_000L,
+            addonName = "AddonB",
+            stream = StreamSource.DirectHttp("https://media.invalid/rus.mkv"),
+            languages = setOf("ru"),
+        )
+        val jpn1080 = SourceOption(
+            id = "jpn-1080",
+            quality = "1080p",
+            dynamicRange = "",
+            audio = "E-AC-3 5.1",
+            sizeBytes = 3_000_000_000L,
+            addonName = "AddonC",
+            stream = streamB,
+            languages = setOf("ja"),
+        )
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999002", "Anime Film", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(unmarked4k, rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999002",
+            imdbId = "tt9999002",
+        )
+
+        var cachedLang: String? = null
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = coldItem
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+            trackPreferences = trackPrefs,
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        // Part 1 (retry after source 1 fails): start cold (originalLanguage == null), cache "ja",
+        // fail source 1 -> replacement picks jpn-1080 AND its engine selects Japanese audio over English.
+        var failingError: String? = null
+        val createdEngines = mutableListOf<PlayerEngine>()
+        val createdLanguages = mutableListOf<String?>()
+        val retryPlayer = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, _, _, _ ->
+                createdLanguages += loadedItem.title.originalLanguage
+                if (createdEngines.isEmpty()) {
+                    object : PlayerEngine {
+                        override val playing: Boolean = true
+                        override val ended: Boolean = false
+                        override val durationMs: Long = 5_400_000L
+                        override val measuredDurationMs: Long = 0L
+                        override val startMeasuredMs: Long = 0L
+                        override val startRecordAtMs: Long = 0L
+                        override val decodingToPcm: Boolean? = null
+                        override val buffering: Boolean = true
+                        override val hasPlayed: Boolean = false
+                        override val endsOnStop: Boolean = false
+                        override val error: String? get() = failingError
+                        override val video: VideoOutput? = null
+                        override val tracks: PlayerTracks = PlayerTracks()
+                        override suspend fun awaitStart(): Long = 0L
+                        override fun bufferedMs(): Long? = null
+                        override fun positionMs(): Long = 0L
+                        override fun togglePlay() = Unit
+                        override fun seekTo(positionMs: Long) = Unit
+                        override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+                        override fun onStop() = Unit
+                        override fun release() = Unit
+                    }.also { createdEngines += it }
+                } else {
+                    PreviewEngine(
+                        durationMs = loadedItem.durationMs,
+                        startPositionMs = 0L,
+                        initialTracks = dualAudioTracks,
+                        trackPreferences = trackPrefs.preferences.value,
+                        originalLanguage = loadedItem.title.originalLanguage,
+                        clock = { 0L },
+                    ).also { createdEngines += it }
+                }
+            },
+        )
+        runCurrent()
+        assertEquals("unmarked-4k", retryPlayer.source?.id)
+        assertEquals(listOf<String?>(null), createdLanguages)
+
+        // Language caches while source 1 is loading; source 1 then fails.
+        cachedLang = "ja"
+        failingError = "Decoder failed"
+        advanceTimeBy(WATCH_STEP_MS)
+        runCurrent()
+
+        assertEquals("retry picks Japanese 1080p over 4K Russian", "jpn-1080", retryPlayer.source?.id)
+        assertEquals(listOf(null, "ja"), createdLanguages)
+        assertEquals("ja", retryPlayer.item?.title?.originalLanguage)
+        val replacement = createdEngines.last()
+        assertEquals(
+            "replacement engine must select Japanese original audio over English",
+            jaAudio.ref,
+            replacement.tracks.selectedAudioTrack?.ref,
+        )
+        assertEquals(
+            "English subtitles must turn on for Japanese original audio",
+            enSub.ref,
+            replacement.tracks.selectedTextTrack?.ref,
+        )
+
+        // Part 2 (manual source switch): start cold (originalLanguage == null), cache "ja",
+        // switch source from menu -> new engine also receives "ja" and selects Japanese audio.
+        cachedLang = null
+        val switchEngines = mutableListOf<PreviewEngine>()
+        val switchPlayer = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, _, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = 0L,
+                    initialTracks = dualAudioTracks,
+                    trackPreferences = trackPrefs.preferences.value,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                ).also { switchEngines += it }
+            },
+        )
+        runCurrent()
+        assertEquals("cold start selects English before language is known", enAudio.ref, switchEngines.last().tracks.selectedAudioTrack?.ref)
+
+        cachedLang = "ja"
+        // Open Source menu (TIMELINE -> Up to OPTIONS -> Right x2 to Source -> Enter -> Down to index 1 -> Enter).
+        switchPlayer.onRemoteKey(RemoteKey.Up)
+        switchPlayer.onRemoteKey(RemoteKey.Right)
+        switchPlayer.onRemoteKey(RemoteKey.Right)
+        switchPlayer.onRemoteKey(RemoteKey.Enter)
+        switchPlayer.onRemoteKey(RemoteKey.Down)
+        switchPlayer.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+
+        assertEquals("ja", switchPlayer.item?.title?.originalLanguage)
+        assertEquals(
+            "switched source engine must select Japanese original audio",
+            jaAudio.ref,
+            switchEngines.last().tracks.selectedAudioTrack?.ref,
+        )
+    }
+
+    @Test
+    fun resumeBeforeFirstAutomaticStartReranksWhenOriginalLanguageCachesWhileAway() = runTest {
+        val rus4k = SourceOption(
+            id = "rus-4k",
+            quality = "4K",
+            dynamicRange = "Dolby Vision",
+            audio = "E-AC-3 5.1 Atmos",
+            sizeBytes = 12_000_000_000L,
+            addonName = "AddonA",
+            stream = streamA,
+            languages = setOf("ru"),
+        )
+        val jpn1080 = SourceOption(
+            id = "jpn-1080",
+            quality = "1080p",
+            dynamicRange = "",
+            audio = "AAC 2.0",
+            sizeBytes = 2_000_000_000L,
+            addonName = "AddonB",
+            stream = streamB,
+            languages = setOf("ja"),
+        )
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999003", "Deferred Anime", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999003",
+            imdbId = "tt9999003",
+        )
+
+        var cachedLang: String? = null
+        val playbackGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        fun buildData(gate: kotlinx.coroutines.CompletableDeferred<Unit>?) = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem {
+                    gate?.await()
+                    return coldItem
+                }
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        // Case 1: Viewer leaves BEFORE playback() returns (startWhenVisible defers first start).
+        // Original language caches while away; onStart() must re-rank to jpn-1080 before starting.
+        val startedStreams = mutableListOf<StreamSource?>()
+        val startedLanguages = mutableListOf<String?>()
+        val deferredPlayer = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = buildData(playbackGate),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, stream, loadedItem, _, _, _ ->
+                startedStreams += stream
+                startedLanguages += loadedItem.title.originalLanguage
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+        runCurrent()
+        deferredPlayer.onStop()
+        playbackGate.complete(Unit)
+        runCurrent()
+        assertTrue("no engine starts while app is stopped", startedStreams.isEmpty())
+        assertEquals("before return, cold pick was 4K Russian", "rus-4k", deferredPlayer.source?.id)
+
+        // Language caches while away, then viewer returns.
+        cachedLang = "ja"
+        deferredPlayer.onStart()
+        runCurrent()
+
+        assertEquals("resume before first start must re-rank to Japanese 1080p", "jpn-1080", deferredPlayer.source?.id)
+        assertEquals(listOf<StreamSource?>(streamB), startedStreams)
+        assertEquals(listOf<String?>("ja"), startedLanguages)
+
+        // Case 2: Viewer made an explicit manual pick (initialSourceIndex = 0) and leaves before
+        // first start; returning must preserve the viewer's pick (rus-4k) while still refreshing language.
+        cachedLang = null
+        val manualGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val manualStreams = mutableListOf<StreamSource?>()
+        val manualPlayer = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            sourceChosenByViewer = true,
+            data = buildData(manualGate),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, stream, _, _, _, _ ->
+                manualStreams += stream
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+        runCurrent()
+        manualPlayer.onStop()
+        manualGate.complete(Unit)
+        runCurrent()
+
+        cachedLang = "ja"
+        manualPlayer.onStart()
+        runCurrent()
+
+        assertEquals("manual pick must NOT be overwritten on resume", "rus-4k", manualPlayer.source?.id)
+        assertEquals(listOf<StreamSource?>(streamA), manualStreams)
+        assertEquals("ja", manualPlayer.item?.title?.originalLanguage)
+
+        // Case 3: Engine already played (hasPlayed == true) before onStop/onStart with endsOnStop=true:
+        // returning must keep the already-playing source rather than switching mid-play.
+        cachedLang = null
+        val playedStreams = mutableListOf<StreamSource?>()
+        val playedPlayer = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = buildData(null),
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, stream, _, _, _, _ ->
+                playedStreams += stream
+                FakeEngine(measuredDurationMs = 5_400_000L, endsOnStop = true)
+            },
+        )
+        runCurrent()
+        assertEquals("rus-4k", playedPlayer.source?.id)
+
+        playedPlayer.onStop()
+        cachedLang = "ja"
+        playedPlayer.onStart()
+        runCurrent()
+
+        assertEquals("already-played source must not switch on resume", "rus-4k", playedPlayer.source?.id)
+        assertEquals(listOf<StreamSource?>(streamA, streamA), playedStreams)
+        assertEquals("ja", playedPlayer.item?.title?.originalLanguage)
+    }
+
+    @Test
+    fun originalLanguageArrivingDuringTrackMemoryLoadStillRanksOriginalSource() = runTest {
+        val rusStream = StreamSource.DirectHttp("https://cdn.invalid/rus-4k.mkv")
+        val jpnStream = StreamSource.DirectHttp("https://cdn.invalid/jpn-1080.mkv")
+        val rus4k = SourceOption("rus-4k", "4K", "Dolby Vision", "E-AC-3 5.1", 12_000_000_000L, "AddonA", stream = rusStream, languages = setOf("ru"))
+        val jpn1080 = SourceOption("jpn-1080", "1080p", "", "AAC 2.0", 2_000_000_000L, "AddonB", stream = jpnStream, languages = setOf("ja"))
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999004", "Track Memory Race Anime", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999004",
+            imdbId = "tt9999004",
+        )
+
+        var cachedLang: String? = null
+        val trackMemoryGate = kotlinx.coroutines.CompletableDeferred<TitleTrackMemory?>()
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = coldItem
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+            trackMemory = object : com.velvet.feature.api.TrackMemoryRepository {
+                override suspend fun get(titleId: String): TitleTrackMemory? = trackMemoryGate.await()
+                override suspend fun rememberAudio(titleId: String, audio: com.velvet.core.model.tracks.AudioMemory) = Unit
+                override suspend fun rememberSubtitle(titleId: String, subtitle: com.velvet.core.model.tracks.SubtitleMemory) = Unit
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        val startedStreams = mutableListOf<StreamSource?>()
+        val startedLanguages = mutableListOf<String?>()
+        val player = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, stream, loadedItem, _, _, _ ->
+                startedStreams += stream
+                startedLanguages += loadedItem.title.originalLanguage
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+
+        // playback() completes while cachedLang is still null; init suspends on trackMemory.get().
+        runCurrent()
+        assertEquals(emptyList<StreamSource?>(), startedStreams)
+
+        // Original language arrives while remembered track settings are loading.
+        cachedLang = "ja"
+        trackMemoryGate.complete(null)
+        runCurrent()
+
+        assertEquals("automatic ranking must pick Japanese original over 4K dub", "jpn-1080", player.source?.id)
+        assertEquals(listOf<StreamSource?>(jpnStream), startedStreams)
+        assertEquals(listOf<String?>("ja"), startedLanguages)
+        assertEquals("ja", player.item?.title?.originalLanguage)
+    }
+
+    @Test
+    fun deferredResumePreservesHandedInInitialSourceWhenSourceChosenByViewerIsFalse() = runTest {
+        val rusStream = StreamSource.DirectHttp("https://cdn.invalid/rus-4k-init.mkv")
+        val jpnStream = StreamSource.DirectHttp("https://cdn.invalid/jpn-1080-init.mkv")
+        val rus4k = SourceOption("rus-4k", "4K", "Dolby Vision", "E-AC-3 5.1", 12_000_000_000L, "AddonA", stream = rusStream, languages = setOf("ru"))
+        val jpn1080 = SourceOption("jpn-1080", "1080p", "", "AAC 2.0", 2_000_000_000L, "AddonB", stream = jpnStream, languages = setOf("ja"))
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999005", "Initial Source Resume Guard", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(rus4k, jpn1080),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999005",
+            imdbId = "tt9999005",
+        )
+
+        var cachedLang: String? = null
+        val playbackGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem {
+                    playbackGate.await()
+                    return coldItem
+                }
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        val startedStreams = mutableListOf<StreamSource?>()
+        val player = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            sourceChosenByViewer = false,
+            initialSource = rus4k,
+            engines = { _, stream, _, _, _, _ ->
+                startedStreams += stream
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+        runCurrent()
+        player.onStop()
+        playbackGate.complete(Unit)
+        runCurrent()
+        assertTrue("no engine starts while stopped", startedStreams.isEmpty())
+
+        // Original language caches while away; onStart() must keep the handed-in initialSource
+        // (rus-4k) rather than re-ranking to jpn-1080.
+        cachedLang = "ja"
+        player.onStart()
+        runCurrent()
+
+        assertEquals("handed-in initialSource must not be overwritten on resume", "rus-4k", player.source?.id)
+        assertEquals(listOf<StreamSource?>(rusStream), startedStreams)
+        assertEquals("ja", player.item?.title?.originalLanguage)
+    }
+
+    @Test
+    fun releaseDuringTrackMemoryLoadNeverConstructsEngine() = runTest {
+        val trackMemoryGate = kotlinx.coroutines.CompletableDeferred<TitleTrackMemory?>()
+        val coldItem = PlaybackItem(
+            title = Title("movie:tt9999006", "Release During Track Memory", TitleKind.Movie, originalLanguage = null),
+            episode = null,
+            durationMs = 5_400_000L,
+            startPositionMs = 0L,
+            sources = listOf(SourceOption("s0", "1080p", "", "AAC 2.0", 2_000_000_000L, "AddonA", stream = streamA)),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999006",
+            imdbId = "tt9999006",
+        )
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = coldItem
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+            trackMemory = object : com.velvet.feature.api.TrackMemoryRepository {
+                override suspend fun get(titleId: String): TitleTrackMemory? = trackMemoryGate.await()
+                override suspend fun rememberAudio(titleId: String, audio: com.velvet.core.model.tracks.AudioMemory) = Unit
+                override suspend fun rememberSubtitle(titleId: String, subtitle: com.velvet.core.model.tracks.SubtitleMemory) = Unit
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        var enginesCreated = 0
+        val player = PlayerState(
+            titleId = coldItem.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ ->
+                enginesCreated++
+                FakeEngine(measuredDurationMs = 5_400_000L)
+            },
+        )
+        runCurrent()
+        assertEquals(0, enginesCreated)
+
+        player.release()
+        trackMemoryGate.complete(null)
+        runCurrent()
+
+        assertEquals("released PlayerState must never construct an engine after trackMemory.get()", 0, enginesCreated)
+        assertNull(player.engine)
+    }
 }

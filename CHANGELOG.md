@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.3] - 2026-12-09
+
+### Changed
+
+- Milestone 4 original language: forward-merge feat/ratings (v0.4.2) and pass originalLanguage through refreshed source fallback
+
 ## [0.4.2] - 2026-12-09
 
 ### Changed

@@ -98,6 +98,8 @@ data class PlaybackRequest(
     val titleTrackMemory: TitleTrackMemory? = null,
     /** Initial subtitle timing offset in milliseconds (positive = later). */
     val initialSubtitleOffsetMs: Long = 0L,
+    /** Title's original language (ISO 639-1, e.g. `"ja"`, `"de"`), preferred first for audio selection (Issue #26). */
+    val originalLanguage: String? = null,
 )
 
 /** Viewer input a rebuilt player inherits from the one it replaces. */
@@ -1269,7 +1271,13 @@ class VelvetPlayerController(
             isExternal = ::isAddonSubtitleFormat,
             externalIdentity = ::addonOffsetKeyForFormat,
         )
-        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, prefs, req.titleTrackMemory)
+        val selection = TrackSelectionEngine.select(
+            audio = candidates.audio,
+            text = candidates.text,
+            preferences = prefs,
+            memory = req.titleTrackMemory,
+            originalLanguage = req.originalLanguage,
+        )
         selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
         currentRequest = req.copy(subtitlesEnabled = selection.text is TextChoice.Track)
         logRedacted(

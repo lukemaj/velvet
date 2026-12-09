@@ -39,6 +39,8 @@ class MdbListClientTest {
                 """
                 {
                   "title": "Movie Fixture",
+                  "language": "de",
+                  "spoken_language": "de",
                   "ratings": [
                     { "source": "trakt", "value": 87, "score": 87, "votes": 63034 },
                     { "source": "imdb", "value": 8.4, "score": 84.0, "votes": 120000 },
@@ -55,6 +57,7 @@ class MdbListClientTest {
                 """
                 {
                   "title": "Show Fixture",
+                  "language": "ja",
                   "ratings": [
                     { "source": "tomatoes", "value": 88, "votes": 90 },
                     { "source": "popcorn", "value": 95, "votes": 8000 },
@@ -77,6 +80,7 @@ class MdbListClientTest {
         assertEquals(91, movie.rtAudience)
         assertEquals(8.4, movie.imdb!!, 0.001)
         assertEquals(82, movie.metacritic)
+        assertEquals("de", movie.originalLanguage)
         val movieReq = server.takeRequest()
         assertEquals("/imdb/movie/tt1234567?apikey=mdb-key-1", movieReq.path)
 
@@ -86,6 +90,7 @@ class MdbListClientTest {
         assertEquals(95, show.rtAudience)
         assertNull(show.imdb)
         assertEquals(79, show.metacritic)
+        assertEquals("ja", show.originalLanguage)
         val showReq = server.takeRequest()
         assertEquals("/imdb/show/tt7654321?apikey=mdb-key-1", showReq.path)
     }
@@ -263,5 +268,30 @@ class MdbListClientTest {
         val followerResult = follower.await()
         assertNotNull("waiting caller must take over and receive real ratings", followerResult)
         assertEquals(88, followerResult!!.rtCritics)
+    }
+
+    @Test
+    fun parseOriginalLanguageNormalizesSpokenAndLanguageSeparatelyAndRejectsInvalidCodes() {
+        val client = MdbListClient(apiBaseUrl = server.url("/").toString().trimEnd('/'))
+
+        assertEquals(
+            "blank spoken_language falls through to full-name language",
+            "ja",
+            client.parseRatingsResponse("""{"spoken_language":"   ","language":"Japanese"}""")?.originalLanguage,
+        )
+        assertEquals(
+            "TMDB xx spoken_language falls through to language",
+            "de",
+            client.parseRatingsResponse("""{"spoken_language":"xx","language":"de"}""")?.originalLanguage,
+        )
+        assertEquals(
+            "und spoken_language falls through to Norwegian nb -> no",
+            "no",
+            client.parseRatingsResponse("""{"spoken_language":"und","language":"nb"}""")?.originalLanguage,
+        )
+        assertNull(
+            "TMDB xx with no valid fallback returns null",
+            client.parseRatingsResponse("""{"spoken_language":"xx","language":"unknown"}"""),
+        )
     }
 }

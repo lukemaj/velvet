@@ -383,22 +383,37 @@ class PlayerState(
                 nav.message("This title is no longer available")
                 return@launch nav.close(this@PlayerState)
             }
-            item = loaded
+            item = withLatestOriginalLanguage(loaded)
             skipSegments = loaded.skipSegments
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             if (released || !isActive) return@launch
-            // Resolve the handed-in source by stable identity against freshly fetched sources
-            // (or fall back to normal ranking), never a stale row index from Details.
-            val runtimeMs = catalogRuntimeMs(loaded.title, loaded.episode)
+            // Re-read the cached original language after the suspending track-memory lookup so
+            // metadata that arrived in flight informs initial source ranking and refresh fallback.
+            val resolvedLoaded = withLatestOriginalLanguage(loaded)
+            item = resolvedLoaded
+            // Resolve a handed-in source by exact stream / stable identity (never a
+            // stale row index from Details), falling back to ranking with latest original language.
+            val runtimeMs = catalogRuntimeMs(resolvedLoaded.title, resolvedLoaded.episode)
             sourceIndex = when {
-                initialSource != null -> matchRefreshedSourceIndex(initialSource, loaded.sources, runtimeMs, previous = initialSources)
+                initialSource != null -> matchRefreshedSourceIndex(
+                    initialSource,
+                    resolvedLoaded.sources,
+                    runtimeMs,
+                    previous = initialSources,
+                    originalLanguage = resolvedLoaded.title.originalLanguage,
+                )
                 initialSourceIndex != null -> initialSourceIndex
-                else -> chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), runtimeMs)
-            }.coerceIn(0, maxOf(0, loaded.sources.size - 1))
-            problem = loaded.problem
+                else -> chooseSource(
+                    resolvedLoaded.sources,
+                    data.sourcePicks.pickFor(titleId),
+                    runtimeMs,
+                    originalLanguage = resolvedLoaded.title.originalLanguage,
+                )
+            }.coerceIn(0, maxOf(0, resolvedLoaded.sources.size - 1))
+            problem = resolvedLoaded.problem
             if (problem != null) return@launch
-            if (continuesBinge) bingeGroup = loaded.sources.getOrNull(sourceIndex)?.bingeGroup
-            val from = SavedPosition(loaded.startPositionMs, loaded.startPositionAtMs, measuredMs = loaded.startMeasuredMs)
+            if (continuesBinge) bingeGroup = resolvedLoaded.sources.getOrNull(sourceIndex)?.bingeGroup
+            val from = SavedPosition(resolvedLoaded.startPositionMs, resolvedLoaded.startPositionAtMs, measuredMs = resolvedLoaded.startMeasuredMs)
             handedIn = from
             if (!started) {
                 // The lookup finished after the viewer left for the launcher. Playing now
@@ -406,7 +421,7 @@ class PlayerState(
                 startWhenVisible = from
                 return@launch
             }
-            begin(loaded, from)
+            begin(resolvedLoaded, from)
         }
     }
 
@@ -502,7 +517,11 @@ class PlayerState(
 
     // The sources the player may still try by itself, best first.
     private fun untried(loaded: PlaybackItem, withinGroup: Boolean): List<Int> =
-        rankedSourceIndices(loaded.sources, catalogRuntimeMs(loaded.title, loaded.episode)).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
+        rankedSourceIndices(
+            loaded.sources,
+            catalogRuntimeMs(loaded.title, loaded.episode),
+            originalLanguage = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage,
+        ).filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
 
     // [mayTryAnother] is false for a source the viewer picked: when that one fails nothing is
     // tried in its place, and the list is shown.
@@ -548,6 +567,15 @@ class PlayerState(
         refresh()
     }
 
+    private fun withLatestOriginalLanguage(loaded: PlaybackItem): PlaybackItem {
+        val latest = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
+        return if (latest != loaded.title.originalLanguage) {
+            loaded.copy(title = loaded.title.copy(originalLanguage = latest))
+        } else {
+            loaded
+        }
+    }
+
     private fun giveUpOnSources(loaded: PlaybackItem) {
         // The play that was open ends here, as it does for any source that cannot start.
         notePicture()
@@ -580,19 +608,33 @@ class PlayerState(
             val fresh = data.titles.refreshSources(titleId, season, episode)
             if (released || !started || !isActive) return@launch
             pendingRefresh = null
-            val updated = if (fresh.isNotEmpty()) loaded.copy(sources = fresh) else loaded
+            val updated = withLatestOriginalLanguage(if (fresh.isNotEmpty()) loaded.copy(sources = fresh) else loaded)
             item = updated
+            val runtimeMs = catalogRuntimeMs(updated.title, updated.episode)
+            val latestOriginalLanguage = updated.title.originalLanguage
             if (fresh.isEmpty()) {
                 if (failedUrl != null) data.titles.invalidateSources(titleId, season, episode)
                 if (fromAutoFallback) {
                     giveUpOnSources(updated)
                 } else {
-                    val fallbackIdx = matchRefreshedSourceIndex(wanted, updated.sources, catalogRuntimeMs(updated.title, updated.episode), previous = loaded.sources)
+                    val fallbackIdx = matchRefreshedSourceIndex(
+                        wanted,
+                        updated.sources,
+                        runtimeMs,
+                        previous = loaded.sources,
+                        originalLanguage = latestOriginalLanguage,
+                    )
                     if (fallbackIdx >= 0) startPickedSource(updated, fallbackIdx, from, paused = false) else giveUpOnSources(updated)
                 }
                 return@launch
             }
-            val chosenIndex = matchRefreshedSourceIndex(wanted, fresh, catalogRuntimeMs(updated.title, updated.episode), previous = loaded.sources)
+            val chosenIndex = matchRefreshedSourceIndex(
+                wanted,
+                fresh,
+                runtimeMs,
+                previous = loaded.sources,
+                originalLanguage = latestOriginalLanguage,
+            )
             val freshUrl = (fresh.getOrNull(chosenIndex)?.stream as? StreamSource.DirectHttp)?.url
             val stillFailedUrl = freshUrl != null && (freshUrl == failedUrl || freshUrl in failedDirectUrls)
             if (stillFailedUrl) {
@@ -631,18 +673,19 @@ class PlayerState(
         // from the failure screen comes here with nothing else left to start that.
         armHide()
     }
-
     // An engine opens the play for as long as no picture has been shown: it may find a newer
     // place on this TV, and starts a title that was at its end over. Once a picture has been
     // shown the play is under way, and every engine after that carries it on from exactly
     // where it is, whichever screen the viewer picked its source on.
     private fun startEngine(loaded: PlaybackItem, from: SavedPosition) {
         if (released || !started || !scope.isActive) return
+        val current = withLatestOriginalLanguage(loaded)
+        if (item !== current) item = current
         notePicture()
         // Where the play stands is kept here whatever comes of this start: a source that
         // cannot even be tried leaves the failure screen, and the play is still where it was.
         handedIn = from
-        val stream = loaded.sources.getOrNull(sourceIndex)?.stream
+        val stream = current.sources.getOrNull(sourceIndex)?.stream
         if (stream is StreamSource.RemoteTorrent && serverMissing()) {
             // This source plays through the streaming server, and none is set. Nothing will
             // play, so the play that is open ends here; it is finished while the engine that
@@ -667,13 +710,13 @@ class PlayerState(
         loadedSkipDurationMs = 0L
         lastPromptedSegment = null
         dismissSkipPrompt()
-        skipSegments = loaded.skipSegments
+        skipSegments = current.skipSegments
         val key = listOfNotNull(titleId, season, episode).joinToString(":")
         // A jump the viewer made is where they asked to be. It is not a record to be weighed
         // against this TV's, nor a resume point to be dropped for being a few seconds in.
         opensPlay = !everShown && !from.byViewer
         val start = if (opensPlay) EngineStart.Opening(from) else EngineStart.Continuing(from.positionMs)
-        engine = activeEngines.create(key, stream, loaded, start, false, scope)
+        engine = activeEngines.create(key, stream, current, start, false, scope)
         syncPlaybackMetadata()
     }
 
@@ -874,11 +917,28 @@ class PlayerState(
         scope.launch {
             val current = EpisodeRef(s, ep)
             // The real successor: the next number this season has, else the next season's first.
-            val next = nextInSeason(current, data.titles.episodes(titleId, s).map { it.number })
-                ?: seasonAfter(current, data.titles.details(titleId)?.seasons.orEmpty())
-                    ?.let { following -> firstEpisodeOf(following, data.titles.episodes(titleId, following).map { it.number }) }
+            val currentSeasonEpisodes = data.titles.episodes(titleId, s)
+            val nextInCurrent = nextInSeason(current, currentSeasonEpisodes.map { it.number })
+            val (next, nextEpisode) = if (nextInCurrent != null) {
+                nextInCurrent to currentSeasonEpisodes.firstOrNull { it.number == nextInCurrent.episode }
+            } else {
+                val followingSeason = seasonAfter(current, data.titles.details(titleId)?.seasons.orEmpty())
+                val followingEpisodes = if (followingSeason != null) data.titles.episodes(titleId, followingSeason) else emptyList()
+                val firstFollowing = if (followingSeason != null) firstEpisodeOf(followingSeason, followingEpisodes.map { it.number }) else null
+                firstFollowing to followingEpisodes.firstOrNull { it.number == firstFollowing?.episode }
+            }
             val candidates = if (next != null) data.titles.sources(titleId, next.season, next.episode) else emptyList()
-            val pick = if (next != null) autoplaySource(played, candidates) else null
+            val latestOriginalLanguage = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
+            val pick = if (next != null) {
+                autoplaySource(
+                    previous = played,
+                    candidates = candidates,
+                    runtimeMs = catalogRuntimeMs(loaded.title, nextEpisode),
+                    originalLanguage = latestOriginalLanguage,
+                )
+            } else {
+                null
+            }
             // Autoplay only continues the same binge group; otherwise the viewer chooses.
             // And only in front of a viewer: if the app left the screen while the next episode
             // was looked up, nothing starts playing behind the launcher.
@@ -1232,13 +1292,29 @@ class PlayerState(
         hideJob?.cancel()
     }
 
+    private fun rerankAutomaticSourceIfUnplayed(loaded: PlaybackItem): PlaybackItem {
+        val refreshed = withLatestOriginalLanguage(loaded)
+        item = refreshed
+        val played = everShown || engine?.hasPlayed == true
+        if (!played && initialSource == null && initialSourceIndex == null && !viewerChose && triedByItself.isEmpty()) {
+            sourceIndex = chooseSource(
+                refreshed.sources,
+                data.sourcePicks.pickFor(titleId),
+                catalogRuntimeMs(refreshed.title, refreshed.episode),
+                originalLanguage = refreshed.title.originalLanguage,
+            ).coerceIn(0, maxOf(0, refreshed.sources.size - 1))
+            if (continuesBinge) bingeGroup = refreshed.sources.getOrNull(sourceIndex)?.bingeGroup
+        }
+        return refreshed
+    }
+
     /** The app is visible again. A real stream was torn down in [onStop] and starts over where it stopped. */
     fun onStart() {
         started = true
         val loaded = item ?: return
         startWhenVisible?.let { from ->
             startWhenVisible = null
-            return begin(loaded, from)
+            return begin(rerankAutomaticSourceIfUnplayed(loaded), from)
         }
         pendingRefresh?.let { pending ->
             pendingRefresh = null
@@ -1264,7 +1340,7 @@ class PlayerState(
             return
         }
         if (engine?.endsOnStop == true) {
-            startEngine(loaded, from)
+            startEngine(rerankAutomaticSourceIfUnplayed(loaded), from)
             // The stream starts over playing. A Pause from before the app was left is over.
             viewerPaused = false
             if (problem == null) engine?.let(::announce)

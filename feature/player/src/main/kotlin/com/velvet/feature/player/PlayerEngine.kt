@@ -125,6 +125,7 @@ class PreviewEngine(
     initialTracks: PlayerTracks = PlayerTracks(),
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     titleTrackMemory: TitleTrackMemory? = null,
+    private val originalLanguage: String? = null,
     private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) : PlayerEngine {
     override val measuredDurationMs: Long get() = durationMs
@@ -140,7 +141,7 @@ class PreviewEngine(
     override val endsOnStop: Boolean = false
     override val error: String? = null
     override val video: VideoOutput? = null
-    override var tracks by mutableStateOf(applyInitialSelection(initialTracks, trackPreferences, titleTrackMemory))
+    override var tracks by mutableStateOf(applyInitialSelection(initialTracks, trackPreferences, titleTrackMemory, originalLanguage))
         private set
     private var rememberedSubtitle: SubtitleMemory? = titleTrackMemory?.subtitle
     var currentSubtitleOffsetMs by mutableLongStateOf(0L)
@@ -215,6 +216,7 @@ class PreviewEngine(
             initial: PlayerTracks,
             preferences: TrackPreferences,
             memory: TitleTrackMemory?,
+            originalLanguage: String?,
         ): PlayerTracks {
             if (initial.audio.isEmpty() && initial.text.isEmpty()) return initial
             val selection = TrackSelectionEngine.select(
@@ -222,6 +224,7 @@ class PreviewEngine(
                 text = initial.text.map { it.candidate },
                 preferences = preferences,
                 memory = memory,
+                originalLanguage = originalLanguage,
             )
             return PlayerTracks(
                 audio = initial.audio.map { track ->
@@ -377,6 +380,7 @@ class ControllerEngine(
     private val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     private val titleTrackMemory: TitleTrackMemory? = null,
+    private val originalLanguage: String? = null,
 ) : PlayerEngine, VideoOutput {
     // What this engine writes it can read back without waiting. The controller reads its
     // start position first thing in start(); answered from memory, that read never
@@ -494,6 +498,7 @@ class ControllerEngine(
                     externalSubtitles = externalSubtitles,
                     trackPreferences = trackPreferences,
                     titleTrackMemory = titleTrackMemory,
+                    originalLanguage = originalLanguage,
                 ),
             )
             controller.uiState.collect { ui ->
@@ -680,6 +685,7 @@ fun engineFactory(
             externalSubtitles = com.velvet.feature.api.mergeExternalSubtitles(streamSubtitles, item.externalSubtitles),
             trackPreferences = trackPreferences(),
             titleTrackMemory = titleTrackMemory(),
+            originalLanguage = item.title.originalLanguage,
         )
     } else {
         PreviewEngine(
@@ -688,6 +694,7 @@ fun engineFactory(
             initialTracks = item.previewTracks ?: PlayerTracks(),
             trackPreferences = trackPreferences(),
             titleTrackMemory = titleTrackMemory(),
+            originalLanguage = item.title.originalLanguage,
         )
     }
 }

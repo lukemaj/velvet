@@ -601,8 +601,9 @@ class TrackSelectionEngineTest {
         forms.forEach { (input, expected) -> assertEquals("normalize($input)", expected, LanguageCodes.normalize(input)) }
         // The macrolanguage forms Media3 1.9.0 writes (Util.normalizeLanguageCode) reduce to the individual language.
         val media3 = mapOf(
-            "hbs-hrv" to "hr", "hbs-srp" to "sr", "hbs-bos" to "bs", "zh-cmn" to "zh", "no-nob" to "nb",
-            "no-nno" to "nn", "ms-ind" to "id", "ar-arb" to "ar", "ak-twi" to "tw", "zh-yue" to "yue", "yue" to "yue",
+            "hbs-hrv" to "hr", "hbs-srp" to "sr", "hbs-bos" to "bs", "zh-cmn" to "zh", "no-nob" to "no",
+            "no-nno" to "no", "nb" to "no", "nn" to "no", "nor" to "no",
+            "ms-ind" to "id", "ar-arb" to "ar", "ak-twi" to "tw", "zh-yue" to "yue", "yue" to "yue",
             "zh-cmn-Hant-TW" to "zh-hant", "cmn" to "zh",
         )
         media3.forEach { (input, expected) -> assertEquals("normalize($input)", expected, LanguageCodes.normalize(input)) }
@@ -746,6 +747,86 @@ class TrackSelectionEngineTest {
         assertEquals(
             subPick(1),
             TrackSelectionEngine.select(jaAudio, listOf(sub(0, "zh"), sub(1, "zh-CN")), zhHansPrefs).text,
+        )
+    }
+
+    @Test
+    fun originalLanguageAudioTrackIsPickedOverEnglishWithSubtitlesEnabledAndRememberedStillWins() {
+        val enAtmos = audio(0, "en", output = PASSTHROUGH, atmos = true, channels = 6, codec = "audio/eac3-joc")
+        val ja51 = audio(1, "ja", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val jaCommentary = audio(2, "ja", output = PASSTHROUGH, channels = 6, commentary = true, label = "Commentary")
+        val ru51 = audio(3, "ru", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val enSub = sub(4, "en", label = "English")
+
+        val prefs = TrackPreferences(audioLanguages = listOf("en", "pl"), subtitleLanguage = "en")
+
+        // Japanese-original anime: Japanese audio beats English Atmos, and English subtitles turn on automatically.
+        val jaSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ja51, jaCommentary, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            originalLanguage = "ja",
+        )
+        assertEquals(TrackSelection(pick(1), subPick(4)), jaSelection)
+
+        // When the file has no Japanese track, fall back to user's audio list (English) and spoken subtitle rule (Off).
+        val noJaSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            originalLanguage = "ja",
+        )
+        assertEquals(TrackSelection(pick(0), TextChoice.Off), noJaSelection)
+
+        // A remembered English dub pick still wins over originalLanguage.
+        val rememberedEnglish = TitleTrackMemory(
+            audio = TrackSelectionEngine.rememberAudio(listOf(enAtmos, ja51), enAtmos),
+        )
+        val rememberedSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ja51, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            memory = rememberedEnglish,
+            originalLanguage = "ja",
+        )
+        assertEquals(TrackSelection(pick(0), TextChoice.Off), rememberedSelection)
+
+        // Unknown originalLanguage behaves identically to today (English Atmos picked).
+        val unknownSelection = TrackSelectionEngine.select(
+            audio = listOf(enAtmos, ja51, ru51),
+            text = listOf(enSub),
+            preferences = prefs,
+            originalLanguage = null,
+        )
+        assertEquals(TrackSelection(pick(0), TextChoice.Off), unknownSelection)
+    }
+
+    @Test
+    fun norwegianCodesUnifyToNoInMetadataNormalizationAndTrackSelection() {
+        listOf("no", "nb", "nn", "nor", "nob", "nno", "no-nob", "no-nno", "Norwegian", "Bokmål", "Nynorsk").forEach { raw ->
+            assertEquals("normalizeMetadata($raw)", "no", LanguageCodes.normalizeMetadata(raw))
+        }
+        assertEquals("ja", LanguageCodes.normalizeMetadata("Japanese"))
+        assertEquals("de", LanguageCodes.normalizeMetadata("German, French"))
+        listOf(null, "", "   ", "und", "xx", "zxx", "N/A", "Unknown", "not-a-lang").forEach { bad ->
+            assertEquals("normalizeMetadata($bad) must be null", null, LanguageCodes.normalizeMetadata(bad))
+        }
+
+        val enAtmos = audio(0, "en", output = PASSTHROUGH, atmos = true, channels = 6, codec = "audio/eac3-joc")
+        val nob51 = audio(1, "no-nob", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val nno51 = audio(2, "nn", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val enSub = sub(3, "en", label = "English")
+        val prefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "en")
+
+        assertEquals(
+            "originalLanguage=no matches Media3 no-nob track",
+            TrackSelection(pick(1), subPick(3)),
+            TrackSelectionEngine.select(listOf(enAtmos, nob51), listOf(enSub), prefs, originalLanguage = "no"),
+        )
+        assertEquals(
+            "originalLanguage=nb matches nn track via unified no",
+            TrackSelection(pick(2), subPick(3)),
+            TrackSelectionEngine.select(listOf(enAtmos, nno51), listOf(enSub), prefs, originalLanguage = "nb"),
         )
     }
 }

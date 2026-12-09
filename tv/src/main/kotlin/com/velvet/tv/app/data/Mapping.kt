@@ -13,6 +13,7 @@ import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistKey
 import com.velvet.core.model.skip.SkipSegment as CoreSkipSegment
 import com.velvet.core.model.skip.SkipSegmentType
+import com.velvet.core.model.tracks.LanguageCodes
 import com.velvet.feature.api.ContinueItem
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
@@ -31,6 +32,7 @@ import com.velvet.feature.api.formatHundredPointRating
 import com.velvet.feature.api.formatImdbRating
 import com.velvet.feature.api.formatTraktRating
 import com.velvet.feature.api.parseSizeBytes
+import com.velvet.feature.api.parseSourceLanguages
 
 /**
  * Pure translations from the Stremio-shaped data layer (`:core:data`) to what
@@ -102,6 +104,10 @@ internal fun MetaPreview.toTitle(): Title {
             rtAudience = formatHundredPointRating(mdbListRatings?.rtAudience),
             imdb = imdbFormatted,
             metacritic = formatHundredPointRating(mdbListRatings?.metacritic),
+        ),
+        originalLanguage = resolveOriginalLanguage(
+            mdbListLanguage = mdbListRatings?.originalLanguage,
+            metaLanguage = originalLanguage,
         ),
         poster = poster ?: artFallback("poster", id),
         posterShowsName = true,
@@ -357,25 +363,42 @@ internal fun mergeSubtitles(subtitles: List<ExternalSubtitle>): List<ExternalSub
     return merged
 }
 
+private class MergedStreamRow(
+    val primary: AddonStream,
+    val subtitles: MutableList<ExternalSubtitle>,
+    val languages: LinkedHashSet<String>,
+)
+
 /**
  * Maps addon streams into [SourceOption]s, merging rows that resolve to the
  * exact same stream fingerprint into one option whose [SourceOption.externalSubtitles]
- * is the deduplicated union of all merged rows' subtitles in order.
+ * is the deduplicated union of all merged rows' subtitles in order and whose
+ * [SourceOption.languages] is the union of all merged rows' parsed audio languages.
  */
 internal fun List<AddonStream>.toSourceOptions(): List<SourceOption> {
-    val byFingerprint = LinkedHashMap<String, Pair<AddonStream, MutableList<ExternalSubtitle>>>()
+    val byFingerprint = LinkedHashMap<String, MergedStreamRow>()
     for (stream in this) {
         val fp = com.velvet.feature.api.sourceFingerprint(stream.source)
         val taggedSubs = stream.subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = stream.addonId) else it }
+        val rowLangs = parseSourceLanguages(stream.addonName, stream.name, stream.description, stream.behaviorHints.filename)
         val existing = byFingerprint[fp]
         if (existing == null) {
-            byFingerprint[fp] = stream to taggedSubs.toMutableList()
+            byFingerprint[fp] = MergedStreamRow(
+                primary = stream,
+                subtitles = taggedSubs.toMutableList(),
+                languages = LinkedHashSet(rowLangs),
+            )
         } else {
-            existing.second += taggedSubs
+            existing.subtitles += taggedSubs
+            existing.languages += rowLangs
         }
     }
-    return byFingerprint.values.mapIndexed { index, (primary, subs) ->
-        primary.toSourceOption(index, mergeSubtitles(subs))
+    return byFingerprint.values.mapIndexed { index, merged ->
+        merged.primary.toSourceOption(
+            index = index,
+            mergedSubtitles = mergeSubtitles(merged.subtitles),
+            mergedLanguages = merged.languages.toSet(),
+        )
     }
 }
 
@@ -384,6 +407,7 @@ internal fun AddonStream.toSourceOption(
     mergedSubtitles: List<ExternalSubtitle> = mergeSubtitles(
         subtitles.map { if (it.addonId.isNullOrBlank()) it.copy(addonId = addonId) else it },
     ),
+    mergedLanguages: Set<String> = parseSourceLanguages(addonName, name, description, behaviorHints.filename),
 ): SourceOption {
     val text = listOfNotNull(name, description, behaviorHints.filename).joinToString(" ")
     val labels = streamLabels(text, behaviorHints.videoSize)
@@ -402,6 +426,7 @@ internal fun AddonStream.toSourceOption(
         stream = source,
         bingeGroup = group,
         seeders = if (torrent != null) seedersIn(text) else null,
+        languages = mergedLanguages,
         refreshKey = com.velvet.feature.api.stableStreamKey(
             addonId = addonId,
             addonName = addonName,
@@ -417,6 +442,17 @@ internal fun AddonStream.toSourceOption(
         externalSubtitles = mergedSubtitles,
     )
 }
+
+/**
+ * Resolves a title's normalized ISO 639-1 original language strictly from explicit metadata:
+ * MDBList `spoken_language`/`language`, else Stremio meta addon `originalLanguage`/`language`.
+ * Unknown or unrecognized values stay null (never guessed from country).
+ */
+internal fun resolveOriginalLanguage(
+    mdbListLanguage: String?,
+    metaLanguage: String?,
+): String? = LanguageCodes.normalizeMetadata(mdbListLanguage)
+    ?: LanguageCodes.normalizeMetadata(metaLanguage)
 
 private val SEEDERS = Regex("(?:\\uD83D\\uDC64|\\bseed(?:er)?s?\\b:?)\\s*(\\d+)", I)
 

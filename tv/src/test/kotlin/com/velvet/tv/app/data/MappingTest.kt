@@ -472,6 +472,83 @@ class MappingTest {
     }
 
     @Test
+    fun originalLanguageResolvesOnlyFromExplicitMetadataAndStreamsCarryAudioLanguages() {
+        // 1. MDBList originalLanguage wins over meta language.
+        val fromMdbList = MetaItem(
+            id = "tt2560140",
+            type = "series",
+            name = "Anime",
+            originalLanguage = "en",
+            mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
+        ).toTitle()
+        assertEquals("ja", fromMdbList.originalLanguage)
+
+        // 2. Meta addon originalLanguage (code or full name) is used when MDBList is absent.
+        assertEquals("de", MetaItem(id = "tt0405094", type = "movie", name = "German Film", originalLanguage = "de").toTitle().originalLanguage)
+        assertEquals("ja", MetaItem(id = "tt1", type = "series", name = "Anime", originalLanguage = "Japanese").toTitle().originalLanguage)
+        assertEquals("no", MetaItem(id = "tt2", type = "movie", name = "Nordic", originalLanguage = "nb").toTitle().originalLanguage)
+        assertEquals("no", MetaItem(id = "tt3", type = "movie", name = "Nordic 2", originalLanguage = "Norwegian").toTitle().originalLanguage)
+
+        // 3. Unknown/placeholder metadata stays null (never guessed from country).
+        assertNull(MetaItem(id = "tt4", type = "movie", name = "Unknown").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt5", type = "movie", name = "TMDB xx", originalLanguage = "xx").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt6", type = "movie", name = "Und", originalLanguage = "und").toTitle().originalLanguage)
+        assertNull(MetaItem(id = "tt7", type = "movie", name = "Junk", originalLanguage = "not-a-lang").toTitle().originalLanguage)
+
+        // 4. AddonStream.toSourceOption carries conservatively parsed audio languages.
+        val rusStream = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n4K",
+            description = "Audio: RUS | Subtitles: JPN",
+            source = StreamSource.RemoteTorrent("a".repeat(40), 0),
+        ).toSourceOption(0)
+        assertEquals(setOf("ru"), rusStream.languages)
+
+        val jpnStream = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n1080p",
+            description = "[SubsPlease] Anime - 01 (1080p) [JPN]\n🇯🇵",
+            source = StreamSource.RemoteTorrent("b".repeat(40), 0),
+        ).toSourceOption(1)
+        assertEquals(setOf("ja"), jpnStream.languages)
+    }
+
+    @Test
+    fun toSourceOptionParsesAudioLanguagesPerFieldNotJoined() {
+        val jpnWithSubsDesc = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n1080p",
+            description = "Show.S01E01\nSubs: EN",
+            source = StreamSource.RemoteTorrent("c".repeat(40), 0),
+            behaviorHints = com.velvet.core.model.StreamBehaviorHints(filename = "Show.S01E01.1080p.JPN.mkv"),
+        ).toSourceOption(0)
+        assertEquals(setOf("ja"), jpnWithSubsDesc.languages)
+
+        val rusWithSubsDesc = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n4K",
+            description = "Show.S01E01\nSubs: EN",
+            source = StreamSource.RemoteTorrent("d".repeat(40), 0),
+            behaviorHints = com.velvet.core.model.StreamBehaviorHints(filename = "Show.S01E01.2160p.RUS.mkv"),
+        ).toSourceOption(1)
+        assertEquals(setOf("ru"), rusWithSubsDesc.languages)
+
+        val audioDescWithItFilename = AddonStream(
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            name = "Torrentio\n1080p",
+            description = "Movie\nAudio: RUS",
+            source = StreamSource.RemoteTorrent("e".repeat(40), 0),
+            behaviorHints = com.velvet.core.model.StreamBehaviorHints(filename = "IT.2017.1080p.mkv"),
+        ).toSourceOption(2)
+        assertEquals(setOf("ru"), audioDescWithItFilename.languages)
+    }
+
+    @Test
     fun duplicateSeasonEpisodeVideosAreDeduplicatedConsistentlyWithVideoIdOf() {
         val videos = listOf(
             VideoEpisode(id = "tt9:0:0:a", title = "Special A", season = 0, episode = 0),
@@ -578,6 +655,48 @@ class MappingTest {
         assertEquals(
             listOf("https://subs.invalid/en.srt", "https://subs.invalid/pl.vtt"),
             rotated[1].externalSubtitles.map { it.url },
+        )
+    }
+
+    @Test
+    fun duplicateStreamRowsUnionAudioLanguagesAndOutrankUnmarkedHigherResolutionForOriginalLanguage() {
+        val shared1080 = StreamSource.RemoteTorrent("f".repeat(40), 0)
+        val unmarked4k = AddonStream(
+            addonId = "addon-4k",
+            addonName = "Addon4K",
+            name = "4K HDR10",
+            description = "Anime.S01E01.2160p.WEB-DL",
+            source = StreamSource.RemoteTorrent("a".repeat(40), 0),
+            behaviorHints = StreamBehaviorHints(videoSize = 8_000_000_000L),
+        )
+        // Row 1 lists the 1080p stream without audio language tags (subtitle-only tag must not count as audio).
+        val row1Unmarked = AddonStream(
+            addonId = "addon-plain",
+            addonName = "PlainAddon",
+            name = "1080p",
+            description = "Anime.S01E01\nSubs: EN",
+            source = shared1080,
+            behaviorHints = StreamBehaviorHints(videoSize = 2_000_000_000L),
+        )
+        // Row 2 lists the exact same 1080p stream and explicitly marks Japanese audio.
+        val row2Japanese = AddonStream(
+            addonId = "addon-lang",
+            addonName = "LangAddon",
+            name = "1080p",
+            description = "Anime.S01E01\nAudio: JPN",
+            source = shared1080,
+            behaviorHints = StreamBehaviorHints(videoSize = 2_000_000_000L),
+        )
+
+        val options = listOf(unmarked4k, row1Unmarked, row2Japanese).toSourceOptions()
+        assertEquals("duplicate 1080p rows merge into one option alongside unmarked 4K", 2, options.size)
+        assertEquals(emptySet<String>(), options[0].languages)
+        assertEquals("merged 1080p keeps Japanese audio evidence from second row", setOf("ja"), options[1].languages)
+
+        assertEquals(
+            "for a Japanese title, merged 1080p with Japanese audio must beat unmarked 4K",
+            1,
+            com.velvet.feature.api.defaultSourceIndex(options, runtimeMs = 0L, originalLanguage = "ja"),
         )
     }
 }

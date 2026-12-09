@@ -36,15 +36,30 @@ import java.security.MessageDigest
  *
  * Sources keep their list order on screen; only the default changes.
  */
-fun defaultSourceIndex(sources: List<SourceOption>, runtimeMs: Long): Int = rankedSourceIndices(sources, runtimeMs).firstOrNull() ?: 0
+fun defaultSourceIndex(
+    sources: List<SourceOption>,
+    runtimeMs: Long,
+    originalLanguage: String? = null,
+): Int = rankedSourceIndices(sources, runtimeMs, originalLanguage).firstOrNull() ?: 0
 
 /** Below this many seeders a torrent is not expected to start in reasonable time. */
 const val MIN_SEEDERS = 5
 
-/** Every source's place in the list, best first, by the order [defaultSourceIndex] describes. */
-fun rankedSourceIndices(sources: List<SourceOption>, runtimeMs: Long): List<Int> =
+/** Every source's place in the list, best first, by playability, original-language match, then quality. */
+fun rankedSourceIndices(
+    sources: List<SourceOption>,
+    runtimeMs: Long,
+    originalLanguage: String? = null,
+): List<Int> =
     sources.indices.sortedWith(
-        compareBy<Int>({ if (sources[it].overBitrateCap(runtimeMs)) 0 else 1 }, { if (sources[it].poorlySeeded) 0 else 1 }, { resolutionRank(sources[it].quality) }, { dynamicRangeRank(sources[it].dynamicRange) }, { audioRank(sources[it].audio) })
+        compareBy<Int>(
+            { if (sources[it].overBitrateCap(runtimeMs)) 0 else 1 },
+            { if (sources[it].poorlySeeded) 0 else 1 },
+            { sourceLanguageRank(sources[it], originalLanguage) },
+            { resolutionRank(sources[it].quality) },
+            { dynamicRangeRank(sources[it].dynamicRange) },
+            { audioRank(sources[it].audio) },
+        )
             .thenBy { if (sources[it].stream is StreamSource.DirectHttp) 1 else 0 }
             // A count the addon does not state is taken as just enough: it neither loses to every
             // stated count nor beats one that is known to be good.
@@ -232,6 +247,7 @@ fun matchRefreshedSourceIndex(
     fresh: List<SourceOption>,
     runtimeMs: Long,
     previous: List<SourceOption> = emptyList(),
+    originalLanguage: String? = null,
 ): Int {
     if (fresh.isEmpty()) return -1
     val exactStream = wanted.stream?.let(::sourceFingerprint)
@@ -255,7 +271,7 @@ fun matchRefreshedSourceIndex(
     }
     val byStable = candidates.firstOrNull { fresh[it].sameStableIdentityAs(wanted) }
     if (byStable != null) return byStable
-    return defaultSourceIndex(fresh, runtimeMs)
+    return defaultSourceIndex(fresh, runtimeMs, originalLanguage)
 }
 
 /** A viewer's manual choice: the exact stream, and the group that finds its like in another episode. */
@@ -268,14 +284,19 @@ val SourceOption.pick: SourcePick get() = SourcePick(stream?.let(::sourceFingerp
  * offered, else one of the same group (the next episode's), else the default
  * for a video [runtimeMs] long (zero when unknown).
  */
-fun chooseSource(sources: List<SourceOption>, remembered: SourcePick?, runtimeMs: Long): Int {
+fun chooseSource(
+    sources: List<SourceOption>,
+    remembered: SourcePick?,
+    runtimeMs: Long,
+    originalLanguage: String? = null,
+): Int {
     if (remembered != null) {
         val same = if (remembered.exact == null) -1 else sources.indexOfFirst { it.stream?.let(::sourceFingerprint) == remembered.exact }
         if (same >= 0) return same
         val alike = sources.indexOfFirst { it.pickKey == remembered.group }
         if (alike >= 0) return alike
     }
-    return defaultSourceIndex(sources, runtimeMs)
+    return defaultSourceIndex(sources, runtimeMs, originalLanguage)
 }
 
 /** Remembers which source the viewer picked by hand, per title. The app's stored one keeps them per account. */

@@ -724,6 +724,10 @@ class RealData(
             val imdb = com.velvet.feature.api.formatImdbRating(mdbRatings?.imdb) ?: cinemetaImdb
             val metacritic = com.velvet.feature.api.formatHundredPointRating(mdbRatings?.metacritic)
             val fetchedAtMs = listOfNotNull(traktRating?.fetchedAtMs, mdbRatings?.fetchedAtMs).minOrNull()
+            val originalLanguage = resolveOriginalLanguage(
+                mdbListLanguage = mdbRatings?.originalLanguage,
+                metaLanguage = resolvedMeta?.originalLanguage ?: cachedPreview?.originalLanguage,
+            )
             val result = com.velvet.feature.api.TitleRatings(
                 trakt = trakt,
                 traktVotes = votes,
@@ -732,8 +736,19 @@ class RealData(
                 imdb = imdb,
                 metacritic = metacritic,
                 fetchedAtMs = fetchedAtMs,
+                originalLanguage = originalLanguage,
             )
-            return result.takeIf { it.chips().isNotEmpty() }
+            return result.takeIf { it.chips().isNotEmpty() || it.originalLanguage != null }
+        }
+
+        override fun cachedOriginalLanguage(titleId: String): String? {
+            val key = ContentKey.parse(titleId) ?: return null
+            val latestMeta = metas[key.titleId]
+            val latestPreview = previews[key.titleId]
+            return resolveOriginalLanguage(
+                mdbListLanguage = latestMeta?.mdbListRatings?.originalLanguage ?: latestPreview?.mdbListRatings?.originalLanguage,
+                metaLanguage = latestMeta?.originalLanguage ?: latestPreview?.originalLanguage,
+            )
         }
 
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {
@@ -775,7 +790,7 @@ class RealData(
         override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? {
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
-            val title = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
+            val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val videoId = videoIdOf(meta, key, season, episode)
             val startedIn = epoch
             // Fetch streams and addon subtitles in parallel; each addon's subtitles are collected as
@@ -804,6 +819,14 @@ class RealData(
                     collected.toList()
                 }
                 streamsJob.await() to subsJob.await()
+            }
+            // Read the latest cached original language AFTER streams resolve (still never waiting
+            // on MDBList), so a Details/Home lookup that completed while streams loaded is picked up.
+            val latestLang = cachedOriginalLanguage(titleId) ?: baseTitle.originalLanguage
+            val title = if (latestLang != baseTitle.originalLanguage) {
+                baseTitle.copy(originalLanguage = latestLang)
+            } else {
+                baseTitle
             }
             val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }

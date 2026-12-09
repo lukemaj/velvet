@@ -18,10 +18,25 @@ fun firstEpisodeOf(season: Int, episodeNumbers: List<Int>): EpisodeRef? = episod
 /**
  * Picks the source for the next episode during autoplay: the one in the same
  * binge group as the source just played, so quality and release stay the same.
+ * Candidates within that binge group pass the same playability gates (bitrate
+ * cap, min seeders) first, then original-language match, then existing order.
  * Null when the previous source had no group or nothing matches; the caller
  * then lets the viewer choose.
  */
-fun autoplaySource(previous: SourceOption, candidates: List<SourceOption>): SourceOption? {
+fun autoplaySource(
+    previous: SourceOption,
+    candidates: List<SourceOption>,
+    runtimeMs: Long = 0L,
+    originalLanguage: String? = null,
+): SourceOption? {
     val group = previous.bingeGroup ?: return null
-    return candidates.firstOrNull { it.bingeGroup == group }
+    val matching = candidates.filter { it.bingeGroup == group }
+    if (matching.isEmpty()) return null
+    return matching.minWith(
+        compareBy<SourceOption>(
+            { it.overBitrateCap(runtimeMs) },
+            { it.poorlySeeded },
+            { -sourceLanguageRank(it, originalLanguage) },
+        ),
+    )
 }
