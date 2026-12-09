@@ -11,16 +11,19 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Clock
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.RendererConfiguration
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleQueue
 import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.extractor.text.CueEncoder
 import androidx.test.core.app.ApplicationProvider
@@ -364,6 +367,80 @@ class ShiftedTextRendererTest {
         renderer.render(1_500_000, 0)
         assertEquals(listOf("big"), output.onScreen.map { it.substringBefore(' ') })
         assertTrue("retained ${renderer.retainedBytes} for a $encoded B cue", renderer.retainedBytes <= encoded + 128L)
+    }
+
+    @Test
+    fun twoOversizedCuesInSampleQueueAreNeverHeldAtOnce() {
+        // Production 16 MiB cap, two ~17 MiB cues queued in Media3's real SampleQueue: before the
+        // second cue is due, peeking it must not allocate or retain its backing array while the
+        // first oversized cue is still held.
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE)
+        val queue = SampleQueue.createWithoutDrm(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+        try {
+            queue.format(format)
+            val encoder = CueEncoder()
+            val sampleSize = 17_826_748 // > production 16 MiB cap (16,777,216 B)
+            fun enqueue(text: String, startUs: Long, durationUs: Long): Long {
+                // Valid CueEncoder payload padded to > 16 MiB (avoids Robolectric ShadowParcel
+                // growing a single 17 MiB Java string buffer inside the 512 MiB test worker heap).
+                val encoded = encoder.encode(listOf(Cue.Builder().setText(text).build()), durationUs).copyOf(sampleSize)
+                queue.sampleData(ParsableByteArray(encoded), encoded.size)
+                queue.sampleMetadata(startUs, C.BUFFER_FLAG_KEY_FRAME, encoded.size, 0, null)
+                return encoded.size.toLong()
+            }
+            val firstSize = enqueue("A", 1_000_000L, 9_000_000L)
+            val secondSize = enqueue("B", 5_000_000L, 5_000_000L)
+            assertTrue("fixture must exceed the 16 MiB cap: $firstSize", firstSize > ShiftedTextRenderer.MAX_CUE_HISTORY_BYTES)
+
+            val output = RecordingOutput()
+            lateinit var renderer: ShiftedTextRenderer
+            var peakRetainedDuringRead = 0L
+            val stream = object : SampleStream {
+                override fun isReady() = queue.isReady(true)
+                override fun maybeThrowError() = queue.maybeThrowError()
+                override fun readData(formatHolder: FormatHolder, buffer: DecoderInputBuffer, readFlags: Int): Int {
+                    val result = queue.read(formatHolder, buffer, readFlags, true)
+                    peakRetainedDuringRead = maxOf(peakRetainedDuringRead, renderer.retainedBytes)
+                    return result
+                }
+                override fun skipData(positionUs: Long): Int {
+                    val count = queue.getSkipCount(positionUs, true)
+                    queue.skip(count)
+                    return count
+                }
+            }
+            renderer = ShiftedTextRenderer(output, outputLooper = null).apply {
+                init(0, PlayerId.UNSET, Clock.DEFAULT)
+                enable(RendererConfiguration.DEFAULT, arrayOf(format), stream, 0, false, true, 0, 0, period)
+                setCurrentStreamFinal()
+                start()
+            }
+            val allowance = ShiftedTextRenderer.MAX_CUE_HISTORY_BYTES + firstSize + ShiftedTextRenderer.CUE_OVERHEAD_BYTES
+
+            // Before the second oversized cue is due: only the first is held.
+            renderer.render(1_500_000L, 0)
+            assertEquals(listOf("A"), output.onScreen.map { it.substringBefore(' ') })
+            assertTrue("retained ${renderer.retainedBytes} B over allowance $allowance B", renderer.retainedBytes <= allowance)
+            assertEquals(firstSize + ShiftedTextRenderer.CUE_OVERHEAD_BYTES, renderer.retainedBytes)
+
+            // Repeated renders before the second cue is due keep retained bytes flat.
+            renderer.render(3_000_000L, 0)
+            assertEquals(listOf("A"), output.onScreen.map { it.substringBefore(' ') })
+            assertEquals(firstSize + ShiftedTextRenderer.CUE_OVERHEAD_BYTES, renderer.retainedBytes)
+
+            // Once the second cue is due, it replaces the first and still holds only one.
+            renderer.render(5_500_000L, 0)
+            assertEquals(listOf("B"), output.onScreen.map { it.substringBefore(' ') })
+            assertEquals(secondSize + ShiftedTextRenderer.CUE_OVERHEAD_BYTES, renderer.retainedBytes)
+            assertTrue("peak during read $peakRetainedDuringRead B over allowance $allowance B", peakRetainedDuringRead <= allowance)
+
+            // Once the second cue ends, nothing oversized remains retained.
+            renderer.render(10_500_000L, 0)
+            assertEquals(emptyList<String>(), output.onScreen)
+            assertEquals(0L, renderer.retainedBytes)
+        } finally {
+            queue.release()
+        }
     }
 
     @Test

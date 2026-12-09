@@ -105,10 +105,11 @@ object TrackSelectionEngine {
             // Only tracks of the same role: a normal pick never comes back as commentary or description.
             eligible = { it.role() == memory.role },
             // The label says most about which mix it was; channels outweigh the codec.
+            // A missing remembered label, channel count, or codec earns nothing.
             score = {
-                (if (it.label.normalizedLabel() == label) 4 else 0) +
-                    (if (it.channelCount == memory.channelCount) 2 else 0) +
-                    (if (it.codec == memory.codec) 1 else 0)
+                (if (label.isNotEmpty() && it.label.normalizedLabel() == label) 4 else 0) +
+                    (if (memory.channelCount > 0 && it.channelCount == memory.channelCount) 2 else 0) +
+                    (if (memory.codec != null && it.codec == memory.codec) 1 else 0)
             },
             ordinal = memory.ordinal,
             best = ::bestAudio,

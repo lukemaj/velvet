@@ -75,7 +75,7 @@ class ShiftedTextRenderer(
     private val outputHandler: Handler? = outputLooper?.let { Util.createHandler(it, this) }
     private val cueDecoder = CueDecoder()
     private val inputBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
-    private val skipBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DISABLED)
+    private val probeBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DISABLED)
     private val formatHolder = FormatHolder()
 
     /** One read sample, kept encoded; equal bytes mean the same sample delivered again. */
@@ -106,6 +106,7 @@ class ShiftedTextRenderer(
     private var offsetUs = 0L
     private var inputEnded = false
     private var lastOutput: List<ShiftedCueTimeline.Entry<EncodedCues>> = emptyList()
+    private var outputStale = false
     private var lastPositionUs = C.TIME_UNSET
 
     override fun getName(): String = NAME
@@ -136,19 +137,14 @@ class ShiftedTextRenderer(
         if (mediaPeriodId.periodUid != periodUid) {
             // Another media item: its times and track ids are unrelated to the ones kept.
             timelines.clear()
-            oversized = null
+            dropOversized()
             periodUid = mediaPeriodId.periodUid
         }
         val format = formats[0]
         val key = "${format.id}|${format.language}|${format.label}"
         current = timelines.getOrPut(key) { TrackTimeline(ShiftedCueTimeline()) }
         // An oversized cue of another track is not kept: its memory is outside the budget.
-        oversized?.let { (track, entry) ->
-            if (track !== current) {
-                track.timeline.remove(entry)
-                oversized = null
-            }
-        }
+        if (oversized?.first !== current) dropOversized()
         inputEnded = false
         enforceBudget(startPositionUs)
     }
@@ -168,7 +164,7 @@ class ShiftedTextRenderer(
         readBufferedSamples(positionUs)
         val timeline = current?.timeline ?: return
         val active = timeline.activeAt(positionUs, offsetUs)
-        if (active != lastOutput) output(active, active.maxOfOrNull { it.startUs + offsetUs } ?: positionUs)
+        if (outputStale || active != lastOutput) output(active, active.maxOfOrNull { it.startUs + offsetUs } ?: positionUs)
         lastPositionUs = positionUs
         enforceBudget(positionUs)
     }
@@ -194,6 +190,8 @@ class ShiftedTextRenderer(
     override fun onReset() {
         timelines.clear()
         oversized = null
+        lastOutput = emptyList()
+        outputStale = false
         periodUid = null
     }
 
@@ -213,29 +211,38 @@ class ShiftedTextRenderer(
         val track = current ?: return
         var reads = 0
         while (!inputEnded && reads++ < MAX_READS_PER_RENDER) {
-            when (readSource(formatHolder, inputBuffer, SampleStream.FLAG_PEEK)) {
+            probeBuffer.clear()
+            when (readSource(formatHolder, probeBuffer, SampleStream.FLAG_PEEK or SampleStream.FLAG_OMIT_SAMPLE_DATA)) {
                 C.RESULT_BUFFER_READ -> {
-                    if (inputBuffer.isEndOfStream) {
+                    if (probeBuffer.isEndOfStream) {
                         inputEnded = true
+                        probeBuffer.clear()
+                        return
+                    }
+                    val timeUs = probeBuffer.timeUs
+                    probeBuffer.clear()
+                    // Probe the sample's byte length before allocating any payload buffer, so a
+                    // queued cue that must wait (over budget or a second oversized cue) never
+                    // allocates or retains an array.
+                    val size = peekSampleSizeBytes().toLong() + CUE_OVERHEAD_BYTES
+                    // A cue due within seconds must be read even if the text minute has to give.
+                    val due = timeUs <= positionUs - offsetUs + DUE_SOON_US
+                    val fits = size <= cueHistoryBytes
+                    if (fits && heldBytes + size > cueHistoryBytes) enforceBudget(positionUs, size, keepTextMinute = !due)
+                    if (fits && heldBytes + size > cueHistoryBytes) return
+                    // Another oversized cue waits until it is due, then replaces the one held.
+                    if (!fits && oversized != null && timeUs > positionUs - offsetUs) return
+                    if (!fits) {
+                        // Release the held oversized cue before allocating the next, so two are never held at once.
+                        dropOversized()
+                        inputBuffer.data = null
+                    }
+                    if (readSource(formatHolder, inputBuffer, /* readFlags = */ 0) != C.RESULT_BUFFER_READ || inputBuffer.isEndOfStream) {
                         inputBuffer.clear()
                         return
                     }
                     inputBuffer.flip()
                     val data = inputBuffer.data!!
-                    val size = data.limit().toLong() + CUE_OVERHEAD_BYTES
-                    // A cue due within seconds must be read even if the text minute has to give.
-                    val due = inputBuffer.timeUs <= positionUs - offsetUs + DUE_SOON_US
-                    val fits = size <= cueHistoryBytes
-                    if (fits && heldBytes + size > cueHistoryBytes) enforceBudget(positionUs, size, keepTextMinute = !due)
-                    if (fits && heldBytes + size > cueHistoryBytes) {
-                        inputBuffer.clear()
-                        return
-                    }
-                    // Another oversized cue waits until it is due, then replaces the one held.
-                    if (!fits && oversized != null && inputBuffer.timeUs > positionUs - offsetUs) {
-                        inputBuffer.clear()
-                        return
-                    }
                     val array = data.array()
                     val bytes = if (data.arrayOffset() == 0 && array.size == data.limit()) {
                         // The read buffer was sized to this sample: hold its array itself and let the
@@ -243,22 +250,19 @@ class ShiftedTextRenderer(
                         inputBuffer.data = null
                         array
                     } else {
-                        array.copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
+                        val copy = array.copyOfRange(data.arrayOffset(), data.arrayOffset() + data.limit())
+                        if (!fits) inputBuffer.data = null
+                        copy
                     }
-                    val timeUs = inputBuffer.timeUs
                     inputBuffer.clear()
-                    // Take the peeked sample from the stream without copying it again.
-                    readSource(formatHolder, skipBuffer, SampleStream.FLAG_OMIT_SAMPLE_DATA)
-                    skipBuffer.clear()
                     val durationUs = readDurationUs(bytes)
                     val cues = listOf(EncodedCues(bytes, timeUs))
                     when {
                         // Merge-mode samples always carry their duration; one without is skipped.
                         durationUs == null -> Unit
-                        fits -> if (track.timeline.add(timeUs, durationUs, cues) != null) track.bytes += size
-                        // Oversized and not ended yet: it replaces the one held before, if any.
+                        fits -> if (track.timeline.add(timeUs, durationUs, cues) != null) track.bytes += bytes.size.toLong() + CUE_OVERHEAD_BYTES
+                        // Oversized and not ended yet: held outside the budget until it ends or the next is due.
                         timeUs + durationUs > positionUs - offsetUs -> {
-                            oversized?.let { (holder, entry) -> holder.timeline.remove(entry) }
                             oversized = track.timeline.add(timeUs, durationUs, cues)?.let { track to it }
                         }
                     }
@@ -266,11 +270,26 @@ class ShiftedTextRenderer(
                 }
                 C.RESULT_FORMAT_READ -> Unit
                 else -> {
-                    inputBuffer.clear()
+                    probeBuffer.clear()
                     return
                 }
             }
         }
+    }
+
+    /**
+     * Reads the next queued sample's encoded byte length without allocating its payload:
+     * [probeBuffer] disables buffer replacement, so `ensureSpaceForWrite(size)` throws
+     * [DecoderInputBuffer.InsufficientCapacityException] with `requiredCapacity == size` before
+     * any array is allocated or the stream advances.
+     */
+    private fun peekSampleSizeBytes(): Int = try {
+        readSource(formatHolder, probeBuffer, SampleStream.FLAG_PEEK)
+        0
+    } catch (e: DecoderInputBuffer.InsufficientCapacityException) {
+        e.requiredCapacity
+    } finally {
+        probeBuffer.clear()
     }
 
     /**
@@ -336,12 +355,20 @@ class ShiftedTextRenderer(
         }
     }
 
-    private fun dropOversizedIfEnded(positionUs: Long) {
+    private fun dropOversized() {
         val (track, entry) = oversized ?: return
-        if (entry.endUs <= positionUs - offsetUs) {
-            track.timeline.remove(entry)
-            oversized = null
+        track.timeline.remove(entry)
+        oversized = null
+        if (entry in lastOutput) {
+            entry.cues.forEach { it.decoded = null }
+            lastOutput = lastOutput - entry
+            outputStale = true
         }
+    }
+
+    private fun dropOversizedIfEnded(positionUs: Long) {
+        val (_, entry) = oversized ?: return
+        if (entry.endUs <= positionUs - offsetUs) dropOversized()
     }
 
     /** Samples decoded so far; each is decoded when it comes on screen, never while read ahead. */
@@ -367,6 +394,7 @@ class ShiftedTextRenderer(
     }
 
     private fun output(active: List<ShiftedCueTimeline.Entry<EncodedCues>>, rendererTimeUs: Long) {
+        outputStale = false
         // Decoded cues live only while on screen.
         lastOutput.filter { it !in active }.forEach { entry -> entry.cues.forEach { it.decoded = null } }
         lastOutput = active

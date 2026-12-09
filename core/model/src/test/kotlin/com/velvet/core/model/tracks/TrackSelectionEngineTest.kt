@@ -200,6 +200,12 @@ class TrackSelectionEngineTest {
             memory = TitleTrackMemory(AudioMemory("en", EAC3, 6, "Alternate mix", role = AudioRole.STANDARD, ordinal = 0)),
         ),
         AudioCase(
+            "missing remembered label earns nothing: an unlabeled 5.1 track never beats the remembered stereo track that gained a label",
+            listOf(audio(0, "en", PASSTHROUGH, channels = 6, codec = EAC3), audio(1, "en", PASSTHROUGH, channels = 2, codec = AC3, label = "Stereo")),
+            pick(1),
+            memory = TitleTrackMemory(AudioMemory("en", AC3, 2, null, role = AudioRole.STANDARD, ordinal = 1)),
+        ),
+        AudioCase(
             "a remembered pt-BR pick matches pt-BR before position, not pt-PT",
             listOf(audio(0, "pt-PT", codec = AC3), audio(1, "pt-BR", codec = AC3)),
             pick(1),
@@ -372,6 +378,13 @@ class TrackSelectionEngineTest {
             listOf(sub(0, "en", label = "English"), sub(1, "en", label = "English", external = true)),
             subPick(1),
             memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = "English", external = true)),
+        ),
+        TextCase(
+            "missing remembered subtitle label earns nothing: an unlabeled addon track never beats the remembered embedded track that gained a label",
+            "ja",
+            listOf(sub(0, "en", external = true), sub(1, "en", label = "English", external = false)),
+            subPick(1),
+            memory = TitleTrackMemory(subtitle = SubtitleMemory.Track("en", forced = false, hearingImpaired = false, label = null, external = false, ordinal = 1)),
         ),
         TextCase(
             "a remembered normal subtitle never comes back as commentary",
