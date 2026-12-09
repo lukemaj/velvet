@@ -155,7 +155,15 @@ class DetailsState(
             Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
                 sourceIndex = i
                 pickedHere = true
-                sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
+                sources.getOrNull(i)?.let {
+                    remembering = true
+                    try {
+                        data.sourcePicks.remember(titleId, it.pick)
+                        selfPickChange = data.sourcePicks.changes.value
+                    } finally {
+                        remembering = false
+                    }
+                }
                 closeSheet()
             }),
         ),
@@ -167,6 +175,8 @@ class DetailsState(
     // The source shown was picked in this screen's sheet, for the sources now loaded. Not one
     // remembered from before, and not one the ranking chose.
     private var pickedHere = false
+    private var remembering = false
+    private var selfPickChange = -1
 
     // Loads the sources of the episode Play starts (or of the movie). They come from every
     // addon and can take seconds; the page does not wait for them.
@@ -174,6 +184,7 @@ class DetailsState(
         sourcesJob?.cancel()
         sourcesLoaded = false
         pickedHere = false
+        selfPickChange = -1
         val cur = current
         sourcesJob = scope.launch {
             val found = data.titles.sources(titleId, cur?.first, cur?.second)
@@ -183,13 +194,16 @@ class DetailsState(
             // The viewer's own choice for this title, else the best picture and sound. It is read
             // now and again whenever it changes: this screen stays open under the player, and a
             // source chosen there is the one the label names and Play starts with.
-            data.sourcePicks.changes.collect {
-                sourceIndex = chooseSource(
-                    sources,
-                    data.sourcePicks.pickFor(titleId),
-                    runtimeMs,
-                    originalLanguage = details?.title?.originalLanguage,
-                )
+            data.sourcePicks.changes.collect { change ->
+                if (!remembering && change != selfPickChange) {
+                    sourceIndex = chooseSource(
+                        sources,
+                        data.sourcePicks.pickFor(titleId),
+                        runtimeMs,
+                        originalLanguage = details?.title?.originalLanguage,
+                    )
+                    pickedHere = false
+                }
                 sourcesLoaded = true
             }
         }
