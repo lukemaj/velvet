@@ -11,22 +11,31 @@ package com.velvet.player
  * stalled audio start from hiding video indefinitely.
  */
 internal class StartupVideoGate {
-    enum class Reason { AUDIO_PLAYOUT_STARTED, NO_AUDIO_TRACK, TIMEOUT }
+    enum class Reason { AUDIO_PLAYOUT_STARTED, NO_AUDIO_TRACK, PAUSED, TIMEOUT }
 
     var revealed: Boolean = false
         private set
     private var audioExpected: Boolean = true
     private var framesRendered: Int = 0
+    private var paused: Boolean = false
 
     fun reset() {
         revealed = false
         audioExpected = true
         framesRendered = 0
+        paused = false
+    }
+
+    /** Startup while paused: no audio will play, so the first rendered frame is what the viewer should see. */
+    fun onPausedStartup(): Reason? {
+        paused = true
+        return if (framesRendered >= 1) reveal(Reason.PAUSED) else null
     }
 
     /** Returns the reveal reason when this frame should end the hidden startup. */
     fun onFrameRendered(): Reason? {
         framesRendered++
+        if (paused) return reveal(Reason.PAUSED)
         return if (!audioExpected && framesRendered >= 2) reveal(Reason.NO_AUDIO_TRACK) else null
     }
 

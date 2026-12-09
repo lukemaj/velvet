@@ -87,4 +87,16 @@ class StartupVideoGateTest {
         assertEquals(FreezeKind.INTERVAL_START_EDGE, snap.freezes[0].kind)
         assertEquals(200.0, snap.freezes[0].durationMs, 0.1)
     }
+
+    @Test
+    fun aPausedStartupRevealsAtTheFirstFrame() {
+        val gate = StartupVideoGate()
+        gate.reset()
+        org.junit.Assert.assertNull(gate.onPausedStartup())
+        assertEquals(StartupVideoGate.Reason.PAUSED, gate.onFrameRendered())
+        val already = StartupVideoGate()
+        already.reset()
+        org.junit.Assert.assertNull(already.onFrameRendered())
+        assertEquals("a frame already on the surface is revealed at once", StartupVideoGate.Reason.PAUSED, already.onPausedStartup())
+    }
 }
