@@ -221,23 +221,40 @@ fun SourceOption.sameStableIdentityAs(other: SourceOption): Boolean =
 
 /**
  * Finds the counterpart of [wanted] in [fresh]:
- * 1. Exact stream match (same URL/headers or torrent fingerprint) if still present.
- * 2. Stable non-URL identity match (for rotated direct URLs).
- * 3. Normal source ranking when the original source is gone.
+ * 1. Exclude rows in [fresh] that exactly match a different row of [previous]
+ *    (unchanged siblings still present in the refreshed list).
+ * 2. Exact stream match (same URL/headers or torrent fingerprint) of [wanted].
+ * 3. Stable non-URL identity match (for rotated direct URLs).
+ * 4. Normal source ranking across all of [fresh] when the original source is gone.
  */
 fun matchRefreshedSourceIndex(
     wanted: SourceOption,
     fresh: List<SourceOption>,
     runtimeMs: Long,
+    previous: List<SourceOption> = emptyList(),
 ): Int {
     if (fresh.isEmpty()) return -1
     val exactStream = wanted.stream?.let(::sourceFingerprint)
-    if (exactStream != null) {
-        val byExact = fresh.indexOfFirst { it.stream?.let(::sourceFingerprint) == exactStream }
-        if (byExact >= 0) return byExact
+    val siblingStreams = if (previous.isEmpty()) {
+        emptySet()
+    } else {
+        previous.mapNotNullTo(HashSet(previous.size)) { it.stream?.let(::sourceFingerprint) }
+            .apply { if (exactStream != null) remove(exactStream) }
     }
-    val byStable = fresh.indexOfFirst { it.sameStableIdentityAs(wanted) }
-    if (byStable >= 0) return byStable
+    val candidates = if (siblingStreams.isEmpty()) {
+        fresh.indices.toList()
+    } else {
+        fresh.indices.filter { idx ->
+            val fp = fresh[idx].stream?.let(::sourceFingerprint)
+            fp == null || fp !in siblingStreams
+        }
+    }
+    if (exactStream != null) {
+        val byExact = candidates.firstOrNull { fresh[it].stream?.let(::sourceFingerprint) == exactStream }
+        if (byExact != null) return byExact
+    }
+    val byStable = candidates.firstOrNull { fresh[it].sameStableIdentityAs(wanted) }
+    if (byStable != null) return byStable
     return defaultSourceIndex(fresh, runtimeMs)
 }
 
