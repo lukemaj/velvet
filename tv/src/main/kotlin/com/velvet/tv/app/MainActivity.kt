@@ -35,6 +35,8 @@ import com.velvet.feature.account.SignInScreen
 import com.velvet.feature.account.SignInState
 import com.velvet.feature.account.TextEntryScreen
 import com.velvet.feature.account.TextEntryState
+import com.velvet.feature.account.TrackSettingsScreen
+import com.velvet.feature.account.TrackSettingsState
 import com.velvet.feature.account.TraktConnectScreen
 import com.velvet.feature.account.TraktConnectState
 import com.velvet.feature.account.TraktListsScreen
@@ -84,7 +86,8 @@ class MainActivity : ComponentActivity() {
             }
             navigator = AppNavigator(
                 data, PlaybackDeps(applicationContext, { graph.demoResumeRows }, serverConfig = { null }, background = graph.background),
-                activityJob, knowsTitle = { FakeCatalog.title(it) != null },
+                activityJob, version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
+                knowsTitle = { FakeCatalog.title(it) != null },
             )
             if (intent?.getBooleanExtra(EXTRA_PUBLISH_WATCH_NEXT, false) == true) {
                 // Synthetic titles stay off the launcher unless a test asks for them.
@@ -140,7 +143,8 @@ class MainActivity : ComponentActivity() {
                     if (event.eventTime - lastRepeatAt < HELD_KEY_INTERVAL_MS) return true
                 }
                 lastRepeatAt = event.eventTime
-                handledDown = navigator.onKey(key)
+                val heldForMs = if (event.repeatCount > 0) (event.eventTime - event.downTime).coerceAtLeast(0L) else 0L
+                handledDown = navigator.onKey(key, event.repeatCount, heldForMs)
                 return handledDown || super.dispatchKeyEvent(event)
             }
             KeyEvent.ACTION_UP -> return handledDown || super.dispatchKeyEvent(event)
@@ -219,6 +223,7 @@ private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
                 is TextEntryState -> TextEntryScreen(state)
                 is AboutState -> AboutScreen(state)
                 is TraktListsState -> TraktListsScreen(state)
+                is TrackSettingsState -> TrackSettingsScreen(state)
                 else -> Box(Modifier.fillMaxSize())
             }
         }

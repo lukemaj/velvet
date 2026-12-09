@@ -11,6 +11,7 @@ import com.velvet.core.model.skip.SkipSource.ANI_SKIP
 import com.velvet.core.model.skip.SkipSource.INTRO_DB
 import com.velvet.core.model.skip.SkipSource.THE_INTRO_DB
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -140,6 +141,7 @@ class SkipSegmentRepositoryTest {
         assertEquals(setOf(THE_INTRO_DB, INTRO_DB, ANI_SKIP), started.toSet())
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun aSlowSourceTimesOutAndTheOthersStillCount() = runTest {
         val hanging = object : SkipSegmentSource {

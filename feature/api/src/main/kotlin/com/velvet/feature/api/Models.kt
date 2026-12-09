@@ -1,6 +1,8 @@
 package com.velvet.feature.api
 
+import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.tracks.PlayerTracks
 
 enum class TitleKind(val label: String) { Movie("Movie"), Series("Series") }
 
@@ -150,6 +152,16 @@ data class PlaybackItem(
     val skipSegments: List<SkipSegment>,
     /** Why nothing here can play yet, in words for the viewer. Null when playback can start. */
     val problem: String? = null,
+    /** Video id used for subtitle offsets and skip queries (movie id or episode id). */
+    val videoId: String = title.id,
+    /** IMDb id for skip-segment lookups (e.g. `tt1234567`). Null when the title has none. */
+    val imdbId: String? = null,
+    /** MyAnimeList id for AniSkip lookups. Null when unknown. */
+    val malId: Long? = null,
+    /** External addon subtitles loaded beside the stream. */
+    val externalSubtitles: List<ExternalSubtitle> = emptyList(),
+    /** Synthetic live tracks for preview/demo playback when there is no real stream behind it. */
+    val previewTracks: PlayerTracks? = null,
 )
 
 data class SearchResults(

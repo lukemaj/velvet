@@ -39,6 +39,13 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.SubtitleView
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.zIndex
+import com.velvet.ui.ListRow
+import com.velvet.ui.Motion
+import com.velvet.ui.insetLine
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.formatRuntime
 import com.velvet.ui.Art
@@ -75,6 +82,9 @@ fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
         }
         val engine = state.engine ?: return@Box
         KeepScreenOn(engine.playing)
+        LaunchedEffect(engine, engine.tracks, engine.measuredDurationMs) {
+            state.syncPlaybackMetadata()
+        }
         val video = engine.video
         if (video != null) {
             VideoSurface(video)
@@ -92,6 +102,34 @@ fun PlayerScreen(state: PlayerState, modifier: Modifier = Modifier) {
         }
         AnimatedVisibility(state.hudVisible, enter = fadeIn(tween(250)), exit = fadeOut(tween(250))) {
             Hud(state, item, engine)
+        }
+        // Standalone Skip pill when the HUD is hidden: focusable with one press, auto-hides unless focused.
+        val standaloneSegment = state.segment
+        val showStandaloneSkip = !state.hudVisible && state.skipPromptVisible && standaloneSegment != null
+        AnimatedVisibility(
+            visible = showStandaloneSkip,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 96.px).zIndex(30f),
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(200)),
+        ) {
+            val label = standaloneSegment?.label ?: "Skip"
+            if (state.skipPromptFocused) {
+                WhitePill(
+                    label, VIcon.Skip, focused = true,
+                    height = 84, textSize = 32, iconSize = 32,
+                    padding = PaddingValues(start = 32.px, end = 40.px),
+                    scale = 1.08f, origin = TransformOrigin(1f, 0.5f),
+                )
+            } else {
+                GlassButton(
+                    focused = false, height = 84,
+                    padding = PaddingValues(start = 32.px, end = 40.px),
+                    rest = VelvetColors.Menu,
+                ) { ink ->
+                    VelvetIcon(VIcon.Skip, 32, tint = ink)
+                    VText(label, 30, weight = 700, color = ink, maxLines = 1)
+                }
+            }
         }
     }
 }
@@ -179,7 +217,7 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
         TopLine(state, item, engine)
 
         val segment = state.segment
-        val skipAlpha = animateFloatAsState(if (segment != null && !state.menu.isOpen) 1f else 0f, tween(200), label = "skip")
+        val skipAlpha = animateFloatAsState(if (segment != null && !state.menu.isOpen && !state.timingOpen) 1f else 0f, tween(200), label = "skip")
         val skipPresent by remember { derivedStateOf { skipAlpha.value > 0f } }
         if (segment != null || skipPresent) {
             val skipFocused by focus.focusedState(SKIP, 0)
@@ -201,8 +239,70 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
 
         PlayState(state, engine, Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 206.px))
 
-        Timeline(state, item, engine)
+        Timeline(state, engine)
         PopupMenu(state.menu, focus, width = 620, Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 292.px))
+        SubtitleTimingPanel(state, Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 292.px))
+    }
+}
+
+@Composable
+private fun SubtitleTimingPanel(state: PlayerState, modifier: Modifier = Modifier) {
+    AnimatedVisibility(
+        visible = state.timingOpen,
+        modifier = modifier.zIndex(40f),
+        enter = fadeIn(tween(180)) + slideInVertically(tween(180, easing = Motion.Ease)) { it / 12 },
+        exit = fadeOut(tween(180)) + slideOutVertically(tween(180, easing = Motion.Ease)) { it / 12 },
+    ) {
+        val offset = state.subtitleOffsetMs
+        val directionHint = when {
+            offset > 0L -> "Subtitles later"
+            offset < 0L -> "Subtitles earlier"
+            else -> "In sync"
+        }
+        Column(
+            Modifier
+                .width(620.px)
+                .drawBehind {
+                    val r = 30.px.toPx()
+                    drawRoundRect(VelvetColors.Menu, cornerRadius = CornerRadius(r, r))
+                    insetLine(r)
+                }
+                .padding(start = 14.px, end = 14.px, top = 26.px, bottom = 18.px),
+        ) {
+            VText("Subtitle timing", 28, Modifier.padding(start = 20.px, end = 20.px, bottom = 6.px), weight = 700)
+            VText(
+                directionHint, 21,
+                Modifier.padding(start = 20.px, end = 20.px, bottom = 14.px),
+                color = VelvetColors.Dim, maxLines = 1,
+            )
+
+            val stepperFocused by state.focus.focusedState(TIMING, 0)
+            ListRow(
+                stepperFocused, minHeight = 96, corner = 20, scale = 1.03f, paddingH = 24,
+                modifier = Modifier.zoneItem(state.focus, TIMING, 0, "Offset", formatSubtitleOffset(offset)),
+            ) { ink, dim, _ ->
+                VText("− 100 ms", 24, weight = 600, color = dim, maxLines = 1)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    VText(formatSubtitleOffset(offset), 36, weight = 700, color = ink, tabularNumbers = true, maxLines = 1)
+                }
+                VText("+ 100 ms", 24, weight = 600, color = dim, maxLines = 1)
+            }
+
+            val resetFocused by state.focus.focusedState(TIMING, 1)
+            ListRow(
+                resetFocused, minHeight = 80, corner = 20, scale = 1.03f, paddingH = 24,
+                modifier = Modifier.padding(top = 8.px).zoneItem(state.focus, TIMING, 1, "Reset timing"),
+            ) { ink, dim, _ ->
+                VText("Reset", 26, Modifier.weight(1f), weight = 700, color = ink, maxLines = 1)
+                VText("0.0 s", 22, weight = 600, color = dim, tabularNumbers = true, maxLines = 1)
+            }
+
+            VText(
+                "Left / Right to adjust · Hold for faster · Back to close", 19,
+                Modifier.padding(start = 20.px, end = 20.px, top = 12.px),
+                color = VelvetColors.Dim, maxLines = 1,
+            )
+        }
     }
 }
 
@@ -244,7 +344,7 @@ private fun TopLine(state: PlayerState, item: PlaybackItem, engine: PlayerEngine
                 if (source.dynamicRange.isNotBlank()) Chip(source.dynamicRange, large = true)
                 // The badge warns that a lossless track the TV cannot pass through is being
                 // decoded. Formats that are always decoded, such as AAC, get no warning.
-                val pcm = source.decodesToPcm && (engine.decodingToPcm ?: (state.audioIndex == 0))
+                val pcm = source.decodesToPcm && (engine.decodingToPcm ?: (engine.tracks.selectedAudioIndex <= 0))
                 if (pcm) {
                     val (label, why) = pcmBadge(source)
                     Chip("", large = true, borderColor = VelvetColors.Amber) {
@@ -268,7 +368,7 @@ private fun Option(label: String, icon: VIcon, index: Int, state: PlayerState) {
 }
 
 @Composable
-private fun BoxScope.Timeline(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
+private fun BoxScope.Timeline(state: PlayerState, engine: PlayerEngine) {
     val remaining = (state.durationMs - state.shownPositionMs).coerceAtLeast(0L)
     val focused by state.focus.focusedState(TIMELINE, 0)
     val p by focusProgress(focused)
@@ -283,7 +383,7 @@ private fun BoxScope.Timeline(state: PlayerState, item: PlaybackItem, engine: Pl
                 val r = CornerRadius(size.height / 2)
                 drawRoundRect(VelvetColors.white(0.26f), cornerRadius = r)
                 engine.bufferedMs()?.let { drawRoundRect(VelvetColors.white(0.3f), size = Size(size.width * (it / duration).coerceIn(0f, 1f), size.height), cornerRadius = r) }
-                item.skipSegments.forEach { s ->
+                state.skipSegments.forEach { s ->
                     val x = size.width * (s.startMs / duration).coerceIn(0f, 1f)
                     val w = size.width * ((s.endMs - s.startMs) / duration).coerceIn(0f, 1f)
                     drawRoundRect(VelvetColors.white(0.5f), Offset(x, -4.px.toPx()), Size(w, 16.px.toPx()), r)

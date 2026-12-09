@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,6 +20,10 @@ import com.velvet.core.data.AccountRepository
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.TraktClientCredentials
+import com.velvet.core.model.tracks.TrackPreferences
+import com.velvet.feature.api.InMemoryTrackPreferencesRepository
+import com.velvet.feature.api.TrackPreferencesRepository
+import com.velvet.ui.ColumnScroll
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.ListRow
 import com.velvet.ui.MenuHost
@@ -51,9 +58,10 @@ fun serverStatus(reachable: Boolean, httpStatus: Int?, cacheSizeBytes: Long?): S
 }
 
 class SettingsState(
-    private val account: AccountRepository,
+    private val account: AccountRepository?,
     private val nav: AccountNavigator,
     private val scope: CoroutineScope,
+    private val trackPreferences: TrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
 ) : KeyTarget {
     var state by mutableStateOf(AccountState())
         private set
@@ -61,25 +69,36 @@ class SettingsState(
         private set
     var serverStatus by mutableStateOf("")
         private set
+    var trackPrefs by mutableStateOf(trackPreferences.preferences.value)
+        private set
+    val listState = LazyListState()
 
     val rows: List<SettingRow>
-        get() = listOf(
-            SettingRow("Stremio account", state.stremioUser?.email ?: if (state.stremioSignedIn) "Signed in" else "Not signed in", "Sign out") { confirmSignOut() },
-            SettingRow("Streaming server", serverUrl ?: "Not set. Sources that need it cannot play", "Change") { editServer() },
-            SettingRow("Test connection", serverStatus.ifEmpty { "Checks that Velvet can reach the streaming server" }, "Test") { testServer() },
-            when {
-                state.traktConnected -> SettingRow("Trakt", "Connected. Plays are scrobbled and the watchlist syncs", "Disconnect") { disconnectTrakt() }
-                state.traktCredentialsConfigured -> SettingRow("Trakt", "App keys saved. Not connected yet", "Connect") { nav.openTraktConnect() }
-                else -> SettingRow("Trakt", "Needs the client ID and secret of your own Trakt API app", "Set up") { enterTraktKeys() }
-            },
-        ) + listOfNotNull(
-            // Saved keys can be wrong; they stay changeable whether or not a connection worked.
-            SettingRow("Trakt app keys", "Replace the client ID and secret", "Change") { enterTraktKeys() }.takeIf { state.traktCredentialsConfigured },
-            SettingRow("Trakt lists on Home", "Choose which of your personal lists become rows", "Choose") { nav.openTraktLists() }.takeIf { state.traktConnected },
-        ) + listOf(
-            SettingRow("Addons", "${state.installedAddonsCount} from your Stremio account", "View") { nav.openAddons() },
-            SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
-        )
+        get() = if (account == null) {
+            listOf(
+                SettingRow("Audio and subtitles", LanguageCatalog.summary(trackPrefs), "Edit") { nav.openTrackSettings() },
+                SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
+            )
+        } else {
+            listOf(
+                SettingRow("Stremio account", state.stremioUser?.email ?: if (state.stremioSignedIn) "Signed in" else "Not signed in", "Sign out") { confirmSignOut() },
+                SettingRow("Streaming server", serverUrl ?: "Not set. Sources that need it cannot play", "Change") { editServer() },
+                SettingRow("Test connection", serverStatus.ifEmpty { "Checks that Velvet can reach the streaming server" }, "Test") { testServer() },
+                when {
+                    state.traktConnected -> SettingRow("Trakt", "Connected. Plays are scrobbled and the watchlist syncs", "Disconnect") { disconnectTrakt() }
+                    state.traktCredentialsConfigured -> SettingRow("Trakt", "App keys saved. Not connected yet", "Connect") { nav.openTraktConnect() }
+                    else -> SettingRow("Trakt", "Needs the client ID and secret of your own Trakt API app", "Set up") { enterTraktKeys() }
+                },
+            ) + listOfNotNull(
+                // Saved keys can be wrong; they stay changeable whether or not a connection worked.
+                SettingRow("Trakt app keys", "Replace the client ID and secret", "Change") { enterTraktKeys() }.takeIf { state.traktCredentialsConfigured },
+                SettingRow("Trakt lists on Home", "Choose which of your personal lists become rows", "Choose") { nav.openTraktLists() }.takeIf { state.traktConnected },
+            ) + listOf(
+                SettingRow("Audio and subtitles", LanguageCatalog.summary(trackPrefs), "Edit") { nav.openTrackSettings() },
+                SettingRow("Addons", "${state.installedAddonsCount} from your Stremio account", "View") { nav.openAddons() },
+                SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
+            )
+        }
 
     // Declared before `focus`; it only asks for focus once a menu opens.
     val menu: MenuHost = MenuHost { focus }
@@ -94,15 +113,20 @@ class SettingsState(
     )
 
     init {
-        scope.launch {
-            account.observeAccountState().collect {
-                state = it
-                // Rows come and go with the account's state (Trakt connected or not). Focus
-                // that pointed past the last row moves onto it.
-                if (focus.zoneId == ROWS && focus.index > rows.lastIndex) focus.focus(ROWS, rows.lastIndex)
+        if (account != null) {
+            scope.launch {
+                account.observeAccountState().collect {
+                    state = it
+                    // Rows come and go with the account's state (Trakt connected or not). Focus
+                    // that pointed past the last row moves onto it.
+                    if (focus.zoneId == ROWS && focus.index > rows.lastIndex) focus.focus(ROWS, rows.lastIndex)
+                }
             }
+            scope.launch { serverUrl = runCatching { account.getRemoteServerConfig()?.baseUrl }.getOrNull() }
         }
-        scope.launch { serverUrl = runCatching { account.getRemoteServerConfig()?.baseUrl }.getOrNull() }
+        scope.launch {
+            trackPreferences.preferences.collect { trackPrefs = it }
+        }
     }
 
     /** Signing out removes the account's data from this TV, so it asks first. Cancel is the default. */
@@ -120,6 +144,7 @@ class SettingsState(
     private fun signOut() = nav.signOut()
 
     private fun editServer() {
+        val repo = account ?: return
         nav.openTextEntry(
             TextEntrySpec(
                 "Streaming server address", "The address of your Stremio streaming server, for example http://server.local:11470",
@@ -130,7 +155,7 @@ class SettingsState(
                     nav.message("That is not a valid http or https address")
                 } else {
                     scope.launch {
-                        if (runCatching { account.setRemoteServerConfig(config) }.isFailure) {
+                        if (runCatching { repo.setRemoteServerConfig(config) }.isFailure) {
                             return@launch nav.message("The server address could not be saved")
                         }
                         serverUrl = config.baseUrl
@@ -143,8 +168,9 @@ class SettingsState(
     }
 
     private fun testServer() {
+        val repo = account ?: return
         scope.launch {
-            val config = runCatching { account.getRemoteServerConfig() }.getOrElse {
+            val config = runCatching { repo.getRemoteServerConfig() }.getOrElse {
                 serverStatus = "The saved address could not be read"
                 return@launch
             }
@@ -153,18 +179,19 @@ class SettingsState(
                 return@launch
             }
             serverStatus = "Testing…"
-            val health = runCatching { account.probeRemoteServer(config) }.getOrNull()
+            val health = runCatching { repo.probeRemoteServer(config) }.getOrNull()
             serverStatus = serverStatus(health?.reachable == true, health?.httpStatus, health?.cacheSizeBytes)
         }
     }
 
     private fun enterTraktKeys() {
+        val repo = account ?: return
         nav.openTextEntry(
             TextEntrySpec("Trakt client ID", "From your own app at trakt.tv/oauth/applications. Velvet ships no shared key.") { id ->
                 nav.openTextEntry(
                     TextEntrySpec("Trakt client secret", "From the same Trakt app", kind = TextEntrySpec.Kind.Password) { secret ->
                         scope.launch {
-                            val saved = runCatching { account.configureTraktCredentials(TraktClientCredentials(id, secret)) }.isSuccess
+                            val saved = runCatching { repo.configureTraktCredentials(TraktClientCredentials(id, secret)) }.isSuccess
                             if (saved) nav.openTraktConnect() else nav.message("Those Trakt keys could not be saved")
                         }
                     },
@@ -174,10 +201,11 @@ class SettingsState(
     }
 
     private fun disconnectTrakt() {
+        val repo = account ?: return
         scope.launch {
             // Only what really happened is announced: a disconnect that could not be written
             // down leaves Trakt connected.
-            val done = runCatching { account.disconnectTrakt() }.isSuccess
+            val done = runCatching { repo.disconnectTrakt() }.isSuccess
             nav.message(if (done) "Trakt disconnected" else "Could not disconnect Trakt")
         }
     }
@@ -192,22 +220,28 @@ class SettingsState(
     }
 }
 
+private const val SETTINGS_VISIBLE = 7
+
 @Composable
 fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         Column(Modifier.padding(start = 60.px, top = 190.px).width(1240.px)) {
             VText("Settings", 30, Modifier.padding(start = 20.px, bottom = 14.px), weight = 700, letterSpacingEm = -0.01f)
-            state.rows.forEachIndexed { i, row ->
-                val focused by state.focus.focusedState(ROWS, i)
-                ListRow(
-                    focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
-                    modifier = Modifier.padding(top = 6.px).zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
-                ) { ink, dim, _ ->
-                    Column(Modifier.weight(1f)) {
-                        VText(row.label, 28, weight = 700, color = ink, maxLines = 1)
-                        VText(row.value, 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
+            ColumnScroll(state.focus, ROWS, state.listState, pitch = 114, visible = SETTINGS_VISIBLE)
+            LazyColumn(Modifier.height((114 * SETTINGS_VISIBLE).px), state = state.listState, userScrollEnabled = false) {
+                items(state.rows.size) { i ->
+                    val row = state.rows[i]
+                    val focused by state.focus.focusedState(ROWS, i)
+                    ListRow(
+                        focused, minHeight = 108, corner = 22, scale = 1.02f, paddingH = 22,
+                        modifier = Modifier.padding(top = 6.px).height(108.px).zoneItem(state.focus, ROWS, i, "${row.label}, ${row.action}", row.value),
+                    ) { ink, dim, _ ->
+                        Column(Modifier.weight(1f)) {
+                            VText(row.label, 28, weight = 700, color = ink, maxLines = 1)
+                            VText(row.value, 22, Modifier.padding(top = 6.px), color = dim, maxLines = 1)
+                        }
+                        VText(row.action, 24, Modifier.padding(start = 20.px), weight = 600, color = dim, maxLines = 1)
                     }
-                    VText(row.action, 24, Modifier.padding(start = 20.px), weight = 600, color = dim, maxLines = 1)
                 }
             }
         }

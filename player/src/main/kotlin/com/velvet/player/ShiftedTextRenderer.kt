@@ -182,6 +182,7 @@ class ShiftedTextRenderer(
     // item so turning a track back on shows its earlier cues at once.
     override fun onDisabled() {
         inputEnded = false
+        dropOversized()
         output(emptyList(), lastPositionUs.takeIf { it != C.TIME_UNSET } ?: 0L)
         lastPositionUs = C.TIME_UNSET
         current = null

@@ -11,15 +11,33 @@ import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
 import com.velvet.core.data.DefaultVelvetDataClient
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.tracks.AudioMemory
+import com.velvet.core.model.tracks.SubtitleMemory
+import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.TrackPreferences
 import com.velvet.core.storage.PlaybackResumeDao
+import com.velvet.core.storage.TrackPreferencesStorage
+import com.velvet.core.storage.data.SubtitleOffsetStore
+import com.velvet.core.storage.data.TitleTrackMemoryStore
+import com.velvet.core.stremio.skip.SkipSegmentRepository
 import com.velvet.fake.GeneratedArtFetcher
+import com.velvet.feature.api.InMemorySubtitleOffsetRepository
+import com.velvet.feature.api.InMemoryTrackMemoryRepository
+import com.velvet.feature.api.SkipSegmentLoader
 import com.velvet.feature.api.SourcePicks
 import com.velvet.feature.api.SourcePick
+import com.velvet.feature.api.SubtitleOffsetRepository
+import com.velvet.feature.api.TrackMemoryRepository
+import com.velvet.feature.api.TrackPreferencesRepository
 import com.velvet.tv.app.data.ResumeStorage
 import com.velvet.tv.app.data.ResumeTables
 import com.velvet.tv.app.data.TemporaryResumeRows
 import com.velvet.tv.app.data.AccountOwner
 import com.velvet.tv.app.data.RealData
+import com.velvet.tv.app.data.toUiSkipSegment
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,11 +74,43 @@ class AppGraph(context: Context) {
     val client: DefaultVelvetDataClient by lazy { DefaultVelvetDataClient.create(context) }
     private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val watchNext = WatchNextPublisher(context)
+    private val trackPreferencesStorage by lazy { TrackPreferencesStorage(context) }
+    val trackPreferences: TrackPreferencesRepository by lazy {
+        object : TrackPreferencesRepository {
+            override val preferences: StateFlow<TrackPreferences> get() = trackPreferencesStorage.preferences
+            override fun update(transform: (TrackPreferences) -> TrackPreferences): TrackPreferences =
+                trackPreferencesStorage.update(transform)
+        }
+    }
+    private val trackMemory: TrackMemoryRepository by lazy {
+        GuardedTrackMemoryRepository(
+            stored = client.titleTrackMemoryStore,
+            open = { real.localStoresOpen },
+            session = { real.sessionNumber },
+        )
+    }
+    private val subtitleOffsets: SubtitleOffsetRepository by lazy {
+        GuardedSubtitleOffsetRepository(
+            stored = client.subtitleOffsetStore,
+            open = { real.localStoresOpen },
+            session = { real.sessionNumber },
+        )
+    }
+    private val skipSegmentRepository by lazy { SkipSegmentRepository.withPublicSources(OkHttpClient()) }
+    private val skipSegments = SkipSegmentLoader { query ->
+        withContext(Dispatchers.IO) {
+            skipSegmentRepository.load(query).segments.mapNotNull { it.toUiSkipSegment(query.durationMs) }
+        }
+    }
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
-            local = { wipeLocalData(sourcePicks, resumeTables, resume, watchNext) },
+            local = { wipeLocalData(sourcePicks, resumeTables, resume, watchNext, client.titleTrackMemoryStore, client.subtitleOffsetStore) },
             owner = StoredAccountOwner(context),
+            trackPreferences = trackPreferences,
+            trackMemory = trackMemory,
+            subtitleOffsets = subtitleOffsets,
+            skipSegments = skipSegments,
         ).also { real ->
             // The launcher's Watch Next row follows the account: emptied while none is known,
             // and brought up to date when it has synced and whenever playback pauses or ends.
@@ -76,11 +126,85 @@ class AppGraph(context: Context) {
  * to. True only when all three are gone; then, and only then, the TV may be
  * recorded as holding the next owner's data.
  */
-suspend fun wipeLocalData(picks: StoredSourcePicks, tables: ResumeTables, resume: ResumeStorage, watchNext: WatchNextPublisher): Boolean {
+suspend fun wipeLocalData(
+    picks: StoredSourcePicks,
+    tables: ResumeTables,
+    resume: ResumeStorage,
+    watchNext: WatchNextPublisher,
+    trackMemory: TitleTrackMemoryStore? = null,
+    subtitleOffsets: SubtitleOffsetStore? = null,
+): Boolean {
     val picksGone = picks.clear()
     val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
     val cardsGone = watchNext.clear()
-    return picksGone && positionsGone && cardsGone
+    val memoryGone = trackMemory == null || runCatching { trackMemory.clear() }.isSuccess
+    val offsetsGone = subtitleOffsets == null || runCatching { subtitleOffsets.clear() }.isSuccess
+    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone
+}
+
+/**
+ * Per-title track memory guarded by the account boundary: reads/writes Room while the signed-in
+ * account's stores are open, and falls back to an in-memory session map otherwise.
+ */
+private class GuardedTrackMemoryRepository(
+    private val stored: TitleTrackMemoryStore,
+    private val open: () -> Boolean,
+    private val session: () -> Int,
+) : TrackMemoryRepository {
+    private var temporary = InMemoryTrackMemoryRepository()
+    private var temporarySession = Int.MIN_VALUE
+
+    @Synchronized
+    private fun unsaved(): InMemoryTrackMemoryRepository {
+        val now = session()
+        if (now != temporarySession) {
+            temporary = InMemoryTrackMemoryRepository()
+            temporarySession = now
+        }
+        return temporary
+    }
+
+    override suspend fun get(titleId: String): TitleTrackMemory? = withContext(Dispatchers.IO) {
+        if (open()) stored.get(titleId) else unsaved().get(titleId)
+    }
+
+    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) = withContext(Dispatchers.IO) {
+        if (open()) stored.rememberAudio(titleId, memory) else unsaved().rememberAudio(titleId, memory)
+    }
+
+    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) = withContext(Dispatchers.IO) {
+        if (open()) stored.rememberSubtitle(titleId, memory) else unsaved().rememberSubtitle(titleId, memory)
+    }
+}
+
+/**
+ * Per-(title, video, source, track) subtitle offset store guarded by the account boundary.
+ */
+private class GuardedSubtitleOffsetRepository(
+    private val stored: SubtitleOffsetStore,
+    private val open: () -> Boolean,
+    private val session: () -> Int,
+) : SubtitleOffsetRepository {
+    private var temporary = InMemorySubtitleOffsetRepository()
+    private var temporarySession = Int.MIN_VALUE
+
+    @Synchronized
+    private fun unsaved(): InMemorySubtitleOffsetRepository {
+        val now = session()
+        if (now != temporarySession) {
+            temporary = InMemorySubtitleOffsetRepository()
+            temporarySession = now
+        }
+        return temporary
+    }
+
+    override suspend fun get(key: SubtitleOffsetKey): Long = withContext(Dispatchers.IO) {
+        if (open()) stored.get(key) else unsaved().get(key)
+    }
+
+    override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) = withContext(Dispatchers.IO) {
+        if (open()) stored.set(key, offsetMs) else unsaved().set(key, offsetMs)
+    }
 }
 
 /**

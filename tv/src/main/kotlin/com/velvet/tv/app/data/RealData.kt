@@ -29,7 +29,14 @@ import com.velvet.feature.api.Episode
 import com.velvet.feature.api.HomeRepository
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.InMemorySourcePicks
+import com.velvet.feature.api.InMemorySubtitleOffsetRepository
+import com.velvet.feature.api.InMemoryTrackMemoryRepository
+import com.velvet.feature.api.InMemoryTrackPreferencesRepository
+import com.velvet.feature.api.SkipSegmentLoader
 import com.velvet.feature.api.SourcePicks
+import com.velvet.feature.api.SubtitleOffsetRepository
+import com.velvet.feature.api.TrackMemoryRepository
+import com.velvet.feature.api.TrackPreferencesRepository
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.PlaybackMoment
 import com.velvet.feature.api.PlaybackReport
@@ -95,6 +102,10 @@ class RealData(
     private val local: LocalData = LocalData { true },
     /** Whose data this TV holds, remembered across restarts. */
     private val owner: AccountOwner = InMemoryAccountOwner(),
+    private val trackPreferences: TrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
+    private val trackMemory: TrackMemoryRepository = InMemoryTrackMemoryRepository(),
+    private val subtitleOffsets: SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
+    private val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
 ) {
     // What screens have been shown, kept so a later toggle or progress report
     // can hand the data layer the full item it asks for.
@@ -676,7 +687,19 @@ class RealData(
             val meta = meta(key)
             val title = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val videoId = videoIdOf(meta, key, season, episode)
-            val found = sources(titleId, season, episode)
+            val startedIn = epoch
+            // Fetch streams and addon subtitles in parallel; a slow subtitle addon never delays playback.
+            val (found, externalSubs) = kotlinx.coroutines.coroutineScope {
+                val streamsJob = async { sources(titleId, season, episode) }
+                val subsJob = async(io) {
+                    withTimeoutOrNull(SUBTITLES_WAIT_MS) {
+                        inItsWord(key, startedIn, nothing = { it.isEmpty() }) { word ->
+                            runCatching { client.subtitles.getSubtitles(word, videoId).items }.getOrNull().orEmpty()
+                        }
+                    }.orEmpty()
+                }
+                streamsJob.await() to subsJob.await()
+            }
             val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }
             val ep = if (season != null && episode != null) episodesOf(meta?.videos.orEmpty(), season).firstOrNull { it.number == episode } else null
@@ -689,9 +712,13 @@ class RealData(
                 startMeasuredMs = saved?.durationMs?.takeIf { it > 0L } ?: 0L,
                 sources = found,
                 audioTracks = emptyList(),
-                subtitleTracks = listOf(TrackOption("Off"), TrackOption("On", "The stream's own subtitles")),
+                subtitleTracks = emptyList(),
                 skipSegments = emptyList(),
                 problem = if (found.isEmpty()) "No sources were found for this title. Check the addons on your account." else null,
+                videoId = videoId,
+                imdbId = imdbIdOf(key.id) ?: imdbIdOf(videoId),
+                malId = malIdOf(key.id) ?: malIdOf(videoId),
+                externalSubtitles = externalSubs,
             )
         }
     }
@@ -889,7 +916,18 @@ class RealData(
         if (r.moment == PlaybackMoment.Paused || ending) watchNextDue.tryEmit(queued.epoch)
     }
 
-    val data = VelvetData(home = home, watchState = watchState, titles = titles, search = search, playback = reporter, sourcePicks = sourcePicks)
+    val data = VelvetData(
+        home = home,
+        watchState = watchState,
+        titles = titles,
+        search = search,
+        playback = reporter,
+        sourcePicks = sourcePicks,
+        trackPreferences = trackPreferences,
+        trackMemory = trackMemory,
+        subtitleOffsets = subtitleOffsets,
+        skipSegments = skipSegments,
+    )
 
     // Last in the class on purpose: these start work that touches the caches and sessions
     // declared above, and must not run before every one of them exists.
@@ -998,6 +1036,7 @@ class RealData(
         val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
         const val WATCH_NEXT_ITEMS = 10
         const val LIBRARY_WRITE_MS = 30_000L
+        const val SUBTITLES_WAIT_MS = 4_000L
         const val TRENDING_WAIT_MS = 8_000L
         const val NO_ACCOUNT = "none"
         const val SETTLE_ATTEMPTS = 3

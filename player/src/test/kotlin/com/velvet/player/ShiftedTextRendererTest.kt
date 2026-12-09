@@ -660,4 +660,22 @@ class ShiftedTextRendererTest {
         assertEquals(null, replaceResult.selections[shiftedIndex])
         assertEquals(replaceMode, replaceResult.selections[stockIndex]?.getFormat(0))
     }
+
+    @Test
+    fun disablingDropsAnyHeldOversizedCue() {
+        val huge = "x".repeat(4_000)
+        val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE, id = "oversized")
+        val stream = CuesStream(format, listOf(Sample(huge, 0, 10_000)))
+        val output = RecordingOutput()
+        val renderer = started(format, stream, cap = 1_024, output = output)
+
+        renderer.render(500_000, 0)
+        assertEquals(listOf(huge), output.onScreen)
+        assertTrue("oversized cue retained before disable", renderer.retainedBytes > 1_024)
+
+        renderer.stop()
+        renderer.disable()
+        assertEquals(emptyList<String>(), output.onScreen)
+        assertEquals("disabling drops the oversized cue held outside the budget", 0L, renderer.retainedBytes)
+    }
 }

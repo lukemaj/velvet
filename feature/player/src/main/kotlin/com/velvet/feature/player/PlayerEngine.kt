@@ -11,9 +11,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.Player
 import androidx.media3.ui.SubtitleView
+import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.tracks.AudioChoice
+import com.velvet.core.model.tracks.PlayerTracks
+import com.velvet.core.model.tracks.TextChoice
+import com.velvet.core.model.tracks.TitleTrackMemory
+import com.velvet.core.model.tracks.TrackPreferences
+import com.velvet.core.model.tracks.TrackRef
+import com.velvet.core.model.tracks.TrackSelectionEngine
 import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.core.storage.PlaybackResumeEntity
 import com.velvet.core.storage.PlaybackResumeStore
@@ -88,6 +96,12 @@ interface PlayerEngine {
     fun seekTo(positionMs: Long)
     fun setSubtitlesEnabled(enabled: Boolean)
 
+    /** Live audio and subtitle tracks currently offered by the player. */
+    val tracks: PlayerTracks get() = PlayerTracks()
+    fun selectAudioTrack(ref: TrackRef) = Unit
+    fun selectSubtitleTrack(ref: TrackRef?) = Unit
+    fun setSubtitleOffsetMs(offsetMs: Long) = Unit
+
     /** Null when there is no video to show and the screen draws a still instead. */
     val video: VideoOutput?
     fun onStop()
@@ -103,7 +117,13 @@ interface VideoOutput {
  * A clock that runs like playback, for a source with no stream behind it:
  * the fake catalog, or an addon source that is listed but not yet resolvable.
  */
-class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : PlayerEngine {
+class PreviewEngine(
+    override val durationMs: Long,
+    startPositionMs: Long,
+    initialTracks: PlayerTracks = PlayerTracks(),
+    trackPreferences: TrackPreferences = TrackPreferences(),
+    titleTrackMemory: TitleTrackMemory? = null,
+) : PlayerEngine {
     override val measuredDurationMs: Long get() = durationMs
     override val startMeasuredMs: Long = 0L
     override val startRecordAtMs: Long = 0L
@@ -117,6 +137,10 @@ class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : Play
     override val endsOnStop: Boolean = false
     override val error: String? = null
     override val video: VideoOutput? = null
+    override var tracks by mutableStateOf(applyInitialSelection(initialTracks, trackPreferences, titleTrackMemory))
+        private set
+    var currentSubtitleOffsetMs by mutableLongStateOf(0L)
+        private set
 
     private val startedAtMs = startPositionMs
     private var anchorPositionMs = startPositionMs
@@ -149,10 +173,55 @@ class PreviewEngine(override val durationMs: Long, startPositionMs: Long) : Play
     }
 
     override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+
+    override fun selectAudioTrack(ref: TrackRef) {
+        tracks = tracks.copy(audio = tracks.audio.map { it.copy(selected = it.ref == ref) })
+    }
+
+    override fun selectSubtitleTrack(ref: TrackRef?) {
+        tracks = tracks.copy(text = tracks.text.map { it.copy(selected = it.ref == ref) })
+    }
+
+    override fun setSubtitleOffsetMs(offsetMs: Long) {
+        currentSubtitleOffsetMs = offsetMs
+    }
+
     override fun onStop() {
         if (playing) togglePlay()
     }
     override fun release() = Unit
+
+    companion object {
+        private fun applyInitialSelection(
+            initial: PlayerTracks,
+            preferences: TrackPreferences,
+            memory: TitleTrackMemory?,
+        ): PlayerTracks {
+            if (initial.audio.isEmpty() && initial.text.isEmpty()) return initial
+            val selection = TrackSelectionEngine.select(
+                audio = initial.audio.map { it.candidate },
+                text = initial.text.map { it.candidate },
+                preferences = preferences,
+                memory = memory,
+            )
+            return PlayerTracks(
+                audio = initial.audio.map { track ->
+                    val selected = when (val choice = selection.audio) {
+                        is AudioChoice.Track -> track.ref == choice.ref
+                        AudioChoice.PlayerDefault -> track.selected
+                    }
+                    track.copy(selected = selected)
+                },
+                text = initial.text.map { track ->
+                    val selected = when (val choice = selection.text) {
+                        TextChoice.Off -> false
+                        is TextChoice.Track -> track.ref == choice.ref
+                    }
+                    track.copy(selected = selected)
+                },
+            )
+        }
+    }
 }
 
 /** How many modes the TV panel offers; one means frame-rate switching stays off. */
@@ -196,6 +265,9 @@ interface StreamController {
     fun togglePlayPause()
     fun seekTo(positionMs: Long)
     fun setSubtitlesEnabled(enabled: Boolean)
+    fun selectAudioTrack(ref: TrackRef) = Unit
+    fun selectSubtitleTrack(ref: TrackRef?) = Unit
+    fun setSubtitleOffsetMs(offsetMs: Long) = Unit
     fun attachViews(surface: SurfaceView, subtitles: SubtitleView)
     fun detachViews()
     fun release()
@@ -223,6 +295,9 @@ private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): St
         override fun togglePlayPause() = controller.togglePlayPause()
         override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
         override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
+        override fun selectAudioTrack(ref: TrackRef) = controller.selectAudioTrack(ref)
+        override fun selectSubtitleTrack(ref: TrackRef?) = controller.selectSubtitleTrack(ref)
+        override fun setSubtitleOffsetMs(offsetMs: Long) = controller.setSubtitleOffsetMs(offsetMs)
         override fun attachViews(surface: SurfaceView, subtitles: SubtitleView) = controller.attachViews(surface, subtitles)
         override fun detachViews() = controller.detachViews()
         override fun release() {
@@ -280,6 +355,9 @@ class ControllerEngine(
     private val start: EngineStart = EngineStart.Opening(SavedPosition(0L, 0L)),
     /** Builds the player underneath. The app's is Milestone 1's controller. */
     controllers: (PlaybackResumeStore) -> StreamController = { velvetController(deps, it) },
+    private val externalSubtitles: List<ExternalSubtitle> = emptyList(),
+    private val trackPreferences: TrackPreferences = TrackPreferences(),
+    private val titleTrackMemory: TitleTrackMemory? = null,
 ) : PlayerEngine, VideoOutput {
     // What this engine writes it can read back without waiting. The controller reads its
     // start position first thing in start(); answered from memory, that read never
@@ -301,6 +379,8 @@ class ControllerEngine(
     override var buffering by mutableStateOf(true)
         private set
     override var error by mutableStateOf<String?>(null)
+        private set
+    override var tracks by mutableStateOf(PlayerTracks())
         private set
     private var reportedDurationMs by mutableLongStateOf(0L)
     override val durationMs: Long get() = reportedDurationMs.takeIf { it > 0L } ?: fallbackDurationMs
@@ -391,10 +471,14 @@ class ControllerEngine(
                     serverConfig = deps.serverConfig(),
                     subtitlesEnabled = subtitlesEnabled,
                     telemetryEnabled = false,
+                    externalSubtitles = externalSubtitles,
+                    trackPreferences = trackPreferences,
+                    titleTrackMemory = titleTrackMemory,
                 ),
             )
             controller.uiState.collect { ui ->
                 if (ui.durationMs > 0L) reportedDurationMs = ui.durationMs
+                if (ui.tracks != tracks) tracks = ui.tracks
                 val nowReady = ui.playbackState == Player.STATE_READY
                 val pending = pendingSeekMs
                 if (pending != null) {
@@ -477,6 +561,9 @@ class ControllerEngine(
     }
 
     override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
+    override fun selectAudioTrack(ref: TrackRef) = controller.selectAudioTrack(ref)
+    override fun selectSubtitleTrack(ref: TrackRef?) = controller.selectSubtitleTrack(ref)
+    override fun setSubtitleOffsetMs(offsetMs: Long) = controller.setSubtitleOffsetMs(offsetMs)
     override fun attach(surface: SurfaceView, subtitles: SubtitleView) = controller.attachViews(surface, subtitles)
     override fun detach() = controller.detachViews()
     override fun onStop() {
@@ -540,11 +627,42 @@ class RememberingResumeDao(private val rows: PlaybackResumeDao) : PlaybackResume
 
 /** Builds the engine for one source. The app's builds real playback; a test hands in its own. */
 fun interface EngineFactory {
-    fun create(titleKey: String, stream: StreamSource?, item: com.velvet.feature.api.PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: CoroutineScope): PlayerEngine
+    fun create(
+        titleKey: String,
+        stream: StreamSource?,
+        item: com.velvet.feature.api.PlaybackItem,
+        from: EngineStart,
+        subtitlesEnabled: Boolean,
+        scope: CoroutineScope,
+    ): PlayerEngine
 }
 
 /** Real playback for a source with a stream, when the app provided what it needs; otherwise the preview clock. */
-fun engineFactory(deps: PlaybackDeps?): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
-    if (stream != null && deps != null) ControllerEngine(deps, titleKey, stream, item.durationMs, subtitlesEnabled, scope, start = from)
-    else PreviewEngine(item.durationMs, from.positionMs)
+fun engineFactory(
+    deps: PlaybackDeps?,
+    trackPreferences: () -> TrackPreferences = { TrackPreferences() },
+    titleTrackMemory: () -> TitleTrackMemory? = { null },
+): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
+    if (stream != null && deps != null) {
+        ControllerEngine(
+            deps = deps,
+            titleKey = titleKey,
+            stream = stream,
+            fallbackDurationMs = item.durationMs,
+            subtitlesEnabled = subtitlesEnabled,
+            scope = scope,
+            start = from,
+            externalSubtitles = item.externalSubtitles,
+            trackPreferences = trackPreferences(),
+            titleTrackMemory = titleTrackMemory(),
+        )
+    } else {
+        PreviewEngine(
+            durationMs = item.durationMs,
+            startPositionMs = from.positionMs,
+            initialTracks = item.previewTracks ?: PlayerTracks(),
+            trackPreferences = trackPreferences(),
+            titleTrackMemory = titleTrackMemory(),
+        )
+    }
 }

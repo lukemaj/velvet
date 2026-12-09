@@ -279,4 +279,26 @@ class SkipSegmentSourcesTest {
         val evidence = IntroDbSource(http, base()).fetch(SkipQuery("tt0000005", SkipQuery.Episode(1, 1), durationMs = 3_600_000))
         assertEquals(listOf(SkipEvidence.Segment(INTRO_DB, CREDITS, 3_431_000, 3_500_000)), evidence)
     }
+
+    @Test
+    fun nineDigitImdbIdsAreAcceptedByBothImdbSources() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"imdb_id":"tt100000001","media_type":"movie","intro":{"start_ms":1000,"end_ms":20000}}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """{"tvdb_id":1,"type":"movie","intro":[{"start_ms":1000,"end_ms":20000}]}""",
+            ),
+        )
+        assertEquals(
+            listOf(SkipEvidence.Segment(INTRO_DB, INTRO, 1_000, 20_000)),
+            IntroDbSource(http, base()).fetch(SkipQuery("tt100000001", durationMs = 120_000)),
+        )
+        assertEquals(
+            listOf(SkipEvidence.Segment(THE_INTRO_DB, INTRO, 1_000, 20_000)),
+            TheIntroDbSource(http, base("v4")).fetch(SkipQuery("tt100000001", durationMs = 120_000)),
+        )
+    }
 }

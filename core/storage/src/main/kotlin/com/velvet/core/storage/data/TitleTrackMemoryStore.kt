@@ -116,6 +116,9 @@ abstract class TitleTrackMemoryDao {
 
     @Query("DELETE FROM title_track_memory WHERE titleId = :titleId")
     abstract suspend fun delete(titleId: String)
+
+    @Query("DELETE FROM title_track_memory")
+    abstract suspend fun deleteAll()
 }
 
 /** Reads and writes [TitleTrackMemory]; audio and subtitle choices are remembered independently. */
@@ -147,6 +150,8 @@ class TitleTrackMemoryStore(
     }
 
     suspend fun forget(titleId: String) = dao.delete(titleId)
+
+    suspend fun clear() = dao.deleteAll()
 
     private fun TitleTrackMemoryEntity.toModel() = TitleTrackMemory(
         audio = audioOrdinal?.let { ordinal ->

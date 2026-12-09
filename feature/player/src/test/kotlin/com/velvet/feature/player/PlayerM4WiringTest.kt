@@ -1,0 +1,460 @@
+package com.velvet.feature.player
+
+import androidx.media3.common.MimeTypes
+import com.velvet.core.model.StreamSource
+import com.velvet.core.model.skip.SkipQuery
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
+import com.velvet.core.model.tracks.AudioOutput
+import com.velvet.core.model.tracks.AudioTrackCandidate
+import com.velvet.core.model.tracks.LiveAudioTrack
+import com.velvet.core.model.tracks.LiveTextTrack
+import com.velvet.core.model.tracks.PlayerTracks
+import com.velvet.core.model.tracks.SubtitleMemory
+import com.velvet.core.model.tracks.TextTrackCandidate
+import com.velvet.core.model.tracks.TrackPreferences
+import com.velvet.core.model.tracks.TrackRef
+import com.velvet.feature.api.Episode
+import com.velvet.feature.api.HomeRepository
+import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.InMemorySubtitleOffsetRepository
+import com.velvet.feature.api.InMemoryTrackMemoryRepository
+import com.velvet.feature.api.InMemoryTrackPreferencesRepository
+import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.SearchRepository
+import com.velvet.feature.api.SearchResults
+import com.velvet.feature.api.Section
+import com.velvet.feature.api.SkipSegment
+import com.velvet.feature.api.SkipSegmentLoader
+import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleDetails
+import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
+import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.ui.KeyTarget
+import com.velvet.ui.RemoteKey
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PlayerM4WiringTest {
+
+    private class FakeEngine(
+        override var durationMs: Long = 3_600_000L,
+        override var measuredDurationMs: Long = 0L,
+        initialTracks: PlayerTracks = PlayerTracks(),
+        var posMs: Long = 0L,
+    ) : PlayerEngine {
+        override var playing: Boolean = true
+        override var ended: Boolean = false
+        override val startMeasuredMs: Long = 0L
+        override val startRecordAtMs: Long = 0L
+        override val decodingToPcm: Boolean? = null
+        override var buffering: Boolean = false
+        override var hasPlayed: Boolean = true
+        override val endsOnStop: Boolean = false
+        override val error: String? = null
+        override val video: VideoOutput? = null
+        override var tracks: PlayerTracks = initialTracks
+
+        val selectedAudio = mutableListOf<TrackRef>()
+        val selectedSubtitles = mutableListOf<TrackRef?>()
+        val appliedOffsets = mutableListOf<Long>()
+        val seeks = mutableListOf<Long>()
+
+        override suspend fun awaitStart(): Long = posMs
+        override fun bufferedMs(): Long? = null
+        override fun positionMs(): Long = posMs
+        override fun togglePlay() { playing = !playing }
+        override fun seekTo(positionMs: Long) {
+            posMs = positionMs
+            seeks += positionMs
+        }
+        override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+        override fun selectAudioTrack(ref: TrackRef) {
+            selectedAudio += ref
+            tracks = tracks.copy(audio = tracks.audio.map { it.copy(selected = it.ref == ref) })
+        }
+        override fun selectSubtitleTrack(ref: TrackRef?) {
+            selectedSubtitles += ref
+            tracks = tracks.copy(text = tracks.text.map { it.copy(selected = it.ref == ref) })
+        }
+        override fun setSubtitleOffsetMs(offsetMs: Long) {
+            appliedOffsets += offsetMs
+        }
+        override fun onStop() = Unit
+        override fun release() = Unit
+    }
+
+    private val streamA = StreamSource.DirectHttp("https://media.invalid/cut-a.mkv")
+    private val streamB = StreamSource.DirectHttp("https://media.invalid/cut-b.mkv")
+
+    private val sampleAudio = listOf(
+        LiveAudioTrack(
+            TrackRef(0, 0),
+            AudioTrackCandidate(
+                ref = TrackRef(0, 0), language = "en", label = "DDP 5.1 Atmos",
+                output = AudioOutput.PASSTHROUGH, isAtmos = true, channelCount = 6, codec = MimeTypes.AUDIO_E_AC3,
+            ),
+            selected = true,
+        ),
+        LiveAudioTrack(
+            TrackRef(1, 0),
+            AudioTrackCandidate(
+                ref = TrackRef(1, 0), language = "pl", label = "TrueHD 7.1",
+                output = AudioOutput.DECODED, isAtmos = false, channelCount = 8, codec = MimeTypes.AUDIO_TRUEHD,
+            ),
+            selected = false,
+        ),
+    )
+
+    private val srtTrack = LiveTextTrack(
+        ref = TrackRef(2, 0),
+        candidate = TextTrackCandidate(ref = TrackRef(2, 0), language = "en", label = "English", external = false),
+        selected = true,
+        offsetAdjustable = true,
+        offsetTrackKey = SubtitleOffsetKey.embeddedTrack("sub-en"),
+        mimeType = MimeTypes.APPLICATION_SUBRIP,
+    )
+
+    private val addonSrtTrack = LiveTextTrack(
+        ref = TrackRef(3, 0),
+        candidate = TextTrackCandidate(ref = TrackRef(3, 0), language = "pl", label = "Polish SDH", flaggedHearingImpaired = true, external = true),
+        selected = false,
+        offsetAdjustable = true,
+        offsetTrackKey = SubtitleOffsetKey.addonTrack("addon-pl-1"),
+        mimeType = MimeTypes.APPLICATION_SUBRIP,
+    )
+
+    private val pgsTrack = LiveTextTrack(
+        ref = TrackRef(4, 0),
+        candidate = TextTrackCandidate(ref = TrackRef(4, 0), language = "en", label = "English PGS", external = false),
+        selected = false,
+        offsetAdjustable = false,
+        offsetTrackKey = SubtitleOffsetKey.embeddedTrack("sub-pgs"),
+        mimeType = MimeTypes.APPLICATION_PGS,
+    )
+
+    private val sampleTracks = PlayerTracks(audio = sampleAudio, text = listOf(srtTrack, addonSrtTrack, pgsTrack))
+
+    private fun sampleItem(
+        imdbId: String? = "tt0000001",
+        skipSegments: List<SkipSegment> = emptyList(),
+    ) = PlaybackItem(
+        title = Title("series:tt0000001", "Fixture Show", TitleKind.Series),
+        episode = Episode(1, 2, "Episode 2"),
+        durationMs = 3_600_000L,
+        startPositionMs = 0L,
+        sources = listOf(
+            SourceOption("s0", "4K", "Dolby Vision", "E-AC-3 Atmos", 10_000_000_000L, "AddonA", stream = streamA),
+            SourceOption("s1", "1080p", "SDR", "AC-3 5.1", 4_000_000_000L, "AddonB", stream = streamB),
+        ),
+        audioTracks = emptyList(),
+        subtitleTracks = emptyList(),
+        skipSegments = skipSegments,
+        videoId = "tt0000001:1:2",
+        imdbId = imdbId,
+    )
+
+    private fun TestScope.makePlayer(
+        item: PlaybackItem = sampleItem(),
+        engineFactory: (Int, StreamSource?) -> PlayerEngine,
+        trackPrefs: InMemoryTrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
+        trackMemory: InMemoryTrackMemoryRepository = InMemoryTrackMemoryRepository(),
+        offsets: InMemorySubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
+        skipLoader: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
+    ): PlayerState {
+        var count = 0
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = item.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = item
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+            trackPreferences = trackPrefs,
+            trackMemory = trackMemory,
+            subtitleOffsets = offsets,
+            skipSegments = skipLoader,
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+        return PlayerState(
+            titleId = item.title.id,
+            season = item.episode?.season,
+            episode = item.episode?.number,
+            initialSourceIndex = 0,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, stream, _, _, _, _ -> engineFactory(count++, stream) },
+        )
+    }
+
+    @Test
+    fun audioAndSubtitleMenusListLiveTracksAndRememberManualPicks() = runTest {
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks)
+        val memory = InMemoryTrackMemoryRepository()
+        val state = makePlayer(engineFactory = { _, _ -> engine }, trackMemory = memory)
+        runCurrent()
+
+        // Move from TIMELINE up to OPTIONS (Audio = 0) and open Audio menu.
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        val audioMenu = state.menu.menu
+        assertNotNull(audioMenu)
+        assertEquals("Audio", audioMenu!!.title)
+        assertEquals(2, audioMenu.items.size)
+        assertEquals("English", audioMenu.items[0].label)
+        assertEquals("E-AC-3 Atmos · 5.1", audioMenu.items[0].detail)
+        assertEquals("Polish", audioMenu.items[1].label)
+        assertEquals("PCM 7.1", audioMenu.items[1].tag)
+        assertEquals(0, audioMenu.selected)
+
+        // Pick Polish audio -> engine updated and remembered for the series.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(listOf(TrackRef(1, 0)), engine.selectedAudio)
+        assertEquals("pl", memory.get("series:tt0000001")?.audio?.language)
+
+        // Move right to Subtitles (index 1) and open Subtitles menu.
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        val subMenu = state.menu.menu!!
+        assertEquals("Subtitles", subMenu.title)
+        assertEquals(listOf("Timing", "Off", "English", "Polish", "English"), subMenu.items.map { it.label })
+        assertTrue("Timing enabled for adjustable SRT track", subMenu.items[0].enabled)
+        assertEquals("SDH · SRT · Addon", subMenu.items[3].detail)
+        assertEquals(2, subMenu.selected)
+
+        // Pick Polish addon subtitle -> engine updated and remembered.
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(listOf(TrackRef(3, 0)), engine.selectedSubtitles)
+        val rememberedSub = memory.get("series:tt0000001")?.subtitle as SubtitleMemory.Track
+        assertEquals("pl", rememberedSub.language)
+        assertTrue(rememberedSub.external)
+        assertTrue(rememberedSub.hearingImpaired)
+
+        // Turn subtitles Off -> remembered as SubtitleMemory.Off.
+        state.onRemoteKey(RemoteKey.Enter) // reopen Subtitles menu (focus on index 3)
+        state.onRemoteKey(RemoteKey.Up)    // index 2 (English)
+        state.onRemoteKey(RemoteKey.Up)    // index 1 (Off)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(null, engine.selectedSubtitles.last())
+        assertEquals(SubtitleMemory.Off, memory.get("series:tt0000001")?.subtitle)
+    }
+
+    @Test
+    fun timingIsDisabledForReplaceModeTracksAndOff() = runTest {
+        val replaceSelected = sampleTracks.copy(
+            text = listOf(srtTrack.copy(selected = false), addonSrtTrack, pgsTrack.copy(selected = true)),
+        )
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = replaceSelected)
+        val state = makePlayer(engineFactory = { _, _ -> engine })
+        runCurrent()
+
+        // Open Subtitles menu (OPTIONS index 1).
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        val menu = state.menu.menu!!
+        assertFalse("Timing disabled for PGS replace-mode track (D-e)", menu.items[0].enabled)
+        assertEquals("Not adjustable for PGS image subtitles", menu.items[0].detail)
+
+        // Pressing Enter on disabled Timing item keeps menu open and does not open timing panel.
+        repeat(4) { state.onRemoteKey(RemoteKey.Up) }
+        assertEquals(0, state.focus.index)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(state.menu.isOpen)
+        assertFalse(state.timingOpen)
+    }
+
+    @Test
+    fun timingStepperAdjustsAcceleratesResetsAndPersistsPerTrackAndStream() = runTest {
+        val offsets = InMemorySubtitleOffsetRepository()
+        val keyEn = SubtitleOffsetKey.of("series:tt0000001", "tt0000001:1:2", streamA, srtTrack.offsetTrackKey)
+        val keyPl = SubtitleOffsetKey.of("series:tt0000001", "tt0000001:1:2", streamA, addonSrtTrack.offsetTrackKey)
+        offsets.set(keyEn, 400L)
+        offsets.set(keyPl, -200L)
+
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks)
+        val state = makePlayer(engineFactory = { _, _ -> engine }, offsets = offsets)
+        runCurrent()
+
+        // Stored offset for initial active track is loaded automatically on startup.
+        assertEquals(400L, state.subtitleOffsetMs)
+        assertEquals(400L, engine.appliedOffsets.last())
+
+        // Open Subtitles menu -> move to Timing -> open Timing panel.
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(state.timingOpen)
+        assertEquals(TIMING, state.focus.zoneId)
+        assertEquals(0, state.focus.index)
+
+        // Single press Right: +100 ms -> 500 ms.
+        state.onRemoteKey(RemoteKey.Right, repeatCount = 0, heldForMs = 0L)
+        runCurrent()
+        assertEquals(500L, state.subtitleOffsetMs)
+        assertEquals(500L, engine.appliedOffsets.last())
+        assertEquals(500L, offsets.get(keyEn))
+
+        // Held Right for 1.5 s (multiplier 4 -> +400 ms) -> 900 ms.
+        state.onRemoteKey(RemoteKey.Right, repeatCount = 5, heldForMs = 1_500L)
+        runCurrent()
+        assertEquals(900L, state.subtitleOffsetMs)
+        assertEquals(900L, offsets.get(keyEn))
+
+        // Single press Left: -100 ms -> 800 ms.
+        state.onRemoteKey(RemoteKey.Left, repeatCount = 0, heldForMs = 0L)
+        runCurrent()
+        assertEquals(800L, state.subtitleOffsetMs)
+
+        // Down to Reset, Enter -> 0 ms.
+        state.onRemoteKey(RemoteKey.Down)
+        assertEquals(1, state.focus.index)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(0L, state.subtitleOffsetMs)
+        assertEquals(0L, offsets.get(keyEn))
+
+        // Back closes timing and returns focus cleanly to Subtitles option.
+        state.onRemoteKey(RemoteKey.Back)
+        assertFalse(state.timingOpen)
+        assertEquals(OPTIONS, state.focus.zoneId)
+        assertEquals(1, state.focus.index)
+
+        // Switching to Polish addon track loads its own stored -200 ms offset.
+        state.onRemoteKey(RemoteKey.Enter) // open Subtitles menu (focused on index 2)
+        state.onRemoteKey(RemoteKey.Down)  // index 3 (Polish addon)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(-200L, state.subtitleOffsetMs)
+        assertEquals(-200L, engine.appliedOffsets.last())
+    }
+
+    @Test
+    fun skipSegmentsLoadOnlyOnceDurationIsKnownAndStandalonePromptRespectsFocus() = runTest {
+        val queries = mutableListOf<SkipQuery>()
+        val engine = FakeEngine(measuredDurationMs = 0L, initialTracks = sampleTracks, posMs = 10_000L)
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = { query ->
+                queries += query
+                listOf(SkipSegment(50_000L, 120_000L, "Skip intro"), SkipSegment(3_200_000L, 3_480_000L, "Skip credits"))
+            },
+        )
+        runCurrent()
+
+        // Duration is still unknown (0): skip loader must not be called.
+        assertTrue("no skip lookup before duration is known", queries.isEmpty())
+        assertTrue(state.skipSegments.isEmpty())
+
+        // Duration becomes known -> skips load once.
+        engine.measuredDurationMs = 3_600_000L
+        state.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(1, queries.size)
+        assertEquals("tt0000001", queries[0].imdbId)
+        assertEquals(SkipQuery.Episode(1, 2), queries[0].episode)
+        assertEquals(3_600_000L, queries[0].durationMs)
+        assertEquals(2, state.skipSegments.size)
+
+        // Let HUD auto-hide while playing outside any segment.
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        assertFalse(state.hudVisible)
+
+        // Playback enters the intro segment while HUD is hidden -> standalone Skip prompt appears.
+        engine.posMs = 55_000L
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        assertFalse(state.skipPromptFocused)
+        assertFalse("HUD stays hidden while standalone Skip pill shows", state.hudVisible)
+        assertEquals("Skip intro", state.segment?.label)
+
+        // One press focuses it and cancels auto-hide.
+        state.onRemoteKey(RemoteKey.Up)
+        assertTrue(state.skipPromptFocused)
+        advanceTimeBy(SKIP_HIDE_MS + 1_000L)
+        runCurrent()
+        assertTrue("focused Skip button never auto-hides", state.skipPromptVisible)
+
+        // Pressing Enter skips to the segment's end.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(120_000L, engine.seeks.last())
+        assertFalse(state.skipPromptVisible)
+        assertNull(state.segment)
+
+        // Enter credits segment without touching the remote -> auto-hides after SKIP_HIDE_MS.
+        engine.posMs = 3_210_000L
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+        assertEquals("Skip credits", state.segment?.label)
+        advanceTimeBy(SKIP_HIDE_MS + 100L)
+        runCurrent()
+        assertFalse("unfocused Skip button auto-hides", state.skipPromptVisible)
+    }
+
+    @Test
+    fun formattersProduceShortReadableStrings() {
+        assertEquals("English", languageDisplayName("eng"))
+        assertEquals("Polish", languageDisplayName("pl"))
+        assertEquals("Portuguese (Brazil)", languageDisplayName("pt-BR"))
+        assertEquals("Unknown", languageDisplayName("und"))
+
+        assertEquals("0.0 s", formatSubtitleOffset(0L))
+        assertEquals("+0.1 s", formatSubtitleOffset(100L))
+        assertEquals("−1.2 s", formatSubtitleOffset(-1_200L))
+        assertEquals("+250 ms", formatSubtitleOffset(250L))
+
+        val tx3g = pgsTrack.copy(mimeType = MimeTypes.APPLICATION_TX3G)
+        assertEquals("Not adjustable for tx3g tracks", timingDisabledReason(tx3g))
+        assertEquals("Turn on subtitles to adjust timing", timingDisabledReason(null))
+    }
+}

@@ -319,4 +319,31 @@ class MappingTest {
             MetaPreview(id = "tt2", type = "show", name = "S").toTitle().id, ContentKey.of("series", "tt2").titleId)
         assertEquals("movie:tt1", ContentKey.of("movie", "tt1").titleId)
     }
+
+    @Test
+    fun skipIdsAndMergedSegmentsTranslateForThePlayer() {
+        assertEquals("tt1234567", imdbIdOf("tt1234567"))
+        assertEquals("tt123456789", imdbIdOf("tt123456789:1:2"))
+        assertNull(imdbIdOf("kitsu:55:12"))
+        assertEquals(42L, malIdOf("mal:42:3"))
+        assertNull(malIdOf("tt1234567"))
+
+        val intro = com.velvet.core.model.skip.SkipSegment(
+            com.velvet.core.model.skip.SkipSegmentType.INTRO, 10_000L, 90_000L, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+        ).toUiSkipSegment(3_600_000L)
+        assertEquals("Skip intro", intro?.label)
+        assertEquals(10_000L, intro?.startMs)
+        assertEquals(90_000L, intro?.endMs)
+
+        val recap = com.velvet.core.model.skip.SkipSegment(
+            com.velvet.core.model.skip.SkipSegmentType.RECAP, 0L, 30_000L, com.velvet.core.model.skip.SkipSource.INTRO_DB,
+        ).toUiSkipSegment(3_600_000L)
+        assertEquals("Skip recap", recap?.label)
+
+        val credits = com.velvet.core.model.skip.SkipSegment(
+            com.velvet.core.model.skip.SkipSegmentType.CREDITS, 3_300_000L, null, com.velvet.core.model.skip.SkipSource.THE_INTRO_DB,
+        ).toUiSkipSegment(3_600_000L)
+        assertEquals("Skip credits", credits?.label)
+        assertEquals(3_600_000L, credits?.endMs)
+    }
 }

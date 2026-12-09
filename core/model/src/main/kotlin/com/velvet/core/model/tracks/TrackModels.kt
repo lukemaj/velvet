@@ -114,3 +114,32 @@ sealed interface TextChoice {
 }
 
 data class TrackSelection(val audio: AudioChoice, val text: TextChoice)
+
+/** One playable audio track announced by the player, with its current selection state. */
+data class LiveAudioTrack(
+    val ref: TrackRef,
+    val candidate: AudioTrackCandidate,
+    val selected: Boolean,
+)
+
+/**
+ * One playable subtitle track announced by the player. [offsetAdjustable] is true only for
+ * merge-mode text tracks (SRT, WebVTT, SSA/ASS) handled by Velvet's shifted renderer (Issue #7 D-e).
+ */
+data class LiveTextTrack(
+    val ref: TrackRef,
+    val candidate: TextTrackCandidate,
+    val selected: Boolean,
+    val offsetAdjustable: Boolean,
+    val offsetTrackKey: String,
+    val mimeType: String? = null,
+)
+
+/** Live audio and subtitle tracks currently offered by the player. */
+data class PlayerTracks(
+    val audio: List<LiveAudioTrack> = emptyList(),
+    val text: List<LiveTextTrack> = emptyList(),
+) {
+    val selectedAudioIndex: Int get() = audio.indexOfFirst { it.selected }
+    val selectedTextTrack: LiveTextTrack? get() = text.firstOrNull { it.selected }
+}
