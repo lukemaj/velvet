@@ -38,7 +38,8 @@ class PlaySessionHandle internal constructor(
     internal val id: Long,
     internal val accountSessionGeneration: Long,
     val item: MetaPreview,
-    val videoId: String,
+    /** The requested video; null resumes the video of the account's library row (read at the first write). */
+    val videoId: String?,
     val isNewPlay: Boolean,
 ) {
     override fun toString(): String = "PlaySessionHandle(id=$id, isNewPlay=$isNewPlay)"
@@ -100,6 +101,12 @@ sealed interface WatchlistToggleResult {
     data class NotSaved(val reason: String) : WatchlistToggleResult
     data class UnmappedForTrakt(val itemId: String) : WatchlistToggleResult
     data class UnmatchedOnTrakt(val itemId: String) : WatchlistToggleResult
+
+    /**
+     * Stremio saved, but Trakt refused the change for good (`reason` is `"account_limit"` for
+     * HTTP 420 or `"http_<code>"`); the intent was dropped and the local watchlist row rolled back.
+     */
+    data class RejectedByTrakt(val itemId: String, val reason: String) : WatchlistToggleResult
 }
 
 data class OfflineQueueFlushResult(
@@ -108,6 +115,8 @@ data class OfflineQueueFlushResult(
     val droppedAsStale: Int,
     val skippedByGuard: Int,
     val alreadyHandled: Int = 0,
+    /** Trakt watchlist intents Trakt refused for good; dropped without blocking later intents. */
+    val rejected: Int = 0,
 )
 
 sealed interface ScrobbleExecutionResult {
@@ -159,8 +168,9 @@ interface LibraryRepository {
      * - Pass `isNewPlay = true` for a fresh play or rewatch so prior play state (`timeWatched`,
      *   `flaggedWatched`, `timeOffset`) resets at the play's first successful write; pass `false`
      *   to resume.
-     * - [videoId] is the episode id for series; `null` resolves to the cached row's video, else
-     *   `item.id`. Switching episode means opening a new handle.
+     * - [videoId] is the episode id for series; `null` resumes the video stored in the account's
+     *   library row, read fresh from Stremio at the first write (an episode id is never replaced by
+     *   the bare series id), else `item.id`. Switching episode means opening a new handle.
      * - Opening a handle supersedes any earlier handle for the same `item.id`.
      * - A handle opened before a sign-out or account switch is dead: its writes return
      *   [LibraryWriteResult.SessionChanged] with no network call, and any metadata fetch or cache
