@@ -2,84 +2,52 @@ package com.velvet.player
 
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.DataReader
+import androidx.media3.common.Format
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
- * Which MP4 tracks playback needs. Media3's `Mp4Extractor` reads the samples of every track in
- * the file, selected or not. In files that interleave several subtitle and secondary audio
- * tracks far from the video data, that forces repeated HTTP range re-opens during steady
- * playback. Tracks outside this policy are hidden from the extractor so they are never fetched.
+ * Carries Media3's actual track selection (the selected tracks' `Format.id`, which for MP4 is
+ * the `tkhd` track ID) from the player to the extractor of one prepared media item.
+ * The extractor waits on it once, right after the `moov` is parsed and before any sample is read.
  */
-internal data class Mp4TrackKeepPolicy(
-    val subtitlesEnabled: Boolean,
-    val preferredSubtitleLanguage: String? = null,
-    val preferredAudioMime: String? = null,
-) {
-    /** Returns the tracks to hide; everything else is kept. */
-    fun tracksToDrop(tracks: List<Mp4TrakInfo>): List<Mp4TrakInfo> {
-        val kept = mutableSetOf<Mp4TrakInfo>()
-        pickVideo(tracks)?.let { kept += it }
-        pickAudio(tracks)?.let { kept += it }
-        if (subtitlesEnabled) pickText(tracks)?.let { kept += it }
-        // A file without a playable video track (audio-only, unknown layout) is left untouched.
-        if (pickVideo(tracks) == null) return emptyList()
-        return tracks.filter { it !in kept }
-    }
+internal class Mp4SelectionGate {
+    private val latch = CountDownLatch(1)
 
-    private fun pickVideo(tracks: List<Mp4TrakInfo>): Mp4TrakInfo? {
-        val candidates = tracks.filter { it.handler == "vide" && it.sampleEntry !in ATTACHED_PICTURE_ENTRIES }
-        return candidates.firstOrNull { it.enabled } ?: candidates.firstOrNull()
-    }
+    @Volatile
+    var selectedIds: Set<String>? = null
+        private set
 
-    private fun pickAudio(tracks: List<Mp4TrakInfo>): Mp4TrakInfo? {
-        val audio = tracks.filter { it.handler == "soun" }
-        val preferredEntries = preferredAudioMime?.let { audioEntriesFor(it) }.orEmpty()
-        return audio.firstOrNull { it.sampleEntry in preferredEntries }
-            ?: audio.firstOrNull { it.enabled }
-            ?: audio.firstOrNull()
-    }
+    @Volatile
+    var keptIds: Set<String>? = null
+        internal set
 
-    private fun pickText(tracks: List<Mp4TrakInfo>): Mp4TrakInfo? {
-        val text = tracks.filter { it.handler in TEXT_HANDLERS }
-        val wanted = preferredSubtitleLanguage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        // mdhd stores ISO 639-2/T codes ("pol", "deu"); requests may use 639-1 ("pl") or 639-2.
-        val wanted3 = wanted?.let { runCatching { java.util.Locale(it).isO3Language }.getOrNull()?.takeIf { c -> c.isNotEmpty() } ?: it }
-        return text.firstOrNull { wanted != null && (it.language == wanted || it.language == wanted3) }
-            ?: text.firstOrNull { it.enabled }
-            ?: text.firstOrNull()
-    }
-
-    companion object {
-        private val ATTACHED_PICTURE_ENTRIES = setOf("jpeg", "mjpg", "mjpa", "mjpb", "png ")
-        private val TEXT_HANDLERS = setOf("sbtl", "text", "subt", "clcp")
-
-        private fun audioEntriesFor(mime: String): Set<String> {
-            val m = mime.lowercase()
-            return when {
-                "truehd" in m || "true-hd" in m || "mlp" in m -> setOf("mlpa")
-                "eac3" in m || "e-ac-3" in m || "ec-3" in m -> setOf("ec-3")
-                "ac3" in m || "ac-3" in m -> setOf("ac-3")
-                "dts" in m -> setOf("dtsc", "dtsh", "dtsl", "dtse", "dtsx")
-                "aac" in m || "mp4a" in m -> setOf("mp4a")
-                "opus" in m -> setOf("Opus")
-                else -> emptySet()
-            }
+    /** First settled selection wins; later selection changes re-prepare instead. */
+    fun offer(ids: Set<String>) {
+        if (selectedIds == null) {
+            selectedIds = ids
+            latch.countDown()
         }
+    }
+
+    fun await(timeoutMs: Long): Set<String>? {
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return selectedIds
     }
 }
 
-/** One `trak` box from a `moov`: where its type field sits in the file and what it carries. */
-internal data class Mp4TrakInfo(
-    val typeFieldOffset: Long,
-    val handler: String,
-    val sampleEntry: String?,
-    val language: String?,
-    val enabled: Boolean,
-)
+/** One `trak` box: where its 4-byte type field sits (absolute file offset) and its `tkhd` track ID. */
+internal data class Mp4TrakInfo(val typeFieldOffset: Long, val trackId: Int)
 
 /** Reads the `trak` children of a `moov` payload. Malformed input yields no tracks (no pruning). */
 internal object Mp4MoovScanner {
@@ -87,14 +55,11 @@ internal object Mp4MoovScanner {
         runCatching {
             boxes(payload, 0, payload.size)
                 .filter { it.type == "trak" }
-                .map { trak ->
-                    Mp4TrakInfo(
-                        typeFieldOffset = payloadStartOffset + trak.start + 4,
-                        handler = handler(payload, trak) ?: "",
-                        sampleEntry = sampleEntry(payload, trak),
-                        language = language(payload, trak),
-                        enabled = enabled(payload, trak),
-                    )
+                .mapNotNull { trak ->
+                    val tkhd = boxes(payload, trak.payload, trak.end).firstOrNull { it.type == "tkhd" } ?: return@mapNotNull null
+                    val version = payload[tkhd.payload].toInt()
+                    val idOffset = tkhd.payload + if (version == 1) 20 else 12
+                    Mp4TrakInfo(payloadStartOffset + trak.start + 4, u32(payload, idOffset).toInt())
                 }
                 .toList()
         }.getOrDefault(emptyList())
@@ -108,7 +73,7 @@ internal object Mp4MoovScanner {
             var header = 8
             if (size == 1L) {
                 if (pos + 16 > to) return@sequence
-                size = u64(data, pos + 8)
+                size = (u32(data, pos + 8) shl 32) or u32(data, pos + 12)
                 header = 16
             } else if (size == 0L) {
                 size = (to - pos).toLong()
@@ -119,117 +84,136 @@ internal object Mp4MoovScanner {
         }
     }
 
-    private fun child(data: ByteArray, parent: Box, vararg path: String): Box? {
-        var current = parent
-        for (type in path) {
-            current = boxes(data, current.payload, current.end).firstOrNull { it.type == type } ?: return null
-        }
-        return current
-    }
-
-    private fun handler(data: ByteArray, trak: Box): String? =
-        child(data, trak, "mdia", "hdlr")?.let { String(data, it.payload + 8, 4, Charsets.ISO_8859_1) }
-
-    private fun sampleEntry(data: ByteArray, trak: Box): String? =
-        child(data, trak, "mdia", "minf", "stbl", "stsd")?.let { stsd ->
-            if (u32(data, stsd.payload + 4) < 1) null else String(data, stsd.payload + 12, 4, Charsets.ISO_8859_1)
-        }
-
-    private fun language(data: ByteArray, trak: Box): String? =
-        child(data, trak, "mdia", "mdhd")?.let { mdhd ->
-            val version = data[mdhd.payload].toInt()
-            val packed = u16(data, mdhd.payload + if (version == 1) 32 else 20)
-            if (packed == 0 || packed == 0x7FFF) {
-                null
-            } else {
-                String(charArrayOf(
-                    ((packed shr 10 and 31) + 0x60).toChar(),
-                    ((packed shr 5 and 31) + 0x60).toChar(),
-                    ((packed and 31) + 0x60).toChar(),
-                ))
-            }
-        }
-
-    private fun enabled(data: ByteArray, trak: Box): Boolean =
-        child(data, trak, "tkhd")?.let { (u32(data, it.payload) and 1L) == 1L } ?: true
-
-    private fun u16(d: ByteArray, p: Int): Int = ((d[p].toInt() and 0xFF) shl 8) or (d[p + 1].toInt() and 0xFF)
-
     private fun u32(d: ByteArray, p: Int): Long =
         ((d[p].toLong() and 0xFF) shl 24) or ((d[p + 1].toLong() and 0xFF) shl 16) or
             ((d[p + 2].toLong() and 0xFF) shl 8) or (d[p + 3].toLong() and 0xFF)
-
-    private fun u64(d: ByteArray, p: Int): Long = (u32(d, p) shl 32) or u32(d, p + 4)
 }
 
 /**
- * Wraps `Mp4Extractor`. When the extractor reads the `moov` header, the whole `moov` is peeked
- * once (it is read next anyway, so this adds no request), the tracks are scanned, and the type
- * field of every `trak` outside [policy] is presented to the extractor as `free`. The extractor
- * then never creates those tracks and never schedules reads for their samples.
+ * Media3 selects, then this prunes. Wraps `Mp4Extractor` so that tracks Media3 did not select
+ * are never fetched:
+ *
+ * 1. Pass 1: the original extractor parses the full `moov` (captured in memory on the way) and
+ *    exposes every track, so the player sees the complete track list and selects with its own
+ *    `DefaultTrackSelector` and preferences. Samples it would emit before the switch are swallowed.
+ * 2. Right after the `moov`, before any sample is fetched, reading waits for the player's actual
+ *    selection ([Mp4SelectionGate], keyed by track ID).
+ * 3. A fresh extractor parses the captured `moov` from memory with the `trak` box of every
+ *    unselected track presented as `free`, and reads samples only for the selected tracks into
+ *    the existing track outputs. The track list the player already has stays complete.
+ *
+ * A later selection change needs a re-prepare (the controller does that only for an item that
+ * was actually pruned). Without a selection in time, or with a `moov` too large to buffer, the
+ * file is read unpruned.
  */
 @OptIn(UnstableApi::class)
 internal class Mp4TrackPruningExtractor(
-    private val delegate: Extractor,
-    private val policy: () -> Mp4TrackKeepPolicy?,
-    private val onPruned: (kept: Int, dropped: List<Mp4TrakInfo>) -> Unit = { _, _ -> },
+    private val newDelegate: () -> Extractor,
+    private val gate: () -> Mp4SelectionGate?,
+    private val onPruned: (keptIds: Set<String>, droppedTrackIds: List<Int>) -> Unit = { _, _ -> },
+    private val selectionTimeoutMs: Long = DEFAULT_SELECTION_TIMEOUT_MS,
 ) : Extractor {
-    /** Absolute offsets of the 4-byte type fields to rewrite; sorted. */
-    private var patchOffsets: LongArray = LongArray(0)
-    private var moovScanned = false
-    private var wrappedInput: PruningInput? = null
+    private enum class State { PASS_ONE, AWAITING_SELECTION, SWITCHED, PASS_THROUGH }
+
+    private var state = State.PASS_ONE
+    private var delegate: Extractor = newDelegate()
+    private lateinit var output: ExtractorOutput
+    private val passOneTracks = mutableListOf<PassOneTrack>()
+    private var passOneEnded = false
+    private var moovBytes: ByteArray? = null
+    private var ftypBytes: ByteArray = ByteArray(0)
+    private var moovPayloadStart = 0L
+    private var patchOffsets = LongArray(0)
+    private var pendingSeek: Pair<Long, Long>? = null
+    @Volatile private var released = false
+    private var wrappedInput: PatchingInput? = null
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
-    override fun init(output: ExtractorOutput) = delegate.init(output)
-
-    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
-        val wrapped = wrappedInput?.takeIf { it.inner === input } ?: PruningInput(input).also { wrappedInput = it }
-        return delegate.read(wrapped, seekPosition)
+    override fun init(output: ExtractorOutput) {
+        this.output = output
+        delegate.init(PassOneOutput())
     }
 
-    override fun seek(position: Long, timeUs: Long) = delegate.seek(position, timeUs)
+    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+        val wrapped = wrappedInput?.takeIf { it.inner === input } ?: PatchingInput(input).also { wrappedInput = it }
+        if (state == State.AWAITING_SELECTION) {
+            val result = switchToSelection(seekPosition)
+            // Continue on the open stream when the first wanted sample is where it already is.
+            if (result == Extractor.RESULT_SEEK && seekPosition.position == input.position) {
+                return delegate.read(wrapped, seekPosition)
+            }
+            return result
+        }
+        val result = delegate.read(wrapped, seekPosition)
+        if (state == State.PASS_ONE && passOneEnded) {
+            state = if (moovBytes != null && gate() != null) State.AWAITING_SELECTION else State.PASS_THROUGH
+        }
+        return result
+    }
+
+    override fun seek(position: Long, timeUs: Long) {
+        if (state == State.AWAITING_SELECTION) {
+            pendingSeek = position to timeUs
+        } else {
+            delegate.seek(position, timeUs)
+        }
+    }
 
     override fun release() {
+        released = true
         wrappedInput = null
         delegate.release()
     }
 
-    private fun maybeScanMoov(input: ExtractorInput, header: ByteArray, headerOffset: Int, headerStart: Long) {
-        if (moovScanned) return
-        if (String(header, headerOffset + 4, 4, Charsets.ISO_8859_1) != "moov") return
-        val activePolicy = policy() ?: run { moovScanned = true; return }
-        val size32 = ((header[headerOffset].toLong() and 0xFF) shl 24) or ((header[headerOffset + 1].toLong() and 0xFF) shl 16) or
-            ((header[headerOffset + 2].toLong() and 0xFF) shl 8) or (header[headerOffset + 3].toLong() and 0xFF)
-        var headerSize = 8L
-        val totalSize = when (size32) {
-            1L -> {
-                val ext = ByteArray(8)
-                input.peekFully(ext, 0, 8)
-                headerSize = 16L
-                ext.fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }
-            }
-            0L -> if (input.length == C.LENGTH_UNSET.toLong()) -1L else input.length - headerStart
-            else -> size32
+    /** Waits for Media3's selection, then restarts reading with unselected tracks hidden. */
+    private fun switchToSelection(seekPosition: PositionHolder): Int {
+        val waitedFor = gate()
+        var selected: Set<String>? = null
+        val deadline = System.nanoTime() + selectionTimeoutMs * 1_000_000L
+        while (!released && selected == null && System.nanoTime() < deadline) {
+            selected = waitedFor?.await(SELECTION_POLL_MS)
         }
-        moovScanned = true
-        if (totalSize <= headerSize || totalSize - headerSize > MAX_MOOV_BYTES) {
-            input.resetPeekPosition()
-            return
-        }
-        val payloadLength = (totalSize - headerSize).toInt()
-        val payload = ByteArray(payloadLength)
-        // For a 64-bit size the 8 extended-size bytes were already peeked; continue after them.
-        input.peekFully(payload, 0, payloadLength)
-        input.resetPeekPosition()
-        val tracks = Mp4MoovScanner.scan(payload, headerStart + headerSize)
-        val dropped = activePolicy.tracksToDrop(tracks)
+        val exposedIds = passOneTracks.mapNotNull { it.formatId }.toSet()
+        val keep = selected?.intersect(exposedIds)?.takeIf { it.isNotEmpty() } ?: exposedIds
+        val moov = moovBytes!!
+        val traks = Mp4MoovScanner.scan(moov.copyOfRange(headerSize(moov), moov.size), moovPayloadStart)
+        val dropped = traks.filter { it.trackId.toString() !in keep }
         patchOffsets = dropped.map { it.typeFieldOffset }.sorted().toLongArray()
-        onPruned(tracks.size - dropped.size, dropped)
+
+        // Restart with a fresh extractor that only knows the kept tracks. Pass 1 swallowed every
+        // sample, so the new extractor starts from the first sample without duplicates.
+        delegate.release()
+        delegate = newDelegate()
+        delegate.init(SwitchedOutput(passOneTracks.filter { it.formatId in keep }))
+        val patchedMoov = moov.copyOf().also { applyPatch(it, 0, it.size, moovPayloadStart - headerSize(moov)) }
+        // The brand in ftyp (QuickTime vs ISO) changes how the moov is parsed, so it is replayed too.
+        val patched = ftypBytes + patchedMoov
+        // Present the moov far past every sample so the extractor asks for a seek to its first
+        // sample instead of reading sample data from the in-memory copy.
+        val memoryInput = DefaultExtractorInput(ByteArrayReader(patched), MEMORY_MOOV_POSITION, C.LENGTH_UNSET.toLong())
+        var result: Int
+        var guard = 0
+        do {
+            result = delegate.read(memoryInput, seekPosition)
+        } while (result == Extractor.RESULT_CONTINUE && guard++ < MAX_MEMORY_READS)
+        pendingSeek?.let { (position, timeUs) ->
+            if (position != 0L) {
+                delegate.seek(position, timeUs)
+                result = delegate.read(memoryInput, seekPosition)
+            }
+        }
+        pendingSeek = null
+        state = State.SWITCHED
+        waitedFor?.keptIds = keep
+        if (dropped.isNotEmpty()) onPruned(keep, dropped.map { it.trackId })
+        return result
     }
 
-    /** Rewrites dropped `trak` type fields inside [buffer] for the file range starting at [filePosition]. */
-    private fun patch(buffer: ByteArray, offset: Int, length: Int, filePosition: Long) {
+    private fun headerSize(moov: ByteArray): Int =
+        if (((moov[0].toInt() or moov[1].toInt() or moov[2].toInt()) == 0) && moov[3].toInt() == 1) 16 else 8
+
+    private fun applyPatch(buffer: ByteArray, offset: Int, length: Int, filePosition: Long) {
         if (length <= 0 || patchOffsets.isEmpty()) return
         val rangeEnd = filePosition + length
         for (typeOffset in patchOffsets) {
@@ -241,11 +225,121 @@ internal class Mp4TrackPruningExtractor(
         }
     }
 
-    private inner class PruningInput(val inner: ExtractorInput) : ExtractorInput by inner {
+    /** On the `moov` header, peeks the whole box once (it is read next anyway: no extra request). */
+    private fun captureMoov(input: ExtractorInput, header: ByteArray, offset: Int, headerStart: Long) {
+        if (moovBytes != null || state != State.PASS_ONE) return
+        val type = String(header, offset + 4, 4, Charsets.ISO_8859_1)
+        if (type == "ftyp" && ftypBytes.isEmpty()) {
+            val size = ((header[offset].toInt() and 0xFF) shl 24) or ((header[offset + 1].toInt() and 0xFF) shl 16) or
+                ((header[offset + 2].toInt() and 0xFF) shl 8) or (header[offset + 3].toInt() and 0xFF)
+            if (size in 9..4096) {
+                val ftyp = ByteArray(size)
+                System.arraycopy(header, offset, ftyp, 0, 8)
+                input.peekFully(ftyp, 8, size - 8)
+                input.resetPeekPosition()
+                ftypBytes = ftyp
+            }
+            return
+        }
+        if (type != "moov") return
+        val size32 = ((header[offset].toLong() and 0xFF) shl 24) or ((header[offset + 1].toLong() and 0xFF) shl 16) or
+            ((header[offset + 2].toLong() and 0xFF) shl 8) or (header[offset + 3].toLong() and 0xFF)
+        val ext = ByteArray(8)
+        val total = when (size32) {
+            1L -> {
+                input.peekFully(ext, 0, 8)
+                ext.fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }
+            }
+            0L -> -1L
+            else -> size32
+        }
+        val headerSize = if (size32 == 1L) 16 else 8
+        if (total <= headerSize || total > MAX_MOOV_BYTES) {
+            input.resetPeekPosition()
+            return
+        }
+        val moov = ByteArray(total.toInt())
+        System.arraycopy(header, offset, moov, 0, 8)
+        if (size32 == 1L) System.arraycopy(ext, 0, moov, 8, 8)
+        input.peekFully(moov, headerSize, total.toInt() - headerSize)
+        input.resetPeekPosition()
+        moovBytes = moov
+        moovPayloadStart = headerStart + headerSize
+    }
+
+    private class PassOneTrack(val real: TrackOutput) {
+        var formatId: String? = null
+    }
+
+    /** Pass 1: exposes every track to the player but swallows sample data (re-read after the switch). */
+    private inner class PassOneOutput : ExtractorOutput {
+        override fun track(id: Int, type: Int): TrackOutput {
+            val track = PassOneTrack(output.track(id, type))
+            passOneTracks += track
+            return object : TrackOutput {
+                override fun format(format: Format) {
+                    track.formatId = format.id
+                    track.real.format(format)
+                }
+
+                override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+                    if (!swallowSamples()) return track.real.sampleData(input, length, allowEndOfInput, sampleDataPart)
+                    val n = input.read(scratch, 0, minOf(length, scratch.size))
+                    return if (n == C.RESULT_END_OF_INPUT) C.RESULT_END_OF_INPUT else n
+                }
+
+                override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                    if (swallowSamples()) data.skipBytes(length) else track.real.sampleData(data, length, sampleDataPart)
+                }
+
+                override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+                    if (!swallowSamples()) track.real.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+                }
+            }
+        }
+
+        override fun endTracks() {
+            passOneEnded = true
+            output.endTracks()
+        }
+
+        override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
+
+        private fun swallowSamples() = moovBytes != null && gate() != null && state != State.PASS_THROUGH
+    }
+
+    /** After the switch: routes the new extractor's tracks to the outputs pass 1 created, by track ID. */
+    private inner class SwitchedOutput(private val kept: List<PassOneTrack>) : ExtractorOutput {
+        override fun track(id: Int, type: Int): TrackOutput {
+            var bound: TrackOutput? = kept.getOrNull(id)?.real
+            return object : TrackOutput {
+                override fun format(format: Format) {
+                    kept.firstOrNull { it.formatId == format.id }?.let { bound = it.real }
+                    bound?.format(format)
+                }
+
+                override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int =
+                    bound!!.sampleData(input, length, allowEndOfInput, sampleDataPart)
+
+                override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) =
+                    bound!!.sampleData(data, length, sampleDataPart)
+
+                override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) =
+                    bound!!.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+            }
+        }
+
+        // The player already has the complete track list and seek map from pass 1.
+        override fun endTracks() = Unit
+        override fun seekMap(seekMap: SeekMap) = Unit
+    }
+
+    /** Captures the `moov` in pass 1 and keeps hidden `trak` boxes hidden if the file is re-parsed. */
+    private inner class PatchingInput(val inner: ExtractorInput) : ExtractorInput by inner {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             val start = inner.position
             val n = inner.read(buffer, offset, length)
-            if (n > 0) patch(buffer, offset, n, start)
+            if (n > 0) applyPatch(buffer, offset, n, start)
             return n
         }
 
@@ -253,8 +347,8 @@ internal class Mp4TrackPruningExtractor(
             val start = inner.position
             val ok = inner.readFully(target, offset, length, allowEndOfInput)
             if (ok) {
-                patch(target, offset, length, start)
-                if (length == 8) maybeScanMoov(inner, target, offset, start)
+                applyPatch(target, offset, length, start)
+                if (length == 8) captureMoov(inner, target, offset, start)
             }
             return ok
         }
@@ -266,14 +360,14 @@ internal class Mp4TrackPruningExtractor(
         override fun peek(target: ByteArray, offset: Int, length: Int): Int {
             val start = inner.peekPosition
             val n = inner.peek(target, offset, length)
-            if (n > 0) patch(target, offset, n, start)
+            if (n > 0) applyPatch(target, offset, n, start)
             return n
         }
 
         override fun peekFully(target: ByteArray, offset: Int, length: Int, allowEndOfInput: Boolean): Boolean {
             val start = inner.peekPosition
             val ok = inner.peekFully(target, offset, length, allowEndOfInput)
-            if (ok) patch(target, offset, length, start)
+            if (ok) applyPatch(target, offset, length, start)
             return ok
         }
 
@@ -282,10 +376,28 @@ internal class Mp4TrackPruningExtractor(
         }
     }
 
+    private class ByteArrayReader(private val data: ByteArray) : DataReader {
+        private var position = 0
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (position >= data.size) return C.RESULT_END_OF_INPUT
+            val n = minOf(length, data.size - position)
+            System.arraycopy(data, position, buffer, offset, n)
+            position += n
+            return n
+        }
+    }
+
+    private val scratch = ByteArray(64 * 1024)
+
     companion object {
         private val FREE = "free".toByteArray(Charsets.ISO_8859_1)
 
-        /** Larger `moov` boxes are left to the extractor unpruned rather than buffered twice. */
+        /** Larger `moov` boxes are read unpruned rather than buffered twice. */
         private const val MAX_MOOV_BYTES = 64L * 1024 * 1024
+        private const val DEFAULT_SELECTION_TIMEOUT_MS = 3_000L
+        private const val SELECTION_POLL_MS = 20L
+        private const val MAX_MEMORY_READS = 1_000_000
+        private const val MEMORY_MOOV_POSITION = Long.MAX_VALUE / 4
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.8] - 2026-12-09
+
+### Changed
+
+- Review round 3: MP4 pruning follows Media3's actual selection; launch generation for relaunch lookups; full-window completion from reveal; reveal-time drop counters; resume clock at first visible frame; PCM retry re-cover; recovery apply result
+
 ## [0.1.7] - 2026-12-09
 
 ### Changed

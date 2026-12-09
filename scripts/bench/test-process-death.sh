@@ -92,7 +92,7 @@ adb -s "$TV_ADB" shell am start -W --activity-clear-task -n "$ACTIVITY" \
 RESUMED=0
 for _ in $(seq 1 40); do
   LOGS="$(cat "$RELAUNCH_LOG" 2>/dev/null || true)"
-  if echo "$LOGS" | grep -q "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch"; then
+  if echo "$LOGS" | grep -q "VIDEO_VISIBLE fixture=${FIXTURE_ID}_relaunch"; then
     RESUMED=1
     break
   fi
@@ -105,10 +105,10 @@ adb -s "$TV_ADB" shell am force-stop "$PKG" || true
 
 FAIL=0
 if [[ "$RESUMED" -ne 1 ]]; then
-  echo "FAIL: playback was not revealed within 20 s after relaunch." >&2
+  echo "FAIL: no video was visible within 20 s after relaunch." >&2
   exit 1
 fi
-echo "$LOGS" | grep -E "RELAUNCH_START|PREPARE|EXPIRED_URL|FIRST_FRAME|VIDEO_REVEALED" || true
+echo "$LOGS" | grep -E "RELAUNCH_START|PREPARE|EXPIRED_URL|FIRST_FRAME|VIDEO_REVEALED|VIDEO_VISIBLE|STARTUP_PHASES" || true
 
 # The app itself must have observed the expired URL (HTTP 404/410) and recovered from it.
 if ! echo "$LOGS" | grep -qE "EXPIRED_URL_HTTP_(404|410) fixture=${FIXTURE_ID}_relaunch"; then
@@ -117,7 +117,7 @@ if ! echo "$LOGS" | grep -qE "EXPIRED_URL_HTTP_(404|410) fixture=${FIXTURE_ID}_r
 fi
 
 # The playback position observed when video became visible must match the saved Room position (+-3 s).
-RESUME_POS_MS="$(echo "$LOGS" | grep -E "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | grep -oE 'positionMs=-?[0-9]+' | grep -oE -- '-?[0-9]+$' || echo -1)"
+RESUME_POS_MS="$(echo "$LOGS" | grep -E "VIDEO_VISIBLE fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | grep -oE 'positionMs=-?[0-9]+' | grep -oE -- '-?[0-9]+$' || echo -1)"
 echo "RESUME_POSITION saved_ms=${SAVED_MS:-none} observed_ms=${RESUME_POS_MS}"
 if [[ -z "${SAVED_MS:-}" || "$RESUME_POS_MS" -le 0 ]]; then
   echo "FAIL: no saved or observed resume position." >&2
@@ -127,11 +127,12 @@ elif (( RESUME_POS_MS - SAVED_MS > 3000 || SAVED_MS - RESUME_POS_MS > 3000 )); t
   FAIL=1
 fi
 
-# Time to resumed, visible playback: relaunch marker to VIDEO_REVEALED on the TV clock (gate: <= 3 s).
+# Time to resumed, visible playback: relaunch marker to the first video frame on screen after the
+# reveal (VIDEO_VISIBLE carries that moment on the same monotonic clock as logcat -v monotonic).
 T_START="$(echo "$LOGS" | grep "RELAUNCH_START fixture=${FIXTURE_ID}" | tail -n 1 | awk '{print $1}' || true)"
-T_REVEAL="$(echo "$LOGS" | grep "VIDEO_REVEALED fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | awk '{print $1}' || true)"
+T_REVEAL="$(echo "$LOGS" | grep "VIDEO_VISIBLE fixture=${FIXTURE_ID}_relaunch" | tail -n 1 | grep -oE 'visibleMonoS=[0-9.]+' | cut -d= -f2 || true)"
 RESUME_MS="$(python3 -c "print(int(round((float('${T_REVEAL}') - float('${T_START}')) * 1000)))" 2>/dev/null || echo -1)"
-echo "RESUME_TIME relaunch_to_reveal_ms=${RESUME_MS} gate_ms=3000"
+echo "RESUME_TIME relaunch_to_visible_video_ms=${RESUME_MS} gate_ms=3000"
 if [[ "$RESUME_MS" -lt 0 || "$RESUME_MS" -gt 3000 ]]; then
   echo "FAIL: resume took longer than 3 s (or could not be measured)." >&2
   FAIL=1

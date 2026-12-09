@@ -1,10 +1,10 @@
 package com.velvet.player
 
-/** A scored window passes only if it actually covered its configured duration. */
+/**
+ * A scored window passes only if it covered its whole configured duration after the video was
+ * revealed. An early end of stream (or any shortfall, even 0.2 s of 90 s) is never complete.
+ */
 internal object ScoredWindowCoverage {
-    /** Timer jitter allowed between the window start and its close. */
-    private const val TOLERANCE_MS = 250L
-
     fun isComplete(coveredMs: Long, windowSec: Int): Boolean =
-        windowSec > 0 && coveredMs >= windowSec * 1_000L - TOLERANCE_MS
+        windowSec > 0 && coveredMs >= windowSec * 1_000L
 }

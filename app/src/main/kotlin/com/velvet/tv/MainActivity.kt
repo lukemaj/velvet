@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var resumeStore: PlaybackResumeStore
     private lateinit var debugConfigStore: DebugConfigStore
     private lateinit var controller: VelvetPlayerController
+    private val launchSequence = LaunchSequence()
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var subtitleView: SubtitleView
@@ -133,7 +134,7 @@ class MainActivity : AppCompatActivity() {
                 manualInputContainer.visibility = View.GONE
                 request.serverConfig?.let { debugConfigStore.saveServerConfig(it) }
                 debugConfigStore.saveLastContentKey(request.contentKey)
-                controller.start(request)
+                launchSequence.startNow { controller.start(request) }
                 return
             }
         }
@@ -142,8 +143,10 @@ class MainActivity : AppCompatActivity() {
         val lastKey = debugConfigStore.getLastContentKey()
         if (lastKey != null) {
             lifecycleScope.launch {
-                val saved = resumeStore.get(lastKey)
-                if (saved != null) {
+                launchSequence.resumeThenStart(
+                    lookup = { resumeStore.get(lastKey) },
+                    none = { showManualInput() },
+                    start = { saved ->
                     val serverCfg = debugConfigStore.getServerConfig()
                     val simulateExpired = extras?.getString(EXTRA_SIMULATE_EXPIRED_URL)
                     val telemetryEnabled = extras?.getBoolean(
@@ -165,9 +168,8 @@ class MainActivity : AppCompatActivity() {
                             telemetryEnabled = telemetryEnabled,
                         ),
                     )
-                } else {
-                    showManualInput()
-                }
+                    },
+                )
             }
         } else {
             showManualInput()
@@ -380,17 +382,19 @@ class MainActivity : AppCompatActivity() {
                 val src = runCatching { StreamSource.DirectHttp(url = rawUrl) }.getOrNull() ?: return@setOnClickListener
                 manualInputContainer.visibility = View.GONE
                 debugConfigStore.saveLastContentKey("manual_debug")
-                controller.start(
-                    PlaybackRequest(
-                        fixtureId = "manual_debug",
-                        contentKey = "manual_debug",
-                        source = src,
-                        serverConfig = cfg,
-                        subtitlesEnabled = false,
-                        resumeFromSaved = false,
-                        telemetryEnabled = true,
-                    ),
-                )
+                launchSequence.startNow {
+                    controller.start(
+                        PlaybackRequest(
+                            fixtureId = "manual_debug",
+                            contentKey = "manual_debug",
+                            source = src,
+                            serverConfig = cfg,
+                            subtitlesEnabled = false,
+                            resumeFromSaved = false,
+                            telemetryEnabled = true,
+                        ),
+                    )
+                }
             }
         }
         manualInputContainer.addView(heading)

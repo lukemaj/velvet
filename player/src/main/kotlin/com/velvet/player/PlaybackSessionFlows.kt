@@ -47,7 +47,8 @@ internal class ExpiredUrlRecoveryFlow(
     private val savedPosition: suspend () -> Long,
     private val resolveUrl: suspend () -> String,
     private val persist: suspend (url: String, positionMs: Long) -> Unit,
-    private val apply: (url: String, positionMs: Long) -> Unit,
+    /** Returns false when the player it was meant for has been replaced. */
+    private val apply: (url: String, positionMs: Long) -> Boolean,
 ) {
     /** Returns true when the recovered stream was applied to this session's player. */
     suspend fun run(sessionToken: Long): Boolean {
@@ -57,7 +58,6 @@ internal class ExpiredUrlRecoveryFlow(
         if (!guard.isCurrent(sessionToken)) return false
         persist(url, position)
         if (!guard.isCurrent(sessionToken)) return false
-        apply(url, position)
-        return true
+        return apply(url, position)
     }
 }
