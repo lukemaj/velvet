@@ -195,8 +195,20 @@ class TraktClient(
         )
         try {
             httpClient.newCall(httpReq).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
+                // Status and Date come from the headers, so neither depends on reading the body.
                 val serverDate = response.headers.getDate("Date")?.time
+                if (!response.isSuccessful && response.code != 409) {
+                    throw TraktApiException(
+                        errorCode = "http_${response.code}",
+                        httpStatus = response.code,
+                        serverDateEpochMs = serverDate,
+                    )
+                }
+                val raw = try {
+                    response.body?.string().orEmpty()
+                } catch (e: IOException) {
+                    throw TraktApiException(errorCode = "network_error", httpStatus = response.code, cause = e, serverDateEpochMs = serverDate)
+                }
                 if (response.code == 409) {
                     // HTTP 409 Conflict indicates Trakt already recorded a recent scrobble for this item.
                     // Parse `watched_at` and `expires_at` so callers can resolve the exact history ID and
@@ -215,14 +227,12 @@ class TraktClient(
                         serverDateEpochMs = serverDate,
                     )
                 }
-                if (!response.isSuccessful) {
-                    throw TraktApiException(
-                        errorCode = "http_${response.code}",
-                        httpStatus = response.code,
-                        serverDateEpochMs = serverDate,
-                    )
+                val obj = try {
+                    parseObject(raw)
+                } catch (e: TraktApiException) {
+                    // A 2xx with an unreadable body still carries Trakt's clock for the replay bound.
+                    throw TraktApiException(errorCode = e.errorCode, httpStatus = response.code, cause = e, serverDateEpochMs = serverDate)
                 }
-                val obj = parseObject(raw)
                 val actionStr = obj.str("action") ?: request.action.name.lowercase()
                 val progress = (obj["progress"] as? JsonPrimitive)?.doubleOrNull ?: request.progressPercent
                 TraktScrobbleResult(
@@ -533,14 +543,17 @@ class TraktClient(
         val request = buildRequest(baseUrl, method, path, credentials, accessToken, payload)
         return try {
             httpClient.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
+                // Status and headers are known before the body: a failure reports its status even
+                // when the body never arrives.
                 if (!response.isSuccessful) {
                     throw TraktApiException(
                         errorCode = "http_${response.code}",
                         httpStatus = response.code,
+                        serverDateEpochMs = response.headers.getDate("Date")?.time,
                     )
                 }
                 val pageCount = response.header("X-Pagination-Page-Count")?.toIntOrNull()
+                val raw = response.body?.string().orEmpty()
                 JsonHttpResponse(body = raw, pageCount = pageCount)
             }
         } catch (e: TraktApiException) {

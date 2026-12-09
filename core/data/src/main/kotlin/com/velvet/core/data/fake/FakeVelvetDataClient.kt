@@ -199,7 +199,7 @@ class FakeVelvetDataClient(
 
         private inner class FakePlay(
             val handle: PlaySessionHandle,
-            var videoId: String? = handle.videoId,
+            val videoId: String = handle.videoId,
             var lastPositionMs: Long? = null,
             var newPlayPending: Boolean = handle.isNewPlay,
             var closed: Boolean = false,
@@ -217,9 +217,10 @@ class FakeVelvetDataClient(
 
         override suspend fun openPlaySession(
             item: MetaPreview,
-            videoId: String?,
+            videoId: String,
             isNewPlay: Boolean,
         ): PlaySessionHandle {
+            require(videoId.isNotBlank()) { "videoId is required" }
             val resolvedVideoId = videoId
             fakePlays.entries.removeAll { it.value.handle.item.id == item.id }
             val handle = PlaySessionHandle(
@@ -230,7 +231,7 @@ class FakeVelvetDataClient(
                 isNewPlay = isNewPlay,
             )
             fakePlays[handle.id] = FakePlay(handle)
-            if (isNewPlay && resolvedVideoId != null) fakeExplicitlyMarkedWatched.remove("${item.id}|$resolvedVideoId")
+            if (isNewPlay) fakeExplicitlyMarkedWatched.remove("${item.id}|$resolvedVideoId")
             return handle
         }
 
@@ -253,7 +254,7 @@ class FakeVelvetDataClient(
                 previousPlaybackPositionMs = play.lastPositionMs,
                 positionMs = positionMs,
                 durationMs = durationMs,
-                videoId = play.videoId ?: (existing?.state?.videoId ?: item.id).also { play.videoId = it },
+                videoId = play.videoId,
                 nowEpochMs = now,
                 orderedVideoIds = orderedIds,
                 isSeek = isSeek,
@@ -293,7 +294,7 @@ class FakeVelvetDataClient(
                 return LibraryWriteResult.Saved
             }
             val now = existing.mtimeEpochMs + 1000L
-            val videoId = play.videoId ?: existing.state.videoId ?: item.id
+            val videoId = play.videoId
             val posKey = "${item.id}|$videoId"
             val explicitMark = fakeExplicitlyMarkedWatched.remove(posKey)
             val ended = LibraryProgressCalculator.applyPlaybackEnded(
