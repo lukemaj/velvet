@@ -63,6 +63,7 @@ import com.velvet.core.stremio.TraktDevicePollResult
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 
 /**
@@ -397,13 +398,19 @@ class FakeVelvetDataClient(
             return fakeWatchlist.map { list -> list.any { it.key == key } }
         }
 
-        override fun observePersonalLists(): Flow<List<PersonalList>> = fakePersonalLists
+        // Personal lists come from Trakt: nothing is shown while Trakt is disconnected.
+        override fun observePersonalLists(): Flow<List<PersonalList>> =
+            combine(fakeAccountState, fakePersonalLists) { account, lists ->
+                if (account.traktConnected) lists else emptyList()
+            }
 
         override fun observeHomePersonalLists(): Flow<List<PersonalList>> =
-            fakePersonalLists.map { list -> list.filter { it.enabledOnHome } }
+            observePersonalLists().map { list -> list.filter { it.enabledOnHome } }
 
         override fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>> =
-            fakePersonalListItems.map { map -> map[listId].orEmpty() }
+            combine(fakeAccountState, fakePersonalListItems) { account, map ->
+                if (account.traktConnected) map[listId].orEmpty() else emptyList()
+            }
 
         override suspend fun toggleWatchlist(
             item: MetaPreview,

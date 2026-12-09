@@ -44,6 +44,13 @@ class PlaySessionHandle internal constructor(
     override fun toString(): String = "PlaySessionHandle(id=$id, isNewPlay=$isNewPlay)"
 }
 
+/**
+ * A credential change could not be persisted to disk. Nothing changed: the previous account
+ * session stays active in memory and after a restart, so the UI can report the failure and retry.
+ */
+class CredentialsNotPersistedException(val operation: String) :
+    IllegalStateException("credentials_not_persisted:$operation")
+
 data class LibrarySyncOutcome(
     val syncedRemoteCount: Int,
 )
@@ -253,11 +260,13 @@ interface AccountRepository {
     suspend fun startStremioQrLogin(): StremioQrLinkCode
     suspend fun pollStremioQrLogin(code: String): Boolean
     suspend fun signInStremioWithPassword(email: String, password: String): StremioUser
+    /** Throws [CredentialsNotPersistedException] (signed-in state unchanged) when the sign-out cannot be persisted. */
     suspend fun signOutStremio()
     suspend fun refreshAddons(): List<AddonDescriptor>
     suspend fun configureTraktCredentials(credentials: TraktClientCredentials)
     suspend fun startTraktDeviceAuth(): TraktDeviceCode
     suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult
+    /** Throws [CredentialsNotPersistedException] (still connected) when the token removal cannot be persisted. */
     suspend fun disconnectTrakt()
     suspend fun getRemoteServerConfig(): RemoteServerConfig?
     suspend fun setRemoteServerConfig(config: RemoteServerConfig)

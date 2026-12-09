@@ -495,6 +495,7 @@ class DefaultVelvetDataClient private constructor(
         val stremioUser = (stremioUserRes as? SecretReadResult.Present)?.value
         val roomStremioOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
         if ((stremioKey == null) != (stremioUser == null)) {
+            // A torn pair reads as signed out either way, so a clear that does not persist is harmless.
             credentialsStore.clearStremioSession()
             clearStremioLocalDataInActor()
         } else if (stremioUser != null) {
@@ -513,6 +514,7 @@ class DefaultVelvetDataClient private constructor(
         val traktAccountId = (traktAccountRes as? SecretReadResult.Present)?.value
         val roomTraktOwner = database.syncMetadataDao().get(KEY_TRAKT_DATA_OWNER)?.value
         if ((traktToken == null) != (traktAccountId == null)) {
+            // A torn pair reads as disconnected either way, so a clear that does not persist is harmless.
             credentialsStore.clearTraktToken()
             clearTraktLocalDataInActor()
         } else if (traktAccountId != null) {
@@ -2417,7 +2419,7 @@ class DefaultVelvetDataClient private constructor(
         override fun observePersonalLists(): Flow<List<PersonalList>> =
             combine(accountRevision, database.personalListDao().observeLists()) { _, _ ->
                 runActor {
-                    if (readTraktSessionInActor().isUnreadable) return@runActor emptyList()
+                    if (readTraktSessionInActor() !is TraktSessionState.Connected) return@runActor emptyList()
                     database.personalListDao().getLists().map {
                         PersonalList(
                             id = it.id,
@@ -2437,7 +2439,7 @@ class DefaultVelvetDataClient private constructor(
         override fun observeHomePersonalLists(): Flow<List<PersonalList>> =
             combine(accountRevision, database.personalListDao().observeHomeLists()) { _, _ ->
                 runActor {
-                    if (readTraktSessionInActor().isUnreadable) return@runActor emptyList()
+                    if (readTraktSessionInActor() !is TraktSessionState.Connected) return@runActor emptyList()
                     database.personalListDao().getLists()
                         .filter { it.enabledOnHome }
                         .map {
@@ -2459,7 +2461,7 @@ class DefaultVelvetDataClient private constructor(
         override fun observePersonalListItems(listId: String): Flow<List<PersonalListItem>> =
             combine(accountRevision, database.personalListDao().observeItems(listId)) { _, entities ->
                 runActor {
-                    if (readTraktSessionInActor().isUnreadable) return@runActor emptyList()
+                    if (readTraktSessionInActor() !is TraktSessionState.Connected) return@runActor emptyList()
                     entities.mapNotNull { entity ->
                         runCatching { json.decodeFromString(PersonalListItem.serializer(), entity.itemJson) }.getOrNull()
                     }
@@ -2689,7 +2691,7 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun setPersonalListEnabledOnHome(listId: String, enabled: Boolean) {
             runActor {
-                if (readTraktSessionInActor().isUnreadable) return@runActor
+                if (readTraktSessionInActor() !is TraktSessionState.Connected) return@runActor
                 database.personalListDao().setEnabledOnHome(listId, enabled)
             }
         }
@@ -3749,14 +3751,16 @@ class DefaultVelvetDataClient private constructor(
         }
 
         override suspend fun signOutStremio() {
-            val authKeyToRevoke = runActorNonCancellable {
+            val (persisted, authKeyToRevoke) = runActorNonCancellable {
                 val key = credentialsStore.getStremioAuthKey()
+                // Clear the stored session first: if that does not persist, change nothing.
+                if (!credentialsStore.clearStremioSession()) return@runActorNonCancellable false to null
                 stremioSessionGen++
-                credentialsStore.clearStremioSession()
                 clearStremioLocalDataInActor()
                 notifyAccountChangedInActor()
-                key
+                true to key
             }
+            if (!persisted) throw CredentialsNotPersistedException("stremio_sign_out")
             if (!authKeyToRevoke.isNullOrBlank()) {
                 bestEffortLogout(authKeyToRevoke)
             }
@@ -3845,12 +3849,15 @@ class DefaultVelvetDataClient private constructor(
         }
 
         override suspend fun disconnectTrakt() {
-            runActorNonCancellable {
+            val persisted = runActorNonCancellable {
+                // Clear the stored token first: if that does not persist, change nothing.
+                if (!credentialsStore.clearTraktToken()) return@runActorNonCancellable false
                 traktSessionGen++
-                credentialsStore.clearTraktToken()
                 clearTraktLocalDataInActor()
                 notifyAccountChangedInActor()
+                true
             }
+            if (!persisted) throw CredentialsNotPersistedException("trakt_disconnect")
         }
 
         override suspend fun getRemoteServerConfig(): RemoteServerConfig? =

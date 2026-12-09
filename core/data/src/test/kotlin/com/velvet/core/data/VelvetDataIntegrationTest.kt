@@ -169,6 +169,64 @@ private suspend fun LibraryRepository.finishPlaybackSession(
     return result
 }
 
+/**
+ * [android.content.SharedPreferences] modeling Android's `commit()`: an edit reaches memory first,
+ * then disk; while [failDiskWrites] is set the disk write fails and `commit()` returns `false`.
+ * [restart] reloads memory from disk, which is what the next process start reads.
+ */
+private class DiskBackedTestPrefs : android.content.SharedPreferences {
+    private val memory = LinkedHashMap<String, Any?>()
+    private val disk = LinkedHashMap<String, Any?>()
+    val failDiskWrites = AtomicBoolean(false)
+
+    @Synchronized fun restart() {
+        memory.clear()
+        memory.putAll(disk)
+    }
+
+    @Synchronized override fun getAll(): MutableMap<String, *> = LinkedHashMap(memory)
+    @Synchronized override fun getString(key: String?, defValue: String?): String? = memory[key] as? String ?: defValue
+    @Suppress("UNCHECKED_CAST")
+    @Synchronized override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+        memory[key] as? MutableSet<String> ?: defValues
+    @Synchronized override fun getInt(key: String?, defValue: Int): Int = memory[key] as? Int ?: defValue
+    @Synchronized override fun getLong(key: String?, defValue: Long): Long = memory[key] as? Long ?: defValue
+    @Synchronized override fun getFloat(key: String?, defValue: Float): Float = memory[key] as? Float ?: defValue
+    @Synchronized override fun getBoolean(key: String?, defValue: Boolean): Boolean = memory[key] as? Boolean ?: defValue
+    @Synchronized override fun contains(key: String?): Boolean = memory.containsKey(key)
+    override fun registerOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+    override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+    override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+        private val puts = LinkedHashMap<String, Any?>()
+        private val removes = LinkedHashSet<String>()
+        private var clearAll = false
+        private fun put(key: String?, value: Any?) = apply { puts[key!!] = value; removes.remove(key) }
+        override fun putString(key: String?, value: String?) = put(key, value)
+        override fun putStringSet(key: String?, values: MutableSet<String>?) = put(key, values)
+        override fun putInt(key: String?, value: Int) = put(key, value)
+        override fun putLong(key: String?, value: Long) = put(key, value)
+        override fun putFloat(key: String?, value: Float) = put(key, value)
+        override fun putBoolean(key: String?, value: Boolean) = put(key, value)
+        override fun remove(key: String?) = apply { removes.add(key!!); puts.remove(key) }
+        override fun clear() = apply { clearAll = true }
+        override fun commit(): Boolean = synchronized(this@DiskBackedTestPrefs) {
+            fun applyTo(target: MutableMap<String, Any?>) {
+                if (clearAll) target.clear()
+                removes.forEach { target.remove(it) }
+                puts.forEach { (k, v) -> if (v == null) target.remove(k) else target[k] = v }
+            }
+            applyTo(memory)
+            if (failDiskWrites.get()) return@synchronized false
+            applyTo(disk)
+            true
+        }
+        override fun apply() {
+            commit()
+        }
+    }
+}
+
 @RunWith(RobolectricTestRunner::class)
 class VelvetDataIntegrationTest {
 
@@ -5246,5 +5304,161 @@ class VelvetDataIntegrationTest {
         assertEquals(1, client.account.flushOfflineQueue().succeeded)
         assertFalse(9501L in fake.listed)
         assertEquals(0, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+    }
+
+    // --- Round 15 follow-up: durable credential clears and Trakt-gated observations ---
+
+    private fun newClientOn(store: SecureCredentialsStore): DefaultVelvetDataClient =
+        DefaultVelvetDataClient.createForTesting(
+            database = db,
+            credentialsStore = store,
+            addonClient = StremioAddonClient(),
+            accountClient = StremioAccountClient(
+                apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
+                linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
+            ),
+            traktClient = TraktClient(
+                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            ),
+            clockMs = { clock.get() },
+            progressSyncIntervalMs = 30_000L,
+        )
+
+    private suspend fun seedTraktListRows(listId: String) {
+        db.personalListDao().upsertLists(
+            listOf(com.velvet.core.storage.data.PersonalListEntity(listId, "slug-$listId", "List $listId", null, 1, 1L, enabledOnHome = true)),
+        )
+        val item = com.velvet.core.model.PersonalListItem(listId = listId, rank = 1, id = "tt_list_item", type = "movie", title = "List Item")
+        db.personalListDao().replaceItemsForList(
+            listId,
+            listOf(
+                com.velvet.core.storage.data.PersonalListItemEntity(
+                    "$listId|tt_list_item|1", listId, 1, "tt_list_item", "movie", "List Item",
+                    json.encodeToString(com.velvet.core.model.PersonalListItem.serializer(), item),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun round15_disconnectTraktFailsAndChangesNothingWhenTokenRemovalIsNotPersisted() = runTest {
+        val prefs = DiskBackedTestPrefs()
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = "r15_disk_trakt", openPreferences = { _, _ -> prefs })
+        store.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        store.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        seedTraktListRows("list_r15")
+        val first = newClientOn(store)
+        try {
+            assertTrue(first.account.observeAccountState().first().traktConnected)
+            assertEquals(1, first.watchlist.observeHomePersonalLists().first().size)
+
+            prefs.failDiskWrites.set(true)
+            val error = runCatching { first.account.disconnectTrakt() }.exceptionOrNull()
+            assertTrue("disconnectTrakt must fail when the token removal is not persisted", error is CredentialsNotPersistedException)
+            assertTrue("Still connected in memory", first.account.observeAccountState().first().traktConnected)
+            assertEquals("Trakt data must stay intact", 1, first.watchlist.observeHomePersonalLists().first().size)
+        } finally {
+            first.closeActor()
+        }
+
+        // After a restart the token is still there, matching what the failed call reported.
+        prefs.restart()
+        val restarted = newClientOn(SecureCredentialsStore(context, cipher = cipher, prefsName = "r15_disk_trakt", openPreferences = { _, _ -> prefs }))
+        try {
+            assertTrue(restarted.account.observeAccountState().first().traktConnected)
+            assertEquals(1, restarted.watchlist.observeHomePersonalLists().first().size)
+
+            // Once the disk accepts the write, disconnect succeeds and survives a restart.
+            prefs.failDiskWrites.set(false)
+            restarted.account.disconnectTrakt()
+            assertFalse(restarted.account.observeAccountState().first().traktConnected)
+        } finally {
+            restarted.closeActor()
+        }
+        prefs.restart()
+        val afterDisconnect = newClientOn(SecureCredentialsStore(context, cipher = cipher, prefsName = "r15_disk_trakt", openPreferences = { _, _ -> prefs }))
+        try {
+            assertFalse(afterDisconnect.account.observeAccountState().first().traktConnected)
+            assertTrue(afterDisconnect.watchlist.observePersonalLists().first().isEmpty())
+        } finally {
+            afterDisconnect.closeActor()
+        }
+    }
+
+    @Test
+    fun round15_stremioSignOutFailsAndChangesNothingWhenSessionRemovalIsNotPersisted() = runTest {
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody("""{"result":{"success":true}}""")
+        }
+        val prefs = DiskBackedTestPrefs()
+        val store = SecureCredentialsStore(context, cipher = cipher, prefsName = "r15_disk_stremio", openPreferences = { _, _ -> prefs })
+        store.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val signedIn = newClientOn(store)
+        try {
+            assertTrue(signedIn.account.observeAccountState().first().stremioSignedIn)
+            db.libraryItemDao().upsert(
+                LibraryItemEntity(
+                    id = "tt_r15_keep", type = "movie", name = "Keep", poster = null, removed = false, temp = false,
+                    mtimeEpochMs = 1L, lastWatchedEpochMs = null, timeOffsetMs = 0L, durationMs = 0L, timesWatched = 0,
+                    velvetAddedMirror = false,
+                    itemJson = json.encodeToString(
+                        StremioLibraryItem.serializer(),
+                        StremioLibraryItem(id = "tt_r15_keep", name = "Keep", type = "movie", mtimeEpochMs = 1L),
+                    ),
+                ),
+            )
+
+            prefs.failDiskWrites.set(true)
+            val error = runCatching { signedIn.account.signOutStremio() }.exceptionOrNull()
+            assertTrue("signOutStremio must fail when the session removal is not persisted", error is CredentialsNotPersistedException)
+            assertTrue(signedIn.account.observeAccountState().first().stremioSignedIn)
+            assertNotNull("Library must stay intact", signedIn.library.observeItem("tt_r15_keep").first())
+            assertTrue("No logout request was sent", stremioServer.requestCount == 0)
+        } finally {
+            signedIn.closeActor()
+        }
+        prefs.restart()
+        val restarted = newClientOn(SecureCredentialsStore(context, cipher = cipher, prefsName = "r15_disk_stremio", openPreferences = { _, _ -> prefs }))
+        try {
+            assertTrue(restarted.account.observeAccountState().first().stremioSignedIn)
+            assertNotNull(restarted.library.observeItem("tt_r15_keep").first())
+        } finally {
+            restarted.closeActor()
+        }
+    }
+
+    @Test
+    fun round15_traktDerivedObservationsAreEmptyWhileTraktIsDisconnected() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        // Trakt rows left in Room with no Trakt token (disconnected, credentials still configured).
+        seedTraktListRows("list_left")
+        db.watchlistDao().upsert(
+            WatchlistItemEntity(
+                id = "movie|tt_trakt_only", type = "movie", title = "Trakt Only", year = null, poster = null,
+                listedAtEpochMs = 1L, source = WatchlistSource.TRAKT.name,
+                itemJson = json.encodeToString(
+                    WatchlistItem.serializer(),
+                    WatchlistItem(id = "tt_trakt_only", type = "movie", title = "Trakt Only"),
+                ),
+            ),
+        )
+
+        assertFalse(client.account.observeAccountState().first().traktConnected)
+        assertTrue(client.watchlist.observePersonalLists().first().isEmpty())
+        assertTrue(client.watchlist.observeHomePersonalLists().first().isEmpty())
+        assertTrue(client.watchlist.observePersonalListItems("list_left").first().isEmpty())
+        assertFalse(client.watchlist.observeWatchlist().first().any { it.id == "tt_trakt_only" })
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", "tt_trakt_only").first())
+        client.watchlist.setPersonalListEnabledOnHome("list_left", enabled = false)
+        assertTrue("A disconnected toggle must not edit Trakt rows", db.personalListDao().getLists().single().enabledOnHome)
+
+        // Connected: the same rows are served.
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        assertEquals(1, client.watchlist.observePersonalLists().first().size)
+        assertEquals(1, client.watchlist.observeHomePersonalLists().first().size)
+        assertEquals(1, client.watchlist.observePersonalListItems("list_left").first().size)
+        assertTrue(client.watchlist.observeIsOnWatchlist("movie", "tt_trakt_only").first())
     }
 }

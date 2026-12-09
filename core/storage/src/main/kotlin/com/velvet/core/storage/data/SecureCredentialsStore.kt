@@ -1,6 +1,7 @@
 package com.velvet.core.storage.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -89,17 +90,22 @@ class AndroidKeystoreSecretCipher(
 /**
  * Encrypted local store for runtime-only Stremio authKey, Trakt credentials/tokens,
  * and remote server URL. Never contains embedded defaults or a fallback key.
+ *
+ * [openPreferences] opens the backing preferences; tests substitute one whose `commit()` fails.
  */
 class SecureCredentialsStore(
     context: Context,
     private val cipher: SecretCipher = AndroidKeystoreSecretCipher(),
     private val json: Json = Json { ignoreUnknownKeys = true },
     prefsName: String = DEFAULT_PREFS_NAME,
+    private val openPreferences: (Context, String) -> SharedPreferences = { ctx, name ->
+        ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
+    },
 ) {
     val storeIdentity: String = prefsName
     private val appContext = context.applicationContext
     // Lazy SharedPreferences avoids main-thread disk I/O during cold client construction (StrictMode).
-    private val prefs by lazy { appContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE) }
+    private val prefs by lazy { openPreferences(appContext, prefsName) }
 
     fun saveStremioAuthKey(authKey: String) {
         putEncrypted(KEY_STREMIO_AUTH_KEY, authKey)
@@ -122,12 +128,12 @@ class SecureCredentialsStore(
             .commit()
     }
 
-    fun clearStremioSession() {
-        prefs.edit()
-            .remove(KEY_STREMIO_AUTH_KEY)
-            .remove(KEY_STREMIO_USER_JSON)
-            .commit()
-    }
+    /**
+     * Removes the Stremio `authKey` and `user` in one synchronous `commit()`. Returns `false` when
+     * the removal was not persisted; the stored values then stay in place (in memory and on disk),
+     * so the session survives exactly as a restart would see it.
+     */
+    fun clearStremioSession(): Boolean = removeDurably(KEY_STREMIO_AUTH_KEY, KEY_STREMIO_USER_JSON)
 
     fun saveStremioUser(user: StremioUser) {
         putEncrypted(KEY_STREMIO_USER_JSON, json.encodeToString(StremioUser.serializer(), user))
@@ -199,12 +205,12 @@ class SecureCredentialsStore(
             .commit()
     }
 
-    fun clearTraktToken() {
-        prefs.edit()
-            .remove(KEY_TRAKT_TOKEN)
-            .remove(KEY_TRAKT_ACCOUNT_ID)
-            .commit()
-    }
+    /**
+     * Removes the Trakt token and account id in one synchronous `commit()`. Returns `false` when
+     * the removal was not persisted; the stored values then stay in place (in memory and on disk),
+     * so the connection survives exactly as a restart would see it.
+     */
+    fun clearTraktToken(): Boolean = removeDurably(KEY_TRAKT_TOKEN, KEY_TRAKT_ACCOUNT_ID)
 
     fun saveRemoteServerConfig(config: RemoteServerConfig) {
         putEncrypted(KEY_REMOTE_SERVER_URL, config.baseUrl)
@@ -213,6 +219,21 @@ class SecureCredentialsStore(
     fun getRemoteServerConfig(): RemoteServerConfig? {
         val raw = getDecrypted(KEY_REMOTE_SERVER_URL) ?: return null
         return RemoteServerConfig.parse(raw).getOrNull()
+    }
+
+    /**
+     * `SharedPreferences.commit()` updates memory before writing to disk and only reports the disk
+     * failure, so on failure the previous values are put back to keep memory equal to disk.
+     */
+    private fun removeDurably(vararg keys: String): Boolean {
+        val previous = keys.associateWith { prefs.getString(it, null) }
+        val editor = prefs.edit()
+        keys.forEach { editor.remove(it) }
+        if (editor.commit()) return true
+        val restore = prefs.edit()
+        previous.forEach { (key, value) -> if (value != null) restore.putString(key, value) else restore.remove(key) }
+        restore.commit()
+        return false
     }
 
     private fun putEncrypted(key: String, value: String) {
