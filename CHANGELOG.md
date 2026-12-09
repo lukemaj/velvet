@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.5] - 2026-12-09
+
+### Changed
+
+- Milestone 3 pre-merge fixes: carry stopped state and cancel Watch Next episode lookup in AppNavigator.onStop, and pass selected SourceOption by stable identity from Details to PlayerState
+
 ## [0.3.4] - 2026-12-09
 
 ### Changed

@@ -1932,4 +1932,58 @@ class PlayerStartReportTest {
             startedUrls.last(),
         )
     }
+
+    @Test
+    fun initialSourceFromDetailsResolvesByStableIdentityAgainstFreshReorderedList() = runTest {
+        val startedUrls = mutableListOf<String>()
+        val harborV1 = SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/harbor.mp4?token=expired"),
+            bingeGroup = "harbor-1080",
+            refreshKey = "stable-harbor",
+        )
+        val inserted720 = SourceOption(
+            "s0", "720p", "", "AAC", 800_000_000L, "Harbor",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/720.mp4"),
+            bingeGroup = "harbor-1080",
+            refreshKey = "stable-harbor-720",
+        )
+        val harborV2 = harborV1.copy(
+            id = "s1",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/harbor.mp4?token=fresh"),
+        )
+        val best4k = SourceOption(
+            "s1", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Best",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/best4k.mp4"),
+            refreshKey = "stable-best4k",
+        )
+        offered = listOf(inserted720, harborV2)
+        PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                startedUrls += (stream as StreamSource.DirectHttp).url
+                SlowToDecideEngine(from.positionMs)
+            },
+            serverMissing = { false },
+            sourceChosenByViewer = true,
+            initialSource = harborV1,
+        )
+        runCurrent()
+        assertEquals(listOf("https://cdn.invalid/harbor.mp4?token=fresh"), startedUrls)
+
+        // When harborV1 is gone, ranking chooses best4k (index 1) ahead of same-group 720p (index 0).
+        offered = listOf(inserted720, best4k)
+        PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                startedUrls += (stream as StreamSource.DirectHttp).url
+                SlowToDecideEngine(from.positionMs)
+            },
+            serverMissing = { false },
+            sourceChosenByViewer = true,
+            initialSource = harborV1,
+        )
+        runCurrent()
+        assertEquals(listOf("https://cdn.invalid/harbor.mp4?token=fresh", "https://cdn.invalid/best4k.mp4"), startedUrls)
+    }
 }

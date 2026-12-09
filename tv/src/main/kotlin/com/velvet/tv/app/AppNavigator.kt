@@ -16,6 +16,7 @@ import com.velvet.feature.account.TextEntrySpec
 import com.velvet.feature.account.TextEntryState
 import com.velvet.feature.account.TraktConnectState
 import com.velvet.feature.api.Section
+import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
 import com.velvet.feature.api.VelvetData
@@ -69,6 +70,7 @@ class AppNavigator(
         private set
     private var nextId = 0
     private var pendingLink: PlayLink? = null
+    private var started = true
 
     val top: Entry? get() = stack.lastOrNull()
 
@@ -150,8 +152,17 @@ class AppNavigator(
         return key == RemoteKey.Back && pop()
     }
 
-    fun onStop() = (top?.state as? PlayerState)?.onStop()
-    fun onStart() = (top?.state as? PlayerState)?.onStart()
+    fun onStop() {
+        started = false
+        linkJob?.cancel()
+        linkJob = null
+        (top?.state as? PlayerState)?.onStop()
+    }
+
+    fun onStart() {
+        started = true
+        (top?.state as? PlayerState)?.onStart()
+    }
 
     // ---- navigation the screens ask for ----
 
@@ -160,17 +171,17 @@ class AppNavigator(
     // A series opened from the hero has no episode yet. The player finds it in its own
     // scope, so going Back before it is found cancels the lookup with the screen.
     override fun play(title: Title) = push {
-        PlayerState(title.id, null, null, null, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series)
+        PlayerState(title.id, null, null, null, data, this, it, playbackDeps, resumeSeries = title.kind == TitleKind.Series, initiallyStarted = started)
     }
 
-    override fun play(titleId: String, season: Int?, episode: Int?, sourceIndex: Int?, sourceChosen: Boolean) =
-        push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps, sourceChosenByViewer = sourceChosen) }
+    override fun play(titleId: String, season: Int?, episode: Int?, selectedSource: SourceOption?, sourceChosen: Boolean) =
+        push { PlayerState(titleId, season, episode, null, data, this, it, playbackDeps, sourceChosenByViewer = sourceChosen, initialSource = selectedSource, initiallyStarted = started) }
 
     override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) {
         // Swap the finished episode's player for the next one's; Back still leads to Details.
         if (top?.state is PlayerState) dispose(stack.removeAt(stack.lastIndex))
         // It goes on in the release the finished episode played, and stays in it.
-        push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps, continuesBinge = true) }
+        push { PlayerState(titleId, season, episode, sourceIndex, data, this, it, playbackDeps, continuesBinge = true, initiallyStarted = started) }
     }
 
     /** Tabs are top-level: each one replaces whatever sits above Home. */
@@ -246,6 +257,8 @@ class AppNavigator(
 
     /** The activity is going away: release every screen, players first among them. */
     fun dispose() {
+        linkJob?.cancel()
+        linkJob = null
         while (stack.isNotEmpty()) dispose(stack.removeAt(stack.lastIndex))
     }
 
@@ -276,7 +289,7 @@ class AppNavigator(
         val openedUnder = real.root.value
         linkJob = appScope.launch {
             val found = real.episodeFor(link.titleId, videoId)
-            if (stack.size != 1 || real.root.value != openedUnder) return@launch
+            if (!started || stack.size != 1 || real.root.value != openedUnder) return@launch
             if (found == null) toast.show("This episode is no longer available") else play(link.titleId, found.season, found.episode, null)
         }
     }
