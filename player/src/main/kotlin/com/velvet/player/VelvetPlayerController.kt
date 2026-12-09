@@ -130,7 +130,7 @@ class VelvetPlayerController(
 
     private var currentRequest: PlaybackRequest? = null
     private var currentResolvedUrl: String? = null
-    private var videoDecoderCounters: DecoderCounters? = null
+    @Volatile private var videoDecoderCounters: DecoderCounters? = null
 
     private var videoDecoderName: String? = null
     private var videoMimeType: String? = null
@@ -410,8 +410,8 @@ class VelvetPlayerController(
         releasePlayerOnly()
         val generation = playerGeneration
 
-        val xfer = RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() })
-        transferListener = xfer
+        val xfer = transferListener?.also { if (forcePcm) it.onPlayerRebuilt() }
+            ?: RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() }).also { transferListener = it }
 
         val requestHeaders = (request.source as? StreamSource.DirectHttp)?.requestHeaders.orEmpty()
         val abortable = AbortableCallFactory(
@@ -535,7 +535,10 @@ class VelvetPlayerController(
             val req = currentRequest ?: return
             currentRequest = req.copy(subtitlesEnabled = enabled)
             _uiState.value = _uiState.value.copy(subtitlesEnabled = enabled)
-            if (!enabled) cueDisplay(emptyList())
+            if (!enabled) {
+                currentRawCues = emptyList()
+                cueDisplay(emptyList())
+            }
             return
         }
         val counters = readCounters()
@@ -556,6 +559,7 @@ class VelvetPlayerController(
             metricsTracker.onPlayerReady(System.nanoTime())
         }
         if (!enabled) {
+            currentRawCues = emptyList()
             cueDisplay(emptyList())
         }
         updateUiSnapshot(_uiState.value.status)
@@ -680,16 +684,26 @@ class VelvetPlayerController(
     }
 
     /**
-     * Codec callback thread: captures delivery timestamps immediately, then posts all controller
-     * and timer work to [mainHandler] so player counters, cooldowns, and window state stay
-     * single-threaded. Frames from an older player generation are ignored.
+     * Codec callback thread: captures delivery timestamps and decoder counters together at the
+     * exact callback moment (so a drop recorded before main dispatch cannot be attributed to the
+     * earlier timestamp), then posts all controller and timer work to [mainHandler] so cooldowns,
+     * startup, and window state stay single-threaded. Frames from an older player generation are
+     * ignored.
      */
     internal fun onHardwareFrameRendered(generation: Int, renderTimeNs: Long) {
         if (generation != playerGeneration) return
         val callbackNowNs = System.nanoTime()
         val callbackMonoMs = SystemClock.elapsedRealtime()
+        val counters = readCounters()
         mainHandler.post {
-            handleHardwareFrameRenderedOnMain(generation, renderTimeNs, callbackNowNs, callbackMonoMs)
+            handleHardwareFrameRenderedOnMain(
+                generation = generation,
+                renderTimeNs = renderTimeNs,
+                callbackNowNs = callbackNowNs,
+                callbackMonoMs = callbackMonoMs,
+                countersRendered = counters.first,
+                countersDropped = counters.second,
+            )
         }
     }
 
@@ -698,6 +712,8 @@ class VelvetPlayerController(
         renderTimeNs: Long,
         callbackNowNs: Long,
         callbackMonoMs: Long,
+        countersRendered: Long,
+        countersDropped: Long,
     ) {
         if (generation != playerGeneration) return
         if (firstRenderNs < 0L) {
@@ -708,13 +724,12 @@ class VelvetPlayerController(
             startup.onFrameRendered(renderTimeNs, System.nanoTime())
             logStartupTimeline()
         }
-        val counters = readCounters()
         metricsTracker.onFrameRenderedWithClock(
             renderTimeNs = renderTimeNs,
             callbackNowNs = callbackNowNs,
             nowMonoMs = callbackMonoMs,
-            countersRendered = counters.first,
-            countersDropped = counters.second,
+            countersRendered = countersRendered,
+            countersDropped = countersDropped,
         )
         if (windowClosed) return
         if (metricsTracker.isEligible()) {
@@ -1096,6 +1111,7 @@ class VelvetPlayerController(
 
     private fun resetSessionMetrics(request: PlaybackRequest) {
         metricsTracker = EligibleIntervalMetricsTracker()
+        transferListener = RedactedTransferListener(isExcludedWindow = { metricsTracker.isExcluded() })
         videoDecoderCounters = null
         videoDecoderName = null
         videoMimeType = null
@@ -1206,6 +1222,7 @@ class VelvetPlayerController(
     internal val scoringEligibleForTest: Boolean get() = metricsTracker.isEligible()
     internal val videoDecoderCountersForTest: DecoderCounters? get() = videoDecoderCounters
     internal val callFactoryForTest: AbortableCallFactory? get() = callFactory
+    internal val transferListenerForTest: RedactedTransferListener? get() = transferListener
 
     private fun subtitleViewAspect(): Float {
         val view = subtitleView ?: return 0f
@@ -1244,7 +1261,7 @@ class VelvetPlayerController(
                 videoAspectRatio = ratio
                 videoStorageAspect = videoSize.width.toFloat() / videoSize.height
                 applyVideoAspect()
-                if (currentRawCues.any { it.bitmap != null }) {
+                if (currentRequest?.subtitlesEnabled == true && currentRawCues.any { it.bitmap != null }) {
                     cueDisplay(TvCues.forDisplay(currentRawCues, videoAspectRatio, subtitleViewAspect(), videoStorageAspect))
                 }
             }

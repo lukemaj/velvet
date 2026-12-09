@@ -413,4 +413,106 @@ class ControllerWiringTest {
         assertTrue("shared ConnectionPool across players", firstClient.connectionPool === secondClient.connectionPool)
         assertTrue("shared Dispatcher across players", firstClient.dispatcher === secondClient.dispatcher)
     }
+
+    @Test
+    fun aDropRecordedBetweenFrameCallbackAndMainDispatchCountsInTheEligibleInterval() {
+        started(request(windowSec = 60))
+        val counters = androidx.media3.exoplayer.DecoderCounters().apply {
+            renderedOutputBufferCount = 10
+            droppedBufferCount = 0
+        }
+        controller.analyticsListenerForTest.onVideoEnabled(eventTime(), counters)
+        controller.analyticsListenerForTest.onAudioPositionAdvancing(eventTime(), System.currentTimeMillis())
+        val gen = controller.playerGenerationForTest
+        val t0 = System.nanoTime()
+        controller.onHardwareFrameRendered(gen, t0)
+        idle()
+
+        // Seek and enter the 2 s post-READY cooldown.
+        controller.seekTo(10_000L)
+        controller.playerListenerForTest.onPlaybackStateChanged(androidx.media3.common.Player.STATE_READY)
+        val firstAfterReadyNs = System.nanoTime() + 1_000_000L
+        controller.onHardwareFrameRendered(gen, firstAfterReadyNs)
+        idle()
+
+        // Frame callback fires BEFORE the 2 s cooldown boundary while droppedBufferCount == 0.
+        controller.onHardwareFrameRendered(gen, firstAfterReadyNs + 33_000_000L)
+        // Before main dispatches that callback, 1 drop is recorded on the decoder counters.
+        counters.droppedBufferCount = 1
+        idle()
+
+        // Advance past the real 2 s cooldown boundary so the boundary timer opens the eligible
+        // interval from the pre-boundary sample; closing the window must credit that 1 drop
+        // (1 of 1), not attribute it to before the cooldown boundary.
+        val cooldownEndNs = firstAfterReadyNs + EligibleIntervalMetricsTracker.DEFAULT_POST_READY_COOLDOWN_NS
+        val waitMs = ((cooldownEndNs - System.nanoTime()) / 1_000_000L + 20L).coerceAtLeast(0L)
+        if (waitMs > 0L) Thread.sleep(waitMs)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2_100L))
+        assertTrue("eligible interval opened after cooldown boundary", controller.scoringEligibleForTest)
+
+        val report = controller.closeScoredWindowNow()
+        assertEquals("drop recorded after callback must count in the eligible interval", 1L, report.eligibleDroppedFrames)
+        assertEquals("0 eligible renders alongside the 1 drop (1 of 1)", 0L, report.eligibleRenderedFrames)
+        assertEquals(100.0, report.eligibleDropRatePct, 1e-6)
+    }
+
+    @Test
+    fun httpGetCountsAccumulateAcrossAPcmRetryRebuildAndResetOnNewStart() {
+        started(request(id = "run1"))
+        controller.transferListenerForTest!!.recordOpen(excluded = false, position = 0L)
+        assertEquals(1, controller.buildTelemetryReport().httpSummary.steadyStateOpens)
+
+        val sinkError = AudioSink.InitializationException(0, 48_000, 0, 0, 0, Format.Builder().build(), false, null)
+        controller.playerListenerForTest.onPlayerError(
+            PlaybackException("sink", sinkError, PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED),
+        )
+
+        val afterRebuild = controller.buildTelemetryReport().httpSummary
+        assertEquals("steady GET before PCM retry survives rebuild", 1, afterRebuild.steadyStateOpens)
+        assertEquals("total GETs accumulate across PCM retry", 1, afterRebuild.totalOpens)
+
+        // A new bench run resets GET counts.
+        started(request(id = "run2"))
+        assertEquals(0, controller.buildTelemetryReport().httpSummary.steadyStateOpens)
+        assertEquals(0, controller.buildTelemetryReport().httpSummary.totalOpens)
+    }
+
+    @Test
+    fun aVideoSizeChangeNeverRedrawsACachedBitmapCueWhenSubtitlesAreOff() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val surface = android.view.SurfaceView(context)
+        val subView = androidx.media3.ui.SubtitleView(context).apply {
+            layout(0, 0, 1920, 1080)
+        }
+        controller.attachViews(surface, subView)
+        val shown = mutableListOf<List<Cue>>()
+        controller.cueDisplay = { shown += it }
+
+        started(request(id = "subs", subtitles = true))
+        val bitmap = android.graphics.Bitmap.createBitmap(240, 80, android.graphics.Bitmap.Config.ARGB_8888)
+        val rawCue = Cue.Builder()
+            .setBitmap(bitmap)
+            .setPosition(0.1f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setSize(240f / 1920f)
+            .setLine(0.85f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .setBitmapHeight(80f / 800f)
+            .build()
+        controller.playerListenerForTest.onCues(CueGroup(listOf(rawCue), 0L))
+        assertEquals(1, shown.last().size)
+
+        // Disable subtitles: clears display and cached raw cues.
+        controller.setSubtitlesEnabled(false)
+        assertTrue("cleared when disabled", shown.last().isEmpty())
+
+        // Video size change while subtitles are off must not redraw the old bitmap cue.
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        assertTrue("video size change with subtitles off does not redraw cached bitmap", shown.last().isEmpty())
+
+        // Re-enabling subtitles and resizing must also not resurrect the cleared pre-disable cue.
+        controller.setSubtitlesEnabled(true)
+        controller.playerListenerForTest.onVideoSizeChanged(androidx.media3.common.VideoSize(1920, 800))
+        assertTrue("re-enabling does not resurrect stale bitmap cue", shown.last().isEmpty())
+    }
 }

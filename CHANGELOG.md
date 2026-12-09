@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.30] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 18: snapshot decoder counters alongside frame timestamp on the render thread, accumulate HTTP GET counts across PCM retry rebuilds, guard/clear bitmap cue redraw when subtitles are disabled, and assert HTTP read IOException in MkvRetryTest mid-cluster interruption
+
 ## [0.1.29] - 2026-12-09
 
 ### Changed

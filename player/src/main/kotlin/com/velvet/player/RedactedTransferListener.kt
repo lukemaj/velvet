@@ -27,6 +27,12 @@ class RedactedTransferListener(
     private var lastEndOffsetBytes: Long = -1L
     private val opensPerSeek = mutableListOf<Int>()
 
+    /** Resets stream-offset tracking on a player rebuild (PCM retry) while keeping all run totals. */
+    @Synchronized
+    internal fun onPlayerRebuilt() {
+        lastEndOffsetBytes = -1L
+    }
+
     /** Starts counting network opens for a new seek or track switch (spec: <= 1 per seek/switch). */
     @Synchronized
     internal fun onSeekOrSwitchStarted() {

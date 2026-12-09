@@ -9,7 +9,11 @@ import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.StreamSource
@@ -373,15 +377,53 @@ class MkvRetryTest {
             }
         }
 
-        val error = startAndWaitUntil { p ->
-            p.duration > 0L && p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) && p.bufferedPosition >= 25_000L
-        }
+        val loadErrors = java.util.Collections.synchronizedList(mutableListOf<java.io.IOException>())
+        var error: PlaybackException? = null
+        controller.start(
+            PlaybackRequest(
+                "mkv",
+                "mkv",
+                StreamSource.DirectHttp(server.url("/clip.mkv").toString()),
+                resumeFromSaved = false,
+                telemetryEnabled = false,
+            ),
+        )
+        shadowOf(Looper.getMainLooper()).idle()
         val exo = controller.playerForTest!!
+        exo.addListener(object : Player.Listener {
+            override fun onPlayerError(e: PlaybackException) {
+                error = e
+            }
+        })
+        exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                loadError: java.io.IOException,
+                wasCanceled: Boolean,
+            ) {
+                loadErrors += loadError
+            }
+        })
+        waitFor {
+            error != null || (
+                exo.duration > 0L &&
+                    exo.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+                    exo.bufferedPosition >= 25_000L
+                )
+        }
         assertNull("no playback error after mid-cluster interruption:\n" + describe(error), error)
         assertTrue("video track selected", exo.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
         assertTrue(
             "selected track buffered past the ~15 s mid-cluster interruption (was ${exo.bufferedPosition} ms)",
             exo.bufferedPosition >= 25_000L,
+        )
+        // Distinguish a genuine mid-body truncated response (HttpDataSourceException TYPE_READ)
+        // from a clean short-Content-Length 206 (which ends with EOF, not a network read error).
+        assertTrue(
+            "truncated mid-cluster body triggered an HTTP read IOException (saw: ${loadErrors.map { it.javaClass.simpleName + ":" + it.message }})",
+            loadErrors.any { it is HttpDataSource.HttpDataSourceException && it.type == HttpDataSource.HttpDataSourceException.TYPE_READ },
         )
         // Requests: 0 (header), 131544 (Cues), 765 (truncated mid-cluster at 17000),
         // mid-cluster retry (503), mid-cluster retry (206).
