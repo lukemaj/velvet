@@ -172,11 +172,16 @@ class TheIntroDbSource(
 class AniSkipSource(
     private val http: OkHttpClient,
     private val baseUrl: String = "https://api.aniskip.com/v2",
+    private val kitsuResolver: KitsuMalResolver? = null,
 ) : SkipSegmentSource {
     override val source = SkipSource.ANI_SKIP
 
     override suspend fun fetch(query: SkipQuery): List<SkipEvidence> {
-        val anime = query.anime ?: return emptyList()
+        val anime = query.anime ?: query.kitsu?.let { kitsu ->
+            if (kitsu.kitsuId < 1 || kitsu.episode < 0) return emptyList()
+            val malId = kitsuResolver?.resolveMalId(kitsu.kitsuId) ?: return emptyList()
+            SkipQuery.AnimeEpisode(malId, kitsu.episode)
+        } ?: return emptyList()
         if (anime.malId < 1 || anime.episode < 0) return emptyList()
         val url = baseUrl.toHttpUrl().newBuilder()
             .addPathSegments("skip-times/${anime.malId}/${anime.episode}")
@@ -212,14 +217,14 @@ class AniSkipSource(
 private fun wellFormed(start: Long, end: Long?, durationMs: Long): Boolean =
     start >= 0 && start < durationMs && (end == null || end > start)
 
-private fun String.parseObject(): JsonObject =
+internal fun String.parseObject(): JsonObject =
     try {
         json.parseToJsonElement(this).jsonObject
     } catch (e: IllegalArgumentException) {
         throw SkipSourceException("malformed body", e)
     }
 
-private fun JsonObject.objectOrNull(key: String): JsonObject? = this[key] as? JsonObject
+internal fun JsonObject.objectOrNull(key: String): JsonObject? = this[key] as? JsonObject
 
 private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
 
@@ -233,8 +238,11 @@ private fun JsonObject.seconds(key: String): Long? =
     (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it.isFinite() }?.let { (it * 1000).roundToLong() }
 
 /** GET that cancels the call when the coroutine is cancelled (the repository times sources out). */
-private suspend fun OkHttpClient.getText(url: HttpUrl): Pair<Int, String> = withContext(Dispatchers.IO) {
-    val call = newCall(Request.Builder().url(url).header("Accept", "application/json").get().build())
+internal suspend fun OkHttpClient.getText(
+    url: HttpUrl,
+    accept: String = "application/json",
+): Pair<Int, String> = withContext(Dispatchers.IO) {
+    val call = newCall(Request.Builder().url(url).header("Accept", accept).get().build())
     suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation { call.cancel() }
         call.enqueue(

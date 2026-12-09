@@ -5,6 +5,9 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -38,6 +41,11 @@ import com.velvet.feature.api.WriteOutcome
 import com.velvet.feature.details.DetailsNavigator
 import com.velvet.feature.details.DetailsScreen
 import com.velvet.feature.details.DetailsState
+import com.velvet.feature.player.PlayerEngine
+import com.velvet.feature.player.PlayerNavigator
+import com.velvet.feature.player.PlayerScreen
+import com.velvet.feature.player.PlayerState
+import com.velvet.feature.player.VideoOutput
 import com.velvet.ui.CardRow
 import com.velvet.ui.PosterCard
 import com.velvet.ui.RemoteKey
@@ -51,6 +59,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -255,6 +264,110 @@ class ScreenRegressionTest {
             compose.waitForIdle()
             assertEquals(0f, zIndexOnNode("First Film"))
             assertEquals(1f, zIndexOnNode("Second Film"))
+        }
+    }
+
+    @Test
+    fun playerScreenSyncsSkipSegmentsImmediatelyWhenEngineChaptersArrive() {
+        val loadedQueries = mutableListOf<com.velvet.core.model.skip.SkipQuery>()
+        val engine = object : PlayerEngine {
+            override val playing: Boolean = false
+            override val ended: Boolean = false
+            override val durationMs: Long = 20_000L
+            override val measuredDurationMs: Long = 20_000L
+            override val startMeasuredMs: Long = 0L
+            override val startRecordAtMs: Long = 0L
+            override val decodingToPcm: Boolean? = null
+            override val buffering: Boolean = false
+            override val hasPlayed: Boolean = true
+            override val endsOnStop: Boolean = false
+            override val error: String? = null
+            override val video: VideoOutput? = null
+            override var chapters by mutableStateOf<List<com.velvet.core.model.skip.ContainerChapter>>(emptyList())
+            override suspend fun awaitStart(): Long = 0L
+            override fun bufferedMs(): Long? = null
+            override fun positionMs(): Long = 1_000L
+            override fun togglePlay() = Unit
+            override fun seekTo(positionMs: Long) = Unit
+            override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+            override fun onStop() = Unit
+            override fun release() = Unit
+        }
+        val item = PlaybackItem(
+            title = Title("movie:local-1", "Local Film", TitleKind.Movie),
+            episode = null,
+            durationMs = 20_000L,
+            startPositionMs = 0L,
+            sources = listOf(SourceOption("s0", "1080p", "", "AAC", null, "Local")),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            imdbId = null,
+            malId = null,
+        )
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = item.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = item
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+            skipSegments = { query ->
+                loadedQueries += query
+                listOf(com.velvet.feature.api.SkipSegment(0L, 4_000L, "Skip intro"))
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val state = PlayerState(
+                titleId = item.title.id,
+                season = null,
+                episode = null,
+                initialSourceIndex = 0,
+                data = data,
+                nav = nav,
+                scope = scope,
+                deps = null,
+                engines = { _, _, _, _, _, _ -> engine },
+            )
+            withActivity(content = { PlayerScreen(state) }) {
+                compose.waitForIdle()
+                assertTrue("no skip query before chapters arrive", loadedQueries.isEmpty())
+
+                engine.chapters = listOf(
+                    com.velvet.core.model.skip.ContainerChapter.fromMs("Opening", 0L, 4_000L),
+                    com.velvet.core.model.skip.ContainerChapter.fromMs("Episode", 4_000L, 20_000L),
+                )
+                compose.waitForIdle()
+
+                assertEquals("LaunchedEffect must re-run immediately when engine.chapters updates", 1, loadedQueries.size)
+                assertEquals(2, loadedQueries[0].chapters.size)
+                assertEquals(listOf(com.velvet.feature.api.SkipSegment(0L, 4_000L, "Skip intro")), state.skipSegments)
+            }
+            state.release()
+        } finally {
+            scope.cancel()
         }
     }
 }

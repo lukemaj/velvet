@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Fix accessibility button nodes (#13), account/settings/addon/server followups (#15), offline Trakt owner, deferred watchlist, and fake client parity (#16), and PCM-retry GET separation plus harness onStart restart (#17)
+- Milestone 4 skip follow-ups: read MKV/MP4 container chapters and map Kitsu ids to MyAnimeList ids for AniSkip (#19, #20)
 
 ## [0.4.5] - 2026-12-09
 

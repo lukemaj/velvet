@@ -850,6 +850,7 @@ class RealData(
             val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }
             val ep = if (season != null && episode != null) episodesOf(meta?.videos.orEmpty(), season).firstOrNull { it.number == episode } else null
+            val kitsu = kitsuEpisodeOf(videoId = videoId, contentId = key.id, fallbackEpisode = episode)
             return PlaybackItem(
                 title = title,
                 episode = ep ?: if (season != null && episode != null) Episode(season, episode, "Episode $episode") else null,
@@ -864,7 +865,9 @@ class RealData(
                 problem = if (found.isEmpty()) "No sources were found for this title. Check the addons on your account." else null,
                 videoId = videoId,
                 imdbId = imdbIdOf(key.id) ?: imdbIdOf(videoId),
-                malId = malIdOf(key.id) ?: malIdOf(videoId),
+                malId = malIdOf(videoId) ?: malIdOf(key.id),
+                kitsuId = kitsu?.kitsuId,
+                kitsuEpisode = kitsu?.episode,
                 externalSubtitles = externalSubs,
             )
         }

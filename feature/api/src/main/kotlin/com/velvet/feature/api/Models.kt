@@ -249,6 +249,10 @@ data class PlaybackItem(
     val imdbId: String? = null,
     /** MyAnimeList id for AniSkip lookups. Null when unknown. */
     val malId: Long? = null,
+    /** Kitsu anime id for AniSkip lookups via Kitsu-to-MAL mapping. Null when absent. */
+    val kitsuId: Long? = null,
+    /** Kitsu episode number from a `kitsu:<id>:<episode>` video id. Null when absent. */
+    val kitsuEpisode: Int? = null,
     /** External addon subtitles loaded beside the stream. */
     val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     /** Synthetic live tracks for preview/demo playback when there is no real stream behind it. */

@@ -105,10 +105,16 @@ class AppGraph(context: Context) {
             session = { real.sessionNumber },
         )
     }
-    private val skipSegmentRepository by lazy { SkipSegmentRepository.withPublicSources(OkHttpClient()) }
-    private val skipSegments = SkipSegmentLoader { query ->
+    private val skipSegmentRepository by lazy {
+        SkipSegmentRepository.withPublicSources(OkHttpClient(), kitsuMalCache = client.kitsuMalCacheStore)
+    }
+    private val skipSegments = SkipSegmentLoader.withProtected { query ->
         withContext(Dispatchers.IO) {
-            skipSegmentRepository.load(query).segments.mapNotNull { it.toUiSkipSegment(query.durationMs) }
+            val loaded = skipSegmentRepository.load(query)
+            com.velvet.feature.api.LoadedSkipSegments(
+                segments = loaded.segments.mapNotNull { it.toUiSkipSegment(query.durationMs) },
+                protectedIntervals = loaded.protectedIntervals,
+            )
         }
     }
     val real: RealData by lazy {

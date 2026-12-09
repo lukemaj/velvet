@@ -108,12 +108,13 @@ class TitleTrackMemoryStoreTest {
         SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).apply {
             execSQL("DROP TABLE title_track_memory")
             execSQL("DROP TABLE subtitle_offset")
+            execSQL("DROP TABLE kitsu_mal_cache")
             version = 2
             close()
         }
 
-        // No destructive fallback: opening succeeds only through MIGRATION_2_3, and Room checks the
-        // migrated table against the entity.
+        // No destructive fallback: opening succeeds only through MIGRATION_2_3 -> 3_4 -> 4_5, and
+        // Room checks the migrated tables against the entities.
         val migrated = Room.databaseBuilder(context, VelvetDataDatabase::class.java, name)
             .addMigrations(*VelvetDataDatabase.MIGRATIONS)
             .build()
@@ -127,7 +128,7 @@ class TitleTrackMemoryStoreTest {
                 offsets.set(offsetKey, -750)
                 assertEquals(-750L, offsets.get(offsetKey))
             }
-            assertEquals(4, migrated.openHelper.readableDatabase.version)
+            assertEquals(5, migrated.openHelper.readableDatabase.version)
         } finally {
             migrated.close()
             context.deleteDatabase(name)
@@ -145,6 +146,7 @@ class TitleTrackMemoryStoreTest {
         }
         SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).apply {
             execSQL("DROP TABLE title_track_memory")
+            execSQL("DROP TABLE kitsu_mal_cache")
             execSQL(
                 "CREATE TABLE `title_track_memory` (" +
                     "`titleId` TEXT NOT NULL, `audioLanguage` TEXT, `audioCodec` TEXT, `audioChannels` INTEGER, " +
@@ -185,7 +187,7 @@ class TitleTrackMemoryStoreTest {
                 store.rememberSubtitle("tt_v4_addon", addonPick)
                 assertEquals(addonPick, store.get("tt_v4_addon")?.subtitle)
             }
-            assertEquals(4, migrated.openHelper.readableDatabase.version)
+            assertEquals(5, migrated.openHelper.readableDatabase.version)
         } finally {
             migrated.close()
             context.deleteDatabase(name)

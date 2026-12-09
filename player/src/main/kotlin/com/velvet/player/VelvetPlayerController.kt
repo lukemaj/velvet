@@ -42,6 +42,7 @@ import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.TelemetryRedactor
+import com.velvet.core.model.skip.ContainerChapter
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.tracks.AudioChoice
 import com.velvet.core.model.tracks.LiveAudioTrack
@@ -57,6 +58,7 @@ import com.velvet.core.stremio.RemoteStreamingServerClient
 import com.velvet.core.storage.PlaybackResumeStore
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -129,6 +131,7 @@ data class PlayerUiState(
     val reportFilePath: String? = null,
     val lastError: String? = null,
     val tracks: PlayerTracks = PlayerTracks(),
+    val chapters: List<ContainerChapter> = emptyList(),
 )
 
 @OptIn(UnstableApi::class)
@@ -241,6 +244,7 @@ class VelvetPlayerController(
     private var smartTrackSelectionApplied: Boolean = false
     private var lastAnnouncedTracks: Tracks? = null
     private var currentTracks: PlayerTracks = PlayerTracks()
+    private var currentChaptersRef: AtomicReference<List<ContainerChapter>> = AtomicReference(emptyList())
     private var currentSubtitleOffsetMs: Long = 0L
     private var addonOffsetKeysByFormatId: Map<String, String> = emptyMap()
     private var addonUriByFormatId: Map<String, String> = emptyMap()
@@ -487,10 +491,15 @@ class VelvetPlayerController(
             },
         )
         this.subtitleParserFactory = subtitleParserFactory
+        val chaptersRef = AtomicReference<List<ContainerChapter>>(emptyList())
+        currentChaptersRef = chaptersRef
         val mediaSourceFactory = createVelvetMediaSourceFactoryWithSubtitles(
             videoDataSourceFactory = videoHttpFactory,
             subtitleDataSourceFactory = isolatedDataSourceFactory,
             subtitleParserFactory = subtitleParserFactory,
+            extractorsFactory = VelvetExtractorsFactory(
+                onChapters = { extracted -> onChaptersExtracted(generation, chaptersRef, extracted) },
+            ),
         )
 
         val observingCodecFactory = ObservingMediaCodecAdapterFactory(
@@ -1430,6 +1439,20 @@ class VelvetPlayerController(
         return report
     }
 
+    private fun onChaptersExtracted(
+        generation: Int,
+        chaptersRef: AtomicReference<List<ContainerChapter>>,
+        chapters: List<ContainerChapter>,
+    ) {
+        if (chapters.isEmpty() || generation != playerGeneration) return
+        chaptersRef.set(chapters)
+        mainHandler.post {
+            if (generation == playerGeneration && currentChaptersRef === chaptersRef) {
+                updateUiSnapshot(_uiState.value.status)
+            }
+        }
+    }
+
     private fun updateUiSnapshot(status: String, error: String? = null) {
         val exo = player
         val snap = metricsTracker.snapshot()
@@ -1454,6 +1477,7 @@ class VelvetPlayerController(
             videoVisible = videoVisible,
             lastError = error ?: _uiState.value.lastError,
             tracks = currentTracks,
+            chapters = currentChaptersRef.get(),
         )
     }
 
@@ -1492,6 +1516,7 @@ class VelvetPlayerController(
         smartTrackSelectionApplied = false
         lastAnnouncedTracks = null
         currentTracks = PlayerTracks()
+        currentChaptersRef = AtomicReference(emptyList())
         currentSubtitleOffsetMs = request.initialSubtitleOffsetMs
         addonOffsetKeysByFormatId = emptyMap()
         addonUriByFormatId = emptyMap()
@@ -1527,8 +1552,9 @@ class VelvetPlayerController(
 
     private fun releasePlayerOnly() {
         playerGeneration++
-        // The old source's cues and counters must not carry into a rebuilt or next player.
+        // The old source's cues, chapters and counters must not carry into a rebuilt or next player.
         currentRawCues = emptyList()
+        currentChaptersRef = AtomicReference(emptyList())
         cueDisplay(emptyList())
         videoDecoderCounters = null
         callFactory?.abortAll()

@@ -221,9 +221,26 @@ class InMemorySubtitleOffsetRepository : SubtitleOffsetRepository {
     }
 }
 
+/** Result of loading skip segments, including any protected scene intervals that no skip may cross or start inside. */
+data class LoadedSkipSegments(
+    val segments: List<SkipSegment>,
+    val protectedIntervals: List<com.velvet.core.model.skip.ProtectedInterval> = emptyList(),
+)
+
 /** Loads merged skip segments once the stream's real duration is known. */
 fun interface SkipSegmentLoader {
     suspend fun load(query: SkipQuery): List<SkipSegment>
+
+    suspend fun loadWithProtected(query: SkipQuery): LoadedSkipSegments =
+        LoadedSkipSegments(segments = load(query))
+
+    companion object {
+        fun withProtected(loader: suspend (SkipQuery) -> LoadedSkipSegments): SkipSegmentLoader =
+            object : SkipSegmentLoader {
+                override suspend fun load(query: SkipQuery): List<SkipSegment> = loader(query).segments
+                override suspend fun loadWithProtected(query: SkipQuery): LoadedSkipSegments = loader(query)
+            }
+    }
 }
 
 /** The set a feature screen is handed. */
