@@ -56,6 +56,7 @@ object TrackSelectionEngine {
                 external = track.external,
                 commentary = track.isCommentary(),
                 ordinal = tracks.indexOf(track),
+                externalIdentity = track.externalIdentity,
             )
         }
 
@@ -177,13 +178,21 @@ object TrackSelectionEngine {
                 .preferEmbedded { true }
         } else {
             val forAudio = preferences.subtitleLanguageByAudio.entries
-                .firstOrNull { (audio, _) -> LanguageCodes.same(audio, audioLanguage) }?.value
+                .mapNotNull { (audio, sub) ->
+                    val rank = LanguageCodes.overrideSpecificity(audio, audioLanguage)
+                    if (rank >= 0) rank to sub else null
+                }
+                .maxByOrNull { it.first }
+                ?.second
             fullSubtitles(tracks, listOf(forAudio ?: preferences.subtitleLanguage) + preferences.spoken)
         }
         return chosen?.let { TextChoice.Track(it.ref) } ?: TextChoice.Off
     }
 
     private fun rememberedText(tracks: List<TextTrackCandidate>, memory: SubtitleMemory.Track): TextTrackCandidate? {
+        if (memory.external && !memory.externalIdentity.isNullOrBlank()) {
+            tracks.firstOrNull { it.external && it.externalIdentity == memory.externalIdentity }?.let { return it }
+        }
         val label = memory.label.normalizedLabel()
         val sameLabel: (TextTrackCandidate) -> Boolean = { label.isNotEmpty() && it.label.normalizedLabel() == label }
         return restore(

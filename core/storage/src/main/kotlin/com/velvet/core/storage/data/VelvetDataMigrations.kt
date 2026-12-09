@@ -26,3 +26,13 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
         )
     }
 }
+
+/**
+ * Adds [TitleTrackMemoryEntity.subtitleExternalIdentity] so remembered addon subtitle picks
+ * match by addon identity hash (`addonId|id|url`) rather than arrival/list order.
+ */
+val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `title_track_memory` ADD COLUMN `subtitleExternalIdentity` TEXT")
+    }
+}

@@ -389,4 +389,81 @@ class ControllerEngineTest {
         assertTrue(PlaybackResumeStore(rows).get(key)!!.updatedAtMs >= before)
         carrying.release()
     }
+
+    @Test
+    fun sourceRowsSharingAVideoUrlKeepTheirOwnBundledSubtitles() = runTest(UnconfinedTestDispatcher()) {
+        val sharedStream = StreamSource.DirectHttp("https://cdn.invalid/shared-video.mp4")
+        val subFromRow0 = com.velvet.core.model.ExternalSubtitle(
+            id = "row0-sub",
+            lang = "en",
+            url = "https://subs.invalid/row0.srt",
+            addonId = "addon0",
+            format = com.velvet.core.model.SubtitleFormat.SRT,
+        )
+        val subFromRow1 = com.velvet.core.model.ExternalSubtitle(
+            id = "row1-sub",
+            lang = "pl",
+            url = "https://subs.invalid/row1.srt",
+            addonId = "addon1",
+            format = com.velvet.core.model.SubtitleFormat.SRT,
+        )
+        val addonGlobalSub = com.velvet.core.model.ExternalSubtitle(
+            id = "global-sub",
+            lang = "de",
+            url = "https://subs.invalid/global.srt",
+            addonId = "opensubs",
+            format = com.velvet.core.model.SubtitleFormat.SRT,
+        )
+        val source0 = com.velvet.feature.api.SourceOption(
+            id = "src-0", quality = "1080p", dynamicRange = "", audio = "AAC", sizeBytes = 1000L,
+            addonName = "Addon0", stream = sharedStream, subtitles = listOf(subFromRow0),
+        )
+        val source1 = com.velvet.feature.api.SourceOption(
+            id = "src-1", quality = "1080p", dynamicRange = "", audio = "AAC", sizeBytes = 1000L,
+            addonName = "Addon1", stream = sharedStream, subtitles = listOf(subFromRow1),
+        )
+        val item = com.velvet.feature.api.PlaybackItem(
+            title = com.velvet.feature.api.Title("movie:tt1", "Shared URL", com.velvet.feature.api.TitleKind.Movie),
+            episode = null,
+            durationMs = 60 * minute,
+            startPositionMs = 0L,
+            sources = listOf(source0, source1),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            externalSubtitles = listOf(addonGlobalSub),
+        )
+
+        var chosenSource = source1
+        val stub = Stub()
+        val factory = com.velvet.feature.player.engineFactory(
+            deps = PlaybackDeps(context, { rows }, { null }, background = backgroundScope),
+            selectedSource = { chosenSource },
+            controllers = { stub },
+        )
+        val created = factory.create("movie:tt1", sharedStream, item, EngineStart.Continuing(0L), false, backgroundScope)
+        runCurrent()
+        assertEquals(
+            "selecting source row 1 must carry row 1's bundled subtitles, not row 0's",
+            listOf("row1-sub", "global-sub"),
+            stub.requests.single().externalSubtitles.map { it.id },
+        )
+        created.release()
+
+        // Selecting source row 0 carries row 0's bundled subtitles.
+        chosenSource = source0
+        val stub0 = Stub()
+        val factory0 = com.velvet.feature.player.engineFactory(
+            deps = PlaybackDeps(context, { rows }, { null }, background = backgroundScope),
+            selectedSource = { chosenSource },
+            controllers = { stub0 },
+        )
+        val created0 = factory0.create("movie:tt1", sharedStream, item, EngineStart.Continuing(0L), false, backgroundScope)
+        runCurrent()
+        assertEquals(
+            listOf("row0-sub", "global-sub"),
+            stub0.requests.single().externalSubtitles.map { it.id },
+        )
+        created0.release()
+    }
 }

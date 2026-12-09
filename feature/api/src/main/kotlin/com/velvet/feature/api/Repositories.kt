@@ -177,6 +177,12 @@ class InMemoryTrackMemoryRepository : TrackMemoryRepository {
 interface SubtitleOffsetRepository {
     suspend fun get(key: SubtitleOffsetKey): Long
     suspend fun set(key: SubtitleOffsetKey, offsetMs: Long)
+
+    /**
+     * Returns a handle bound to the account session active right now. Pending writes made through
+     * the handle are dropped once an account boundary passes.
+     */
+    fun scoped(): SubtitleOffsetRepository = this
 }
 
 /** In-memory [SubtitleOffsetRepository] for tests and demo mode. */

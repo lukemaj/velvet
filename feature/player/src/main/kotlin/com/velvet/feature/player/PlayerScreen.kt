@@ -346,7 +346,7 @@ private fun TopLine(state: PlayerState, item: PlaybackItem, engine: PlayerEngine
                 // decoded. Formats that are always decoded, such as AAC, get no warning.
                 val pcm = showPcmBadge(source, engine.decodingToPcm, engine.tracks)
                 if (pcm) {
-                    val (label, why) = pcmBadge(source)
+                    val (label, why) = pcmBadge(source, engine.tracks.selectedAudioTrack)
                     Chip("", large = true, borderColor = VelvetColors.Amber) {
                         Box(Modifier.size(12.px).drawBehind { drawCircle(VelvetColors.Amber) })
                         VText(label, 22, weight = 700, color = VelvetColors.Amber, letterSpacingEm = 0.03f, maxLines = 1)

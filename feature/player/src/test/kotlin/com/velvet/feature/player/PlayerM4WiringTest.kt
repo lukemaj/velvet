@@ -11,6 +11,7 @@ import com.velvet.core.model.tracks.LiveTextTrack
 import com.velvet.core.model.tracks.PlayerTracks
 import com.velvet.core.model.tracks.SubtitleMemory
 import com.velvet.core.model.tracks.TextTrackCandidate
+import com.velvet.core.model.tracks.TitleTrackMemory
 import com.velvet.core.model.tracks.TrackPreferences
 import com.velvet.core.model.tracks.TrackRef
 import com.velvet.feature.api.Episode
@@ -741,14 +742,79 @@ class PlayerM4WiringTest {
                 tracks = PlayerTracks(audio = listOf(ddpPassthrough, trueHdDecoded, aacDecoded.copy(selected = true))),
             ),
         )
-        // Real engine report wins when present.
-        assertTrue(
+        // Real playback reads the actually selected audio track:
+        // 1) Switching to AAC 2.0 hides the PCM badge even on a TrueHD-labelled source when the sink outputs PCM.
+        assertFalse(
+            "real playback must not show PCM warning badge when selected track is AAC",
             showPcmBadge(
                 pcmSource,
                 engineDecodingToPcm = true,
-                tracks = PlayerTracks(audio = listOf(ddpPassthrough.copy(selected = true))),
+                tracks = PlayerTracks(audio = listOf(ddpPassthrough, trueHdDecoded, aacDecoded.copy(selected = true))),
             ),
         )
+        // 2) Selected TrueHD track decoded to PCM shows the badge even when the source title omitted TrueHD.
+        val unlabelledSource = pcmSource.copy(audio = "5.1", decodesToPcm = false)
+        assertTrue(
+            "real playback shows PCM badge when selected track is lossless TrueHD decoded to PCM",
+            showPcmBadge(
+                unlabelledSource,
+                engineDecodingToPcm = true,
+                tracks = PlayerTracks(audio = listOf(ddpPassthrough, trueHdDecoded.copy(selected = true))),
+            ),
+        )
+        assertEquals(
+            "PCM 7.1" to "TrueHD decoded on TV",
+            pcmBadge(unlabelledSource, trueHdDecoded.copy(selected = true)),
+        )
+        // 3) Selected TrueHD track passed through (engineDecodingToPcm = false) hides the badge.
+        assertFalse(
+            showPcmBadge(
+                pcmSource,
+                engineDecodingToPcm = false,
+                tracks = PlayerTracks(audio = listOf(trueHdDecoded.copy(selected = true))),
+            ),
+        )
+    }
+
+    @Test
+    fun previewEngineManualAudioChangeToUnspokenLanguageTurnsSubtitlesOnWhenRememberedSubIsMissing() {
+        val enAudio = LiveAudioTrack(
+            ref = TrackRef(0, 0),
+            candidate = AudioTrackCandidate(TrackRef(0, 0), language = "en", channelCount = 6),
+            selected = false,
+        )
+        val jaAudio = LiveAudioTrack(
+            ref = TrackRef(1, 0),
+            candidate = AudioTrackCandidate(TrackRef(1, 0), language = "ja", channelCount = 6),
+            selected = false,
+        )
+        val enSub = LiveTextTrack(
+            ref = TrackRef(2, 0),
+            candidate = TextTrackCandidate(TrackRef(2, 0), language = "en", label = "English"),
+            selected = false,
+            offsetAdjustable = true,
+            offsetTrackKey = "embedded:en",
+        )
+        // Episode 1 remembered Polish subtitles, which Episode 2 does not carry.
+        val unavailablePolishMemory = TitleTrackMemory(
+            subtitle = SubtitleMemory.Track(language = "pl", forced = false, hearingImpaired = false, label = "Polish"),
+        )
+        val preview = PreviewEngine(
+            durationMs = 3_600_000L,
+            startPositionMs = 0L,
+            initialTracks = PlayerTracks(audio = listOf(enAudio, jaAudio), text = listOf(enSub)),
+            trackPreferences = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "en"),
+            titleTrackMemory = unavailablePolishMemory,
+            clock = { 0L },
+        )
+        // Starts on spoken English audio -> subtitles stay off.
+        assertEquals(enAudio.ref, preview.tracks.selectedAudioTrack?.ref)
+        assertNull(preview.tracks.selectedTextTrack)
+
+        // Switching audio to unspoken Japanese must apply the subtitle rule (English subtitles on).
+        preview.selectAudioTrack(jaAudio.ref)
+        assertEquals(jaAudio.ref, preview.tracks.selectedAudioTrack?.ref)
+        assertEquals(enSub.ref, preview.tracks.selectedTextTrack?.ref)
     }
 
     @Test

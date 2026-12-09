@@ -41,6 +41,8 @@ data class TextTrackCandidate(
     val flaggedHearingImpaired: Boolean = false,
     val flaggedCommentary: Boolean = false,
     val external: Boolean = false,
+    /** Stable hashed identity (`addon:<sha256(addonId|id|url)>`) for addon subtitles; null for embedded tracks. */
+    val externalIdentity: String? = null,
 )
 
 /** The viewer's language settings (Issue #7, user decision 2026-12-09). */
@@ -87,7 +89,7 @@ sealed interface SubtitleMemory {
     /** The viewer turned subtitles off for this title. */
     data object Off : SubtitleMemory
 
-    /** A hand-picked subtitle track, remembered by what it is: flags first, then label and source. */
+    /** A hand-picked subtitle track, remembered by what it is: addon identity or flags, then label and source. */
     data class Track(
         val language: String?,
         val forced: Boolean,
@@ -97,6 +99,8 @@ sealed interface SubtitleMemory {
         val commentary: Boolean = false,
         /** Position among the subtitle tracks, to tell identical tracks apart; -1 when unknown. */
         val ordinal: Int = -1,
+        /** Stable hashed addon identity (`addon:<sha256(addonId|id|url)>`) so addon picks do not depend on list order. */
+        val externalIdentity: String? = null,
     ) : SubtitleMemory
 }
 

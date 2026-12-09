@@ -143,10 +143,14 @@ class PlayerState(
 
     private var currentTrackMemory: TitleTrackMemory? = null
     private val persistScope: CoroutineScope get() = deps?.background ?: scope
+    // Bound to the account session that opened this player so pending offset writes never land
+    // in the next account's store across a sign-out or account switch.
+    private val subtitleOffsets = data.subtitleOffsets.scoped()
     private val activeEngines: EngineFactory = engines ?: engineFactory(
         deps = deps,
         trackPreferences = { data.trackPreferences.preferences.value },
         titleTrackMemory = { currentTrackMemory },
+        selectedSource = { source },
     )
 
     val focus: ZoneFocus = ZoneFocus(
@@ -644,7 +648,7 @@ class PlayerState(
         e.setSubtitleOffsetMs(0L)
         offsetLoadJob = scope.launch {
             val saved = offsetWriteMutex.withLock {
-                latestOffsetByKey[key] ?: runCatching { data.subtitleOffsets.get(key) }.getOrDefault(0L)
+                latestOffsetByKey[key] ?: runCatching { subtitleOffsets.get(key) }.getOrDefault(0L)
             }
             if (engine === e && lastSyncedOffsetKey == key && !offsetEditedForKey) {
                 val resolved = latestOffsetByKey[key] ?: saved
@@ -942,7 +946,7 @@ class PlayerState(
         persistScope.launch {
             offsetWriteMutex.withLock {
                 val value = latestOffsetByKey[key] ?: return@withLock
-                runCatching { data.subtitleOffsets.set(key, value) }
+                runCatching { subtitleOffsets.set(key, value) }
             }
         }
     }

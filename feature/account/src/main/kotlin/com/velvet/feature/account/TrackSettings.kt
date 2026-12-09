@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import com.velvet.core.model.tracks.LanguageCodes
 import com.velvet.core.model.tracks.TrackPreferences
 import com.velvet.feature.api.TrackPreferencesRepository
@@ -458,7 +459,9 @@ fun TrackSettingsScreen(state: TrackSettingsState, modifier: Modifier = Modifier
             )
             ColumnScroll(state.focus, ROWS, state.listState, pitch = 114, visible = TRACK_SETTINGS_VISIBLE)
             LazyColumn(
-                Modifier.height((114 * TRACK_SETTINGS_VISIBLE + SETTINGS_LIST_VERTICAL_PADDING_PX * 2).px),
+                Modifier
+                    .height((114 * TRACK_SETTINGS_VISIBLE + SETTINGS_LIST_VERTICAL_PADDING_PX * 2).px)
+                    .testTag(SETTINGS_LIST_TEST_TAG),
                 state = state.listState,
                 contentPadding = PaddingValues(
                     horizontal = SETTINGS_LIST_HORIZONTAL_PADDING_PX.px,
@@ -496,7 +499,12 @@ fun TrackSettingsScreen(state: TrackSettingsState, modifier: Modifier = Modifier
             enter = fadeIn(tween(180)),
             exit = fadeOut(tween(180)),
         ) {
-            Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black.copy(alpha = 0.78f)) })
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .testTag(SETTINGS_MENU_SCRIM_TEST_TAG)
+                    .drawBehind { drawRect(Color.Black.copy(alpha = 0.78f)) },
+            )
         }
         PopupMenu(state.menu, state.focus, width = 760, Modifier.align(Alignment.TopStart).padding(start = 580.px, top = 220.px))
     }

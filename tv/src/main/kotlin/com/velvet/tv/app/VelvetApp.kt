@@ -38,6 +38,7 @@ import com.velvet.tv.app.data.RealData
 import com.velvet.tv.app.data.toUiSkipSegment
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,6 +47,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * What lives as long as the process: one data client, one adapter over it and
@@ -89,7 +92,7 @@ class AppGraph(context: Context) {
             session = { real.sessionNumber },
         )
     }
-    private val subtitleOffsets: SubtitleOffsetRepository by lazy {
+    private val subtitleOffsets: GuardedSubtitleOffsetRepository by lazy {
         GuardedSubtitleOffsetRepository(
             stored = client.subtitleOffsetStore,
             open = { real.localStoresOpen },
@@ -105,7 +108,13 @@ class AppGraph(context: Context) {
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
-            local = { wipeLocalData(sourcePicks, resumeTables, resume, watchNext, client.titleTrackMemoryStore, client.subtitleOffsetStore) },
+            local = {
+                wipeLocalData(
+                    sourcePicks, resumeTables, resume, watchNext,
+                    client.titleTrackMemoryStore, client.subtitleOffsetStore,
+                    subtitleOffsetWipe = { subtitleOffsets.wipe() },
+                )
+            },
             owner = StoredAccountOwner(context),
             trackPreferences = trackPreferences,
             trackMemory = trackMemory,
@@ -133,12 +142,17 @@ suspend fun wipeLocalData(
     watchNext: WatchNextPublisher,
     trackMemory: TitleTrackMemoryStore? = null,
     subtitleOffsets: SubtitleOffsetStore? = null,
+    subtitleOffsetWipe: (suspend () -> Unit)? = null,
 ): Boolean {
     val picksGone = picks.clear()
     val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
     val cardsGone = watchNext.clear()
     val memoryGone = trackMemory == null || runCatching { trackMemory.clear() }.isSuccess
-    val offsetsGone = subtitleOffsets == null || runCatching { subtitleOffsets.clear() }.isSuccess
+    val offsetsGone = when {
+        subtitleOffsetWipe != null -> runCatching { subtitleOffsetWipe() }.isSuccess
+        subtitleOffsets != null -> runCatching { subtitleOffsets.clear() }.isSuccess
+        else -> true
+    }
     return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone
 }
 
@@ -179,14 +193,20 @@ private class GuardedTrackMemoryRepository(
 
 /**
  * Per-(title, video, source, track) subtitle offset store guarded by the account boundary.
+ *
+ * Every write is bound to the account session that initiated it and serialized against [wipe]
+ * through [gate]: a pending write that wakes up after sign-out or an account switch is dropped
+ * rather than leaking into the next account's store.
  */
-private class GuardedSubtitleOffsetRepository(
+internal class GuardedSubtitleOffsetRepository(
     private val stored: SubtitleOffsetStore,
     private val open: () -> Boolean,
     private val session: () -> Int,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
 ) : SubtitleOffsetRepository {
     private var temporary = InMemorySubtitleOffsetRepository()
     private var temporarySession = Int.MIN_VALUE
+    private val gate = Mutex()
 
     @Synchronized
     private fun unsaved(): InMemorySubtitleOffsetRepository {
@@ -198,12 +218,49 @@ private class GuardedSubtitleOffsetRepository(
         return temporary
     }
 
-    override suspend fun get(key: SubtitleOffsetKey): Long = withContext(Dispatchers.IO) {
-        if (open()) stored.get(key) else unsaved().get(key)
+    override fun scoped(): SubtitleOffsetRepository = Bound(handedOutIn = session(), allowStored = open())
+
+    /** Deletes the stored offsets under [gate] so in-flight writes cannot interleave with the wipe. */
+    suspend fun wipe(deleteStored: suspend () -> Unit = { stored.clear() }) = withContext(io) {
+        gate.withLock { deleteStored() }
     }
 
-    override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) = withContext(Dispatchers.IO) {
-        if (open()) stored.set(key, offsetMs) else unsaved().set(key, offsetMs)
+    override suspend fun get(key: SubtitleOffsetKey): Long {
+        val startedIn = session()
+        return readForSession(key, startedIn, allowStored = open())
+    }
+
+    override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) {
+        val startedIn = session()
+        writeForSession(key, offsetMs, startedIn, allowStored = open())
+    }
+
+    private suspend fun readForSession(key: SubtitleOffsetKey, boundSession: Int, allowStored: Boolean): Long =
+        withContext(io) {
+            gate.withLock {
+                if (session() != boundSession) return@withLock 0L
+                if (allowStored && open()) stored.get(key) else unsaved().get(key)
+            }
+        }
+
+    private suspend fun writeForSession(key: SubtitleOffsetKey, offsetMs: Long, boundSession: Int, allowStored: Boolean) {
+        withContext(io) {
+            gate.withLock {
+                if (session() != boundSession) return@withLock
+                if (allowStored && open()) stored.set(key, offsetMs) else unsaved().set(key, offsetMs)
+            }
+        }
+    }
+
+    private inner class Bound(
+        private val handedOutIn: Int,
+        private val allowStored: Boolean,
+    ) : SubtitleOffsetRepository {
+        override suspend fun get(key: SubtitleOffsetKey): Long =
+            readForSession(key, handedOutIn, allowStored)
+
+        override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) =
+            writeForSession(key, offsetMs, handedOutIn, allowStored)
     }
 }
 

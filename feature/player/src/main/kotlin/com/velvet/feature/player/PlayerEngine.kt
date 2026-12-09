@@ -17,11 +17,13 @@ import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.tracks.AudioChoice
 import com.velvet.core.model.tracks.PlayerTracks
+import com.velvet.core.model.tracks.SubtitleMemory
 import com.velvet.core.model.tracks.TextChoice
 import com.velvet.core.model.tracks.TitleTrackMemory
 import com.velvet.core.model.tracks.TrackPreferences
 import com.velvet.core.model.tracks.TrackRef
 import com.velvet.core.model.tracks.TrackSelectionEngine
+import com.velvet.feature.api.SourceOption
 import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.core.storage.PlaybackResumeEntity
 import com.velvet.core.storage.PlaybackResumeStore
@@ -140,7 +142,7 @@ class PreviewEngine(
     override val video: VideoOutput? = null
     override var tracks by mutableStateOf(applyInitialSelection(initialTracks, trackPreferences, titleTrackMemory))
         private set
-    private var manualSubtitleChosen = titleTrackMemory?.subtitle != null
+    private var rememberedSubtitle: SubtitleMemory? = titleTrackMemory?.subtitle
     var currentSubtitleOffsetMs by mutableLongStateOf(0L)
         private set
 
@@ -178,18 +180,14 @@ class PreviewEngine(
 
     override fun selectAudioTrack(ref: TrackRef) {
         val picked = tracks.audio.firstOrNull { it.ref == ref } ?: return
-        val updatedText = if (!manualSubtitleChosen) {
-            val choice = TrackSelectionEngine.select(
-                audio = listOf(picked.candidate),
-                text = tracks.text.map { it.candidate },
-                preferences = trackPreferences,
-                memory = null,
-            ).text
-            tracks.text.map { track ->
-                track.copy(selected = (choice as? TextChoice.Track)?.ref == track.ref)
-            }
-        } else {
-            tracks.text
+        val choice = TrackSelectionEngine.select(
+            audio = listOf(picked.candidate),
+            text = tracks.text.map { it.candidate },
+            preferences = trackPreferences,
+            memory = rememberedSubtitle?.let { TitleTrackMemory(subtitle = it) },
+        ).text
+        val updatedText = tracks.text.map { track ->
+            track.copy(selected = (choice as? TextChoice.Track)?.ref == track.ref)
         }
         tracks = tracks.copy(
             audio = tracks.audio.map { it.copy(selected = it.ref == ref) },
@@ -198,7 +196,8 @@ class PreviewEngine(
     }
 
     override fun selectSubtitleTrack(ref: TrackRef?) {
-        manualSubtitleChosen = true
+        val picked = ref?.let { r -> tracks.text.firstOrNull { it.ref == r }?.candidate }
+        rememberedSubtitle = TrackSelectionEngine.rememberSubtitle(tracks.text.map { it.candidate }, picked)
         tracks = tracks.copy(text = tracks.text.map { it.copy(selected = it.ref == ref) })
     }
 
@@ -662,9 +661,12 @@ fun engineFactory(
     deps: PlaybackDeps?,
     trackPreferences: () -> TrackPreferences = { TrackPreferences() },
     titleTrackMemory: () -> TitleTrackMemory? = { null },
+    selectedSource: () -> SourceOption? = { null },
+    controllers: ((PlaybackResumeStore) -> StreamController)? = null,
 ): EngineFactory = EngineFactory { titleKey, stream, item, from, subtitlesEnabled, scope ->
     if (stream != null && deps != null) {
-        val streamSubtitles = item.sources.firstOrNull { it.stream == stream }?.subtitles.orEmpty()
+        val streamSubtitles = selectedSource()?.takeIf { it.stream == stream }?.subtitles
+            ?: item.sources.firstOrNull { it.stream == stream }?.subtitles.orEmpty()
         ControllerEngine(
             deps = deps,
             titleKey = titleKey,
@@ -673,6 +675,7 @@ fun engineFactory(
             subtitlesEnabled = subtitlesEnabled,
             scope = scope,
             start = from,
+            controllers = controllers ?: { velvetController(deps, it) },
             externalSubtitles = com.velvet.feature.api.mergeExternalSubtitles(streamSubtitles, item.externalSubtitles),
             trackPreferences = trackPreferences(),
             titleTrackMemory = titleTrackMemory(),

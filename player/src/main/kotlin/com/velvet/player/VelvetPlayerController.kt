@@ -434,7 +434,8 @@ class VelvetPlayerController(
         dataSourceFactory = isolatedDataSourceFactory
         val subtitleParserFactory = SniffingSubtitleParserFactory(
             contentTypeForFormatId = { formatId ->
-                formatId?.let { addonUriByFormatId[it] }?.let { subtitleContentTypes[it] }
+                val canonical = extractAddonFormatId(formatId) ?: formatId
+                canonical?.let { addonUriByFormatId[it] }?.let { subtitleContentTypes[it] }
             },
         )
         this.subtitleParserFactory = subtitleParserFactory
@@ -601,12 +602,12 @@ class VelvetPlayerController(
         lastAudioTrackAutoSelected = true
         val picked = currentTracks.audio.firstOrNull { it.ref == ref }
         val req = currentRequest
-        val rerunTextChoice: TextChoice? = if (picked != null && req?.trackPreferences != null && req.titleTrackMemory?.subtitle == null) {
+        val rerunTextChoice: TextChoice? = if (picked != null && req?.trackPreferences != null) {
             TrackSelectionEngine.select(
                 audio = listOf(picked.candidate),
                 text = currentTracks.text.map { it.candidate },
                 preferences = req.trackPreferences,
-                memory = null,
+                memory = req.titleTrackMemory?.subtitle?.let { TitleTrackMemory(subtitle = it) },
             ).text
         } else {
             null
@@ -1116,7 +1117,19 @@ class VelvetPlayerController(
     }
 
     private fun isAddonSubtitleFormat(format: Format): Boolean =
-        format.id?.startsWith(ADDON_TRACK_PREFIX) == true
+        extractAddonFormatId(format.id) != null
+
+    private fun addonOffsetKeyForFormat(format: Format): String? {
+        val canonical = extractAddonFormatId(format.id) ?: return null
+        addonOffsetKeysByFormatId[canonical]?.let { return it }
+        val withoutPrefix = canonical.removePrefix(ADDON_TRACK_PREFIX)
+        val colon = withoutPrefix.indexOf(':')
+        return if (colon > 0 && withoutPrefix.substring(0, colon).all(Char::isDigit)) {
+            "$ADDON_TRACK_PREFIX${withoutPrefix.substring(colon + 1)}"
+        } else {
+            SubtitleOffsetKey.addonTrack(withoutPrefix)
+        }
+    }
 
     private fun isAudioPassthrough(format: Format): Boolean {
         if (pcmFallbackActive) return false
@@ -1140,7 +1153,12 @@ class VelvetPlayerController(
         if (smartTrackSelectionApplied || tracks.isEmpty) return null
         val selector = trackSelector ?: return null
         smartTrackSelectionApplied = true
-        val candidates = Media3TrackSelection.candidates(tracks, ::isAudioPassthrough, ::isAddonSubtitleFormat)
+        val candidates = Media3TrackSelection.candidates(
+            tracks = tracks,
+            isPassthrough = ::isAudioPassthrough,
+            isExternal = ::isAddonSubtitleFormat,
+            externalIdentity = ::addonOffsetKeyForFormat,
+        )
         val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, prefs, req.titleTrackMemory)
         selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
         currentRequest = req.copy(subtitlesEnabled = selection.text is TextChoice.Track)
@@ -1151,7 +1169,12 @@ class VelvetPlayerController(
     }
 
     private fun buildPlayerTracks(tracks: Tracks, applied: TrackSelection? = null): PlayerTracks {
-        val candidates = Media3TrackSelection.candidates(tracks, ::isAudioPassthrough, ::isAddonSubtitleFormat)
+        val candidates = Media3TrackSelection.candidates(
+            tracks = tracks,
+            isPassthrough = ::isAudioPassthrough,
+            isExternal = ::isAddonSubtitleFormat,
+            externalIdentity = ::addonOffsetKeyForFormat,
+        )
         val audio = candidates.audio.map { candidate ->
             val selected = when (val choice = applied?.audio) {
                 is AudioChoice.Track -> candidate.ref == choice.ref
@@ -1167,7 +1190,7 @@ class VelvetPlayerController(
                 is TextChoice.Track -> candidate.ref == choice.ref
                 null -> group.isTrackSelected(candidate.ref.trackIndex)
             }
-            val offsetKey = addonOffsetKeysByFormatId[format.id]
+            val offsetKey = addonOffsetKeyForFormat(format)
                 ?: if (candidate.external) {
                     SubtitleOffsetKey.addonTrack(format.id ?: "${candidate.ref.groupIndex}:${candidate.ref.trackIndex}")
                 } else {
@@ -1595,6 +1618,21 @@ class VelvetPlayerController(
         const val TELEMETRY_TAG = "VelvetTelemetry"
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
         private const val ADDON_TRACK_PREFIX = "addon:"
+
+        /**
+         * Strips Media3's `MergingMediaPeriod` child-period prefix (`"<periodIndex>:"`) if present
+         * and returns the canonical addon format ID (`"addon:..."`), or null for embedded tracks.
+         */
+        internal fun extractAddonFormatId(formatId: String?): String? {
+            if (formatId.isNullOrEmpty()) return null
+            if (formatId.startsWith(ADDON_TRACK_PREFIX)) return formatId
+            val colon = formatId.indexOf(':')
+            if (colon > 0 && formatId.substring(0, colon).all(Char::isDigit)) {
+                val tail = formatId.substring(colon + 1)
+                if (tail.startsWith(ADDON_TRACK_PREFIX)) return tail
+            }
+            return null
+        }
 
         /**
          * Stable identity for an addon subtitle combining addon id, subtitle id, and URL so two

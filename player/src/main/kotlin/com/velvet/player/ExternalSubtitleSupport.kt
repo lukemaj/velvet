@@ -13,6 +13,7 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -44,6 +45,8 @@ internal class HeaderIsolatingDataSourceFactory(
     ) : DataSource {
         private val listeners = mutableListOf<TransferListener>()
         private var active: DataSource? = null
+        private var currentIsSubtitle: Boolean = false
+        private var failedSubtitle: Boolean = false
 
         override fun addTransferListener(transferListener: TransferListener) {
             listeners += transferListener
@@ -52,10 +55,22 @@ internal class HeaderIsolatingDataSourceFactory(
 
         override fun open(dataSpec: DataSpec): Long {
             val isSub = isSubtitleUri(dataSpec.uri)
+            currentIsSubtitle = isSub
+            failedSubtitle = false
             val delegate = if (isSub) subtitleFactory.createDataSource() else videoFactory.createDataSource()
             listeners.forEach { delegate.addTransferListener(it) }
             active = delegate
-            val result = delegate.open(dataSpec)
+            val result = try {
+                delegate.open(dataSpec)
+            } catch (e: IOException) {
+                if (!isSub) throw e
+                // A failed external subtitle (404, 5xx, timeout) becomes an empty ended text
+                // track so ExoPlayer never stays READY past the end of the video.
+                failedSubtitle = true
+                runCatching { delegate.close() }
+                active = null
+                return 0L
+            }
             if (isSub) {
                 val contentType = delegate.responseHeaders.entries
                     .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
@@ -67,8 +82,17 @@ internal class HeaderIsolatingDataSourceFactory(
             return result
         }
 
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (failedSubtitle) return C.RESULT_END_OF_INPUT
+            val delegate = active ?: return C.RESULT_END_OF_INPUT
+            return try {
+                delegate.read(buffer, offset, length)
+            } catch (e: IOException) {
+                if (!currentIsSubtitle) throw e
+                failedSubtitle = true
+                C.RESULT_END_OF_INPUT
+            }
+        }
 
         override fun getUri(): Uri? = active?.uri
 
@@ -78,6 +102,8 @@ internal class HeaderIsolatingDataSourceFactory(
         override fun close() {
             val current = active
             active = null
+            currentIsSubtitle = false
+            failedSubtitle = false
             current?.close()
         }
     }
@@ -108,7 +134,28 @@ internal class SniffingSubtitleParserFactory(
         if (format.sampleMimeType == AUTO_SUBTITLE_MIME) {
             return SniffingSubtitleParser(format, contentTypeForFormatId, delegate)
         }
-        return delegate.create(format)
+        return FaultTolerantSubtitleParser(delegate.create(format))
+    }
+
+    private class FaultTolerantSubtitleParser(
+        private val inner: SubtitleParser,
+    ) : SubtitleParser {
+        override fun parse(
+            data: ByteArray,
+            offset: Int,
+            length: Int,
+            outputOptions: SubtitleParser.OutputOptions,
+            output: Consumer<CuesWithTiming>,
+        ) {
+            if (length <= 0) return
+            // Unparsable external payloads (such as an HTML error page labelled text/vtt) emit
+            // zero cues rather than throwing so the text track still finishes cleanly at EOS.
+            runCatching { inner.parse(data, offset, length, outputOptions, output) }
+        }
+
+        override fun reset() = inner.reset()
+
+        override fun getCueReplacementBehavior(): Int = inner.cueReplacementBehavior
     }
 
     private class SniffingSubtitleParser(
@@ -123,6 +170,7 @@ internal class SniffingSubtitleParserFactory(
             outputOptions: SubtitleParser.OutputOptions,
             output: Consumer<CuesWithTiming>,
         ) {
+            if (length <= 0) return
             val mime = detectMimeType(
                 contentType = contentTypeForFormatId(format.id),
                 data = data,
@@ -130,7 +178,7 @@ internal class SniffingSubtitleParserFactory(
                 length = length,
             )
             val resolvedFormat = format.buildUpon().setSampleMimeType(mime).build()
-            delegate.create(resolvedFormat).parse(data, offset, length, outputOptions, output)
+            runCatching { delegate.create(resolvedFormat).parse(data, offset, length, outputOptions, output) }
         }
 
         override fun getCueReplacementBehavior(): Int = Format.CUE_REPLACEMENT_BEHAVIOR_MERGE

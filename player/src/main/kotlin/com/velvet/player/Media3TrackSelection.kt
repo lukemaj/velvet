@@ -33,6 +33,7 @@ object Media3TrackSelection {
         tracks: Tracks,
         isPassthrough: (Format) -> Boolean,
         isExternal: (Format) -> Boolean = { false },
+        externalIdentity: (Format) -> String? = { null },
     ): Candidates {
         val audio = mutableListOf<AudioTrackCandidate>()
         val text = mutableListOf<TextTrackCandidate>()
@@ -66,6 +67,7 @@ object Media3TrackSelection {
                         flaggedHearingImpaired = (format.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND) != 0,
                         flaggedCommentary = (format.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0,
                         external = isExternal(format),
+                        externalIdentity = externalIdentity(format),
                     )
                 }
             }

@@ -7,8 +7,11 @@ import androidx.tvprovider.media.tv.TvContractCompat
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.StreamSource
+import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.core.storage.VelvetDatabase
+import com.velvet.core.storage.data.SubtitleOffsetStore
+import com.velvet.core.storage.data.VelvetDataDatabase
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.SourcePick
 import com.velvet.feature.api.Title
@@ -27,11 +30,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -295,5 +301,58 @@ class AccountStorageTest {
         assertEquals(AccountOwner.SIGN_OUT_DUE, StoredAccountOwner(context).scope)
         assertTrue(owner.record(null))
         assertNull(StoredAccountOwner(context).scope)
+    }
+
+    @Test
+    fun pendingSubtitleOffsetWritesAreDroppedAcrossAccountBoundary() = runTest {
+        val dataDb = VelvetDataDatabase.createInMemory(context)
+        try {
+            val store = SubtitleOffsetStore(dataDb.subtitleOffsetDao())
+            val ioDispatcher = StandardTestDispatcher(testScheduler)
+            var localStoresOpen = true
+            var session = 1
+            val guarded = GuardedSubtitleOffsetRepository(
+                stored = store,
+                open = { localStoresOpen },
+                session = { session },
+                io = ioDispatcher,
+            )
+            val keyA = SubtitleOffsetKey.of(
+                titleId = "movie:tt1111111",
+                videoId = "tt1111111",
+                source = StreamSource.DirectHttp("https://cdn.invalid/movie.mkv"),
+                trackKey = "embedded:1",
+            )
+            val keyB = keyA.copy(trackKey = "embedded:2")
+
+            // 1. Account A opens a player (acquires a scoped handle) and also queues an in-flight write.
+            val accountAHandle = guarded.scoped()
+            val pendingDirectWrite = launch { guarded.set(keyA, 500L) }
+            // Do NOT advance ioDispatcher yet: the write is still pending when the account boundary fires.
+
+            // 2. Account A signs out, Room is wiped, and Account B signs in (session 2, localStoresOpen = true).
+            localStoresOpen = false
+            session = 2
+            val wipeJob = launch { guarded.wipe() }
+            localStoresOpen = true
+            runCurrent()
+            pendingDirectWrite.join()
+            wipeJob.join()
+
+            // 3. Stale scoped handle from Account A also attempts a delayed write after Account B is active.
+            accountAHandle.set(keyB, -400L)
+            runCurrent()
+
+            assertEquals("pending direct write from Account A must not land in Account B", 0L, store.get(keyA))
+            assertEquals("stale scoped handle write from Account A must not land in Account B", 0L, store.get(keyB))
+
+            // 4. Account B's own writes still persist normally.
+            val accountBHandle = guarded.scoped()
+            accountBHandle.set(keyA, 300L)
+            runCurrent()
+            assertEquals(300L, store.get(keyA))
+        } finally {
+            dataDb.close()
+        }
     }
 }

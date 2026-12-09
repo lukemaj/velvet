@@ -116,4 +116,29 @@ object LanguageCodes {
         val r = parse(right) ?: return false
         return l.language == r.language && (l.script == null || r.script == null || l.script == r.script)
     }
+
+    /**
+     * How specifically [ruleTag] matches [audioTag] for per-audio subtitle overrides; higher wins,
+     * and `-1` means [ruleTag] does not match [audioTag]. Exact full-tag matches (`pt-BR` == `pt-br`)
+     * beat general prefixes (`zh-Hant`, bare `pt`), which in turn beat conflicting-region fallbacks.
+     */
+    fun overrideSpecificity(ruleTag: String?, audioTag: String?): Int {
+        val rule = parse(ruleTag) ?: return -1
+        val audio = parse(audioTag) ?: return -1
+        if (rule.language != audio.language) return -1
+        if (rule.script != null && audio.script != null && rule.script != audio.script) return -1
+        if (rule.full() == audio.full()) return 100 + specificityPoints(rule)
+        val regionConflicts = rule.region != null && audio.region != null && rule.region != audio.region
+        val variantConflicts = rule.variants.isNotEmpty() && audio.variants.isNotEmpty() && rule.variants != audio.variants
+        if (regionConflicts || variantConflicts) return 0
+        val ruleMoreGeneral = (rule.script == null || rule.script == audio.script) &&
+            (rule.region == null || rule.region == audio.region) &&
+            (rule.variants.isEmpty() || rule.variants == audio.variants)
+        return if (ruleMoreGeneral) 10 + specificityPoints(rule) else 1
+    }
+
+    private fun specificityPoints(tag: Tag): Int =
+        (if (tag.script != null) 4 else 0) +
+            (if (tag.region != null) 2 else 0) +
+            tag.variants.size
 }

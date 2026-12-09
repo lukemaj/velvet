@@ -102,18 +102,32 @@ internal fun isLosslessDecodedToPcm(track: LiveAudioTrack): Boolean =
     track.candidate.output == AudioOutput.DECODED && track.candidate.codec in LOSSLESS_RECEIVER_CODECS
 
 /**
- * Whether the player top bar shows the PCM warning badge. Real playback supplies [engineDecodingToPcm];
- * preview/demo mode falls back to the currently selected audio track's actual output.
+ * Whether the player top bar shows the PCM warning badge. Reads the actually selected audio track
+ * when tracks are known (both during real playback and in preview/demo mode), only warning for
+ * lossless receiver codecs (TrueHD, DTS-HD, DTS:X) that are being decoded to PCM.
  */
 internal fun showPcmBadge(
     source: SourceOption,
     engineDecodingToPcm: Boolean?,
     tracks: PlayerTracks,
 ): Boolean {
+    val selected = tracks.selectedAudioTrack
+    if (selected != null) {
+        if (selected.candidate.codec !in LOSSLESS_RECEIVER_CODECS) return false
+        return engineDecodingToPcm ?: (selected.candidate.output == AudioOutput.DECODED)
+    }
     if (!source.decodesToPcm) return false
-    if (engineDecodingToPcm != null) return engineDecodingToPcm
-    val selected = tracks.selectedAudioTrack ?: return true
-    return isLosslessDecodedToPcm(selected)
+    return engineDecodingToPcm ?: true
+}
+
+/** Formats the PCM warning badge from the actually selected audio track, falling back to [source]. */
+internal fun pcmBadge(source: SourceOption, selectedAudio: LiveAudioTrack?): Pair<String, String> {
+    val codec = selectedAudio?.candidate?.codec?.let(::shortAudioCodec)
+    if (codec != null) {
+        val layout = shortChannelLayout(selectedAudio.candidate.channelCount)
+        return (if (layout != null) "PCM $layout" else "PCM") to "$codec decoded on TV"
+    }
+    return pcmBadge(source)
 }
 
 private val LOSSLESS_RECEIVER_CODECS = setOf(
