@@ -4,6 +4,8 @@ import com.velvet.core.model.StreamSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -84,9 +86,9 @@ class ShiftedCueTimelineTest {
     @Test
     fun aSampleDeliveredAgainIsIgnored() {
         val t = timeline(overlapping)
-        assertFalse(t.add(1_000_000, 2_000_000, listOf("A")))
-        assertTrue(t.add(1_000_000, 1_000_000, listOf("A")))
-        assertTrue(t.add(1_000_000, 2_000_000, listOf("A2")))
+        assertNull(t.add(1_000_000, 2_000_000, listOf("A")))
+        assertNotNull(t.add(1_000_000, 1_000_000, listOf("A")))
+        assertNotNull(t.add(1_000_000, 2_000_000, listOf("A2")))
         assertEquals(listOf("A", "A2", "B"), t.activeAt(2_200_000, 0).flatMap { it.cues })
     }
 

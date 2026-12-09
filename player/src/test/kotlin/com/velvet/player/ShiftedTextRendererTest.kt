@@ -309,6 +309,41 @@ class ShiftedTextRendererTest {
     }
 
     @Test
+    fun aCueLargerThanTheWholeBudgetNeverBlocksTheStream() {
+        // A 2 KiB budget and oversized cues of about 3 KiB encoded: none fits even alone.
+        val big = "x".repeat(3_000)
+        val cap = 2L * 1024
+        val n = Sample("N", 3_000, 1_000)
+        // Samples, then what is on screen at 1.5 s, 2.2 s and 3.2 s.
+        val cases = listOf(
+            "ends before the next" to listOf(Sample("A $big", 1_000, 1_000), n),
+            "still on screen when the next starts" to listOf(Sample("A $big", 1_000, 9_000), n),
+            "two in a row" to listOf(Sample("A $big", 1_000, 1_000), Sample("B $big", 2_000, 500), n),
+            "two overlapping: the later one from its start" to listOf(Sample("A $big", 1_000, 9_000), Sample("B $big", 2_000, 500), n),
+        )
+        val expected = listOf(
+            listOf(listOf("A"), emptyList(), listOf("N")),
+            listOf(listOf("A"), listOf("A"), listOf("A", "N")),
+            listOf(listOf("A"), listOf("B"), listOf("N")),
+            listOf(listOf("A"), listOf("B"), listOf("N")),
+        )
+        for ((i, case) in cases.withIndex()) {
+            val (name, samples) = case
+            val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE)
+            val output = RecordingOutput()
+            val renderer = started(format, CuesStream(format, samples), cap, output)
+            fun shown() = output.onScreen.map { it.substringBefore(' ') }
+            for ((j, positionUs) in listOf(1_500_000L, 2_200_000L, 3_200_000L).withIndex()) {
+                renderer.render(positionUs, 0)
+                assertEquals("$name at $positionUs", expected[i][j], shown())
+                assertTrue("$name: ${renderer.heldBytes} over the $cap cap", renderer.heldBytes <= cap)
+            }
+            renderer.render(10_500_000, 0)
+            assertEquals("$name: oversized cues are dropped once they end", listOf(3_000_000L), renderer.heldCueStartsUs)
+        }
+    }
+
+    @Test
     fun aNegativeOffsetBeyondTheBufferShowsNothingStale() {
         val cues = (0 until 120).map { Sample("S$it", it * 1_000L, 800) }
         val format = cuesFormat(Format.CUE_REPLACEMENT_BEHAVIOR_MERGE)

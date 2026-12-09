@@ -42,21 +42,21 @@ class ShiftedCueTimeline<T> {
     /**
      * Adds one sample lasting [durationUs]. A sample already held (same span and cues, as a source
      * delivers again after a seek) is ignored, so the timeline can be kept across seeks. Returns
-     * whether it was added.
+     * the entry added, or null when it was already held.
      */
-    fun add(startUs: Long, durationUs: Long, cues: List<T>): Boolean {
+    fun add(startUs: Long, durationUs: Long, cues: List<T>): Entry<T>? {
         val endUs = startUs + durationUs
         var index = firstStartingAtOrAfter(startUs)
         while (index < entries.size && entries[index].startUs == startUs) {
             val held = entries[index]
-            if (held.endUs == endUs && held.cues == cues) return false
+            if (held.endUs == endUs && held.cues == cues) return null
             index++
         }
         val entry = Entry(startUs, endUs, cues)
         entries.add(index, entry)
         if (durationUs > WINDOW_US) long += entry
         if (!maxEndStale && endUs > maxEndUs) maxEndUs = endUs
-        return true
+        return entry
     }
 
     /** Entries on screen at [positionUs] with [offsetUs] applied, in stock Media3's display order. */

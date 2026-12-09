@@ -55,7 +55,9 @@ import com.velvet.core.model.subtitles.ShiftedCueTimeline
  * fit otherwise. Each cue counts its encoded size plus [CUE_OVERHEAD_BYTES] for the objects that hold
  * it. A cue on screen is not dropped while it is on screen, except one read before a seek back that
  * reading has not reached again (under a negative offset it can be on screen); reading on delivers
- * it again.
+ * it again. A single cue larger than the whole cap is still taken, outside the cap, so it never
+ * blocks later cues: one such cue at most, dropped once it ends or once the next one is due (two
+ * overlapping cues each over the cap show only the later one from its start).
  *
  * Limits: after a seek into a range whose cues were dropped, a cue that started before the
  * container's seek point may stay blank until the next cue, as with Media3's own renderer. An
@@ -95,6 +97,12 @@ class ShiftedTextRenderer(
     private var periodUid: Any? = null
     private var current: TrackTimeline? = null
 
+    /**
+     * A cue larger than the whole budget, held outside it so it never blocks the stream: at most
+     * one, dropped once it ends or once the next oversized cue is due.
+     */
+    private var oversized: Pair<TrackTimeline, ShiftedCueTimeline.Entry<EncodedCues>>? = null
+
     private var offsetUs = 0L
     private var inputEnded = false
     private var lastOutput: List<ShiftedCueTimeline.Entry<EncodedCues>> = emptyList()
@@ -128,6 +136,7 @@ class ShiftedTextRenderer(
         if (mediaPeriodId.periodUid != periodUid) {
             // Another media item: its times and track ids are unrelated to the ones kept.
             timelines.clear()
+            oversized = null
             periodUid = mediaPeriodId.periodUid
         }
         val format = formats[0]
@@ -148,6 +157,7 @@ class ShiftedTextRenderer(
     }
 
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        dropOversizedIfEnded(positionUs)
         readBufferedSamples(positionUs)
         val timeline = current?.timeline ?: return
         val active = timeline.activeAt(positionUs, offsetUs)
@@ -176,6 +186,7 @@ class ShiftedTextRenderer(
 
     override fun onReset() {
         timelines.clear()
+        oversized = null
         periodUid = null
     }
 
@@ -187,7 +198,9 @@ class ShiftedTextRenderer(
     /**
      * Reads the buffered samples while they fit: each is peeked first, room is made under the cap,
      * and only then is it taken from the stream. A sample that does not fit stays in the stream
-     * until the playhead moves on, so the held bytes never exceed [cueHistoryBytes].
+     * until the playhead moves on, so the held bytes never exceed [cueHistoryBytes]. A sample larger
+     * than the whole budget could never fit: it is taken anyway as the one oversized cue, outside the
+     * budget, so it never blocks the cues after it.
      */
     private fun readBufferedSamples(positionUs: Long) {
         val track = current ?: return
@@ -205,8 +218,14 @@ class ShiftedTextRenderer(
                     val size = data.limit().toLong() + CUE_OVERHEAD_BYTES
                     // A cue due within seconds must be read even if the text minute has to give.
                     val due = inputBuffer.timeUs <= positionUs - offsetUs + DUE_SOON_US
-                    if (heldBytes + size > cueHistoryBytes) enforceBudget(positionUs, size, keepTextMinute = !due)
-                    if (heldBytes + size > cueHistoryBytes) {
+                    val fits = size <= cueHistoryBytes
+                    if (fits && heldBytes + size > cueHistoryBytes) enforceBudget(positionUs, size, keepTextMinute = !due)
+                    if (fits && heldBytes + size > cueHistoryBytes) {
+                        inputBuffer.clear()
+                        return
+                    }
+                    // Another oversized cue waits until it is due, then replaces the one held.
+                    if (!fits && oversized != null && inputBuffer.timeUs > positionUs - offsetUs) {
                         inputBuffer.clear()
                         return
                     }
@@ -216,10 +235,17 @@ class ShiftedTextRenderer(
                     // Take the peeked sample from the stream without copying it again.
                     readSource(formatHolder, skipBuffer, SampleStream.FLAG_OMIT_SAMPLE_DATA)
                     skipBuffer.clear()
-                    // Merge-mode samples always carry their duration; one without is skipped.
                     val durationUs = readDurationUs(bytes)
-                    if (durationUs != null && track.timeline.add(timeUs, durationUs, listOf(EncodedCues(bytes, timeUs)))) {
-                        track.bytes += size
+                    val cues = listOf(EncodedCues(bytes, timeUs))
+                    when {
+                        // Merge-mode samples always carry their duration; one without is skipped.
+                        durationUs == null -> Unit
+                        fits -> if (track.timeline.add(timeUs, durationUs, cues) != null) track.bytes += size
+                        // Oversized and not ended yet: it replaces the one held before, if any.
+                        timeUs + durationUs > positionUs - offsetUs -> {
+                            oversized?.let { (holder, entry) -> holder.timeline.remove(entry) }
+                            oversized = track.timeline.add(timeUs, durationUs, cues)?.let { track to it }
+                        }
                     }
                     track.readUntilUs = maxOf(track.readUntilUs, timeUs)
                 }
@@ -257,10 +283,15 @@ class ShiftedTextRenderer(
             val track = iterator.next()
             if (track === current) continue
             total -= track.bytes
+            if (oversized?.first === track) oversized = null
             iterator.remove()
         }
         val track = current ?: return
         fun drop(entry: ShiftedCueTimeline.Entry<EncodedCues>) {
+            if (oversized?.second === entry) {
+                oversized = null
+                return
+            }
             val size = entry.cues.sumOf { it.bytes.size.toLong() + CUE_OVERHEAD_BYTES }
             track.bytes -= size
             total -= size
@@ -278,6 +309,14 @@ class ShiftedTextRenderer(
         for (entry in track.timeline.endedBy(positionUs - keepBehindUs, offsetUs)) {
             if (total <= limit) break
             if (track.timeline.remove(entry)) drop(entry)
+        }
+    }
+
+    private fun dropOversizedIfEnded(positionUs: Long) {
+        val (track, entry) = oversized ?: return
+        if (entry.endUs <= positionUs - offsetUs) {
+            track.timeline.remove(entry)
+            oversized = null
         }
     }
 
