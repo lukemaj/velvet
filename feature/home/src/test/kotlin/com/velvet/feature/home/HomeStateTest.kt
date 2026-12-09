@@ -139,4 +139,40 @@ class HomeStateTest {
         runCurrent()
         assertEquals(listOf(second.id to false), calls)
     }
+
+    @Test
+    fun heroRatingsLoadAsynchronouslyWithoutBlockingHeroAndHideWhenMissing() = runTest {
+        val gate = CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        val ratedHero = first.copy(ratings = com.velvet.feature.api.TitleRatings(imdb = "9.3"))
+        val unratedHero = second.copy(ratings = com.velvet.feature.api.TitleRatings())
+        val customData = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(ratedHero, unratedHero))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? =
+                    if (titleId == ratedHero.id) gate.await() else null
+            },
+            search = data.search,
+        )
+
+        val state = HomeState(customData, nav, backgroundScope)
+        runCurrent()
+
+        // Hero is available immediately with IMDb chip while Trakt rating is still pending.
+        assertEquals(ratedHero, state.currentFeatured)
+        assertEquals(listOf("IMDb 9.3"), state.ratingsFor(ratedHero).chips())
+
+        gate.complete(com.velvet.feature.api.TitleRatings(imdb = "9.3", trakt = "8.7", traktVotes = 9200))
+        runCurrent()
+        assertEquals(listOf("IMDb 9.3", "Trakt 8.7"), state.ratingsFor(ratedHero).chips())
+
+        // Second hero has no IMDb or Trakt rating -> chips stay hidden.
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        runCurrent()
+        assertEquals(unratedHero, state.currentFeatured)
+        assertEquals(emptyList<String>(), state.ratingsFor(unratedHero).chips())
+    }
 }

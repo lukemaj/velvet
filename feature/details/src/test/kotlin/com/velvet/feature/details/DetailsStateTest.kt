@@ -56,6 +56,8 @@ class DetailsStateTest {
     /** The runtimes the catalog states, in minutes. None unless a test sets them. */
     private var filmMinutes: Int? = null
     private var episodeMinutes: Int? = null
+    private var filmRatings = com.velvet.feature.api.TitleRatings()
+    private var asyncRatings: (suspend (String) -> com.velvet.feature.api.TitleRatings?) = { null }
 
     private val data = VelvetData(
         home = object : HomeRepository {
@@ -74,7 +76,8 @@ class DetailsStateTest {
         },
         titles = object : TitleRepository {
             override suspend fun details(titleId: String) =
-                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList()) else TitleDetails(film.copy(runtimeMinutes = filmMinutes), emptyList(), null, emptyList())
+                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList())
+                else TitleDetails(film.copy(runtimeMinutes = filmMinutes, ratings = filmRatings), emptyList(), null, emptyList())
             override suspend fun episodes(titleId: String, season: Int): List<Episode> =
                 if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it", runtimeMinutes = episodeMinutes) } else emptyList()
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
@@ -83,6 +86,7 @@ class DetailsStateTest {
             }
             override fun watch(titleId: String): Flow<TitleWatch> = held
             override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
+            override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? = asyncRatings(titleId)
         },
         search = object : SearchRepository {
             override suspend fun trending() = SearchResults("", emptyList(), emptyList())
@@ -255,5 +259,29 @@ class DetailsStateTest {
         val anEpisode = DetailsState(series.id, data, Plays(), backgroundScope)
         runCurrent()
         assertEquals("too much for the episode's length", 1, anEpisode.sourceIndex)
+    }
+
+    @Test
+    fun ratingsEnrichAsynchronouslyWithoutBlockingDetailsAndHideWhenMissing() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        filmRatings = com.velvet.feature.api.TitleRatings(imdb = "9.3")
+        asyncRatings = { gate.await() }
+
+        val state = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+
+        // Details renders immediately with IMDb chip while Trakt lookup is still pending.
+        assertEquals(listOf("IMDb 9.3"), state.details?.title?.ratings?.chips())
+
+        gate.complete(com.velvet.feature.api.TitleRatings(imdb = "9.3", trakt = "8.7", traktVotes = 5400))
+        runCurrent()
+        assertEquals(listOf("IMDb 9.3", "Trakt 8.7"), state.details?.title?.ratings?.chips())
+
+        // Missing ratings keep chips hidden.
+        filmRatings = com.velvet.feature.api.TitleRatings()
+        asyncRatings = { null }
+        val noRatings = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(emptyList<String>(), noRatings.details?.title?.ratings?.chips())
     }
 }

@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleRatings
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.formatRuntime
 import com.velvet.ui.ActionButton
@@ -47,6 +48,7 @@ import com.velvet.ui.CircleButton
 import com.velvet.ui.ContinueCard
 import com.velvet.ui.Motion
 import com.velvet.ui.PosterCard
+import com.velvet.ui.RatingChip
 import com.velvet.ui.Tab
 import com.velvet.ui.TitleAction
 import com.velvet.ui.TitleLogo
@@ -145,7 +147,12 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
         Column {
             Column(Modifier.graphicsLayer { alpha = textAlpha.value }) {
                 TitleLogo(title, logoSize(title), maxLines = 2)
-                MetaLine(title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year), title, Modifier.padding(top = 26.px))
+                MetaLine(
+                    title.metaLine(title.runtimeMinutes?.let(::formatRuntime) ?: title.year),
+                    title,
+                    state.ratingsFor(title),
+                    Modifier.padding(top = 26.px),
+                )
                 VText(
                     title.synopsis, 28, Modifier.padding(top = 16.px).widthIn(max = 760.px),
                     color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 2,
@@ -175,9 +182,19 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
 }
 
 @Composable
-internal fun MetaLine(text: String, title: Title, modifier: Modifier = Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
+internal fun MetaLine(
+    text: String,
+    title: Title,
+    ratings: TitleRatings = title.ratings,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier.wrapContentWidth(Alignment.Start, unbounded = true),
+        horizontalArrangement = Arrangement.spacedBy(12.px),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         VText(text, 26, Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1)
+        ratings.chips().forEach { RatingChip(it) }
         title.badges.forEach { Chip(it) }
         title.ageRating?.let { Chip(it) }
     }

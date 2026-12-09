@@ -6,6 +6,57 @@ import com.velvet.core.model.tracks.PlayerTracks
 
 enum class TitleKind(val label: String) { Movie("Movie"), Series("Series") }
 
+/** Public review scores shown as quiet chips on the Home hero and Details screen. */
+data class TitleRatings(
+    /** Formatted 1-decimal IMDb score (e.g. `"9.3"`), or null when missing. */
+    val imdb: String? = null,
+    /** Formatted 1-decimal Trakt score (e.g. `"8.7"`), or null when missing or unconfigured. */
+    val trakt: String? = null,
+    /** Trakt community vote count when [trakt] is present; null when unavailable. */
+    val traktVotes: Int? = null,
+) {
+    /** Quiet chip labels in display order (`"IMDb 9.3"`, `"Trakt 8.7"`). Empty when missing. */
+    fun chips(): List<String> = buildList {
+        imdb?.let { add("IMDb $it") }
+        trakt?.let { add("Trakt $it") }
+    }
+
+    /** Merges non-null fields from [other] over this instance. */
+    fun mergeWith(other: TitleRatings?): TitleRatings = if (other == null) {
+        this
+    } else {
+        TitleRatings(
+            imdb = other.imdb ?: imdb,
+            trakt = other.trakt ?: trakt,
+            traktVotes = other.traktVotes ?: traktVotes,
+        )
+    }
+}
+
+/**
+ * Normalizes a numeric rating out of 10 into a 1-decimal string (`"9.3"`).
+ * Returns null for blank, `"N/A"`, non-positive, or out-of-range (`> 10`) values.
+ */
+fun formatImdbRating(raw: String?): String? {
+    val value = raw?.trim()?.toDoubleOrNull() ?: return null
+    return formatTenPointRating(value)
+}
+
+/**
+ * Formats a Trakt 10-point score (`8.74` -> `"8.7"`).
+ * Returns null when missing, out of range, or backed by zero votes.
+ */
+fun formatTraktRating(rating: Double?, votes: Int? = null): String? {
+    if (rating == null) return null
+    if (votes != null && votes <= 0) return null
+    return formatTenPointRating(rating)
+}
+
+private fun formatTenPointRating(value: Double): String? {
+    if (!value.isFinite() || value <= 0.0 || value > 10.0) return null
+    return String.format(java.util.Locale.US, "%.1f", value)
+}
+
 /** Wordmark style used when a title has no logo image. */
 enum class LogoStyle { Serif, Condensed, Wide, Spaced, Geometric }
 
@@ -31,6 +82,8 @@ data class Title(
     val synopsis: String = "",
     /** Facts shown as chips: "4K", "Dolby Vision". Empty when unknown. */
     val badges: List<String> = emptyList(),
+    /** Public review ratings shown as quiet chips ("IMDb 9.3", "Trakt 8.7"). */
+    val ratings: TitleRatings = TitleRatings(),
     val poster: String? = null,
     /** A real poster carries the title in its artwork, so cards draw no wordmark over it. */
     val posterShowsName: Boolean = false,

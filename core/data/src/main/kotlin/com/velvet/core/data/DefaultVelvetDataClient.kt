@@ -31,6 +31,7 @@ import com.velvet.core.model.TraktDeviceCode
 import com.velvet.core.model.TraktLastActivities
 import com.velvet.core.model.TraktMediaIds
 import com.velvet.core.model.TraktMediaType
+import com.velvet.core.model.TraktRating
 import com.velvet.core.model.TraktScrobblePolicy
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
@@ -661,6 +662,7 @@ class DefaultVelvetDataClient private constructor(
         // Handles carry the session generation that opened them, so dropping every slot is enough:
         // a handle from an earlier generation is refused before any network call.
         playSessions.clear()
+        traktRatingsMemoryCache.clear()
         database.withTransaction {
             database.installedAddonDao().deleteAll()
             database.catalogCacheDao().deleteAll()
@@ -1533,6 +1535,97 @@ class DefaultVelvetDataClient private constructor(
     private inner class DefaultMetaRepository : MetaRepository {
         override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? =
             fetchMetaForSession(type = type, id = id, forceRefresh = forceRefresh, expectedKey = null)
+
+        override suspend fun getTraktRating(type: String, id: String): TraktRating? =
+            fetchTraktRatingForSession(type = type, id = id)
+    }
+
+    /** Session-scoped cache for Trakt ratings fetched before a [MetaCacheEntity] row exists. */
+    private val traktRatingsMemoryCache = LinkedHashMap<String, Pair<Long, TraktRating>>()
+
+    /**
+     * Returns the cached Trakt rating from the title's Room [MetaCacheEntity] row (or session
+     * memory cache), or fetches it from Trakt ONLY when a Trakt client ID is configured and
+     * persists it onto the cached [MetaItem]. Returns null with zero network calls when Trakt is
+     * unconfigured or the ID is not an IMDb ID.
+     */
+    private suspend fun fetchTraktRatingForSession(type: String, id: String): TraktRating? {
+        val cleanId = id.trim()
+        if (!TRAKT_RATING_IMDB_ID.matches(cleanId)) return null
+        val normalizedType = WatchlistKey.normalizeType(type)
+        val cacheKey = "$type|$cleanId"
+        val memKey = "$normalizedType|$cleanId"
+
+        data class RatingPlan(
+            val startSession: StremioSessionState,
+            val cached: TraktRating?,
+            val clientId: String?,
+            val now: Long,
+        )
+
+        val plan = runActor {
+            val now = clockMs()
+            val session = readStremioSessionInActor()
+            if (session.isUnreadable) {
+                return@runActor RatingPlan(StremioSessionState.Unreadable, null, null, now)
+            }
+            val mem = traktRatingsMemoryCache[memKey]
+            if (mem != null && (now - mem.first) <= metaCacheTtlMs) {
+                return@runActor RatingPlan(session, mem.second, null, now)
+            }
+            val row = database.metaCacheDao().get(cacheKey)
+                ?: if (normalizedType != type) database.metaCacheDao().get("$normalizedType|$cleanId") else null
+            val parsed = row?.let {
+                runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
+            }
+            val traktRatingVal = parsed?.traktRating
+            val traktVotesVal = parsed?.traktVotes
+            val freshCached = if (
+                row != null &&
+                (now - row.fetchedAtMs) <= metaCacheTtlMs &&
+                traktRatingVal != null &&
+                traktVotesVal != null &&
+                traktVotesVal > 0
+            ) {
+                TraktRating(traktRatingVal, traktVotesVal)
+            } else {
+                null
+            }
+            if (freshCached != null) {
+                traktRatingsMemoryCache[memKey] = row!!.fetchedAtMs to freshCached
+                return@runActor RatingPlan(session, freshCached, null, now)
+            }
+            val creds = (credentialsStore.readTraktCredentialsResult() as? SecretReadResult.Present)?.value
+            val clientId = creds?.clientId?.trim()?.takeIf { it.isNotEmpty() }
+            RatingPlan(session, null, clientId, now)
+        }
+        if (plan.startSession.isUnreadable) return null
+        if (plan.cached != null) return plan.cached
+        val clientId = plan.clientId ?: return null
+
+        val fetched = runCatching { traktClient.fetchRatings(clientId, normalizedType, cleanId) }.getOrNull()
+            ?: return null
+
+        val persisted = runActor {
+            val current = readStremioSessionInActor()
+            if (current.isUnreadable || current.key != plan.startSession.key) {
+                return@runActor false
+            }
+            traktRatingsMemoryCache[memKey] = plan.now to fetched
+            val existing = database.metaCacheDao().get(cacheKey)
+                ?: if (normalizedType != type) database.metaCacheDao().get("$normalizedType|$cleanId") else null
+            val parsed = existing?.let {
+                runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
+            }
+            if (existing != null && parsed != null) {
+                val updated = parsed.copy(traktRating = fetched.rating, traktVotes = fetched.votes)
+                database.metaCacheDao().upsert(
+                    existing.copy(metaJson = json.encodeToString(MetaItem.serializer(), updated)),
+                )
+            }
+            true
+        }
+        return if (persisted) fetched else null
     }
 
     /**
@@ -1583,24 +1676,32 @@ class DefaultVelvetDataClient private constructor(
 
         val fresh = addonClient.fetchMetaParallel(plan.addons, type, id)
         if (fresh != null) {
+            val normalizedKey = "${WatchlistKey.normalizeType(type)}|${id.trim()}"
+            var stored: MetaItem = fresh
             val cachedOk = runActor {
                 val current = readStremioSessionInActor()
                 if (current.isUnreadable || current.key != plan.startSession.key) {
                     return@runActor false
+                }
+                val memRating = traktRatingsMemoryCache[normalizedKey]
+                    ?.takeIf { (plan.now - it.first) <= metaCacheTtlMs }
+                    ?.second
+                if (stored.traktRating == null && memRating != null) {
+                    stored = stored.copy(traktRating = memRating.rating, traktVotes = memRating.votes)
                 }
                 database.metaCacheDao().upsert(
                     MetaCacheEntity(
                         cacheKey = cacheKey,
                         type = type,
                         id = id,
-                        metaJson = json.encodeToString(MetaItem.serializer(), fresh),
+                        metaJson = json.encodeToString(MetaItem.serializer(), stored),
                         fetchedAtMs = plan.now,
                     ),
                 )
                 true
             }
             reportFresh(cachedOk)
-            return if (cachedOk) fresh else null
+            return if (cachedOk) stored else null
         }
         val stillValid = runActor {
             val current = readStremioSessionInActor()
@@ -4437,6 +4538,8 @@ class DefaultVelvetDataClient private constructor(
             processInstances.values.forEach { it.closeActor() }
             processInstances.clear()
         }
+
+        private val TRAKT_RATING_IMDB_ID = Regex("^tt[0-9]{7,}$")
 
         private fun sha256Hex(input: String): String =
             MessageDigest.getInstance("SHA-256")

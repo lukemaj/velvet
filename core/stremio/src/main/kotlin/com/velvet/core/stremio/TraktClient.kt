@@ -7,6 +7,7 @@ import com.velvet.core.model.TraktDeviceCode
 import com.velvet.core.model.TraktLastActivities
 import com.velvet.core.model.TraktMediaIds
 import com.velvet.core.model.TraktMediaType
+import com.velvet.core.model.TraktRating
 import com.velvet.core.model.TraktScrobbleAction
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
@@ -172,6 +173,57 @@ class TraktClient(
             payload = payload,
         ).body
         parseToken(parseObject(body))
+    }
+
+    /**
+     * Fetches the public Trakt rating and vote count for a movie or show by IMDb ID
+     * (`GET /movies/{id}/ratings` or `GET /shows/{id}/ratings`). Uses only [clientId] (no user
+     * OAuth token). Returns null without any network call when [clientId] is blank, [type] is
+     * unsupported, or [imdbId] is not an IMDb ID, and returns null on HTTP 404 or zero votes.
+     */
+    suspend fun fetchRatings(
+        clientId: String,
+        type: String,
+        imdbId: String,
+    ): TraktRating? = withContext(Dispatchers.IO) {
+        val cleanClientId = clientId.trim()
+        if (cleanClientId.isEmpty()) return@withContext null
+        val cleanId = imdbId.trim()
+        if (!IMDB_ID_REGEX.matches(cleanId)) return@withContext null
+        val segment = when (type.trim().lowercase()) {
+            "movie" -> "movies"
+            "series", "show" -> "shows"
+            else -> return@withContext null
+        }
+        val request = Request.Builder()
+            .url("${apiBaseUrl.trimEnd('/')}/$segment/$cleanId/ratings")
+            .header("content-type", "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", cleanClientId)
+            .get()
+            .build()
+        val body = try {
+            httpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) return@withContext null
+                if (!response.isSuccessful) {
+                    throw TraktApiException(
+                        errorCode = "http_${response.code}",
+                        httpStatus = response.code,
+                        serverDateEpochMs = response.headers.getDate("Date")?.time,
+                    )
+                }
+                response.body?.string().orEmpty()
+            }
+        } catch (e: TraktApiException) {
+            throw e
+        } catch (e: IOException) {
+            throw TraktApiException(errorCode = "network_error", cause = e)
+        }
+        val obj = parseObject(body)
+        val rating = (obj["rating"] as? JsonPrimitive)?.doubleOrNull ?: return@withContext null
+        val votes = obj.int("votes") ?: return@withContext null
+        if (!rating.isFinite() || rating <= 0.0 || rating > 10.0 || votes <= 0) return@withContext null
+        TraktRating(rating = rating, votes = votes)
     }
 
     suspend fun scrobble(
@@ -712,6 +764,7 @@ class TraktClient(
         const val TRAKT_API_VERSION = "2"
         private const val DEFAULT_PAGE_LIMIT = 100
         private const val MAX_PAGINATION_PAGES = 100
+        private val IMDB_ID_REGEX = Regex("^tt[0-9]{7,}$")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()

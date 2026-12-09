@@ -99,6 +99,12 @@ data class AddonDescriptor(
 }
 
 @Serializable
+data class TraktRating(
+    val rating: Double,
+    val votes: Int,
+)
+
+@Serializable
 data class MetaPreview(
     val id: String,
     val type: String,
@@ -110,6 +116,8 @@ data class MetaPreview(
     val description: String? = null,
     val releaseInfo: String? = null,
     val imdbRating: String? = null,
+    val traktRating: Double? = null,
+    val traktVotes: Int? = null,
     val genres: List<String> = emptyList(),
 ) {
     override fun toString(): String =
@@ -150,6 +158,8 @@ data class MetaItem(
     val runtime: String? = null,
     val releasedIso: String? = null,
     val imdbRating: String? = null,
+    val traktRating: Double? = null,
+    val traktVotes: Int? = null,
     val genres: List<String> = emptyList(),
     val cast: List<String> = emptyList(),
     val directors: List<String> = emptyList(),
@@ -168,6 +178,8 @@ data class MetaItem(
         description = description,
         releaseInfo = releaseInfo,
         imdbRating = imdbRating,
+        traktRating = traktRating,
+        traktVotes = traktVotes,
         genres = genres,
     )
 

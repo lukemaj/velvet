@@ -659,6 +659,39 @@ class RealData(
                 .distinctUntilChanged().flowOn(io)
         }
 
+        override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? {
+            val key = ContentKey.parse(titleId) ?: return null
+            val startedIn = epoch
+            val cachedMeta = metas[key.titleId]
+            val cachedPreview = previews[key.titleId]
+            val resolvedMeta = cachedMeta
+                ?: if (com.velvet.feature.api.formatImdbRating(cachedPreview?.imdbRating) == null) meta(key) else null
+            val imdb = com.velvet.feature.api.formatImdbRating(resolvedMeta?.imdbRating ?: cachedPreview?.imdbRating)
+            val cachedTraktScore = resolvedMeta?.traktRating ?: cachedPreview?.traktRating
+            val cachedTraktVotes = resolvedMeta?.traktVotes ?: cachedPreview?.traktVotes
+            val traktRating = if (com.velvet.feature.api.formatTraktRating(cachedTraktScore, cachedTraktVotes) != null) {
+                com.velvet.core.model.TraktRating(cachedTraktScore!!, cachedTraktVotes!!)
+            } else {
+                withContext(io) {
+                    runCatching { client.meta.getTraktRating(addonType(key), key.id) }.getOrNull()
+                }
+            }
+            if (traktRating != null) {
+                commit(startedIn) {
+                    metas[key.titleId]?.let { m ->
+                        metas[key.titleId] = m.copy(traktRating = traktRating.rating, traktVotes = traktRating.votes)
+                    }
+                    previews[key.titleId]?.let { p ->
+                        previews[key.titleId] = p.copy(traktRating = traktRating.rating, traktVotes = traktRating.votes)
+                    }
+                }
+            }
+            val trakt = com.velvet.feature.api.formatTraktRating(traktRating?.rating, traktRating?.votes)
+            val votes = if (trakt != null) traktRating?.votes else null
+            if (imdb == null && trakt == null) return null
+            return com.velvet.feature.api.TitleRatings(imdb = imdb, trakt = trakt, traktVotes = votes)
+        }
+
         override suspend fun episodes(titleId: String, season: Int): List<Episode> {
             val key = ContentKey.parse(titleId) ?: return emptyList()
             return episodesOf(meta(key)?.videos.orEmpty(), season)

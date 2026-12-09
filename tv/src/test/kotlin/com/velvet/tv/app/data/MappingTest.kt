@@ -384,4 +384,36 @@ class MappingTest {
         assertEquals("stream subtitle keeps priority over duplicate URL", "stream.addon", merged[0].addonId)
         assertEquals("same id from another URL is preserved", "subs.addon", merged[1].addonId)
     }
+
+    @Test
+    fun ratingsMapFromMetaAndHideWhenMissingOrInvalid() {
+        val withBoth = MetaItem(
+            id = "tt1234567",
+            type = "movie",
+            name = "Fixture",
+            imdbRating = "9.3",
+            traktRating = 8.742,
+            traktVotes = 14200,
+        ).toTitle()
+        assertEquals(listOf("IMDb 9.3", "Trakt 8.7"), withBoth.ratings.chips())
+        assertEquals(14200, withBoth.ratings.traktVotes)
+
+        val imdbInteger = MetaPreview(
+            id = "tt1234568",
+            type = "series",
+            name = "Fixture",
+            imdbRating = "9",
+        ).toTitle()
+        assertEquals(listOf("IMDb 9.0"), imdbInteger.ratings.chips())
+
+        val missingAndInvalid = listOf(
+            MetaPreview(id = "tt1", type = "movie", name = "A", imdbRating = null, traktRating = null, traktVotes = null),
+            MetaPreview(id = "tt2", type = "movie", name = "B", imdbRating = "N/A", traktRating = 8.5, traktVotes = 0),
+            MetaPreview(id = "tt3", type = "movie", name = "C", imdbRating = "0.0", traktRating = 0.0, traktVotes = 100),
+            MetaPreview(id = "tt4", type = "movie", name = "D", imdbRating = "11.5", traktRating = 12.0, traktVotes = 50),
+        )
+        missingAndInvalid.forEach { preview ->
+            assertEquals("invalid/missing ratings hide all chips for ${preview.id}", emptyList<String>(), preview.toTitle().ratings.chips())
+        }
+    }
 }

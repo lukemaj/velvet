@@ -21,6 +21,7 @@ import com.velvet.core.model.SubtitleTrackDescriptor
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.model.TraktDeviceCode
 import com.velvet.core.model.TraktMediaIds
+import com.velvet.core.model.TraktRating
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktScrobbleResult
 import com.velvet.core.model.WatchlistItem
@@ -140,6 +141,16 @@ interface MetaRepository {
         id: String,
         forceRefresh: Boolean = false,
     ): MetaItem?
+
+    /**
+     * Fetches the Trakt community rating for ([type], [id]) and caches it on the stored
+     * [MetaItem] row in Room. Returns null with no network call when no Trakt client ID is
+     * configured or [id] is not an IMDb ID.
+     */
+    suspend fun getTraktRating(
+        type: String,
+        id: String,
+    ): TraktRating? = null
 }
 
 interface StreamRepository {

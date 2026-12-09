@@ -43,6 +43,7 @@ import com.velvet.ui.ListRow
 import com.velvet.ui.Motion
 import com.velvet.ui.PopupMenu
 import com.velvet.ui.ProgressBar
+import com.velvet.ui.RatingChip
 import com.velvet.ui.TitleAction
 import com.velvet.ui.TitleLogo
 import com.velvet.ui.VIcon
@@ -87,11 +88,16 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
     val focus = state.focus
     Column(Modifier.padding(start = 80.px, top = 132.px).width(1040.px)) {
         TitleLogo(title, 120f, maxWidth = 1040, maxLines = 2)
-        Row(Modifier.padding(top = 26.px), horizontalArrangement = Arrangement.spacedBy(12.px), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.padding(top = 26.px).wrapContentWidth(Alignment.Start, unbounded = true),
+            horizontalArrangement = Arrangement.spacedBy(12.px),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             VText(
                 title.metaLine(title.year), 26,
                 Modifier.padding(end = 8.px), weight = 600, color = VelvetColors.white(0.86f), maxLines = 1,
             )
+            title.ratings.chips().forEach { RatingChip(it) }
             title.badges.forEach { Chip(it) }
             title.ageRating?.let { Chip(it) }
         }

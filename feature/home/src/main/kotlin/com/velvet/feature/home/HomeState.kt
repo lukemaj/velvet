@@ -9,6 +9,7 @@ import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRatings
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.notice
 import com.velvet.ui.KeyTarget
@@ -72,6 +73,13 @@ class HomeState(
     // The saved watched flag of one title, as last read: the title's id and the flag.
     private var heroWatch by mutableStateOf<Pair<String, Boolean>?>(null)
 
+    // Asynchronously enriched ratings per featured title id (never blocks Home hero load).
+    private var heroRatings by mutableStateOf<Map<String, TitleRatings>>(emptyMap())
+    private val requestedRatings = HashSet<String>()
+
+    /** Ratings for [title], merging any asynchronously loaded Trakt/meta ratings over catalog values. */
+    fun ratingsFor(title: Title): TitleRatings = title.ratings.mergeWith(heroRatings[title.id])
+
     // The flag of the title the hero shows now. Null while its lookup has not arrived: what
     // is held then is nothing, or an earlier title's flag.
     private val featuredWatched: Boolean? get() = heroWatch?.takeIf { it.first == currentFeatured?.id }?.second
@@ -100,8 +108,21 @@ class HomeState(
                 featuredId.flatMapLatest { id -> if (id == null) flowOf(null) else data.titles.watch(id).map { id to it.watched } }.collect { heroWatch = it }
             }
             scope.launch {
+                featuredId.collect { id ->
+                    if (id == null || !requestedRatings.add(id)) return@collect
+                    launch {
+                        val loaded = runCatching { data.titles.ratings(id) }.getOrNull() ?: return@launch
+                        heroRatings = heroRatings + (id to loaded)
+                    }
+                }
+            }
+            scope.launch {
                 data.home.featured.collect {
                     val hadHero = featured.isNotEmpty()
+                    if (it.isEmpty()) {
+                        heroRatings = emptyMap()
+                        requestedRatings.clear()
+                    }
                     featured = it
                     featuredIndex = featuredIndex.coerceIn(0, maxOf(0, it.size - 1))
                     featuredId.value = currentFeatured?.id

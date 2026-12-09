@@ -95,6 +95,12 @@ interface TitleRepository {
      * any of it, and the buttons that change it, read this one value.
      */
     fun watch(titleId: String): Flow<TitleWatch>
+
+    /**
+     * Loads cached or remote ratings (IMDb / Trakt) without blocking initial screen load.
+     * Returns null when no additional ratings are available.
+     */
+    suspend fun ratings(titleId: String): TitleRatings? = null
 }
 
 interface SearchRepository {

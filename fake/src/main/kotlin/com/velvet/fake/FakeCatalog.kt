@@ -19,9 +19,11 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRatings
 import com.velvet.feature.api.TrackOption
 import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.catalogRuntimeMs
+import com.velvet.feature.api.formatImdbRating
 import com.velvet.feature.api.parseSizeBytes
 
 /**
@@ -43,6 +45,7 @@ internal class Seed(
     val logo: LogoStyle,
     val fx: Float,
     val synopsis: String,
+    val imdbRating: String? = null,
 )
 
 object FakeCatalog {
@@ -51,17 +54,17 @@ object FakeCatalog {
 
     internal val seeds: List<Seed> = listOf(
         Seed("meridian", "Saltwater Meridian", "2025", S, listOf("Mystery", "Drama"), 52, "16+", "sea", "0b1730,27477a,e08a5b,ffb37a,07101f", 11, LogoStyle.Serif, 0.7f,
-            "A tide surveyor returns to the island that erased her family from its records, and finds the sea keeping a ledger of its own."),
+            "A tide surveyor returns to the island that erased her family from its records, and finds the sea keeping a ledger of its own.", "8.9"),
         Seed("lantern", "The Lantern Cartographer", "2024", M, listOf("Adventure", "Fantasy"), 131, "12+", "peaks", "0a1026,23306b,6b5aa8,ffd58a,0a0b1c", 23, LogoStyle.Serif, 0.72f,
-            "A mapmaker who can only chart places by night follows a single lantern across a mountain range no one admits exists."),
+            "A mapmaker who can only chart places by night follows a single lantern across a mountain range no one admits exists.", "8.4"),
         Seed("ashfall", "Ashfall Protocol", "2026", M, listOf("Thriller", "Sci-Fi"), 118, "16+", "city", "12060f,4a1230,b3362f,ff7a45,0b0408", 37, LogoStyle.Condensed, 0.68f,
-            "When a city loses power for nine minutes, one traffic engineer notices that nothing came back quite the same."),
+            "When a city loses power for nine minutes, one traffic engineer notices that nothing came back quite the same.", "7.8"),
         Seed("orchard", "Glass Orchard", "2023", M, listOf("Drama", "Romance"), 107, "12+", "forest", "0d1f1c,1f4a40,7fb59a,e9f5c9,081311", 41, LogoStyle.Spaced, 0.66f,
-            "Two rival growers inherit the same greenhouse and one impossible season to keep it standing."),
+            "Two rival growers inherit the same greenhouse and one impossible season to keep it standing.", "8.1"),
         Seed("winters", "Nine Winters North", "2025", S, listOf("Crime", "Drama"), 58, "18+", "peaks", "0c1420,2a3d52,8fa6b8,dfeeff,0a1018", 53, LogoStyle.Condensed, 0.3f,
-            "A retired trooper is the only witness to a crime that will not be committed for nine more years."),
+            "A retired trooper is the only witness to a crime that will not be committed for nine more years.", "8.6"),
         Seed("hollow", "Hollow Sun", "2026", M, listOf("Sci-Fi", "Adventure"), 144, "12+", "dunes", "2a0f2e,8a2f4f,f08a4b,ffd27a,1a0a14", 67, LogoStyle.Wide, 0.7f,
-            "A desert convoy crosses a world whose star is slowly being emptied, carrying the one thing that might refill it."),
+            "A desert convoy crosses a world whose star is slowly being emptied, carrying the one thing that might refill it.", "9.1"),
         Seed("tidewake", "Tidewake", "2024", M, listOf("Action", "Thriller"), 112, "16+", "sea", "041418,0d4750,17a39a,8ff5e0,031012", 71, LogoStyle.Wide, 0.4f,
             "A salvage diver has one tide to raise a wreck that three governments insist never sank."),
         Seed("engine", "The Quiet Engine", "2022", M, listOf("Drama"), 122, "12+", "road", "1c1230,5a2f6a,e0714f,ffc46b,120b1c", 83, LogoStyle.Serif, 0.5f,
@@ -103,6 +106,7 @@ object FakeCatalog {
     private fun Seed.toTitle() = Title(
         id = id, name = name, kind = kind, year = year, genres = genres, runtimeMinutes = runtime,
         ageRating = age, synopsis = synopsis, badges = listOf("4K", "Dolby Vision", "Atmos"),
+        ratings = TitleRatings(imdb = formatImdbRating(imdbRating)),
         poster = art(400, 600, 0.5f, 1),
         landscape = art(800, 450, fx, 3),
         backdrop = art(1920, 1080, 0.7f, 0),

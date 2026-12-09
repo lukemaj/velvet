@@ -199,6 +199,14 @@ class DetailsState(
             watch = TitleWatch(progress = d.progress)
             focus.focus(BUTTONS, 0)
             loadSources()
+            scope.launch {
+                val enriched = runCatching { data.titles.ratings(titleId) }.getOrNull() ?: return@launch
+                val currentDetails = details ?: return@launch
+                val merged = currentDetails.title.ratings.mergeWith(enriched)
+                if (merged != currentDetails.title.ratings) {
+                    details = currentDetails.copy(title = currentDetails.title.copy(ratings = merged))
+                }
+            }
             data.titles.watch(titleId).collect(::follow)
         }
     }
