@@ -6,6 +6,7 @@ import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.tracks.AudioOutput
 import com.velvet.core.model.tracks.AudioTrackCandidate
+import com.velvet.core.model.tracks.AudioMemory
 import com.velvet.core.model.tracks.LiveAudioTrack
 import com.velvet.core.model.tracks.LiveTextTrack
 import com.velvet.core.model.tracks.PlayerTracks
@@ -181,7 +182,7 @@ class PlayerM4WiringTest {
         item: PlaybackItem = sampleItem(),
         engineFactory: (Int, StreamSource?) -> PlayerEngine,
         trackPrefs: InMemoryTrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
-        trackMemory: InMemoryTrackMemoryRepository = InMemoryTrackMemoryRepository(),
+        trackMemory: com.velvet.feature.api.TrackMemoryRepository = InMemoryTrackMemoryRepository(),
         offsets: com.velvet.feature.api.SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
         skipLoader: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
     ): PlayerState {
@@ -858,5 +859,47 @@ class PlayerM4WiringTest {
         state.refresh()
         runCurrent()
         assertEquals(-300L, state.subtitleOffsetMs)
+    }
+
+    @Test
+    fun playerUsesScopedTrackMemoryHandleSoAccountSwitchDropsManualPicks() = runTest {
+        var activeSession = 1
+        val persisted = InMemoryTrackMemoryRepository()
+        val sessionAware = object : com.velvet.feature.api.TrackMemoryRepository {
+            override suspend fun get(titleId: String) = persisted.get(titleId)
+            override suspend fun rememberAudio(titleId: String, memory: AudioMemory) = persisted.rememberAudio(titleId, memory)
+            override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) = persisted.rememberSubtitle(titleId, memory)
+            override fun scoped(): com.velvet.feature.api.TrackMemoryRepository {
+                val bound = activeSession
+                return object : com.velvet.feature.api.TrackMemoryRepository {
+                    override suspend fun get(titleId: String) = if (activeSession == bound) persisted.get(titleId) else null
+                    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) {
+                        if (activeSession == bound) persisted.rememberAudio(titleId, memory)
+                    }
+                    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
+                        if (activeSession == bound) persisted.rememberSubtitle(titleId, memory)
+                    }
+                }
+            }
+        }
+        val engine = FakeEngine(measuredDurationMs = 3_600_000L, initialTracks = sampleTracks)
+        val state = makePlayer(engineFactory = { _, _ -> engine }, trackMemory = sessionAware)
+        runCurrent()
+
+        // Account switches while the player is still open.
+        activeSession = 2
+
+        // Manual audio pick and subtitle pick from the old player session must be dropped by the scoped handle.
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter) // Audio menu
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter) // Pick Polish audio
+        state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Enter) // Subtitles menu
+        state.onRemoteKey(RemoteKey.Down)
+        state.onRemoteKey(RemoteKey.Enter) // Pick Polish addon subtitle
+        runCurrent()
+
+        assertNull("manual picks after account switch must not persist to the new account", persisted.get("series:tt0000001"))
     }
 }

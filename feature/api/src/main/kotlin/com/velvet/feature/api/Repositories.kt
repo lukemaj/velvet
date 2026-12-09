@@ -159,6 +159,12 @@ interface TrackMemoryRepository {
     suspend fun get(titleId: String): TitleTrackMemory?
     suspend fun rememberAudio(titleId: String, memory: AudioMemory)
     suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory)
+
+    /**
+     * Returns a handle bound to the account session active right now. Pending writes made through
+     * the handle are dropped once an account boundary passes.
+     */
+    fun scoped(): TrackMemoryRepository = this
 }
 
 /** In-memory [TrackMemoryRepository] for tests and demo mode. */

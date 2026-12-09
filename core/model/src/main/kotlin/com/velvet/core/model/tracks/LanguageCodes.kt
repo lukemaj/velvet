@@ -118,6 +118,21 @@ object LanguageCodes {
     }
 
     /**
+     * Whether [track] satisfies every subtag named by [preferred] (language, plus any script,
+     * region, or variants on [preferred]). Used to prefer an exact regional or script tag such as
+     * "pt-br" or "zh-hant-tw" over other variants of the same language.
+     */
+    fun satisfies(preferred: String?, track: String?): Boolean {
+        val p = parse(preferred) ?: return false
+        val t = parse(track) ?: return false
+        if (p.language != t.language) return false
+        if (p.script != null && p.script != t.script) return false
+        if (p.region != null && p.region != t.region) return false
+        if (p.variants.isNotEmpty() && p.variants != t.variants) return false
+        return true
+    }
+
+    /**
      * How specifically [ruleTag] matches [audioTag] for per-audio subtitle overrides; higher wins,
      * and `-1` means [ruleTag] does not match [audioTag]. Exact full-tag matches (`pt-BR` == `pt-br`)
      * beat general prefixes (`zh-Hant`, bare `pt`), which in turn beat conflicting-region fallbacks.

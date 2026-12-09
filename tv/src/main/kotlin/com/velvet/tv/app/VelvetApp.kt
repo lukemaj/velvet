@@ -85,7 +85,7 @@ class AppGraph(context: Context) {
                 trackPreferencesStorage.update(transform)
         }
     }
-    private val trackMemory: TrackMemoryRepository by lazy {
+    private val trackMemory: GuardedTrackMemoryRepository by lazy {
         GuardedTrackMemoryRepository(
             stored = client.titleTrackMemoryStore,
             open = { real.localStoresOpen },
@@ -112,6 +112,7 @@ class AppGraph(context: Context) {
                 wipeLocalData(
                     sourcePicks, resumeTables, resume, watchNext,
                     client.titleTrackMemoryStore, client.subtitleOffsetStore,
+                    trackMemoryWipe = { trackMemory.wipe() },
                     subtitleOffsetWipe = { subtitleOffsets.wipe() },
                 )
             },
@@ -142,12 +143,17 @@ suspend fun wipeLocalData(
     watchNext: WatchNextPublisher,
     trackMemory: TitleTrackMemoryStore? = null,
     subtitleOffsets: SubtitleOffsetStore? = null,
+    trackMemoryWipe: (suspend () -> Unit)? = null,
     subtitleOffsetWipe: (suspend () -> Unit)? = null,
 ): Boolean {
     val picksGone = picks.clear()
     val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
     val cardsGone = watchNext.clear()
-    val memoryGone = trackMemory == null || runCatching { trackMemory.clear() }.isSuccess
+    val memoryGone = when {
+        trackMemoryWipe != null -> runCatching { trackMemoryWipe() }.isSuccess
+        trackMemory != null -> runCatching { trackMemory.clear() }.isSuccess
+        else -> true
+    }
     val offsetsGone = when {
         subtitleOffsetWipe != null -> runCatching { subtitleOffsetWipe() }.isSuccess
         subtitleOffsets != null -> runCatching { subtitleOffsets.clear() }.isSuccess
@@ -157,16 +163,21 @@ suspend fun wipeLocalData(
 }
 
 /**
- * Per-title track memory guarded by the account boundary: reads/writes Room while the signed-in
- * account's stores are open, and falls back to an in-memory session map otherwise.
+ * Per-title track memory guarded by the account boundary.
+ *
+ * Every read and write is bound to the account session that initiated it and serialized against
+ * [wipe] through [gate]: a pending write that wakes up after sign-out or an account switch is
+ * dropped rather than leaking into the next account's store.
  */
-private class GuardedTrackMemoryRepository(
+internal class GuardedTrackMemoryRepository(
     private val stored: TitleTrackMemoryStore,
     private val open: () -> Boolean,
     private val session: () -> Int,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
 ) : TrackMemoryRepository {
     private var temporary = InMemoryTrackMemoryRepository()
     private var temporarySession = Int.MIN_VALUE
+    private val gate = Mutex()
 
     @Synchronized
     private fun unsaved(): InMemoryTrackMemoryRepository {
@@ -178,16 +189,66 @@ private class GuardedTrackMemoryRepository(
         return temporary
     }
 
-    override suspend fun get(titleId: String): TitleTrackMemory? = withContext(Dispatchers.IO) {
-        if (open()) stored.get(titleId) else unsaved().get(titleId)
+    override fun scoped(): TrackMemoryRepository = Bound(handedOutIn = session(), allowStored = open())
+
+    /** Deletes the stored track memory under [gate] so in-flight writes cannot interleave with the wipe. */
+    suspend fun wipe(deleteStored: suspend () -> Unit = { stored.clear() }) = withContext(io) {
+        gate.withLock { deleteStored() }
     }
 
-    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) = withContext(Dispatchers.IO) {
-        if (open()) stored.rememberAudio(titleId, memory) else unsaved().rememberAudio(titleId, memory)
+    override suspend fun get(titleId: String): TitleTrackMemory? {
+        val startedIn = session()
+        return readForSession(titleId, startedIn, allowStored = open())
     }
 
-    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) = withContext(Dispatchers.IO) {
-        if (open()) stored.rememberSubtitle(titleId, memory) else unsaved().rememberSubtitle(titleId, memory)
+    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) {
+        val startedIn = session()
+        writeAudioForSession(titleId, memory, startedIn, allowStored = open())
+    }
+
+    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
+        val startedIn = session()
+        writeSubtitleForSession(titleId, memory, startedIn, allowStored = open())
+    }
+
+    private suspend fun readForSession(titleId: String, boundSession: Int, allowStored: Boolean): TitleTrackMemory? =
+        withContext(io) {
+            gate.withLock {
+                if (session() != boundSession) return@withLock null
+                if (allowStored && open()) stored.get(titleId) else unsaved().get(titleId)
+            }
+        }
+
+    private suspend fun writeAudioForSession(titleId: String, memory: AudioMemory, boundSession: Int, allowStored: Boolean) {
+        withContext(io) {
+            gate.withLock {
+                if (session() != boundSession) return@withLock
+                if (allowStored && open()) stored.rememberAudio(titleId, memory) else unsaved().rememberAudio(titleId, memory)
+            }
+        }
+    }
+
+    private suspend fun writeSubtitleForSession(titleId: String, memory: SubtitleMemory, boundSession: Int, allowStored: Boolean) {
+        withContext(io) {
+            gate.withLock {
+                if (session() != boundSession) return@withLock
+                if (allowStored && open()) stored.rememberSubtitle(titleId, memory) else unsaved().rememberSubtitle(titleId, memory)
+            }
+        }
+    }
+
+    private inner class Bound(
+        private val handedOutIn: Int,
+        private val allowStored: Boolean,
+    ) : TrackMemoryRepository {
+        override suspend fun get(titleId: String): TitleTrackMemory? =
+            readForSession(titleId, handedOutIn, allowStored)
+
+        override suspend fun rememberAudio(titleId: String, memory: AudioMemory) =
+            writeAudioForSession(titleId, memory, handedOutIn, allowStored)
+
+        override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) =
+            writeSubtitleForSession(titleId, memory, handedOutIn, allowStored)
     }
 }
 

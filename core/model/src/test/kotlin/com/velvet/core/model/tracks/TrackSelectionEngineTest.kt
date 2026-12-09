@@ -704,4 +704,48 @@ class TrackSelectionEngineTest {
             selection.text,
         )
     }
+
+    @Test
+    fun savedRegionalPreferencePrefersExactRegionBeforeBroaderFallback() {
+        val jaAudio = listOf(audio(0, "ja"))
+        val ptPtFirst = listOf(sub(0, "pt-PT"), sub(1, "pt-BR"))
+        val ptBrPrefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "pt-br")
+
+        // Default subtitle language is pt-br: pt-BR wins even when pt-PT is listed first.
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, ptPtFirst, ptBrPrefs).text,
+        )
+        // Without pt-BR, falls back to broader Portuguese (pt-PT).
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, listOf(sub(0, "en"), sub(1, "pt-PT")), ptBrPrefs).text,
+        )
+        // Per-audio override saving pt-br also prefers exact pt-BR over earlier pt-PT.
+        val overridePrefs = TrackPreferences(
+            audioLanguages = listOf("en"),
+            subtitleLanguage = "en",
+            subtitleLanguageByAudio = mapOf("ja" to "pt-br"),
+        )
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, ptPtFirst, overridePrefs).text,
+        )
+        // Audio language preference saving pt-br prefers exact pt-BR audio over earlier pt-PT, then falls back.
+        val audioPtBr = TrackPreferences(audioLanguages = listOf("pt-br"), subtitleLanguage = "en")
+        assertEquals(
+            AudioChoice.Track(TrackRef(1, 0)),
+            TrackSelectionEngine.select(listOf(audio(0, "pt-PT"), audio(1, "pt-BR")), emptyList(), audioPtBr).audio,
+        )
+        assertEquals(
+            AudioChoice.Track(TrackRef(1, 0)),
+            TrackSelectionEngine.select(listOf(audio(0, "en"), audio(1, "pt-PT")), emptyList(), audioPtBr).audio,
+        )
+        // Script preference zh-hans prefers explicit zh-CN (zh-hans-cn) over untagged zh.
+        val zhHansPrefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "zh-hans")
+        assertEquals(
+            subPick(1),
+            TrackSelectionEngine.select(jaAudio, listOf(sub(0, "zh"), sub(1, "zh-CN")), zhHansPrefs).text,
+        )
+    }
 }

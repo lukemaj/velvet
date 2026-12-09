@@ -143,8 +143,9 @@ class PlayerState(
 
     private var currentTrackMemory: TitleTrackMemory? = null
     private val persistScope: CoroutineScope get() = deps?.background ?: scope
-    // Bound to the account session that opened this player so pending offset writes never land
-    // in the next account's store across a sign-out or account switch.
+    // Bound to the account session that opened this player so pending track-memory and offset
+    // writes never land in the next account's store across a sign-out or account switch.
+    private val trackMemory = data.trackMemory.scoped()
     private val subtitleOffsets = data.subtitleOffsets.scoped()
     private val activeEngines: EngineFactory = engines ?: engineFactory(
         deps = deps,
@@ -371,7 +372,7 @@ class PlayerState(
             }
             item = loaded
             skipSegments = loaded.skipSegments
-            currentTrackMemory = runCatching { data.trackMemory.get(titleId) }.getOrNull()
+            currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             // No source handed in: the viewer's remembered choice for this title, else the best one.
             sourceIndex = (initialSourceIndex ?: chooseSource(loaded.sources, data.sourcePicks.pickFor(titleId), catalogRuntimeMs(loaded.title, loaded.episode)))
                 .coerceIn(0, maxOf(0, loaded.sources.size - 1))
@@ -863,7 +864,7 @@ class PlayerState(
         engine?.selectAudioTrack(picked.ref)
         val memory = TrackSelectionEngine.rememberAudio(audioTracks.map { it.candidate }, picked.candidate)
         currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(audio = memory)
-        persistScope.launch { runCatching { data.trackMemory.rememberAudio(titleId, memory) } }
+        persistScope.launch { runCatching { trackMemory.rememberAudio(titleId, memory) } }
         syncSubtitleOffsetIfNeeded(force = true)
     }
 
@@ -897,7 +898,7 @@ class PlayerState(
         e?.selectSubtitleTrack(picked?.ref)
         val memory = TrackSelectionEngine.rememberSubtitle(textTracks.map { it.candidate }, picked?.candidate)
         currentTrackMemory = (currentTrackMemory ?: TitleTrackMemory()).copy(subtitle = memory)
-        persistScope.launch { runCatching { data.trackMemory.rememberSubtitle(titleId, memory) } }
+        persistScope.launch { runCatching { trackMemory.rememberSubtitle(titleId, memory) } }
         if (e != null) {
             pendingSubtitlePick = e to picked?.ref
             syncSubtitleOffsetFor(e, picked, force = true)
