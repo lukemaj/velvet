@@ -499,4 +499,90 @@ class M2DomainLogicTest {
         )
         assertFalse(addon.toString().contains("token-12345"))
     }
+
+    @Test
+    fun round14_applyMarkEpisodeWatchedFirstMarkSetsFlaggedWatchedAndPendingSeekAllowsLowerOffset() {
+        val episodes = listOf("tt_r14_m:1:1", "tt_r14_m:1:2")
+        val firstMarked = LibraryProgressCalculator.applyMarkEpisodeWatched(
+            prevState = LibraryItemState(),
+            videoId = "tt_r14_m:1:1",
+            orderedVideoIds = episodes,
+            watched = true,
+            nowEpochMs = 1_000L,
+        )
+        assertEquals("tt_r14_m:1:1", firstMarked.videoId)
+        assertEquals(1, firstMarked.flaggedWatched)
+        assertEquals(0L, firstMarked.timeOffsetMs)
+        assertEquals(1, firstMarked.timesWatched)
+        assertTrue(StremioWatchedBitfield.constructAndResize(firstMarked.watchedBitfield, episodes).getVideo("tt_r14_m:1:1"))
+
+        val playingEp1 = LibraryItemState(
+            videoId = "tt_r14_m:1:1",
+            flaggedWatched = 0,
+            timeOffsetMs = 30_000L,
+            durationMs = 100_000L,
+        )
+        val markedOtherEp = LibraryProgressCalculator.applyMarkEpisodeWatched(
+            prevState = playingEp1,
+            videoId = "tt_r14_m:1:2",
+            orderedVideoIds = episodes,
+            watched = true,
+            nowEpochMs = 2_000L,
+        )
+        assertEquals("tt_r14_m:1:1", markedOtherEp.videoId)
+        assertEquals(0, markedOtherEp.flaggedWatched)
+        assertEquals(30_000L, markedOtherEp.timeOffsetMs)
+        assertTrue(StremioWatchedBitfield.constructAndResize(markedOtherEp.watchedBitfield, episodes).getVideo("tt_r14_m:1:2"))
+
+        val priorRemote = LibraryItemState(
+            videoId = "tt_r14_seek",
+            timeOffsetMs = 60_000L,
+            durationMs = 200_000L,
+        )
+        val withoutPendingSeek = LibraryProgressCalculator.applyPlaybackEnded(
+            prevState = priorRemote,
+            positionMs = 40_000L,
+            durationMs = 200_000L,
+            nowEpochMs = 3_000L,
+            videoId = "tt_r14_seek",
+            hasPendingSeek = false,
+        )
+        assertEquals(60_000L, withoutPendingSeek.timeOffsetMs)
+
+        val withPendingSeek = LibraryProgressCalculator.applyPlaybackEnded(
+            prevState = priorRemote,
+            positionMs = 40_000L,
+            durationMs = 200_000L,
+            nowEpochMs = 3_000L,
+            videoId = "tt_r14_seek",
+            hasPendingSeek = true,
+        )
+        assertEquals(40_000L, withPendingSeek.timeOffsetMs)
+    }
+
+    @Test
+    fun round14_watchlistItemMatchesContentIdAcrossAllTraktAliases() {
+        val item = WatchlistItem(
+            id = "tt0137523",
+            type = "movie",
+            title = "Synthetic Alias Movie",
+            ids = TraktMediaIds(
+                imdb = "tt0137523",
+                tmdb = 550L,
+                trakt = 100L,
+                tvdb = 200L,
+                slug = "synthetic-alias-movie",
+            ),
+            source = WatchlistSource.TRAKT,
+        )
+        assertTrue(item.matchesContentId("tt0137523"))
+        assertTrue(item.matchesContentId("TT0137523"))
+        assertTrue(item.matchesContentId("tmdb:550"))
+        assertTrue(item.matchesContentId("trakt:100"))
+        assertTrue(item.matchesContentId("tvdb:200"))
+        assertTrue(item.matchesContentId("synthetic-alias-movie"))
+        assertFalse(item.matchesContentId("tmdb:999"))
+        assertFalse(item.matchesContentId("tt9999999"))
+        assertFalse(item.matchesContentId(""))
+    }
 }

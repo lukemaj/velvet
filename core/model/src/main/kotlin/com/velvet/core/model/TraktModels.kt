@@ -184,6 +184,24 @@ data class WatchlistItem(
     val listedAtEpochMs: Long = 0L,
     val source: WatchlistSource = WatchlistSource.TRAKT,
 ) {
+    /**
+     * Matches [contentId] against the item's primary [id] and all known [TraktMediaIds] aliases
+     * (IMDb, TMDB, Trakt, TVDB, or slug) so bookmark lookups work across provider ID formats.
+     */
+    fun matchesContentId(contentId: String): Boolean {
+        val trimmed = contentId.trim()
+        if (trimmed.isEmpty()) return false
+        if (id.equals(trimmed, ignoreCase = true)) return true
+        val queryIds = TraktMediaIds.fromContentId(trimmed)
+        if (queryIds.hasAnyTraktMappableId()) {
+            if (ids.matches(queryIds)) return true
+            val itemParsedIds = TraktMediaIds.fromContentId(id)
+            if (itemParsedIds.hasAnyTraktMappableId() && itemParsedIds.matches(queryIds)) return true
+        }
+        if (!ids.slug.isNullOrBlank() && ids.slug.equals(trimmed, ignoreCase = true)) return true
+        return false
+    }
+
     override fun toString(): String =
         "WatchlistItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, source=$source)"
 }
