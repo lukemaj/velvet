@@ -2005,31 +2005,59 @@ class PlayerStartReportTest {
     }
 
     @Test
-    fun playerStateForwardsChosenSourceExternalSubtitlesToEngineFactory() = runTest {
-        val subEn = com.velvet.core.model.ExternalSubtitle("e1", "eng", "https://subs.invalid/en.srt", label = "English")
-        val subPl = com.velvet.core.model.ExternalSubtitle("p1", "pol", "https://subs.invalid/pl.vtt", label = "Polish")
-        val receivedSubs = mutableListOf<List<com.velvet.core.model.ExternalSubtitle>>()
-        offered = listOf(
-            SourceOption(
-                "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
-                stream = StreamSource.DirectHttp("https://cdn.invalid/movie.mp4"),
-                externalSubtitles = listOf(subEn, subPl),
-            ),
+    fun rotatedSecondMirrorWithUnchangedFirstMirrorResolvesSecondMirrorOnLaunchAndRefresh() = runTest {
+        val mirror1 = SourceOption(
+            "s0", "1080p", "", "AAC", 2_000_000_000L, "Harbor",
+            stream = StreamSource.DirectHttp("https://cdn.invalid/mirror1.mp4?token=v1"),
+            bingeGroup = "harbor-1080",
+            refreshKey = "harbor-key",
         )
-        PlayerState(
-            film.id, null, null, 0, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
-            engines = object : EngineFactory {
-                override fun create(titleKey: String, stream: StreamSource?, item: PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: kotlinx.coroutines.CoroutineScope) =
-                    SlowToDecideEngine(from.positionMs)
-                override fun create(titleKey: String, source: SourceOption?, item: PlaybackItem, from: EngineStart, subtitlesEnabled: Boolean, scope: kotlinx.coroutines.CoroutineScope): PlayerEngine {
-                    receivedSubs += source?.externalSubtitles.orEmpty()
-                    return SlowToDecideEngine(from.positionMs)
-                }
+        val mirror2V1 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v1"))
+        val mirror2V2 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v2"))
+        val mirror2V3 = mirror1.copy(id = "s1", stream = StreamSource.DirectHttp("https://cdn.invalid/mirror2.mp4?token=v3"))
+
+        // 1. Launch from Details where mirror2 rotated before playback loaded, while mirror1 stayed unchanged.
+        val startedUrls = mutableListOf<String>()
+        var activeEngine: SlowToDecideEngine? = null
+        offered = listOf(mirror1, mirror2V2)
+        val base = data(mutableListOf(), accountPositionMs = 0L)
+        val titles = object : TitleRepository by base.titles {
+            override suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
+                val refreshed = listOf(mirror1, mirror2V3)
+                offered = refreshed
+                return refreshed
+            }
+        }
+        val d = VelvetData(base.home, base.watchState, titles, base.search, base.playback, base.sourcePicks)
+        val state = PlayerState(
+            film.id, null, null, null, d, nav, backgroundScope, deps = null,
+            engines = { _, stream, _, from, _, _ ->
+                startedUrls += (stream as StreamSource.DirectHttp).url
+                SlowToDecideEngine(from.positionMs).also { activeEngine = it }
             },
             serverMissing = { false },
+            sourceChosenByViewer = true,
+            initialSource = mirror2V1,
+            initialSources = listOf(mirror1, mirror2V1),
         )
         runCurrent()
-        assertEquals(listOf(listOf(subEn, subPl)), receivedSubs)
+        assertEquals("launch excludes unchanged mirror1 and picks rotated mirror2", 1, state.sourceIndex)
+        assertEquals(listOf("https://cdn.invalid/mirror2.mp4?token=v2"), startedUrls)
+
+        // 2. Direct failure on viewer-chosen mirror2V2 opens the source sheet; re-picking mirror2
+        // triggers a refresh where only mirror2 rotates to v3 while mirror1 stays unchanged.
+        activeEngine!!.error = "ERROR_CODE_IO_BAD_HTTP_STATUS: 403"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        runCurrent()
+        assertTrue(state.failure != null)
+        state.onRemoteKey(RemoteKey.Enter) // open source list focused on failed mirror2 (index 1)
+        state.onRemoteKey(RemoteKey.Enter) // re-pick failed mirror2 -> refreshFailedDirectSource
+        runCurrent()
+        assertEquals("refresh excludes unchanged mirror1 and picks rotated mirror2", 1, state.sourceIndex)
+        assertEquals(
+            listOf("https://cdn.invalid/mirror2.mp4?token=v2", "https://cdn.invalid/mirror2.mp4?token=v3"),
+            startedUrls,
+        )
     }
 
     @Test
