@@ -1,16 +1,118 @@
 # Changelog
 
+## [0.3.1] - 2026-12-09
+
+### Changed
+
+- Milestone 3: forward-merge feat/m2-stremio-trakt-core (c78d1ca, v0.2.1; includes M1 8264cfd v0.1.32) into M3
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
 
 - Milestone 3: the Cinema TV app on the account's own data: sign-in, Home, Movies, Series, Library, Details, Search, Settings, Addons, Watch Next, and playback through the streaming server with source ranking by picture, sound and seeders and automatic retries
 
+## [0.2.1] - 2026-12-09
+
+### Changed
+
+- Milestone 2: forward-merge feat/m1-player-proof (8264cfd, v0.1.32) into M2
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
 
 - Milestone 2: pure Kotlin Stremio addon and account clients, Trakt scrobbling and watchlist sync, Room storage, subtitle data and the M3 data interfaces
+
+## [0.1.32] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 19 test follow-ups: assert onPlayerRebuilt resets backward-jump baseline on PCM rebuild and attach MkvRetryTest AnalyticsListener before idle()
+
+## [0.1.31] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 18 Gemini follow-ups: cancel pending post-seek cooldown runnable on pause and mark selfCheckGapInjected/selfCheckInjectedAtNs @Volatile
+
+## [0.1.30] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 18: snapshot decoder counters alongside frame timestamp on the render thread, accumulate HTTP GET counts across PCM retry rebuilds, guard/clear bitmap cue redraw when subtitles are disabled, and assert HTTP read IOException in MkvRetryTest mid-cluster interruption
+
+## [0.1.29] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 17 Gemini follow-ups: clear counters and counterHistory on restart, reset video aspect and re-place bitmap cues on resize, post onHardwareFrameRendered work to main handler, reveal paused startup behind cover, share base OkHttpClient across players, and reset E-AC-3 sniffLength on seek
+
+## [0.1.28] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 17: count HTTP requests in an OkHttp network interceptor (catching OkHttp-internal retries), retain carried switch position across consecutive switches before first frame, close 200-on-EOF range responses immediately as EOF, and set Content-Length after setBody in MkvRetryTest
+
+## [0.1.27] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 16: preserve seek target directly across failed opens without extra GET, count failed HTTP opens in seek GETs, carry stream-switch position in memory, and verify selected-track buffering past seek-back and mid-cluster interruptions
+
+## [0.1.26] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 15: MKV retry re-issues the extractor's pending seek (fixes the Cues-retry NPE at its cause), stream switch saves the outgoing position, read-ahead buffer cleared on open
+
+## [0.1.25] - 2026-12-09
+
+### Changed
+
+- Matroska guard re-sends track formats on every new load (fixes UnexpectedLoaderException after a timed-out open); 32 KB read-ahead buffer under the extractors (about 0.5 s faster MKV starts)
+
+## [0.1.24] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 14: expired-URL recovery resumes at the session's own position without reading Room, visible text needs an L/N/P/S code point, mismatched resume records rejected, bitmap pixel scans only in the scored window
+
+## [0.1.23] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 13: one resume record per relaunch, no start after onStop, cue gate counts only drawn content, patient cold-relaunch lookup, tests for surviving mutations
+
+## [0.1.22] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 12: subtitle colors kept only when opaque and light, cue count from drawn cues, relaunch read through the save queue, 2 s resume lookup deadline, bitmap placement against display and storage shape
+
+## [0.1.21] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 11: resume lookups read through the save queue, viewer seeks saved before the duration is known, bitmap subtitles placed in the video frame when their canvas matches it, bold/italics kept, per-write timeout
+
+## [0.1.20] - 2026-12-09
+
+### Changed
+
+- am-kill gate is 10 s to visible video (Issue #2 decision); position, 404 and PID checks unchanged
+
+## [0.1.19] - 2026-12-09
+
+### Changed
+
+- Video keeps the stream's display aspect ratio (letterboxed, never stretched); subtitles are outlined white text with no background box, ignoring embedded styles
+
+## [0.1.18] - 2026-12-09
+
+### Changed
+
+- Milestone 1 review round 10: resume saves in one process-lifetime FIFO queue, destroy neither blocks nor cancels the last save, a seek before the first frame is saved, call tracking through enqueue callbacks and byte-stream close
 
 ## [0.1.17] - 2026-12-09
 

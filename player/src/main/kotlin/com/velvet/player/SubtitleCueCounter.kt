@@ -11,6 +11,7 @@ internal class SubtitleCueCounter {
     var inWindowAfterSeek: Int = 0
         private set
     private var windowOpen = false
+    val isWindowOpen: Boolean get() = windowOpen
     private var seekSeen = false
 
     fun reset() {

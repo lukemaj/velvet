@@ -5,20 +5,25 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okio.buffer
 
 /**
  * HTTP/1.1 keep-alive OkHttp Call.Factory that attaches optional per-stream request headers
  * (never logged) and tracks active calls so close/seek/switch can abort them cleanly.
  */
 class AbortableCallFactory(
-    baseClient: OkHttpClient = defaultHttp11Client(),
+    baseClient: OkHttpClient = sharedHttp11Client,
     @Volatile private var requestHeaders: Map<String, String> = emptyMap(),
+    networkInterceptors: List<Interceptor> = emptyList(),
 ) : Call.Factory {
+    internal val clientForTest: OkHttpClient get() = client
     private val client: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
+        .apply { networkInterceptors.forEach { addNetworkInterceptor(it) } }
         .build()
 
     private val activeCalls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap())
@@ -79,13 +84,14 @@ class AbortableCallFactory(
         override fun enqueue(responseCallback: okhttp3.Callback) {
             delegate.enqueue(
                 object : okhttp3.Callback {
+                    // The callback gets this tracked call, so a clone it makes is tracked too.
                     override fun onFailure(call: Call, e: java.io.IOException) {
                         activeCalls.remove(delegate)
-                        responseCallback.onFailure(call, e)
+                        responseCallback.onFailure(this@TrackedCall, e)
                     }
 
                     override fun onResponse(call: Call, response: okhttp3.Response) {
-                        responseCallback.onResponse(call, untrackOnClose(response))
+                        responseCallback.onResponse(this@TrackedCall, untrackOnClose(response))
                     }
                 },
             )
@@ -96,13 +102,24 @@ class AbortableCallFactory(
                 activeCalls.remove(delegate)
                 return response
             }
+            // Untracked when the body closes, whether through the body or its byte stream/source.
+            val call = delegate // (inside ForwardingSource, `delegate` is the wrapped Source)
+            val source = object : okio.ForwardingSource(body.source()) {
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        activeCalls.remove(call)
+                    }
+                }
+            }.buffer()
             val tracked = object : okhttp3.ResponseBody() {
                 override fun contentType() = body.contentType()
                 override fun contentLength() = body.contentLength()
-                override fun source() = body.source()
+                override fun source(): okio.BufferedSource = source
                 override fun close() {
                     try {
-                        body.close()
+                        source.close()
                     } finally {
                         activeCalls.remove(delegate)
                     }
@@ -124,6 +141,9 @@ class AbortableCallFactory(
     }
 
     companion object {
+        /** Shared HTTP/1.1 client so rebuilt/switched players reuse one ConnectionPool and Dispatcher. */
+        private val sharedHttp11Client: OkHttpClient by lazy { defaultHttp11Client() }
+
         fun defaultHttp11Client(): OkHttpClient =
             OkHttpClient.Builder()
                 .protocols(listOf(Protocol.HTTP_1_1))
