@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.5] - 2026-12-09
+
+### Changed
+
+- AGENTS.md: tags, GitHub Releases and publication of green versions are pre-approved; published APKs carry no keys
+
 ## [0.4.4] - 2026-12-09
 
 ### Changed
