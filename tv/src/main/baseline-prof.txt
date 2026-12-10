@@ -1,0 +1,16 @@
+# Compose accessibility delegate hot paths (active on TVs with accessibility
+# services such as custom launchers or key remappers, not exercised on the
+# baseline-profile emulator where accessibility is off).
+Landroidx/compose/ui/platform/AndroidComposeViewAccessibilityDelegateCompat;
+HSPLandroidx/compose/ui/platform/AndroidComposeViewAccessibilityDelegateCompat;->**(**)**
+Landroidx/compose/ui/platform/AndroidComposeViewAccessibilityDelegateCompat$**;
+HSPLandroidx/compose/ui/platform/AndroidComposeViewAccessibilityDelegateCompat$**;->**(**)**
+HSPLandroidx/compose/ui/platform/SemanticsUtils_androidKt;->**(**)**
+Landroidx/compose/ui/semantics/SemanticsNode;
+HSPLandroidx/compose/ui/semantics/SemanticsNode;->**(**)**
+Landroidx/compose/ui/semantics/SemanticsConfiguration;
+HSPLandroidx/compose/ui/semantics/SemanticsConfiguration;->**(**)**
+Landroidx/compose/ui/semantics/SemanticsOwner;
+HSPLandroidx/compose/ui/semantics/SemanticsOwner;->**(**)**
+Lcom/velvet/ui/ZoneItemNode;
+HSPLcom/velvet/ui/ZoneItemNode;->**(**)**

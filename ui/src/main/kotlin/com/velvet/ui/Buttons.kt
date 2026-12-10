@@ -47,18 +47,19 @@ fun WhitePill(
     scale: Float = 1.07f,
     origin: TransformOrigin = TransformOrigin.Center,
 ) {
-    val p by focusProgress(focused)
+    val p = focusProgress(focused)
     Row(
         modifier
             .zIndex(if (focused) 1f else 0f)
-            .lift({ p }, scale, origin = origin)
+            .lift({ p.value }, scale, origin = origin)
             .height(height.px)
             .drawBehind {
+                val pv = p.value
                 val r = size.height / 2f
-                if (p > 0.01f) {
-                    softShadow(r, p)
+                if (pv > 0.01f) {
+                    softShadow(r, pv)
                     val ring = 6.px.toPx()
-                    drawRoundRect(Color.White.copy(alpha = 0.32f * p), Offset(-ring, -ring), Size(size.width + ring * 2, size.height + ring * 2), CornerRadius(r + ring, r + ring))
+                    drawRoundRect(Color.White.copy(alpha = 0.32f * pv), Offset(-ring, -ring), Size(size.width + ring * 2, size.height + ring * 2), CornerRadius(r + ring, r + ring))
                 }
                 drawRoundRect(Color.White, cornerRadius = CornerRadius(r, r))
             }
@@ -84,18 +85,19 @@ fun GlassButton(
     gap: Int = 12,
     content: @Composable RowScope.(ink: ColorProducer) -> Unit,
 ) {
-    val p by focusProgress(focused)
-    val ink = remember { ColorProducer { focusInk(p) } }
+    val p = focusProgress(focused)
+    val ink = remember { ColorProducer { focusInk(p.value) } }
     Row(
         modifier
             .zIndex(if (focused) 1f else 0f)
-            .lift({ p }, scale)
+            .lift({ p.value }, scale)
             .height(height.px)
             .drawBehind {
+                val pv = p.value
                 val r = corner.toPx()
-                if (p > 0.01f) softShadow(r, p)
-                drawRoundRect(focusFill(rest, p), cornerRadius = CornerRadius(r, r))
-                if (edged && p < 0.99f) insetLine(r, 1f - p)
+                if (pv > 0.01f) softShadow(r, pv)
+                drawRoundRect(focusFill(rest, pv), cornerRadius = CornerRadius(r, r))
+                if (edged && pv < 0.99f) insetLine(r, 1f - pv)
             }
             .padding(padding),
         horizontalArrangement = Arrangement.spacedBy(gap.px),
@@ -123,8 +125,8 @@ fun ActionButton(action: TitleAction, on: Boolean, focused: Boolean, modifier: M
     GlassButton(focused, modifier.defaultMinSize(minWidth = 76.px), padding = PaddingValues(horizontal = 21.px), gap = 0) { ink ->
         val disc = action == TitleAction.Watched && on
         Box(Modifier.size(34.px).drawBehind { if (disc) drawCircle(ink(), radius = 23.px.toPx()) }) {
-            val p by focusProgress(focused)
-            val iconInk = remember(disc) { ColorProducer { if (disc) focusFill(Color.Black, p) else ink() } }
+            val p = focusProgress(focused)
+            val iconInk = remember(disc) { ColorProducer { if (disc) focusFill(Color.Black, p.value) else ink() } }
             VelvetIcon(if (on) action.onIcon else action.offIcon, 34, stroke = 2.2f, tint = iconInk)
         }
         AnimatedVisibility(
@@ -172,16 +174,17 @@ fun RatingChip(label: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun ProgressBar(fraction: Float, modifier: Modifier = Modifier) {
+fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, widthScale: () -> Float = { 1f }) {
     val clamped = fraction.coerceIn(0f, 1f)
     Box(
         modifier
             .height(6.px)
             .semantics { progressBarRangeInfo = ProgressBarRangeInfo(clamped, 0f..1f) }
             .drawBehind {
+                val w = size.width * widthScale()
                 val r = size.height / 2f
-                drawRoundRect(VelvetColors.white(0.3f), cornerRadius = CornerRadius(r, r))
-                drawRoundRect(Color.White, size = Size(size.width * clamped, size.height), cornerRadius = CornerRadius(r, r))
+                drawRoundRect(VelvetColors.white(0.3f), size = Size(w, size.height), cornerRadius = CornerRadius(r, r))
+                drawRoundRect(Color.White, size = Size(w * clamped, size.height), cornerRadius = CornerRadius(r, r))
             },
     )
 }

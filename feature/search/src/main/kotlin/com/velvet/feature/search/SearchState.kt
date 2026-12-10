@@ -1,6 +1,5 @@
 package com.velvet.feature.search
 
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.VelvetData
@@ -66,8 +65,8 @@ class SearchState(
     var cancelVoice: (() -> Unit)? = null
 
     val line: List<KeyboardKey> get() = keyboardLine(mode, micAvailable)
-    val topState = LazyListState()
-    val moreState = LazyListState()
+    val topState = CardRowState()
+    val moreState = CardRowState()
     private var searchJob: Job? = null
 
     val focus = ZoneFocus(

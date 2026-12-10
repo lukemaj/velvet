@@ -4,15 +4,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import coil3.asImage
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.StremioUser
@@ -47,11 +49,13 @@ import com.velvet.feature.player.PlayerScreen
 import com.velvet.feature.player.PlayerState
 import com.velvet.feature.player.VideoOutput
 import com.velvet.ui.CardRow
+import com.velvet.ui.CardRowState
 import com.velvet.ui.PosterCard
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Tab
 import com.velvet.ui.Zone
 import com.velvet.ui.ZoneFocus
+import com.velvet.ui.px
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -239,7 +243,7 @@ class ScreenRegressionTest {
             Title("movie:2", "Second Film", TitleKind.Movie),
         )
         val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
-        val rowState = LazyListState()
+        val rowState = CardRowState()
 
         withActivity(content = {
             CardRow(items, focus, "row", rowState, itemWidth = 190, key = { it.id }, label = { it.name }) { title, _, focused, after ->
@@ -264,6 +268,446 @@ class ScreenRegressionTest {
             compose.waitForIdle()
             assertEquals(0f, zIndexOnNode("First Film"))
             assertEquals(1f, zIndexOnNode("Second Film"))
+        }
+    }
+
+    @Test
+    fun cardRowWindowedStripSlidesAcrossThirtyItemsWithoutMountingAll() {
+        val items = List(30) { i -> Title("movie:$i", "Film $i", TitleKind.Movie) }
+        val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
+        val rowState = CardRowState()
+        val mounted = mutableSetOf<Int>()
+
+        withActivity(content = {
+            CardRow(items, focus, "row", rowState, itemWidth = 400, key = { it.id }, label = { it.name }, afterShift = 32) { title, idx, focused, after ->
+                mounted += idx
+                PosterCard(title, focused, after)
+            }
+        }) {
+            assertTrue("initial window mounts fewer than all 30 items (mounted=${mounted.size})", mounted.size < items.size)
+            assertTrue("item 0 mounted initially", 0 in mounted)
+            assertTrue("far-right item 29 not mounted initially", 29 !in mounted)
+
+            repeat(12) { focus.handle(RemoteKey.Right) }
+            compose.mainClock.advanceTimeBy(1_000L)
+            compose.waitForIdle()
+            assertEquals("focus landed on item 12", 12, focus.index)
+            compose.onNodeWithContentDescription("Film 12").assertExists()
+            assertTrue("far-left item 0 no longer exposed after scrolling to 12", compose.onNodeWithContentDescription("Film 0").let { runCatching { it.fetchSemanticsNode() }.isFailure })
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun precompositeScrimProducesOpaqueRgb565WithExpectedDarkening() {
+        val white = android.graphics.Bitmap.createBitmap(640, 360, android.graphics.Bitmap.Config.ARGB_8888)
+        white.eraseColor(android.graphics.Color.WHITE)
+
+        val hero = com.velvet.ui.precompositeScrim(white, com.velvet.ui.ArtScrim.Hero, 960, 380, allowHardware = false)
+        assertEquals(android.graphics.Bitmap.Config.RGB_565, hero.config)
+        assertEquals(960, hero.width)
+        assertEquals(380, hero.height)
+        assertTrue("hero bitmap must be opaque", !hero.hasAlpha())
+        val heroLeft = android.graphics.Color.red(hero.getPixel(4, 190))
+        val heroCenterRight = android.graphics.Color.red(hero.getPixel(760, 120))
+        val heroBottom = android.graphics.Color.red(hero.getPixel(760, 379))
+        assertTrue("hero left scrim darkens left edge ($heroLeft)", heroLeft < 60)
+        assertTrue("hero center-right stays bright ($heroCenterRight)", heroCenterRight > 200)
+        assertTrue("hero bottom fades to black ($heroBottom)", heroBottom < 12)
+
+        val details = com.velvet.ui.precompositeScrim(white, com.velvet.ui.ArtScrim.Details(848f / 1080f), 960, 540, allowHardware = false)
+        assertEquals(android.graphics.Bitmap.Config.RGB_565, details.config)
+        assertEquals(960, details.width)
+        assertEquals(424, details.height)
+        assertTrue("details bottom row is pure black", android.graphics.Color.red(details.getPixel(800, 423)) == 0)
+
+        val card = com.velvet.ui.precompositeScrim(white, com.velvet.ui.ArtScrim.CardBottom(0.3f, 0.86f), 400, 225, allowHardware = false)
+        assertEquals(android.graphics.Bitmap.Config.RGB_565, card.config)
+        assertEquals(400, card.width)
+        assertEquals(225, card.height)
+        assertTrue("card top stays bright", android.graphics.Color.red(card.getPixel(200, 20)) > 240)
+        assertTrue("card bottom darkened by ~86%", android.graphics.Color.red(card.getPixel(200, 224)) < 50)
+    }
+
+    @Test
+    @OptIn(coil3.annotation.DelicateCoilApi::class)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun homeBackdropRefreshesWhenSameFeaturedTitleUpdatesArtworkUrl() {
+        val requestedUrls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val requestedCacheKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val appContext = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val artA = "https://example.invalid/art-a.jpg"
+        val artB = "https://example.invalid/art-b.jpg"
+        val recordingLoader = coil3.ImageLoader.Builder(appContext)
+            .components {
+                add(
+                    coil3.intercept.Interceptor { chain ->
+                        val url = chain.request.data.toString()
+                        requestedUrls += url
+                        chain.request.extras.asMap().values.filterIsInstance<List<*>>().flatten()
+                            .filterIsInstance<coil3.transform.Transformation>()
+                            .forEach { requestedCacheKeys += it.cacheKey }
+                        val bmp = android.graphics.Bitmap.createBitmap(64, 36, android.graphics.Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(if (url == artB) android.graphics.Color.BLUE else android.graphics.Color.RED)
+                        coil3.request.SuccessResult(
+                            image = bmp.asImage(),
+                            request = chain.request,
+                            dataSource = coil3.decode.DataSource.MEMORY,
+                        )
+                    },
+                )
+            }
+            .build()
+        coil3.SingletonImageLoader.setUnsafe(recordingLoader)
+
+        val featuredFlow = MutableStateFlow(
+            listOf(Title("movie:same", "Same Film", TitleKind.Movie, year = "2026", backdrop = artA)),
+        )
+        val watchState = object : WatchStateRepository {
+            override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+            override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+        }
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = featuredFlow
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = watchState,
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override suspend fun episodes(titleId: String, season: Int) = emptyList<Episode>()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?) = emptyList<SourceOption>()
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?) = null
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : com.velvet.feature.home.HomeNavigator {
+            override fun openDetails(titleId: String) = Unit
+            override fun play(title: Title) = Unit
+            override fun openTab(tab: Tab) = Unit
+            override fun message(text: String) = Unit
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val state = com.velvet.feature.home.HomeState(data, nav, scope, heroRatingsDebounceMs = 0L)
+            withActivity(content = { com.velvet.feature.home.HomeScreen(state, watchState) }) {
+                compose.waitUntil(3_000L) { artA in requestedUrls }
+
+                // Refresh artwork URL for the exact same featured title ID.
+                featuredFlow.value = listOf(Title("movie:same", "Same Film", TitleKind.Movie, year = "2026", backdrop = artB))
+                compose.mainClock.advanceTimeBy(500L)
+                compose.waitForIdle()
+                compose.waitUntil(3_000L) { artB in requestedUrls }
+
+                assertTrue("initial artwork A must be requested (got $requestedUrls)", artA in requestedUrls)
+                assertTrue("refreshed artwork B for same title id must be requested (got $requestedUrls)", artB in requestedUrls)
+                val keyA = requestedCacheKeys.firstOrNull { it.contains(artA) }
+                val keyB = requestedCacheKeys.firstOrNull { it.contains(artB) }
+                assertNotNull("ScrimTransformation cacheKey must include artwork URL A (keys=$requestedCacheKeys)", keyA)
+                assertNotNull("ScrimTransformation cacheKey must include artwork URL B (keys=$requestedCacheKeys)", keyB)
+                assertTrue("distinct artwork URLs must produce distinct transformation cache keys", keyA != keyB)
+            }
+        } finally {
+            scope.cancel()
+            coil3.SingletonImageLoader.reset()
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun cardRowReversingHorizontalScrollKeepsVisibleCardsDrawnAcrossAnimationPath() {
+        val items = List(20) { i -> Title("movie:$i", "Film $i", TitleKind.Movie) }
+        val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
+        val rowState = CardRowState()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            var rootView: android.view.View? = null
+            activity.setContent {
+                rootView = androidx.compose.ui.platform.LocalView.current
+                Box(Modifier.fillMaxSize().drawBehind { drawRect(androidx.compose.ui.graphics.Color.Black) }) {
+                    CardRow(items, focus, "row", rowState, itemWidth = 400, key = { it.id }, label = { it.name }) { _, _, _, _ ->
+                        androidx.compose.foundation.layout.Spacer(
+                            Modifier.size(400.px, 225.px).drawBehind { drawRect(androidx.compose.ui.graphics.Color.Red) },
+                        )
+                    }
+                }
+            }
+            compose.waitForIdle()
+            val view = requireNotNull(rootView)
+
+            compose.mainClock.autoAdvance = false
+            try {
+                // Press Right 6 times at 96 ms intervals (interrupted slides, never settling).
+                repeat(6) {
+                    focus.handle(RemoteKey.Right)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(96L)
+                }
+                // Reverse with Left 6 times at 96 ms intervals, sampling 32 ms into every Left step.
+                val bmp = android.graphics.Bitmap.createBitmap(view.width.coerceAtLeast(1920), view.height.coerceAtLeast(400), android.graphics.Bitmap.Config.ARGB_8888)
+                val canvas = android.graphics.Canvas(bmp)
+                repeat(6) { step ->
+                    focus.handle(RemoteKey.Left)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(32L)
+                    bmp.eraseColor(android.graphics.Color.BLACK)
+                    view.draw(canvas)
+                    // Sample the horizontal scanline through the middle of the 225px card row (y = 112).
+                    var covered = 0
+                    val y = 112.coerceAtMost(bmp.height - 1)
+                    for (x in 0 until bmp.width) {
+                        if (android.graphics.Color.red(bmp.getPixel(x, y)) > 150) covered++
+                    }
+                    assertTrue(
+                        "Left reversal step $step at 32ms must not blank visible cards (covered=$covered/${bmp.width}, scrollX=${rowState.currentScrollX})",
+                        covered >= 1700,
+                    )
+                    compose.mainClock.advanceTimeBy(64L)
+                }
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun cardRowLongJumpToEpisodeFiveHundredMountsOnlyVisibleWindow() {
+        val items = List(510) { i -> Title("ep:$i", "Episode ${i + 1}", TitleKind.Movie) }
+        val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
+        val rowState = CardRowState()
+        val mounted = mutableSetOf<Int>()
+
+        withActivity(content = {
+            CardRow(items, focus, "row", rowState, itemWidth = 316, key = { it.id }, label = { it.name }) { title, idx, focused, after ->
+                mounted += idx
+                PosterCard(title, focused, after)
+            }
+        }) {
+            assertTrue("initial mount bounded (mounted=${mounted.size})", mounted.size < 40)
+
+            // Jump from episode 1 to episode 500 (index 499) like resuming a long-running series.
+            focus.focus("row", 499)
+            compose.mainClock.advanceTimeBy(500L)
+            compose.waitForIdle()
+
+            assertTrue("long jump must not mount all 510 items (mounted=${mounted.size})", mounted.size < 60)
+            compose.onNodeWithContentDescription("Episode 500").assertExists()
+        }
+    }
+
+    @Test
+    @OptIn(coil3.annotation.DelicateCoilApi::class)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun cardRowHoldingRightThroughFiveHundredEpisodesKeepsComposedCardsAndBitmapsBounded() {
+        val allocatedBitmaps = java.util.Collections.synchronizedList(mutableListOf<java.lang.ref.WeakReference<android.graphics.Bitmap>>())
+        val appContext = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val loader = coil3.ImageLoader.Builder(appContext)
+            .memoryCache(null)
+            .coroutineContext(Dispatchers.Main.immediate)
+            .components {
+                add(
+                    coil3.intercept.Interceptor { chain ->
+                        val bmp = android.graphics.Bitmap.createBitmap(316, 178, android.graphics.Bitmap.Config.RGB_565)
+                        bmp.eraseColor(android.graphics.Color.DKGRAY)
+                        allocatedBitmaps += java.lang.ref.WeakReference(bmp)
+                        coil3.request.SuccessResult(
+                            image = bmp.asImage(),
+                            request = chain.request,
+                            dataSource = coil3.decode.DataSource.MEMORY,
+                        )
+                    },
+                )
+            }
+            .build()
+        coil3.SingletonImageLoader.setUnsafe(loader)
+
+        val episodes = List(510) { i ->
+            Episode(
+                season = 1,
+                number = i + 1,
+                name = "Episode ${i + 1}",
+                still = "https://example.invalid/still-${i + 1}.jpg",
+            )
+        }
+        val focus = ZoneFocus(listOf(Zone("episodes", count = { episodes.size })), start = "episodes")
+        val rowState = CardRowState()
+        val activeComposed = mutableSetOf<Int>()
+        var maxComposed = 0
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent {
+                Box(Modifier.fillMaxSize()) {
+                    CardRow(
+                        episodes, focus, "episodes", rowState,
+                        itemWidth = 316, key = { "${it.season}:${it.number}" },
+                        label = { "Episode ${it.number}, ${it.name}" },
+                    ) { ep, idx, focused, _ ->
+                        androidx.compose.runtime.DisposableEffect(idx) {
+                            activeComposed += idx
+                            if (activeComposed.size > maxComposed) maxComposed = activeComposed.size
+                            onDispose { activeComposed -= idx }
+                        }
+                        com.velvet.ui.WideCard(ep.still, 316, 16, focused) {}
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            compose.mainClock.autoAdvance = false
+            try {
+                // Hold Right every 96 ms across all 510 episodes (interrupting the 220 ms slide
+                // before idle cleanup can run).
+                repeat(509) {
+                    focus.handle(RemoteKey.Right)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(96L)
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                }
+
+                // Check BEFORE idle cleanup can run: window and retained bitmaps must stay bounded.
+                assertEquals("focus reached last episode", 509, focus.index)
+                assertTrue(
+                    "episodes must actually load stills during hold (loaded=${allocatedBitmaps.size}, active=${activeComposed.size}, max=$maxComposed, scrollX=${rowState.currentScrollX})",
+                    allocatedBitmaps.size >= 400,
+                )
+                assertTrue(
+                    "active composed cards during hold must stay bounded (active=${activeComposed.size}, max=$maxComposed)",
+                    activeComposed.size <= 25 && maxComposed <= 25,
+                )
+
+                var retained = Int.MAX_VALUE
+                repeat(8) {
+                    System.gc()
+                    System.runFinalization()
+                    Thread.sleep(15L)
+                    retained = allocatedBitmaps.count { it.get() != null }
+                    if (retained <= 25) return@repeat
+                }
+                assertTrue(
+                    "retained still bitmaps after GC during hold must stay bounded (retained=$retained, allocated=${allocatedBitmaps.size})",
+                    retained <= 25,
+                )
+
+                // Reversing immediately mid-hold keeps the destination card mounted without losing focus.
+                repeat(3) {
+                    focus.handle(RemoteKey.Left)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(96L)
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                }
+                assertEquals(506, focus.index)
+                assertTrue("focused card after reversal stays composed", 506 in activeComposed)
+                assertTrue("window stays bounded after reversal (active=${activeComposed.size})", activeComposed.size <= 25)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            coil3.SingletonImageLoader.reset()
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun homeReversingVerticalScrollKeepsVisibleRowsDrawnAcrossAnimationPath() {
+        val heroTitle = Title("movie:hero", "Hollow Sun", TitleKind.Movie, year = "2026")
+        val rows = List(8) { r ->
+            HomeRow.Posters("r$r", "Row $r", List(6) { c -> Title("m:$r:$c", "Row $r Film $c", TitleKind.Movie) })
+        }
+        val watchState = object : WatchStateRepository {
+            override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+            override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+        }
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(heroTitle))
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(rows)
+            },
+            watchState = watchState,
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override suspend fun episodes(titleId: String, season: Int) = emptyList<Episode>()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?) = emptyList<SourceOption>()
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?) = null
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : com.velvet.feature.home.HomeNavigator {
+            override fun openDetails(titleId: String) = Unit
+            override fun play(title: Title) = Unit
+            override fun openTab(tab: Tab) = Unit
+            override fun message(text: String) = Unit
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val state = com.velvet.feature.home.HomeState(data, nav, scope, heroRatingsDebounceMs = 0L)
+            var rootView: android.view.View? = null
+            controller.get().setContent {
+                rootView = androidx.compose.ui.platform.LocalView.current
+                Box(Modifier.fillMaxSize()) { com.velvet.feature.home.HomeScreen(state, watchState) }
+            }
+            compose.waitForIdle()
+            val view = requireNotNull(rootView)
+
+            compose.mainClock.autoAdvance = false
+            try {
+                // Press Down 5 times at 96 ms intervals (Hero -> Row 4, never settling so
+                // settledPageY remains 0f while pageY advances to ~1715), then reverse Up 3 times.
+                repeat(5) {
+                    state.onRemoteKey(RemoteKey.Down)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(96L)
+                }
+                val bmp = android.graphics.Bitmap.createBitmap(view.width.coerceAtLeast(1920), view.height.coerceAtLeast(1080), android.graphics.Bitmap.Config.ARGB_8888)
+                val canvas = android.graphics.Canvas(bmp)
+                repeat(3) { step ->
+                    state.onRemoteKey(RemoteKey.Up)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(32L)
+                    bmp.eraseColor(android.graphics.Color.BLACK)
+                    view.draw(canvas)
+                    // On Up step 2 (Row 4 -> 3 -> 2 -> 1), Row 4 (rowTop=2064) sits exclusively in
+                    // the bottom band y=[960..1075] while targetPageY=738 (2064 - 738 = 1326 >= 1080).
+                    // Without slideStartPageY, Row 4 is culled and this band renders pure black.
+                    if (step == 2) {
+                        var bottomBandLit = 0
+                        for (y in 960 until 1076 step 4) {
+                            for (x in 80 until 1360 step 8) {
+                                val px = bmp.getPixel(x, y)
+                                if (android.graphics.Color.red(px) > 10 || android.graphics.Color.green(px) > 10 || android.graphics.Color.blue(px) > 10) {
+                                    bottomBandLit++
+                                }
+                            }
+                        }
+                        assertTrue(
+                            "vertical reversal step $step must keep affected lower Row 4 drawn in y=[960..1075] (litPixels=$bottomBandLit)",
+                            bottomBandLit > 200,
+                        )
+                    }
+                    compose.mainClock.advanceTimeBy(64L)
+                }
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            scope.cancel()
         }
     }
 

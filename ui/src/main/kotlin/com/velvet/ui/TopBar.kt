@@ -9,6 +9,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -30,7 +32,11 @@ fun tabsZone(active: Tab, below: String, onPick: (Tab) -> Unit) = Zone(
 @Composable
 fun TopBar(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
     Row(
-        modifier.fillMaxWidth().padding(start = 80.px, end = 80.px, top = 48.px).height(76.px),
+        modifier
+            .fillMaxWidth()
+            .padding(start = 80.px, end = 80.px, top = 48.px)
+            .height(76.px)
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {

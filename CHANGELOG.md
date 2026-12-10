@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.13] - 2026-12-10
+
+### Changed
+
+- Eliminate TV D-pad scroll jank on Home and Details (pre-composited opaque scrims, accessibility semantics throttling, windowed single-layer CardRow, deferred row mounts, bounded Coil RGB_565 decode, ModulateAlpha fades)
+
 ## [0.4.12] - 2026-12-10
 
 ### Changed

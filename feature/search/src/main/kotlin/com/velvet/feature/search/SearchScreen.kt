@@ -11,6 +11,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -20,7 +21,7 @@ import com.velvet.ui.*
 @Composable
 fun SearchScreen(state: SearchState, modifier: Modifier = Modifier) {
     VoiceBinding(state)
-    Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
+    Box(modifier.fillMaxSize()) {
         Results(state)
         Box(Modifier.fillMaxWidth().height(410.px).drawBehind { drawRect(Color.Black) })
         TopBar(Tab.Search, state.focus)
@@ -153,7 +154,7 @@ private fun Results(state: SearchState) {
             VText("No results for “${results.query}”", 30, Modifier.padding(start = 80.px, top = 440.px), weight = 700, letterSpacingEm = -0.01f)
             return@Box
         }
-        Column(Modifier.offset(y = 440.px).graphicsLayer { alpha = topAlpha }) {
+        Column(Modifier.offset(y = 440.px).graphicsLayer { alpha = topAlpha; compositingStrategy = CompositingStrategy.ModulateAlpha }) {
             Heading(if (results.query.isBlank()) "Trending Now" else "Top Results")
             CardRow(
                 results.top, focus, TOP, state.topState, itemWidth = 419, key = { it.id }, label = { it.name }, modifier = Modifier.padding(top = 22.px),

@@ -1,6 +1,5 @@
 package com.velvet.feature.home
 
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
 import com.velvet.feature.api.*
 import com.velvet.ui.*
@@ -48,8 +47,8 @@ class HomeState(
         private set
 
     val focus = ZoneFocus(zones(emptyList()), start = if (section == Section.Home) HERO else TABS_ZONE)
-    private val rowStates = HashMap<String, LazyListState>()
-    fun rowState(rowId: String): LazyListState = rowStates.getOrPut(rowId) { LazyListState() }
+    private val rowStates = HashMap<String, CardRowState>()
+    fun rowState(rowId: String): CardRowState = rowStates.getOrPut(rowId) { CardRowState() }
 
     val currentFeatured: Title? get() = featured.getOrNull(featuredIndex)
     private var heroWatch by mutableStateOf<Pair<String, Boolean>?>(null)

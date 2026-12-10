@@ -5,16 +5,17 @@ import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.util.Log
 import android.view.KeyEvent
+import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Color
 import com.velvet.fake.FakeCatalog
 import com.velvet.fake.fakeVelvetData
 import com.velvet.feature.account.*
@@ -33,6 +34,7 @@ import com.velvet.tv.app.data.readTorrentProgress
 import com.velvet.ui.Motion
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Toast
+import com.velvet.ui.shouldInvalidateAccessibilitySemantics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -76,7 +78,22 @@ class MainActivity : ComponentActivity() {
                 knowsTitle = { ContentKey.parse(it) != null },
             )
         }
-        setContent { VelvetRoot(navigator, data) }
+        val root = object : FrameLayout(this) {
+            override fun onRequestSendAccessibilityEvent(child: View, event: AccessibilityEvent): Boolean {
+                val type = event.eventType
+                if ((type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || type == AccessibilityEvent.TYPE_VIEW_SCROLLED) &&
+                    !shouldInvalidateAccessibilitySemantics(context)
+                ) {
+                    return false
+                }
+                return super.onRequestSendAccessibilityEvent(child, event)
+            }
+        }
+        val composeView = ComposeView(this).apply {
+            setContent { VelvetRoot(navigator, data) }
+        }
+        root.addView(composeView)
+        setContentView(root)
         handleIntent(intent)
     }
 
@@ -131,7 +148,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
-    Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
+    Box(Modifier.fillMaxSize()) {
         AnimatedContent(
             targetState = navigator.top,
             contentKey = { it?.id },
