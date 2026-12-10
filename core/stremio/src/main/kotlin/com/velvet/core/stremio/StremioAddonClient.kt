@@ -131,13 +131,13 @@ class StremioAddonClient(
         if (lateScope == null || onLateMeta == null) {
             return supervisorScope {
                 runMetaParallel(
-                    this, eligible, id, perAddonTimeoutMs,
+                    this, eligible, type, id, perAddonTimeoutMs,
                     lateScope = null, onLateStart = null, onLateMeta = null, onLateComplete = null,
                 )
             }
         }
         return runMetaParallel(
-            lateScope, eligible, id, perAddonTimeoutMs,
+            lateScope, eligible, type, id, perAddonTimeoutMs,
             lateScope = lateScope, onLateStart = onLateStart, onLateMeta = onLateMeta, onLateComplete = onLateComplete,
         )
     }
@@ -145,6 +145,7 @@ class StremioAddonClient(
     private suspend fun runMetaParallel(
         launchScope: CoroutineScope,
         eligible: List<Pair<AddonDescriptor, String>>,
+        requestedType: String,
         id: String,
         perAddonTimeoutMs: Long,
         lateScope: CoroutineScope?,
@@ -154,7 +155,9 @@ class StremioAddonClient(
     ): MetaItem? {
         val jobs = eligible.map { (addon, addonType) ->
             launchScope.async(Dispatchers.IO) {
-                runCatching { fetchMeta(addon, addonType, id, perAddonTimeoutMs) }.getOrNull()
+                runCatching { fetchMeta(addon, addonType, id, perAddonTimeoutMs) }
+                    .getOrNull()
+                    ?.takeIf { matchesRequestedMeta(requestedType, id, it) }
             }
         }
         var handedOff = false
@@ -232,6 +235,9 @@ class StremioAddonClient(
             if (!handedOff) jobs.forEach { it.cancel() }
         }
     }
+
+    private fun matchesRequestedMeta(requestedType: String, requestedId: String, candidate: MetaItem): Boolean =
+        candidate.id == requestedId && WatchlistKey.normalizeType(candidate.type) == WatchlistKey.normalizeType(requestedType)
 
     private fun matchesSameMeta(primary: MetaItem, other: MetaItem): Boolean =
         other.id == primary.id && WatchlistKey.normalizeType(other.type) == WatchlistKey.normalizeType(primary.type)

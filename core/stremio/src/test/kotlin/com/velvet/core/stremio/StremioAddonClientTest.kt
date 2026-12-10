@@ -449,6 +449,34 @@ class StremioAddonClientTest {
             assertNull("series response must not inject explicit language into movie with same id", mismatchedType!!.originalLanguage)
             assertEquals("ja", mismatchedType.countryLanguage)
 
+            // Mismatched PRIMARY addon response (wrong id or wrong normalized type) must be rejected so
+            // a matching lower-priority addon supplies the requested title and its original language.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-b","type":"movie","name":"Wrong Primary","language":"English"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-a","type":"movie","name":"Matching Secondary","language":"Japanese"}}"""),
+            )
+            val rejectedPrimaryId = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-a")
+            assertNotNull(rejectedPrimaryId)
+            assertEquals("fixture-a", rejectedPrimaryId!!.id)
+            assertEquals("Matching secondary must win over mismatched primary id", "ja", rejectedPrimaryId.originalLanguage)
+
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-e","type":"series","name":"Wrong Primary Type","language":"English"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-e","type":"movie","name":"Matching Movie","language":"Japanese"}}"""),
+            )
+            val rejectedPrimaryType = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-e")
+            assertNotNull(rejectedPrimaryType)
+            assertEquals("movie", rejectedPrimaryType!!.type)
+            assertEquals("Matching secondary must win over mismatched primary type", "ja", rejectedPrimaryType.originalLanguage)
+
             // Same ID with show/series alias DOES merge.
             val seriesPrimaryAddon = AddonDescriptor(
                 transportUrl = primary.url("/manifest.json").toString(),

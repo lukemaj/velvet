@@ -1562,19 +1562,32 @@ class RatingsCacheTest {
                         .joinToString("") { "%02x".format(it) }
                     val alphaCacheKey = "$urlHash|${alphaRef.addonId}|${alphaRef.type}|${alphaRef.catalogId}|"
                     val existingAlphaRow = db.catalogCacheDao().get(alphaCacheKey)!!
-                    db.catalogCacheDao().upsert(existingAlphaRow.copy(itemsJson = encodedNewer, fetchedAtMs = sameMsRoomTime))
-
-                    addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
-                        override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
-                            MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Older Seq Writer","country":"Japan, USA"}]}""")
-                    }
                     val olderWriterClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
                     try {
+                        // Prime olderWriterClient's local lastCatalogWriteStamp at sameMsRoomTime with an earlier seq,
+                        // then have a second client (DB upsert) write a higher seq ("ja") at the same timestamp, and verify
+                        // olderWriterClient rejects its own delayed smaller seq by taking maxOf(localSeq, decodedSeq).
+                        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                                MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Client A First","country":"France"}]}""")
+                        }
+                        olderWriterClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = true)
+                        assertEquals("fr", olderWriterClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = false).items.single().countryLanguage)
+
+                        // Now client B writes a higher same-epoch seq ("ja") to Room at the exact same timestamp.
+                        db.catalogCacheDao().upsert(existingAlphaRow.copy(itemsJson = encodedNewer, fetchedAtMs = sameMsRoomTime))
+
+                        // Client A fetches a delayed response whose seq is higher than its own local seq (1)
+                        // but lower than client B's Room seq (futureSeq) -> Room must keep client B's "ja".
+                        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                                MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Older Seq Writer","country":"Japan, USA"}]}""")
+                        }
                         olderWriterClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = true)
                         val cachedSameMs = olderWriterClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = false)
                         assertEquals(true, cachedSameMs.fromCache)
                         assertEquals(
-                            "Older same-millisecond fetchSeq must not overwrite newer fetchSeq in Room",
+                            "Older same-millisecond fetchSeq must not overwrite newer cross-client fetchSeq in Room",
                             "ja",
                             cachedSameMs.items.single().countryLanguage,
                         )

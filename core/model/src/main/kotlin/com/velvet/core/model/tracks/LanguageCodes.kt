@@ -195,6 +195,23 @@ object LanguageCodes {
             compact == "-" || compact == "--" || compact == "null"
     }
 
+    private fun isSlashPlaceholder(raw: String, segStart: Int, slashIdx: Int, segEnd: Int): Boolean {
+        // Check that before '/' (within [segStart, slashIdx)) the only non-whitespace char is 'n'/'N'.
+        var i = segStart
+        while (i < slashIdx && isWs(raw[i])) i++
+        if (i >= slashIdx || (raw[i] != 'n' && raw[i] != 'N')) return false
+        i++
+        while (i < slashIdx && isWs(raw[i])) i++
+        if (i != slashIdx) return false
+        // Check that after '/' (up to segEnd or the next '/') the only non-whitespace char is 'a'/'A'.
+        var j = slashIdx + 1
+        while (j < segEnd && isWs(raw[j])) j++
+        if (j >= segEnd || (raw[j] != 'a' && raw[j] != 'A')) return false
+        j++
+        while (j < segEnd && isWs(raw[j])) j++
+        return j == segEnd || raw[j] == '/'
+    }
+
     private fun countryTokens(rawValues: List<String>): List<String> {
         if (rawValues.isEmpty()) return emptyList()
         val tokens = ArrayList<String>(rawValues.size)
@@ -207,7 +224,16 @@ object LanguageCodes {
                     var subPos = pos
                     while (subPos < end) {
                         var subEnd = subPos
-                        while (subEnd < end && raw[subEnd] != '/') subEnd++
+                        while (subEnd < end) {
+                            if (raw[subEnd] == '/') {
+                                if (isSlashPlaceholder(raw, subPos, subEnd, end)) {
+                                    subEnd++
+                                    continue
+                                }
+                                break
+                            }
+                            subEnd++
+                        }
                         if (!isCountryPlaceholder(raw, subPos, subEnd)) {
                             normalizeCountryToken(raw, subPos, subEnd)?.let { tokens += it }
                         }

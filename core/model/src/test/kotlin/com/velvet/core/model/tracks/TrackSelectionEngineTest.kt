@@ -945,6 +945,12 @@ class TrackSelectionEngineTest {
         assertEquals(null, LanguageCodes.languageFromCountries(listOf("Japan", "USA")))
         assertEquals("placeholder alongside unambiguous country resolves cleanly", "ja", LanguageCodes.languageFromCountries(listOf("N/A", "Japan")))
         assertEquals("ja", LanguageCodes.languageFromCountry("N/A, Japan"))
+        assertEquals("slash-delimited N/A after country", "ja", LanguageCodes.languageFromCountry("Japan / N/A"))
+        assertEquals("slash-delimited N/A before country", "ja", LanguageCodes.languageFromCountry("N/A / Japan"))
+        assertEquals("compact slash-delimited N/A", "ja", LanguageCodes.languageFromCountry("Japan/N/A"))
+        assertEquals("spaced n/a placeholder with slash delimiter", "ja", LanguageCodes.languageFromCountry("Japan / n / a"))
+        assertEquals("slash-delimited N/A with co-production stays null", null, LanguageCodes.languageFromCountry("Japan / USA / N/A"))
+        assertEquals("only slash-delimited N/A placeholders has no country metadata", false, LanguageCodes.hasCountryMetadata(listOf("N/A / N/A")))
         assertEquals("placeholder alongside co-production still returns null", null, LanguageCodes.languageFromCountries(listOf("N/A", "Japan", "USA")))
         assertEquals("Namibia ISO NA alongside Japan is ambiguous, not placeholder", null, LanguageCodes.languageFromCountries(listOf("NA", "Japan")))
 

@@ -1163,13 +1163,13 @@ class DefaultVelvetDataClient private constructor(
                     } else if (fetchedAt != existingRow.fetchedAtMs) {
                         fetchedAt > existingRow.fetchedAtMs
                     } else {
-                        val existingStamp = lastCatalogWriteStamp[cacheKey]?.takeIf { it.first == existingRow.fetchedAtMs }
-                        val existingSeq = existingStamp?.second
-                            ?: runCatching {
-                                json.decodeFromString(ListSerializer(MetaPreview.serializer()), existingRow.itemsJson)
-                            }.getOrNull()?.firstOrNull()?.languageSources?.values?.firstOrNull()?.takeIf {
-                                it.fetchEpoch == CatalogLanguageEvidence.currentProcessEpoch()
-                            }?.fetchSeq ?: 0L
+                        val localSeq = lastCatalogWriteStamp[cacheKey]?.takeIf { it.first == existingRow.fetchedAtMs }?.second ?: 0L
+                        val decodedSeq = runCatching {
+                            json.decodeFromString(ListSerializer(MetaPreview.serializer()), existingRow.itemsJson)
+                        }.getOrNull()?.firstOrNull()?.languageSources?.values?.firstOrNull()?.takeIf {
+                            it.fetchEpoch == CatalogLanguageEvidence.currentProcessEpoch()
+                        }?.fetchSeq ?: 0L
+                        val existingSeq = maxOf(localSeq, decodedSeq)
                         existingSeq == 0L || fetchSeq == 0L || fetchSeq >= existingSeq
                     }
                     if (shouldWrite) {
