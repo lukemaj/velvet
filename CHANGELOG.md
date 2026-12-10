@@ -6,6 +6,12 @@
 
 - Add the pause cast overlay to the player: episode cast with guest stars from TMDB when you add your own TMDB key, names from your addons otherwise, and no Cast button when there is no cast (#7)
 
+## [0.5.1] - 2026-12-10
+
+### Changed
+
+- Make BulkMkvCuesParserTest and ContainerChaptersTest deterministic under load (#49)
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
