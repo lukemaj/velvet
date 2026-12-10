@@ -5,13 +5,16 @@ import com.velvet.core.model.AddonManifest
 import com.velvet.core.model.ManifestCatalog
 import com.velvet.core.model.ManifestCatalogExtra
 import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.MetaItem
 import com.velvet.core.model.SeriesInfo
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.SubtitleParseResult
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -468,6 +471,78 @@ class StremioAddonClientTest {
             assertNotNull(aliasedSeries)
             assertEquals("Fixture Series", aliasedSeries!!.name)
             assertEquals("show/series alias must merge explicit language", "fr", aliasedSeries.originalLanguage)
+        } finally {
+            primary.shutdown(); secondary.shutdown()
+        }
+    }
+
+    @Test
+    fun fetchMetaParallelDeliversLateLowerPriorityLanguageWithoutDelayingPrimary() = kotlinx.coroutines.runBlocking {
+        val primary = MockWebServer().apply { start() }
+        val secondary = MockWebServer().apply { start() }
+        try {
+            val primaryAddon = AddonDescriptor(
+                transportUrl = primary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.primary", version = "1.0.0", name = "Primary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            val secondaryAddon = AddonDescriptor(
+                transportUrl = secondary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.secondary", version = "1.0.0", name = "Secondary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+
+            // Primary answers fast with country="Japan"; secondary is delayed 600ms with explicit French.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Primary Display","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBodyDelay(600L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Secondary Display","language":"French"}}"""),
+            )
+            val lateExplicit = CompletableDeferred<MetaItem>()
+            val startNs = System.nanoTime()
+            val initial = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999051",
+                lateScope = this,
+                onLateMeta = { lateExplicit.complete(it) },
+            )
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertNotNull(initial)
+            assertEquals("Primary Display", initial!!.name)
+            assertNull(initial.originalLanguage)
+            assertEquals("ja", initial.countryLanguage)
+            assertTrue("Primary hit must return promptly without waiting for 600ms secondary (took ${elapsedMs}ms)", elapsedMs < 400L)
+
+            val updated = withTimeout(3_000L) { lateExplicit.await() }
+            assertEquals("Primary Display", updated.name)
+            assertEquals("Delayed lower-priority addon must deliver explicit fr via onLateMeta", "fr", updated.originalLanguage)
+
+            // Same when delayed secondary reveals a mixed co-production ("Japan, USA") -> clears ja fallback.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Primary CoProd","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBodyDelay(400L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Secondary CoProd","country":"Japan, USA"}}"""),
+            )
+            val lateCoProd = CompletableDeferred<MetaItem>()
+            val initialCoProd = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999052",
+                lateScope = this,
+                onLateMeta = { lateCoProd.complete(it) },
+            )
+            assertEquals("ja", initialCoProd?.countryLanguage)
+            val updatedCoProd = withTimeout(3_000L) { lateCoProd.await() }
+            assertNull(updatedCoProd.originalLanguage)
+            assertTrue(updatedCoProd.countryMetadataPresent)
+            assertNull("Delayed co-production must clear country fallback", updatedCoProd.countryLanguage)
         } finally {
             primary.shutdown(); secondary.shutdown()
         }

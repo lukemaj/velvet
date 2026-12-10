@@ -34,6 +34,7 @@ class RealData(
 ) {
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
+    private val metaActiveCounts = HashMap<String, Int>()
     private val sourceCache = ConcurrentHashMap<String, List<SourceOption>>()
     private val words = ConcurrentHashMap<String, String>()
     private val resumeEpisodes = ConcurrentHashMap<String, Pair<Int, Int>>()
@@ -95,7 +96,7 @@ class RealData(
 
     private fun hide() = synchronized(caches) {
         val next = ++epoch
-        previews.clear(); metas.clear(); sourceCache.clear(); words.clear()
+        previews.clear(); metas.clear(); metaActiveCounts.clear(); sourceCache.clear(); words.clear()
         resumeEpisodes.clear(); resumeVideoIds.clear(); sessions.clear()
         current = NO_ACCOUNT
         session.value = AccountSession(next, signedIn = false)
@@ -462,30 +463,38 @@ class RealData(
     private suspend fun meta(key: ContentKey): MetaItem? {
         metas[key.titleId]?.let { return it }
         val startedIn = epoch
-        return withContext(io) {
-            inItsWord<MetaItem?>(key, startedIn, nothing = { it == null }) { word -> runCatching { client.meta.getMeta(word, key.id) }.getOrNull() }?.let { fetched ->
-                var result = fetched
-                var committed = false
-                commit(startedIn) {
-                    val prev = previews[key.titleId]
-                    val existingMeta = metas[key.titleId]
-                    val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetched) else fetched
-                    val storedMeta = combined.copy(
-                        traktRating = combined.traktRating ?: prev?.traktRating,
-                        traktVotes = combined.traktVotes ?: prev?.traktVotes,
-                        mdbListRatings = combined.mdbListRatings ?: prev?.mdbListRatings,
-                    )
-                    metas[key.titleId] = storedMeta
-                    previews[key.titleId] = storedMeta.toPreview().copy(
-                        originalLanguage = prev?.originalLanguage,
-                        countryLanguage = prev?.countryLanguage,
-                        countryMetadataPresent = prev?.countryMetadataPresent ?: false,
-                    )
-                    result = storedMeta
-                    committed = true
+        commit(startedIn) { metaActiveCounts[key.titleId] = (metaActiveCounts[key.titleId] ?: 0) + 1 }
+        return try {
+            withContext(io) {
+                inItsWord<MetaItem?>(key, startedIn, nothing = { it == null }) { word -> runCatching { client.meta.getMeta(word, key.id) }.getOrNull() }?.let { fetched ->
+                    var result = fetched
+                    var committed = false
+                    commit(startedIn) {
+                        val prev = previews[key.titleId]
+                        val existingMeta = metas[key.titleId]
+                        val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetched) else fetched
+                        val storedMeta = combined.copy(
+                            traktRating = combined.traktRating ?: prev?.traktRating,
+                            traktVotes = combined.traktVotes ?: prev?.traktVotes,
+                            mdbListRatings = combined.mdbListRatings ?: prev?.mdbListRatings,
+                        )
+                        metas[key.titleId] = storedMeta
+                        previews[key.titleId] = storedMeta.toPreview().copy(
+                            originalLanguage = prev?.originalLanguage,
+                            countryLanguage = prev?.countryLanguage,
+                            countryMetadataPresent = prev?.countryMetadataPresent ?: false,
+                        )
+                        result = storedMeta
+                        committed = true
+                    }
+                    if (committed) originalLanguageVersion.update { v -> v + 1 }
+                    result
                 }
-                if (committed) originalLanguageVersion.update { v -> v + 1 }
-                result
+            }
+        } finally {
+            commit(startedIn) {
+                val left = (metaActiveCounts[key.titleId] ?: 0) - 1
+                if (left <= 0) metaActiveCounts.remove(key.titleId) else metaActiveCounts[key.titleId] = left
             }
         }
     }
@@ -781,6 +790,26 @@ class RealData(
             }
         }
         scope.launch(io) { for (r in reports) runCatching { handle(r) } }
+        scope.launch(io) {
+            client.meta.observeMetaUpdates().collect { updated ->
+                val titleId = ContentKey.of(updated.type, updated.id).titleId
+                var changed = false
+                synchronized(caches) {
+                    val existing = metas[titleId]
+                    if (existing != null) {
+                        val merged = existing.mergeLanguageMetadata(updated)
+                        if (merged != existing) {
+                            metas[titleId] = merged
+                            changed = true
+                        }
+                    } else if ((metaActiveCounts[titleId] ?: 0) > 0) {
+                        metas[titleId] = updated
+                        changed = true
+                    }
+                }
+                if (changed) originalLanguageVersion.update { v -> v + 1 }
+            }
+        }
     }
 
     private suspend fun accountIs(now: String, atStart: Boolean) {

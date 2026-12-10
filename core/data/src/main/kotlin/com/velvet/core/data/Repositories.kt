@@ -164,6 +164,13 @@ interface MetaRepository {
     ): MetaItem?
 
     /**
+     * Emits updated [MetaItem] values when late-arriving metadata (such as a slower lower-priority
+     * addon response) adds explicit original language or changes country evidence for an
+     * already-returned title in the active session.
+     */
+    fun observeMetaUpdates(): Flow<MetaItem> = kotlinx.coroutines.flow.emptyFlow()
+
+    /**
      * Fetches the Trakt community rating for ([type], [id]) and caches it on the stored
      * [MetaItem] row in Room (~24 h). Returns null with no network call when no Trakt client ID is
      * configured or [id] is not an IMDb ID.

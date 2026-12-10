@@ -53,6 +53,7 @@ class FakeVelvetDataClient(
 
     override val meta: MetaRepository = object : MetaRepository {
         override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? = metaById[id]
+        override fun observeMetaUpdates(): Flow<MetaItem> = kotlinx.coroutines.flow.emptyFlow()
     }
 
     override val streams: StreamRepository = object : StreamRepository {

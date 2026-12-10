@@ -8,6 +8,8 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -101,50 +103,103 @@ class StremioAddonClient(
     /**
      * Queries eligible meta addons concurrently and returns the first non-null [MetaItem] in addon
      * priority order, merging language/country evidence from any already-completed lower-priority
-     * response with the same id and normalized media type and cancelling slower lower-priority requests immediately.
+     * response with the same id and normalized media type. When [lateScope] and [onLateMeta] are
+     * provided and the initial hit has no explicit original language, slower lower-priority addon
+     * responses continue on [lateScope] without delaying return and invoke [onLateMeta] if they
+     * add explicit language or change country evidence; otherwise slower requests cancel immediately.
      */
     suspend fun fetchMetaParallel(
         addons: List<AddonDescriptor>,
         type: String,
         id: String,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
-    ): MetaItem? = supervisorScope {
+        lateScope: CoroutineScope? = null,
+        onLateMeta: (suspend (MetaItem) -> Unit)? = null,
+    ): MetaItem? {
         val eligible = eligibleFor(addons, "meta", type, id)
-        if (eligible.isEmpty()) return@supervisorScope null
+        if (eligible.isEmpty()) return null
+        if (lateScope == null || onLateMeta == null) {
+            return supervisorScope {
+                runMetaParallel(this, eligible, id, perAddonTimeoutMs, lateScope = null, onLateMeta = null)
+            }
+        }
+        return runMetaParallel(lateScope, eligible, id, perAddonTimeoutMs, lateScope = lateScope, onLateMeta = onLateMeta)
+    }
+
+    private suspend fun runMetaParallel(
+        launchScope: CoroutineScope,
+        eligible: List<Pair<AddonDescriptor, String>>,
+        id: String,
+        perAddonTimeoutMs: Long,
+        lateScope: CoroutineScope?,
+        onLateMeta: (suspend (MetaItem) -> Unit)?,
+    ): MetaItem? {
         val jobs = eligible.map { (addon, addonType) ->
-            async(Dispatchers.IO) {
+            launchScope.async(Dispatchers.IO) {
                 runCatching { fetchMeta(addon, addonType, id, perAddonTimeoutMs) }.getOrNull()
             }
         }
+        var handedOff = false
         try {
             for (i in jobs.indices) {
                 val hit = jobs[i].await()
                 if (hit != null) {
                     var merged: MetaItem = hit
+                    val pending = mutableListOf<Deferred<MetaItem?>>()
                     for (j in i + 1 until jobs.size) {
-                        val other = if (jobs[j].isCompleted && !jobs[j].isCancelled) {
+                        if (jobs[j].isCompleted && !jobs[j].isCancelled) {
                             @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-                            runCatching { jobs[j].getCompleted() }.getOrNull()
+                            val other = runCatching { jobs[j].getCompleted() }.getOrNull()
+                            if (other != null && matchesSameMeta(merged, other)) {
+                                merged = merged.mergeLanguageMetadata(other)
+                            }
+                        } else if (lateScope != null && onLateMeta != null && merged.originalLanguage == null) {
+                            pending.add(jobs[j])
                         } else {
-                            null
+                            jobs[j].cancel()
                         }
-                        if (
-                            other != null &&
-                            other.id == merged.id &&
-                            WatchlistKey.normalizeType(other.type) == WatchlistKey.normalizeType(merged.type)
-                        ) {
-                            merged = merged.mergeLanguageMetadata(other)
-                        }
-                        jobs[j].cancel()
                     }
-                    return@supervisorScope merged
+                    if (lateScope != null && onLateMeta != null && merged.originalLanguage == null && pending.isNotEmpty()) {
+                        handedOff = true
+                        val baseline = merged
+                        val mergeMutex = Mutex()
+                        var latest = baseline
+                        lateScope.launch(Dispatchers.IO) {
+                            for (job in pending) {
+                                launch {
+                                    val other = runCatching { job.await() }.getOrNull() ?: return@launch
+                                    if (!matchesSameMeta(baseline, other)) return@launch
+                                    val updated = mergeMutex.withLock {
+                                        if (latest.originalLanguage != null) return@withLock null
+                                        val next = latest.mergeLanguageMetadata(other)
+                                        if (next == latest) null else {
+                                            latest = next
+                                            next
+                                        }
+                                    }
+                                    if (updated != null) {
+                                        runCatching { onLateMeta(updated) }
+                                        if (updated.originalLanguage != null) {
+                                            pending.forEach { it.cancel() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        pending.forEach { it.cancel() }
+                    }
+                    return merged
                 }
             }
-            null
+            return null
         } finally {
-            jobs.forEach { it.cancel() }
+            if (!handedOff) jobs.forEach { it.cancel() }
         }
     }
+
+    private fun matchesSameMeta(primary: MetaItem, other: MetaItem): Boolean =
+        other.id == primary.id && WatchlistKey.normalizeType(other.type) == WatchlistKey.normalizeType(primary.type)
 
     suspend fun fetchStreamsParallel(
         addons: List<AddonDescriptor>,

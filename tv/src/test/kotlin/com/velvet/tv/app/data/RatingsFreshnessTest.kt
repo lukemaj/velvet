@@ -589,4 +589,82 @@ class RatingsFreshnessTest {
         assertEquals("fr", overlap.real.data.titles.details(titleId)?.title?.originalLanguage)
         assertEquals("fr", overlap.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
     }
+
+    @Test
+    fun lateLowerPriorityMetaUpdateSwitchesObservedLanguageAndClearsCoProduction() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val titleId = "movie:tt9000001"
+
+        // Case 1: MDBList unavailable; primary meta gives country="Japan" fallback; slower lower-priority addon
+        // later delivers explicit French via observeMetaUpdates -> RealData emits Explicit("fr").
+        val fixtureExplicit = adapter(backgroundScope, dispatcher)
+        fixtureExplicit.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+        fixtureExplicit.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+
+        val initialPlayback = fixtureExplicit.real.data.titles.playback(titleId, null, null)
+        assertEquals("ja", initialPlayback?.title?.originalLanguage)
+        assertEquals(true, initialPlayback?.title?.originalLanguageInferred)
+
+        val observed = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+        val obsJob = async { fixtureExplicit.real.data.titles.observeOriginalLanguage(titleId).collect { observed += it } }
+        runCurrent()
+        assertEquals(listOf(com.velvet.feature.api.OriginalLanguage.Inferred("ja")), observed)
+
+        fixtureExplicit.metaUpdates.emit(
+            com.velvet.core.model.MetaItem(
+                id = "tt9000001",
+                type = "movie",
+                name = "Orbital Horizon",
+                originalLanguage = "fr",
+                countryLanguage = "ja",
+                countryMetadataPresent = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            listOf(
+                com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+                com.velvet.feature.api.OriginalLanguage.Explicit("fr"),
+            ),
+            observed,
+        )
+        assertEquals(com.velvet.feature.api.OriginalLanguage.Explicit("fr"), fixtureExplicit.real.data.titles.cachedOriginalLanguageState(titleId))
+        assertEquals("fr", fixtureExplicit.real.data.titles.details(titleId)?.title?.originalLanguage)
+        assertEquals("fr", fixtureExplicit.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+        obsJob.cancel()
+
+        // Case 2: Slower lower-priority addon reveals ambiguous co-production ("Japan, USA") -> clears ja to Unknown.
+        val fixtureCoProd = adapter(backgroundScope, dispatcher)
+        fixtureCoProd.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+        fixtureCoProd.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+
+        val initialCoProd = fixtureCoProd.real.data.titles.playback(titleId, null, null)
+        assertEquals("ja", initialCoProd?.title?.originalLanguage)
+        val observedCoProd = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+        val obsCoProdJob = async { fixtureCoProd.real.data.titles.observeOriginalLanguage(titleId).collect { observedCoProd += it } }
+        runCurrent()
+
+        fixtureCoProd.metaUpdates.emit(
+            com.velvet.core.model.MetaItem(
+                id = "tt9000001",
+                type = "movie",
+                name = "Orbital Horizon",
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            listOf(
+                com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+                com.velvet.feature.api.OriginalLanguage.Unknown,
+            ),
+            observedCoProd,
+        )
+        assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fixtureCoProd.real.data.titles.cachedOriginalLanguageState(titleId))
+        obsCoProdJob.cancel()
+    }
 }
