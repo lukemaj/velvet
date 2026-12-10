@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.0] - 2026-12-10
+
+### Added
+
+- Add the pause cast overlay to the player: episode cast with guest stars from TMDB when you add your own TMDB key, names from your addons otherwise, and no Cast button when there is no cast (#7)
+
 ## [0.5.1] - 2026-12-10
 
 ### Changed

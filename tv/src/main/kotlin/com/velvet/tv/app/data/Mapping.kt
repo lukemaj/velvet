@@ -12,6 +12,7 @@ import com.velvet.core.model.PersonalListItem
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.StremioLibraryItem
 import com.velvet.core.model.StremioWatchedBitfield
+import com.velvet.core.model.TmdbCastMember
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.model.WatchlistKey
@@ -19,6 +20,9 @@ import com.velvet.core.model.skip.SkipQuery
 import com.velvet.core.model.skip.SkipSegment as CoreSkipSegment
 import com.velvet.core.model.skip.SkipSegmentType
 import com.velvet.core.model.tracks.LanguageCodes
+import com.velvet.core.stremio.TmdbClient
+import com.velvet.feature.api.CastInfo
+import com.velvet.feature.api.CastPerson
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.EpisodeRef
@@ -361,4 +365,17 @@ fun CoreSkipSegment.toUiSkipSegment(durationMs: Long): UiSkipSegment? {
         SkipSegmentType.PREVIEW -> "Skip preview"
     }
     return UiSkipSegment(startMs, end, label)
+}
+
+/**
+ * The player's cast: TMDB people when the viewer's key found any, otherwise the addon meta's names,
+ * otherwise null so the player hides its Cast action.
+ */
+fun castInfo(tmdb: List<TmdbCastMember>?, metaNames: List<String>): CastInfo? {
+    val people = tmdb.orEmpty().filter { it.name.isNotBlank() }.map { m ->
+        CastPerson(m.name.trim(), m.character?.trim()?.takeIf { it.isNotEmpty() }, m.profilePath?.let(TmdbClient::profileUrl), m.guest)
+    }
+    if (people.isNotEmpty()) return CastInfo.Credited(people)
+    val names = metaNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    return if (names.isNotEmpty()) CastInfo.NamesOnly(names) else null
 }

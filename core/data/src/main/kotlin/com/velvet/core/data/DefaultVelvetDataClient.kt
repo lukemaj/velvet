@@ -43,6 +43,7 @@ class DefaultVelvetDataClient private constructor(
     internal val metaCacheTtlMs: Long = DEFAULT_META_CACHE_TTL_MS,
     internal val ratingsCacheTtlMs: Long = DEFAULT_RATINGS_CACHE_TTL_MS,
     internal val progressSyncIntervalMs: Long = DEFAULT_PROGRESS_SYNC_INTERVAL_MS,
+    private val tmdbClient: TmdbClient = TmdbClient(),
 ) : VelvetDataClient {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -100,6 +101,7 @@ class DefaultVelvetDataClient private constructor(
     private val accountRevision = MutableStateFlow(0L)
     private val traktRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, TraktRating>>()
     private val mdbListRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, MdbListRatings>>()
+    private val tmdbCastMemoryCache = ConcurrentHashMap<String, List<TmdbCastMember>>()
 
     val titleTrackMemoryStore: TitleTrackMemoryStore by lazy { TitleTrackMemoryStore(database.titleTrackMemoryDao(), clockMs) }
     val subtitleOffsetStore: SubtitleOffsetStore by lazy { SubtitleOffsetStore(database.subtitleOffsetDao(), clockMs) }
@@ -1160,6 +1162,14 @@ class DefaultVelvetDataClient private constructor(
             stampTime = { v, ts -> v.copy(fetchedAtMs = ts) },
             mergeIntoMeta = { meta, v, ts -> meta.copy(mdbListRatings = v, mdbListFetchedAtMs = ts) },
         )
+
+        override suspend fun getTmdbCast(type: String, id: String, season: Int?, episode: Int?): List<TmdbCastMember>? = withContext(Dispatchers.IO) {
+            val apiKey = credentialsStore.getTmdbApiKey() ?: return@withContext null
+            // Keyed by the API key too, so a lookup finishing after the key changed cannot answer for the new key.
+            val cacheKey = "${apiKey.hashCode()}|${WatchlistKey.normalizeType(type)}|${id.trim()}|$season|$episode"
+            tmdbCastMemoryCache[cacheKey]?.let { return@withContext it }
+            tmdbClient.fetchCast(apiKey, type, id, season, episode)?.also { if (tmdbCastMemoryCache.size < TMDB_CAST_CACHE_MAX) tmdbCastMemoryCache[cacheKey] = it }
+        }
     }
 
     private suspend fun <R : Any> fetchRating(
@@ -2436,7 +2446,7 @@ class DefaultVelvetDataClient private constructor(
                 runActor {
                     val stremio = readStremioSessionInActor(); val trakt = readTraktSessionInActor()
                     val remoteServer = credentialsStore.getRemoteServerConfig()
-                    if (stremio.isUnreadable || trakt.isUnreadable) return@runActor AccountState(false, null, 0, false, false, false, remoteServer != null, 0, null)
+                    if (stremio.isUnreadable || trakt.isUnreadable) return@runActor AccountState(false, null, 0, false, false, false, remoteServer != null, 0, null, tmdbKeyConfigured = credentialsStore.getTmdbApiKey() != null)
                     val user = (stremio as? StremioSessionState.SignedIn)?.user
                     val traktConfigured = trakt is TraktSessionState.Connected || (trakt as? TraktSessionState.Disconnected)?.credentials != null
                     AccountState(
@@ -2444,6 +2454,7 @@ class DefaultVelvetDataClient private constructor(
                         trakt is TraktSessionState.Connected, traktConfigured, user?.traktLinked == true,
                         remoteServer != null, database.offlineMutationDao().getPendingCount(),
                         database.syncMetadataDao().get(KEY_LAST_SYNC_MS)?.value?.toLongOrNull(),
+                        tmdbKeyConfigured = credentialsStore.getTmdbApiKey() != null,
                     )
                 }
             }.onStart { runActor { } }.flowOn(Dispatchers.IO)
@@ -2563,6 +2574,18 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun getRemoteServerConfig(): RemoteServerConfig? = runActor { credentialsStore.getRemoteServerConfig() }
         override suspend fun setRemoteServerConfig(config: RemoteServerConfig) { runActor { credentialsStore.saveRemoteServerConfig(config); notifyAccountChangedInActor() } }
+        override suspend fun setTmdbApiKey(key: String) {
+            val clean = key.trim()
+            require(clean.isNotEmpty()) { "A blank TMDB key is not saved" }
+            runActor { credentialsStore.saveTmdbApiKey(clean); tmdbCastMemoryCache.clear(); notifyAccountChangedInActor() }
+        }
+
+        override suspend fun clearTmdbApiKey() {
+            runActor {
+                check(credentialsStore.clearTmdbApiKey()) { "The TMDB key could not be removed" }
+                tmdbCastMemoryCache.clear(); notifyAccountChangedInActor()
+            }
+        }
         override suspend fun probeRemoteServer(config: RemoteServerConfig): ServerHealth = remoteServerClient.probeHealth(config)
 
         /** Single serialized queue flusher: drains all pending account-stamped intents strictly in order. */
@@ -2635,6 +2658,7 @@ class DefaultVelvetDataClient private constructor(
         const val DEFAULT_CATALOG_CACHE_TTL_MS = 15L * 60L * 1000L
         const val DEFAULT_META_CACHE_TTL_MS = 6L * 60L * 60L * 1000L
         const val DEFAULT_RATINGS_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val TMDB_CAST_CACHE_MAX = 200
         const val DEFAULT_PROGRESS_SYNC_INTERVAL_MS = 30L * 1000L
         private const val SCROBBLE_HISTORY_RECONCILE_WINDOW_MS = 10L * 60L * 1000L
         private const val SCROBBLE_CLOCK_SKEW_MS = 60L * 1000L
@@ -2693,6 +2717,7 @@ class DefaultVelvetDataClient private constructor(
                 StremioAccountClient(baseHttp, addonClient = addonClient), TraktClient(baseHttp), MdbListClient(baseHttp),
                 RemoteStreamingServerClient(remoteHttp), defaultTraktClientId, mdbListApiKey,
                 catalogCacheTtlMs = catalogCacheTtlMs, metaCacheTtlMs = metaCacheTtlMs, progressSyncIntervalMs = progressSyncIntervalMs,
+                tmdbClient = TmdbClient(baseHttp),
             )
         }
 
@@ -2711,9 +2736,10 @@ class DefaultVelvetDataClient private constructor(
             metaCacheTtlMs: Long = DEFAULT_META_CACHE_TTL_MS,
             ratingsCacheTtlMs: Long = DEFAULT_RATINGS_CACHE_TTL_MS,
             progressSyncIntervalMs: Long = DEFAULT_PROGRESS_SYNC_INTERVAL_MS,
+            tmdbClient: TmdbClient = TmdbClient(),
         ): DefaultVelvetDataClient = DefaultVelvetDataClient(
             database, credentialsStore, addonClient, accountClient, traktClient, mdbListClient, remoteServerClient,
-            defaultTraktClientId, mdbListApiKey, clockMs, catalogCacheTtlMs, metaCacheTtlMs, ratingsCacheTtlMs, progressSyncIntervalMs,
+            defaultTraktClientId, mdbListApiKey, clockMs, catalogCacheTtlMs, metaCacheTtlMs, ratingsCacheTtlMs, progressSyncIntervalMs, tmdbClient,
         )
 
         internal fun clearInstancesForTesting() {

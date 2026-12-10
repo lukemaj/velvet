@@ -60,6 +60,7 @@ class FakeTitles(private val demoStreamUrl: String? = null, private val watchSta
     override suspend fun episodes(titleId: String, season: Int): List<Episode> = FakeCatalog.episodes(titleId, season)
     override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = FakeCatalog.sources(demoStreamUrl)
     override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = FakeCatalog.playback(titleId, season, episode, demoStreamUrl)
+    override suspend fun cast(titleId: String, season: Int?, episode: Int?): CastInfo? = FakeCatalog.cast(titleId, season, episode)
 }
 
 class FakeSearch : SearchRepository {

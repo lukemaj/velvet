@@ -13,4 +13,5 @@ data class AccountState(
     val remoteServerConfigured: Boolean = false,
     val pendingOfflineMutationsCount: Int = 0,
     val lastSyncEpochMs: Long? = null,
+    val tmdbKeyConfigured: Boolean = false,
 )

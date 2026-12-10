@@ -33,6 +33,9 @@ internal const val SKIP = "skip"
 internal const val OPTIONS = "opts"
 internal const val TIMELINE = "time"
 internal const val TIMING = "timing"
+internal const val CAST = "cast"
+/** Index of the Cast button in the options row; the row has it only when there is cast to show. */
+internal const val CAST_OPTION = 3
 const val HUD_HIDE_MS = 4_000L
 const val SKIP_HIDE_MS = 6_000L
 const val PROGRESS_REPORT_MS = 10_000L
@@ -77,6 +80,9 @@ class PlayerState(
     var skipPromptVisible by mutableStateOf(false); private set
     var skipPromptFocused by mutableStateOf(false); private set
     var problem by mutableStateOf<String?>(null); private set
+    /** Cast metadata for this title or episode; null hides the Cast action. Never read from the picture. */
+    var cast by mutableStateOf<CastInfo?>(null); private set
+    var castOpen by mutableStateOf(false); private set
 
     val source: SourceOption? get() = item?.sources?.getOrNull(sourceIndex)
     val menu: MenuHost = MenuHost { focus }
@@ -95,8 +101,9 @@ class PlayerState(
         listOf(
             menu.zone,
             Zone(TIMING, count = { if (timingOpen) 2 else 0 }, columns = 1, onAct = { i -> if (i == 1) applySubtitleOffset(0L) }),
-            Zone(SKIP, count = { if (segment != null && !menu.isOpen && !timingOpen) 1 else 0 }, neighbors = { if (it == RemoteKey.Down) listOf(OPTIONS) else emptyList() }, onAct = { skipSegment() }),
-            Zone(OPTIONS, count = { 4 }, neighbors = { when (it) { RemoteKey.Up -> listOf(SKIP); RemoteKey.Down -> listOf(TIMELINE); else -> emptyList() } }, onAct = { openOption(it) }),
+            Zone(CAST, count = { if (castOpen) cast?.size ?: 0 else 0 }),
+            Zone(SKIP, count = { if (segment != null && !menu.isOpen && !timingOpen && !castOpen) 1 else 0 }, neighbors = { if (it == RemoteKey.Down) listOf(OPTIONS) else emptyList() }, onAct = { skipSegment() }),
+            Zone(OPTIONS, count = { if (cast != null) CAST_OPTION + 1 else CAST_OPTION }, neighbors = { when (it) { RemoteKey.Up -> listOf(SKIP); RemoteKey.Down -> listOf(TIMELINE); else -> emptyList() } }, onAct = { openOption(it) }),
             Zone(
                 TIMELINE, count = { 1 }, neighbors = { if (it == RemoteKey.Up) listOf(OPTIONS) else emptyList() },
                 onEdge = { key -> when (key) { RemoteKey.Left -> { seekBy(-SEEK_STEP_MS); true }; RemoteKey.Right -> { seekBy(SEEK_STEP_MS); true }; else -> false } },
@@ -114,6 +121,7 @@ class PlayerState(
     private var loadJob: Job? = null
     private var pictureJob: Job? = null
     private var refreshJob: Job? = null
+    private var castJob: Job? = null
 
     private var lastPromptedSegment: SkipSegment? = null
     private var loadedSkipEngine: PlayerEngine? = null
@@ -218,6 +226,7 @@ class PlayerState(
             if (released || !isActive) return@launch
             if (loaded == null) { nav.message("This title is no longer available"); return@launch nav.close(this@PlayerState) }
             item = withLatestOriginalLanguage(loaded)
+            loadCast()
             setGuardedSkipSegments(loaded.skipSegments)
             currentTrackMemory = runCatching { trackMemory.get(titleId) }.getOrNull()
             if (released || !isActive) return@launch
@@ -394,11 +403,12 @@ class PlayerState(
     private fun closePanelsAndRestoreFocus() {
         if (menu.isOpen) menu.close()
         if (timingOpen) closeTiming(restoreFocus = false)
+        if (castOpen) closeCast(restoreFocus = false)
         ensureVisibleFocus()
     }
 
     private fun ensureVisibleFocus() {
-        if (menu.isOpen || timingOpen) return
+        if (menu.isOpen || timingOpen || castOpen) return
         if (focus.zoneId !in VISIBLE_HUD_ZONES || (focus.zoneId == SKIP && segment == null)) focus.focus(restZone())
     }
 
@@ -588,7 +598,7 @@ class PlayerState(
         hideJob = scope.launch {
             while (true) {
                 delay(HUD_HIDE_MS)
-                if (engine?.playing == true && engine?.buffering != true && engine?.hasPlayed == true && !menu.isOpen && !timingOpen && focus.zoneId != SKIP) break
+                if (engine?.playing == true && engine?.buffering != true && engine?.hasPlayed == true && !menu.isOpen && !timingOpen && !castOpen && focus.zoneId != SKIP) break
             }
             hudVisible = false
         }
@@ -626,7 +636,33 @@ class PlayerState(
     }
 
     private fun openOption(i: Int) = when (i) {
-        0 -> openAudioMenu(); 1 -> openSubtitlesMenu(); 2 -> item?.let { openSourceList(initialSourceListFocus(it)) }; else -> nav.notAvailable("Cast")
+        0 -> openAudioMenu(); 1 -> openSubtitlesMenu(); 2 -> item?.let { openSourceList(initialSourceListFocus(it)) }; CAST_OPTION -> openCast(); else -> Unit
+    }
+
+    private fun loadCast() {
+        castJob?.cancel()
+        val s = season; val ep = episode
+        castJob = scope.launch {
+            val found = try { data.titles.cast(titleId, s, ep) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            if (released || !isActive) return@launch
+            cast = found?.takeIf { it.size > 0 }
+        }
+    }
+
+    /** Opens the pause cast overlay: playback pauses and the remote moves along the cast. */
+    private fun openCast() {
+        if (cast == null) return
+        if (menu.isOpen) menu.close()
+        if (timingOpen) closeTiming(restoreFocus = false)
+        if (engine?.playing == true) togglePlay()
+        dismissSkipPrompt(); hudVisible = true; hideJob?.cancel()
+        castOpen = true; focus.trap = setOf(CAST); focus.focus(CAST, 0)
+    }
+
+    private fun closeCast(restoreFocus: Boolean = true) {
+        if (!castOpen) return
+        castOpen = false; focus.trap = null; focus.forget(CAST)
+        if (restoreFocus) { focus.focus(OPTIONS, CAST_OPTION); armHide() }
     }
 
     private fun openAudioMenu() {
@@ -725,6 +761,7 @@ class PlayerState(
         }
         val playing = engine?.playing == true
         val transport = when (key) { RemoteKey.PlayPause -> true; RemoteKey.Play -> !playing; RemoteKey.Pause -> playing; else -> null }
+        if (castOpen && (transport != null || key == RemoteKey.FastForward || key == RemoteKey.Rewind)) closeCast()
         if (transport != null) { if (transport) togglePlay(); if (!hudVisible) wake(); return true }
         if (key == RemoteKey.FastForward || key == RemoteKey.Rewind) {
             if (!hudVisible) wake(); seekBy(if (key == RemoteKey.FastForward) SEEK_STEP_MS else -SEEK_STEP_MS); armHide(); return true
@@ -739,6 +776,10 @@ class PlayerState(
             }
             if (key == RemoteKey.Back) return false
             wake(); return true
+        }
+        if (castOpen) {
+            if (key == RemoteKey.Back) closeCast() else focus.handle(key)
+            return true
         }
         if (timingOpen) {
             if (key == RemoteKey.Back) { closeTiming(); return true }
@@ -803,7 +844,7 @@ class PlayerState(
     fun release() {
         released = true
         loadJob?.cancel(); loadJob = null
-        hideJob?.cancel(); skipHideJob?.cancel(); skipLoadJob?.cancel(); offsetLoadJob?.cancel()
+        hideJob?.cancel(); skipHideJob?.cancel(); skipLoadJob?.cancel(); offsetLoadJob?.cancel(); castJob?.cancel()
         announceJob?.cancel(); pictureJob?.cancel(); refreshJob?.cancel(); pendingRefresh = null
         if (engine?.error != null) recordFailedDirectUrl((source?.stream as? StreamSource.DirectHttp)?.url)
         if (sessionOpen) report(PlaybackMoment.Stopped)

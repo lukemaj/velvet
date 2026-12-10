@@ -1,9 +1,12 @@
 package com.velvet.feature.account
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import com.velvet.core.data.AccountRepository
@@ -105,12 +108,15 @@ class AboutState(val version: String) : KeyTarget {
     override fun onRemoteKey(key: RemoteKey): Boolean = key != RemoteKey.Back
 }
 
+internal const val TMDB_NOTICE = "TMDB"
+
 private val NOTICES = listOf(
     "Velvet" to "Free software under the GNU General Public License 3.0. Source: github.com/lukemaj/velvet",
     "Playback" to "AndroidX Media3 (Apache 2.0) with the Jellyfin FFmpeg audio decoder build. FFmpeg is LGPL 2.1 or later; its source is linked from the Velvet repository.",
     "Interface" to "Jetpack Compose and Coil (Apache 2.0). Fonts: Inter, Fraunces, Bebas Neue, Unbounded and Plus Jakarta Sans, under the SIL Open Font License 1.1.",
     "Catalogs and artwork" to "Titles, posters and streams come from the addons on your Stremio account. Velvet is not affiliated with Stremio or Trakt and bundles no content.",
     "Trakt" to "Optional. Uses the keys of your own Trakt API app; Velvet ships none.",
+    TMDB_NOTICE to "Optional. Cast photos, roles and guest stars use your own TMDB key; Velvet ships none. This product uses the TMDB API but is not endorsed or certified by TMDB.",
 )
 
 @Composable
@@ -120,7 +126,17 @@ fun AboutScreen(state: AboutState, modifier: Modifier = Modifier) {
             VText("About Velvet", 76, weight = 700, letterSpacingEm = -0.02f, maxLines = 1)
             VText("Version ${state.version}", 26, Modifier.padding(top = 10.px), color = VelvetColors.Dim, maxLines = 1)
             NOTICES.forEach { (heading, text) ->
-                VText(heading, 28, Modifier.padding(top = 34.px), weight = 700, maxLines = 1)
+                if (heading == TMDB_NOTICE) {
+                    Row(Modifier.padding(top = 34.px), verticalAlignment = Alignment.CenterVertically) {
+                        VText(heading, 28, weight = 700, maxLines = 1)
+                        Image(
+                            painterResource(R.drawable.tmdb_logo), contentDescription = "TMDB logo",
+                            modifier = Modifier.padding(start = 20.px).height(22.px).width((22 * 273.42f / 35.52f).px),
+                        )
+                    }
+                } else {
+                    VText(heading, 28, Modifier.padding(top = 34.px), weight = 700, maxLines = 1)
+                }
                 VText(text, 24, Modifier.padding(top = 8.px), color = VelvetColors.white(0.82f), lineHeight = 1.4f, maxLines = 3)
             }
         }

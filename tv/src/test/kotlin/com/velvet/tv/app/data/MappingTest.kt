@@ -768,4 +768,29 @@ class MappingTest {
             com.velvet.feature.api.defaultSourceIndex(options, runtimeMs = 0L, originalLanguage = "ja"),
         )
     }
+
+    @Test
+    fun castInfoPrefersTmdbPeopleThenAddonNamesThenNothing() {
+        val tmdb = listOf(
+            com.velvet.core.model.TmdbCastMember("Ines Vey", "The Surveyor", "/p1.jpg"),
+            com.velvet.core.model.TmdbCastMember("Mara Solano", " ", null, guest = true),
+        )
+        assertEquals(
+            com.velvet.feature.api.CastInfo.Credited(
+                listOf(
+                    com.velvet.feature.api.CastPerson("Ines Vey", "The Surveyor", "https://image.tmdb.org/t/p/w185/p1.jpg"),
+                    com.velvet.feature.api.CastPerson("Mara Solano", null, null, guestStar = true),
+                ),
+            ),
+            castInfo(tmdb, listOf("Somebody Else")),
+        )
+        assertEquals(
+            "no TMDB key (null) or TMDB had nobody: addon names, trimmed and de-duplicated",
+            com.velvet.feature.api.CastInfo.NamesOnly(listOf("Jonah Hale", "Selin Duret")),
+            castInfo(null, listOf(" Jonah Hale ", "", "Selin Duret", "Jonah Hale")),
+        )
+        assertEquals(com.velvet.feature.api.CastInfo.NamesOnly(listOf("Jonah Hale")), castInfo(emptyList(), listOf("Jonah Hale")))
+        assertNull("no metadata at all hides Cast", castInfo(null, emptyList()))
+        assertNull(castInfo(emptyList(), listOf(" ", "")))
+    }
 }
