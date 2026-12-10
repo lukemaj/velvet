@@ -23,10 +23,11 @@ CURRENT_FOCUS="$(echo "$FOCUS_OUT" | grep 'mCurrentFocus=' | head -n 1 || true)"
 echo "TV_IDLE_CHECK wakefulness=${WAKEFULNESS}"
 
 # Check for any actively PLAYING media session outside Velvet debug harness.
+# Ordinary com.velvet.tv viewing must be treated as BUSY so benchmarks never interrupt a viewer.
 ACTIVE_PLAYING="$(echo "$MEDIA_OUT" | awk '
   /package=/ { pkg=$0 }
   /state=PlaybackState \{state=PLAYING/ {
-    if (pkg !~ /com\.velvet\.tv/) { print pkg " -> PLAYING" }
+    if (pkg !~ /com\.velvet\.tv\.debug/) { print pkg " -> PLAYING" }
   }
 ')"
 if [[ -n "$ACTIVE_PLAYING" ]]; then
@@ -63,8 +64,8 @@ if [[ -z "$CURRENT_FOCUS" ]]; then
   exit 1
 fi
 
-if echo "$CURRENT_FOCUS" | grep -qE 'com\.velvet\.tv|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|StatusBar|NotificationShade|FallbackHome'; then
-  echo "IDLE: TV is awake on launcher or Velvet harness with no external media playing."
+if echo "$CURRENT_FOCUS" | grep -qE 'com\.velvet\.tv\.debug|com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|StatusBar|NotificationShade|FallbackHome'; then
+  echo "IDLE: TV is awake on launcher or Velvet benchmark harness with no external media playing."
   exit 0
 fi
 

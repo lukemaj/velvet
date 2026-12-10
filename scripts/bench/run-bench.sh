@@ -43,8 +43,12 @@ if [[ -z "${ACTIVITY:-}" ]]; then
 fi
 PKG_REGEX="${PKG//./\\.}"
 
-# Quote one argument safely for adb's remote /bin/sh command line (preserves &, ?, ;, spaces).
-shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+# Quote one argument safely for adb's remote /bin/sh command line (Bash 3.2+ safe; preserves ', &, ?, ;, spaces).
+shq() {
+  local sq="'"
+  local rep="'\\''"
+  printf "'%s'" "${1//$sq/$rep}"
+}
 
 : "${TV_ADB:?TV_ADB is required}"
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
@@ -176,10 +180,27 @@ done
 # Single end-of-run dumpsys meminfo call only (never mid-run).
 MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo $(shq "$PKG")" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
 CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b" 2>/dev/null | grep -E "(^|[[:space:]])${PKG_REGEX}(\$|[[:space:]])" | head -n 1 || true)"
+TELEMETRY_FETCH_OK=1
+TELEMETRY_JSON=""
 if [[ "$PKG" == "com.velvet.tv" ]]; then
-  TELEMETRY_JSON="$(adb -s "$TV_ADB" shell "dumpsys activity $(shq "$ACTIVITY") --velvet-telemetry" 2>/dev/null | tr -d '\r' | LC_ALL=C awk '/^[[:space:]]*VELVET_TELEMETRY_JSON_BEGIN$/{p=1;next} /^[[:space:]]*VELVET_TELEMETRY_JSON_END$/{p=0} p' || true)"
+  if DUMP_RAW="$(adb -s "$TV_ADB" shell "dumpsys activity $(shq "$ACTIVITY") --velvet-telemetry" 2>/dev/null)"; then
+    if ! TELEMETRY_JSON="$(printf '%s\n' "$DUMP_RAW" | tr -d '\r' | LC_ALL=C awk '
+      /^[[:space:]]*VELVET_TELEMETRY_JSON_BEGIN$/ { seen_begin=1; p=1; next }
+      /^[[:space:]]*VELVET_TELEMETRY_JSON_END$/ { if (p) { seen_end=1; p=0 } next }
+      p { print }
+      END { exit !(seen_begin && seen_end) }
+    ')"; then
+      TELEMETRY_JSON=""
+      TELEMETRY_FETCH_OK=0
+    fi
+  else
+    TELEMETRY_FETCH_OK=0
+  fi
 else
-  TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
+  if ! TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null)"; then
+    TELEMETRY_JSON=""
+    TELEMETRY_FETCH_OK=0
+  fi
 fi
 TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
@@ -190,8 +211,8 @@ if [[ "$BENCH_DONE_SEEN" -eq 1 ]]; then
     echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: SUMMARY log line missing" >&2
     TELEMETRY_OK=0
   fi
-  if [[ -z "$TELEMETRY_JSON" ]] || ! (printf '%s\n' "$TELEMETRY_JSON" | grep -Fq "\"fixtureId\": \"${FIXTURE_ID}\"" || printf '%s\n' "$TELEMETRY_JSON" | grep -Fq "\"fixtureId\":\"${FIXTURE_ID}\""); then
-    echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: redacted telemetry JSON missing or fixtureId mismatch" >&2
+  if [[ "$TELEMETRY_FETCH_OK" -ne 1 || -z "$TELEMETRY_JSON" ]] || ! printf '%s\n' "$TELEMETRY_JSON" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and d.get("fixtureId") == sys.argv[1]' "$FIXTURE_ID" 2>/dev/null; then
+    echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: redacted telemetry JSON missing, truncated, invalid, or fixtureId mismatch" >&2
     TELEMETRY_OK=0
   fi
 fi
@@ -216,7 +237,7 @@ echo "${MEDIA_METRICS_SUMMARY:-}"
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
-  if [[ -n "$TELEMETRY_JSON" ]]; then
+  if [[ "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
     printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
   fi
   # Local-only diagnostic copy of the app's own (redacted) telemetry lines.

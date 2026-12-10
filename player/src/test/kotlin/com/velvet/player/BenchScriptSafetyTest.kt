@@ -1,0 +1,189 @@
+package com.velvet.player
+
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Exercises scripts/bench/check-tv-idle.sh and run-bench.sh with a fake adb stub on PATH. */
+class BenchScriptSafetyTest {
+    private val benchDir = File(System.getProperty("user.dir")!!).resolve("../scripts/bench").canonicalFile
+
+    private fun runWithFakeAdb(
+        scriptName: String,
+        fakeAdbScript: String,
+        env: Map<String, String> = emptyMap(),
+    ): Triple<Int, String, File> {
+        val tmpDir = Files.createTempDirectory("velvet-bench-test").toFile().apply { deleteOnExit() }
+        val binDir = File(tmpDir, "bin").apply { mkdirs() }
+        val adbFile = File(binDir, "adb").apply {
+            writeText("#!/usr/bin/env bash\n$fakeAdbScript\n")
+            setExecutable(true)
+        }
+        assertTrue(adbFile.canExecute())
+
+        val pb = ProcessBuilder("/bin/bash", File(benchDir, scriptName).path)
+            .redirectErrorStream(true)
+        val mergedEnv = pb.environment()
+        mergedEnv["PATH"] = "${binDir.path}:${System.getenv("PATH")}"
+        mergedEnv["TV_ADB"] = "stub:5555"
+        mergedEnv["TEST_TMP"] = tmpDir.path
+        mergedEnv.putAll(env)
+
+        val process = pb.start()
+        assertTrue("script timed out", process.waitFor(20, TimeUnit.SECONDS))
+        return Triple(process.exitValue(), process.inputStream.bufferedReader().readText(), tmpDir)
+    }
+
+    @Test
+    fun idleCheckTreatsOrdinaryVelvetViewingAsBusyAndBenchmarkOrLauncherAsIdle() {
+        val viewerPlaying = """
+            case "$*" in
+              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}" ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*)
+                echo "  package=com.velvet.tv"
+                echo "  state=PlaybackState {state=PLAYING(3)}"
+                ;;
+            esac
+        """.trimIndent()
+        val (busyPlayCode, busyPlayOut, _) = runWithFakeAdb("check-tv-idle.sh", viewerPlaying)
+        assertEquals(busyPlayOut, 1, busyPlayCode)
+
+        val viewerBrowsing = """
+            case "$*" in
+              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}" ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) echo "" ;;
+            esac
+        """.trimIndent()
+        val (busyBrowseCode, busyBrowseOut, _) = runWithFakeAdb("check-tv-idle.sh", viewerBrowsing)
+        assertEquals(busyBrowseOut, 1, busyBrowseCode)
+
+        val launcherIdle = """
+            case "$*" in
+              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}" ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) echo "" ;;
+            esac
+        """.trimIndent()
+        val (idleLauncherCode, idleLauncherOut, _) = runWithFakeAdb("check-tv-idle.sh", launcherIdle)
+        assertEquals(idleLauncherOut, 0, idleLauncherCode)
+
+        val benchIdle = """
+            case "$*" in
+              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.velvet.tv/com.velvet.tv.app.BenchmarkActivity}" ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) echo "" ;;
+            esac
+        """.trimIndent()
+        val (idleBenchCode, idleBenchOut, _) = runWithFakeAdb("check-tv-idle.sh", benchIdle)
+        assertEquals(idleBenchOut, 0, idleBenchCode)
+    }
+
+    private fun runBenchStubAdb(dumpBehavior: String): String = """
+        # Strip leading -s <serial>
+        if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
+        case "${'$'}1" in
+          connect) exit 0 ;;
+          logcat)
+            if [[ "${'$'}2" == "-c" ]]; then exit 0; fi
+            if [[ "$*" == *"VelvetTelemetry:I"* ]]; then
+              echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): WINDOW_CLOSED fixture=sample_f"
+              echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): SUMMARY fixture=sample_f cues=0 cuesWindow=0 cuesAfterSeek=0"
+              echo "12-10 12:00:03.000 I/VelvetTelemetry( 1): BENCH_COMPLETE fixture=sample_f"
+            fi
+            sleep 30
+            ;;
+          shell)
+            shift
+            REMOTE_CMD="${'$'}*"
+            case "${'$'}REMOTE_CMD" in
+              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/.MainActivity}" ;;
+              *"dumpsys power"*) echo "  mWakefulness=Asleep" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) echo "" ;;
+              *"'am' 'start'"*|*"am start"*)
+                # Execute through POSIX sh like adbd does, capturing the stream_url value verbatim.
+                sh -c '
+                  am() {
+                    while [ "${'$'}#" -gt 0 ]; do
+                      if [ "${'$'}1" = "--es" ] && [ "${'$'}2" = "stream_url" ]; then
+                        printf "%s" "${'$'}3" > "${'$'}TEST_TMP/captured_url.txt"
+                      fi
+                      shift
+                    done
+                  }
+                  eval "${'$'}1"
+                ' _ "${'$'}REMOTE_CMD"
+                ;;
+              *"dumpsys activity"*"--velvet-telemetry"*)
+                $dumpBehavior
+                ;;
+              *"dumpsys meminfo"*) echo "        TOTAL PSS:   150000" ;;
+              *) exit 0 ;;
+            esac
+            ;;
+        esac
+    """.trimIndent()
+
+    @Test
+    fun runBenchQuotesApostrophesAndAmpersandsAndValidatesCompleteFramedTelemetry() {
+        val trickyUrl = "https://example.invalid/O'Brien.mp4?a=1&b=2;c=3"
+        val validDump = """
+            echo "VELVET_TELEMETRY_JSON_BEGIN"
+            echo '{"fixtureId": "sample_f", "freezeCount": 0}'
+            echo "VELVET_TELEMETRY_JSON_END"
+        """.trimIndent()
+        val outDirGood = Files.createTempDirectory("velvet-out-good").toFile().apply { deleteOnExit() }
+        val (goodCode, goodOut, goodTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirGood.path,
+            ),
+        )
+        assertEquals(goodOut, 0, goodCode)
+        assertEquals(trickyUrl, File(goodTmp, "captured_url.txt").readText())
+        val savedJson = File(outDirGood, "sample_f_telemetry.json")
+        assertTrue("validated JSON should be saved", savedJson.isFile)
+        assertTrue(savedJson.readText().contains(""""fixtureId": "sample_f""""))
+
+        val truncatedDump = """
+            echo "VELVET_TELEMETRY_JSON_BEGIN"
+            echo '{"fixtureId": "sample_f",'
+            exit 1
+        """.trimIndent()
+        val outDirBad = Files.createTempDirectory("velvet-out-bad").toFile().apply { deleteOnExit() }
+        val (badCode, badOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(truncatedDump),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirBad.path,
+            ),
+        )
+        assertNotEquals("truncated dump must fail", 0, badCode)
+        assertTrue(badOut, badOut.contains("TELEMETRY_MISSING"))
+        assertFalse("invalid JSON must not be saved", File(outDirBad, "sample_f_telemetry.json").exists())
+    }
+}
