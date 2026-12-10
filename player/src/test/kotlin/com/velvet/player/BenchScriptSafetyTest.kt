@@ -87,6 +87,54 @@ class BenchScriptSafetyTest {
         """.trimIndent()
         val (idleBenchCode, idleBenchOut, _) = runWithFakeAdb("check-tv-idle.sh", benchIdle)
         assertEquals(idleBenchOut, 0, idleBenchCode)
+
+        val shadeOverViewer = """
+            if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
+            case "${'$'}1" in
+              connect) exit 0 ;;
+              shell)
+                shift
+                case "$*" in
+                  *"dumpsys window"*)
+                    echo "  mCurrentFocus=Window{1 u0 NotificationShade}"
+                    echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/com.velvet.tv.app.MainActivity t9}"
+                    ;;
+                  *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+                  *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+                  *"dumpsys media_session"*) echo "" ;;
+                  *"am force-stop"*|*"am start"*)
+                    echo "$*" >> "${'$'}TEST_TMP/mutations.txt"
+                    ;;
+                esac
+                ;;
+            esac
+        """.trimIndent()
+        val (shadeBusyCode, shadeBusyOut, shadeBusyTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = shadeOverViewer,
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to "https://example.invalid/sample.mp4",
+            ),
+        )
+        assertEquals(shadeBusyOut, 1, shadeBusyCode)
+        assertFalse("shade over ordinary Velvet must not force-stop or launch", File(shadeBusyTmp, "mutations.txt").exists())
+
+        val shadeOverLauncher = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 NotificationShade}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity t1}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) echo "" ;;
+            esac
+        """.trimIndent()
+        val (shadeIdleCode, shadeIdleOut, _) = runWithFakeAdb("check-tv-idle.sh", shadeOverLauncher)
+        assertEquals(shadeIdleOut, 0, shadeIdleCode)
     }
 
     private fun runBenchStubAdb(

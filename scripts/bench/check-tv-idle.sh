@@ -19,6 +19,7 @@ MEDIA_OUT="$(adb -s "$TV_ADB" shell 'dumpsys media_session | grep -E "package=|s
 
 WAKEFULNESS="$(echo "$POWER_OUT" | grep -oE 'mWakefulness=[A-Za-z]+' | head -n 1 || echo "mWakefulness=Unknown")"
 CURRENT_FOCUS="$(echo "$FOCUS_OUT" | grep 'mCurrentFocus=' | head -n 1 || true)"
+FOCUSED_APP="$(echo "$FOCUS_OUT" | grep 'mFocusedApp=' | head -n 1 || true)"
 
 echo "TV_IDLE_CHECK wakefulness=${WAKEFULNESS}"
 
@@ -64,9 +65,24 @@ if [[ -z "$CURRENT_FOCUS" ]]; then
   exit 1
 fi
 
-if echo "$CURRENT_FOCUS" | grep -qE 'com\.velvet\.tv\.debug|com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|StatusBar|NotificationShade|FallbackHome'; then
+IDLE_APPS_RE='com\.velvet\.tv\.debug|com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|FallbackHome'
+
+if echo "$CURRENT_FOCUS" | grep -qE "$IDLE_APPS_RE"; then
+  if [[ -n "$FOCUSED_APP" ]] && ! echo "$FOCUSED_APP" | grep -qE "$IDLE_APPS_RE"; then
+    echo "BUSY: TV is awake with a non-idle focused app." >&2
+    exit 1
+  fi
   echo "IDLE: TV is awake on launcher or Velvet benchmark harness with no external media playing."
   exit 0
+fi
+
+if echo "$CURRENT_FOCUS" | grep -qE 'StatusBar|NotificationShade'; then
+  if [[ -n "$FOCUSED_APP" ]] && echo "$FOCUSED_APP" | grep -qE "$IDLE_APPS_RE"; then
+    echo "IDLE: TV is awake on system overlay over launcher or Velvet benchmark harness with no external media playing."
+    exit 0
+  fi
+  echo "BUSY: TV is awake with system overlay over an active or unknown app." >&2
+  exit 1
 fi
 
 echo "BUSY: TV is awake in another foreground app." >&2
