@@ -10075,4 +10075,124 @@ class VelvetDataIntegrationTest {
         assertTrue("Network interceptor must abort 307 follow-up after session clear, got $res", res.exceptionOrNull() is TraktSessionInvalidatedException)
         assertEquals("Same-origin 307 follow-up must NEVER hit target with cleared token", 0, followUpTargetHits.get())
     }
+
+    @Test
+    fun review6_outcomeCap1100Completions_pinsActiveWaiterAndNeverReturnsSyncedAfterEviction(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val blockerPaused = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val traktOffline = AtomicBoolean(false)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/sync/watchlist" -> when {
+                        traktOffline.get() -> MockResponse().setResponseCode(503)
+                        body.contains("tt_cap_blk") -> {
+                            blockerPaused.countDown()
+                            releaseBlocker.await(30, TimeUnit.SECONDS)
+                            MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        }
+                        body.contains("tt_cap_target") -> MockResponse().setResponseCode(423)
+                        else -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // Hold queueMutex via blocker; competingFlush is FIFO #1; caller1/caller2 (tt_cap_target) and
+        // callerDropped (tt_cap_dropped) queue behind it while 1,100 distinct filler keys cross the 1,024 cap.
+        val blockerJob = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(MetaPreview("tt_cap_blk", "movie", "Cap Blocker"), add = true) }
+        assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+
+        val competingFlush = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        Thread.sleep(40)
+
+        val targetMovie = MetaPreview("tt_cap_target", "movie", "Cap Pinned Target")
+        val targetKey = WatchlistKey.of("movie", targetMovie.id).storageKey
+        val caller1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        val row1Id = withTimeout(5_000L) {
+            while (true) {
+                db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, targetKey)?.let { return@withTimeout it.id }
+                kotlinx.coroutines.delay(5)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0L
+        }
+        Thread.sleep(40)
+        val caller2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findById(row1Id) != null) kotlinx.coroutines.delay(5)
+        }
+        Thread.sleep(40)
+
+        // Enqueue callerDropped and delete its row directly so no server outcome exists for tt_cap_dropped.
+        val droppedMovie = MetaPreview("tt_cap_dropped", "movie", "Dropped No Outcome")
+        val droppedKey = WatchlistKey.of("movie", droppedMovie.id).storageKey
+        val callerDropped = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(droppedMovie, add = true) }
+        val droppedRowId = withTimeout(5_000L) {
+            while (true) {
+                db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, droppedKey)?.let { return@withTimeout it.id }
+                kotlinx.coroutines.delay(5)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0L
+        }
+        Thread.sleep(40)
+        db.offlineMutationDao().deleteById(droppedRowId)
+
+        // Seed 1,100 distinct filler keys (> 1,024 cap) behind targetMovie's replacement row.
+        for (i in 1..1100) {
+            val payload = json.encodeToString(
+                TraktWatchlistMutation.serializer(),
+                TraktWatchlistMutation(true, "tt_cap_fill_$i", "movie", TraktMediaIds(imdb = "tt_cap_fill_$i"), clock.get() + i, "Filler $i", stremioUserId = "u1", stremioOwnerKnown = true),
+            )
+            db.offlineMutationDao().insert(
+                OfflineMutationEntity(
+                    accountScope = "trakt:alice",
+                    mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
+                    dedupeKey = WatchlistKey.of("movie", "tt_cap_fill_$i").storageKey,
+                    payloadJson = payload,
+                    createdAtMs = clock.get() + i,
+                ),
+            )
+        }
+
+        releaseBlocker.countDown()
+        assertEquals(WatchlistToggleResult.Synced, blockerJob.await())
+        val flushRes = competingFlush.await()
+        assertEquals(1100, flushRes.succeeded)
+        assertEquals(1, flushRes.rejected)
+
+        // (a) Active waiter's outcome for tt_cap_target MUST NOT be evicted by 1,100 distinct completions (fails under naive FIFO eviction!).
+        val expected423 = WatchlistToggleResult.RejectedByTrakt(targetMovie.id, "http_423")
+        assertEquals("Superseded caller 1 must retain exact http_423 outcome across 1,100 completions", expected423, caller1.await())
+        assertEquals("Caller 2 must retain exact http_423 outcome across 1,100 completions", expected423, caller2.await())
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", targetMovie.id).first())
+
+        // (b) Missing/evicted outcome MUST NEVER report Synced (reports intent_dropped failure instead).
+        assertEquals(
+            "Missing outcome after eviction/drop must NEVER report Synced",
+            WatchlistToggleResult.RejectedByTrakt(droppedMovie.id, "intent_dropped"),
+            callerDropped.await(),
+        )
+        // And a subsequent offline toggle on a previously evicted filler key returns QueuedOffline (never stale Synced).
+        traktOffline.set(true)
+        assertEquals(
+            "Offline toggle on a previously evicted key must return QueuedOffline, never stale Synced",
+            WatchlistToggleResult.QueuedOffline,
+            client.watchlist.toggleWatchlist(MetaPreview("tt_cap_fill_1", "movie", "Filler 1"), add = true),
+        )
+    }
 }

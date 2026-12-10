@@ -93,6 +93,7 @@ class DefaultVelvetDataClient private constructor(
     private val queueMutex = Mutex()
     private val libraryLocks = ConcurrentHashMap<String, Mutex>()
     private val rowWaiters = mutableMapOf<Long, RowWaiter>()
+    private val activeWatchlistWaiterKeys = mutableMapOf<Pair<String, String>, Int>()
     private data class WatchlistKeyOutcome(val rowId: Long, val result: TraktMutationSendResult)
     private val lastWatchlistOutcomes = LinkedHashMap<Pair<String, String>, WatchlistKeyOutcome>()
     private var inFlightTraktRefresh: Pair<TraktSessionKey, CompletableDeferred<TraktRefreshOutcome>>? = null
@@ -461,7 +462,7 @@ class DefaultVelvetDataClient private constructor(
         }
         watchlistMutationEpoch++; recentWatchlistIntents.clear(); lastWatchlistOutcomes.clear(); inFlightTraktRefresh = null
         rowWaiters.values.forEach { if (!it.deferred.isCompleted) it.deferred.complete(TraktMutationSendResult.SESSION_CHANGED) }
-        rowWaiters.clear()
+        rowWaiters.clear(); activeWatchlistWaiterKeys.clear()
     }
 
     // --- Entity / domain codecs ---
@@ -669,8 +670,12 @@ class DefaultVelvetDataClient private constructor(
 
     // --- Unified Intent Queue & Single Serialized Flusher ---
 
-    private fun retainRowWaiterInActor(rowId: Long): RowWaiter = rowWaiters.getOrPut(rowId) { RowWaiter() }.apply { refs++ }
-    private fun releaseRowWaiterInActor(rowId: Long) {
+    private fun retainRowWaiterInActor(rowId: Long, scopeKey: Pair<String, String>? = null): RowWaiter {
+        scopeKey?.let { activeWatchlistWaiterKeys[it] = (activeWatchlistWaiterKeys[it] ?: 0) + 1 }
+        return rowWaiters.getOrPut(rowId) { RowWaiter() }.apply { refs++ }
+    }
+    private fun releaseRowWaiterInActor(rowId: Long, scopeKey: Pair<String, String>? = null) {
+        scopeKey?.let { val n = (activeWatchlistWaiterKeys[it] ?: 0) - 1; if (n <= 0) activeWatchlistWaiterKeys.remove(it) else activeWatchlistWaiterKeys[it] = n }
         val waiter = rowWaiters[rowId] ?: return
         if (--waiter.refs <= 0) rowWaiters.remove(rowId)
     }
@@ -692,7 +697,9 @@ class DefaultVelvetDataClient private constructor(
         val prev = lastWatchlistOutcomes[k]
         if (prev == null || rowId >= prev.rowId) {
             lastWatchlistOutcomes.remove(k)
-            if (lastWatchlistOutcomes.size >= 1024) lastWatchlistOutcomes.remove(lastWatchlistOutcomes.keys.first())
+            if (lastWatchlistOutcomes.size >= 1024) {
+                lastWatchlistOutcomes.keys.firstOrNull { it !in activeWatchlistWaiterKeys }?.let { lastWatchlistOutcomes.remove(it) }
+            }
             lastWatchlistOutcomes[k] = WatchlistKeyOutcome(rowId, result)
         }
     }
@@ -1743,9 +1750,10 @@ class DefaultVelvetDataClient private constructor(
                         item, add, explicitIds, key, activeStremioKey!!, startTrakt, deferredRowId = null,
                         onRowReady = { rowId, isExistingPendingRemove ->
                             if (isExistingPendingRemove) pendingRemoveRowId = rowId else enqueuedRowId = rowId
+                            val sk = startTrakt?.let { it.accountScope to key.storageKey }
                             if (trackedWaiter?.first != rowId) {
-                                trackedWaiter?.let { (oldId, _) -> releaseRowWaiterInActor(oldId) }
-                                trackedWaiter = rowId to retainRowWaiterInActor(rowId)
+                                trackedWaiter?.let { (oldId, _) -> releaseRowWaiterInActor(oldId, sk) }
+                                trackedWaiter = rowId to retainRowWaiterInActor(rowId, sk)
                             }
                         },
                         onTraktCommitFailure = { traktCommitFailure = it },
@@ -1809,7 +1817,7 @@ class DefaultVelvetDataClient private constructor(
                 }
                 return mapToggleWatchlistResult(item.id, LibraryWriteResult.Saved, sendRes)
             } finally {
-                trackedWaiter?.let { (rowId, _) -> runActorNonCancellable { releaseRowWaiterInActor(rowId) } }
+                trackedWaiter?.let { (rowId, _) -> runActorNonCancellable { releaseRowWaiterInActor(rowId, startTrakt?.let { it.accountScope to key.storageKey }) } }
             }
         }
 
