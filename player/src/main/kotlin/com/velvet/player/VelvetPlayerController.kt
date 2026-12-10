@@ -129,6 +129,7 @@ class VelvetPlayerController(
         var windowStartNs = -1L; var windowClosedNs = -1L; var windowClosed = false; var tailCompleted = false
         var videoVisible = false; var resumeSaveArmed = false; var viewerSought = false
         var lastSubtitleTrackAutoSelected = false; var lastAudioTrackAutoSelected = false; var smartTrackSelectionApplied = false
+        var viewerSelectedAudio = false; var pendingOriginalLanguageReselection = false
         var lastAnnouncedTracks: Tracks? = null; var tracks = PlayerTracks()
         var chaptersRef = AtomicReference<List<ContainerChapter>>(emptyList())
         var addonOffsetKeysByFormatId: Map<String, String> = emptyMap()
@@ -438,6 +439,8 @@ class VelvetPlayerController(
         beginTransition()
         session.smartTrackSelectionApplied = true
         session.lastAudioTrackAutoSelected = true
+        session.viewerSelectedAudio = true
+        session.pendingOriginalLanguageReselection = false
         val picked = session.tracks.audio.firstOrNull { it.ref == ref }
         val req = currentRequest
         val rerunTextChoice = if (picked != null && req?.trackPreferences != null) {
@@ -508,6 +511,48 @@ class VelvetPlayerController(
         }
         logRedacted("SUBTITLE_SELECTED fixture=${currentRequest?.fixtureId} language=${pickedCandidate?.language ?: "off"}")
         updateUiSnapshot(_uiState.value.status)
+    }
+
+    /** Applies a late-arriving original language (or clears an invalidated fallback) without overriding a user's audio pick for this title. */
+    fun updateOriginalLanguage(language: String?) {
+        val normalized = if (language == null) null else (LanguageCodes.normalizeMetadata(language) ?: return)
+        val req = currentRequest ?: return
+        if (LanguageCodes.normalizeMetadata(req.originalLanguage) == normalized) return
+        val updatedReq = req.copy(originalLanguage = normalized)
+        currentRequest = updatedReq
+        if (session.viewerSelectedAudio || updatedReq.titleTrackMemory?.audio != null) return
+        val prefs = updatedReq.trackPreferences ?: return
+        if (!session.smartTrackSelectionApplied) return
+        val tracks = session.lastAnnouncedTracks ?: player?.currentTracks
+        if (tracks == null || tracks.isEmpty) {
+            session.pendingOriginalLanguageReselection = true
+            return
+        }
+        applyLateOriginalLanguageSelection(tracks, updatedReq, prefs, normalized)
+    }
+
+    private fun applyLateOriginalLanguageSelection(
+        tracks: Tracks,
+        req: PlaybackRequest,
+        prefs: TrackPreferences,
+        normalized: String?,
+    ): TrackSelection? {
+        session.pendingOriginalLanguageReselection = false
+        val selector = trackSelector ?: return null
+        val candidates = Media3TrackSelection.candidates(tracks, ::isAudioPassthrough, ::isAddonSubtitleFormat, ::addonOffsetKeyForFormat)
+        val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, prefs, req.titleTrackMemory, normalized)
+        val nextAudioRef = (selection.audio as? AudioChoice.Track)?.ref ?: return null
+        val currentAudioRef = session.tracks.audio.firstOrNull { it.selected }?.ref
+            ?: candidates.audio.firstOrNull { tracks.groups[it.ref.groupIndex].isTrackSelected(it.ref.trackIndex) }?.ref
+        if (nextAudioRef == currentAudioRef) return null
+        beginTransition()
+        if (selection.text == TextChoice.Off) clearDisplayedCues()
+        selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))
+        session.tracks = buildPlayerTracks(tracks, selection)
+        currentRequest = req.copy(subtitlesEnabled = selection.text is TextChoice.Track)
+        logRedacted("LATE_ORIGINAL_AUDIO fixture=${req.fixtureId} language=${normalized ?: "unknown"} audio=${selection.audio} text=${selection.text}")
+        updateUiSnapshot(_uiState.value.status)
+        return selection
     }
 
     fun setSubtitleOffsetMs(offsetMs: Long) {
@@ -889,9 +934,14 @@ class VelvetPlayerController(
 
     private fun applySmartTrackSelectionIfNeeded(tracks: Tracks): TrackSelection? {
         val req = currentRequest ?: return null; val prefs = req.trackPreferences ?: return null
-        if (session.smartTrackSelectionApplied || tracks.isEmpty) return null
+        if (tracks.isEmpty) return null
+        if (session.smartTrackSelectionApplied) {
+            if (!session.pendingOriginalLanguageReselection || session.viewerSelectedAudio || req.titleTrackMemory?.audio != null) return null
+            return applyLateOriginalLanguageSelection(tracks, req, prefs, LanguageCodes.normalizeMetadata(req.originalLanguage))
+        }
         val selector = trackSelector ?: return null
         session.smartTrackSelectionApplied = true
+        session.pendingOriginalLanguageReselection = false
         val candidates = Media3TrackSelection.candidates(tracks, ::isAudioPassthrough, ::isAddonSubtitleFormat, ::addonOffsetKeyForFormat)
         val selection = TrackSelectionEngine.select(candidates.audio, candidates.text, prefs, req.titleTrackMemory, req.originalLanguage)
         selector.setParameters(Media3TrackSelection.applyTo(selector.parameters, tracks, selection))

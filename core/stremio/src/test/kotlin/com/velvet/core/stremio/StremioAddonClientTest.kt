@@ -5,13 +5,16 @@ import com.velvet.core.model.AddonManifest
 import com.velvet.core.model.ManifestCatalog
 import com.velvet.core.model.ManifestCatalogExtra
 import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.MetaItem
 import com.velvet.core.model.SeriesInfo
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.SubtitleParseResult
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -297,6 +300,387 @@ class StremioAddonClientTest {
     }
 
     @Test
+    fun metaAndCatalogFallBackToUnambiguousSingleCountryWhenLanguageMissing() = kotlinx.coroutines.runBlocking {
+        fastServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/meta/series/tt9999051.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999051","type":"series","name":"Fixture Anime","country":"Japan"}}""",
+                )
+                "/meta/movie/tt9999052.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999052","type":"movie","name":"Fixture CoProd","country":"Japan, USA"}}""",
+                )
+                "/meta/movie/tt9999053.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999053","type":"movie","name":"Fixture Explicit","language":"English","country":"Japan"}}""",
+                )
+                "/meta/series/tt9999054.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999054","type":"series","name":"Fixture Bilingual","country":"Canada"}}""",
+                )
+                "/meta/movie/tt9999055.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999055","type":"movie","name":"Fixture Split Fields","country":"Japan","countries":["Japan","USA"]}}""",
+                )
+                "/meta/movie/tt9999056.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999056","type":"movie","name":"Fixture Agreeing Fields","country":"Japan","countries":["Japan"]}}""",
+                )
+                "/meta/series/tt9999057.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999057","type":"series","name":"Fixture Placeholder","country":"N/A"}}""",
+                )
+                "/meta/series/tt9999058.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999058","type":"series","name":"Fixture Placeholder Plus Country","country":"N/A","countries":["Japan"]}}""",
+                )
+                "/catalog/series/top.json" -> MockResponse().setBody(
+                    """{"metas":[{"id":"tt9999051","type":"series","name":"Fixture Anime","country":"Japan"}]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val addon = AddonDescriptor(
+            transportUrl = fastServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(
+                id = "meta.country",
+                version = "1.0.0",
+                name = "Meta",
+                types = listOf("movie", "series"),
+                resources = listOf(ManifestResource("meta"), ManifestResource("catalog")),
+            ),
+        )
+        val animeMeta = client.fetchMeta(addon, "series", "tt9999051")
+        assertNull("country-only meta leaves explicit originalLanguage null", animeMeta?.originalLanguage)
+        assertEquals("ja", animeMeta?.countryLanguage)
+        assertTrue(animeMeta?.countryMetadataPresent == true)
+        assertEquals("ja", animeMeta?.effectiveOriginalLanguage)
+        val coProdMeta = client.fetchMeta(addon, "movie", "tt9999052")
+        assertNull("multi-country co-production stays null", coProdMeta?.effectiveOriginalLanguage)
+        assertTrue("co-production meta records countryMetadataPresent=true", coProdMeta?.countryMetadataPresent == true)
+        val explicitMeta = client.fetchMeta(addon, "movie", "tt9999053")
+        assertEquals("explicit language beats country fallback", "en", explicitMeta?.originalLanguage)
+        assertEquals("ja", explicitMeta?.countryLanguage)
+        assertEquals("en", explicitMeta?.effectiveOriginalLanguage)
+        assertNull("multilingual country stays null", client.fetchMeta(addon, "series", "tt9999054")?.effectiveOriginalLanguage)
+        assertNull("country plus disagreeing countries list stays null", client.fetchMeta(addon, "movie", "tt9999055")?.effectiveOriginalLanguage)
+        assertEquals("country plus agreeing countries list resolves", "ja", client.fetchMeta(addon, "movie", "tt9999056")?.countryLanguage)
+        val placeholderMeta = client.fetchMeta(addon, "series", "tt9999057")
+        assertNull("N/A placeholder has no countryLanguage", placeholderMeta?.countryLanguage)
+        assertTrue("N/A placeholder must record countryMetadataPresent=false", placeholderMeta?.countryMetadataPresent == false)
+        val placeholderPlusCountry = client.fetchMeta(addon, "series", "tt9999058")
+        assertEquals("N/A in country plus Japan in countries must resolve to ja", "ja", placeholderPlusCountry?.countryLanguage)
+        assertTrue(placeholderPlusCountry?.countryMetadataPresent == true)
+        val catalogPreview = client.fetchCatalog(addon, "series", "top").single()
+        assertNull(catalogPreview.originalLanguage)
+        assertEquals("ja", catalogPreview.countryLanguage)
+        assertEquals("ja", catalogPreview.effectiveOriginalLanguage)
+    }
+
+    @Test
+    fun fetchMetaParallelMergesAlreadyCompletedLowerPriorityLanguageEvidence() = kotlinx.coroutines.runBlocking {
+        // Higher-priority addon (slower) returns only country="Japan"; lower-priority addon (faster, already
+        // completed) returns explicit language="French". Preferred display fields stay from addon 1 while
+        // explicit French outranks the country fallback.
+        val primary = MockWebServer().apply { start() }
+        val secondary = MockWebServer().apply { start() }
+        try {
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Primary Display","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Secondary Display","language":"French"}}"""),
+            )
+            val primaryAddon = AddonDescriptor(
+                transportUrl = primary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.primary", version = "1.0.0", name = "Primary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            val secondaryAddon = AddonDescriptor(
+                transportUrl = secondary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.secondary", version = "1.0.0", name = "Secondary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            val merged = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "tt9999051")
+            assertNotNull(merged)
+            assertEquals("Primary Display", merged!!.name)
+            assertEquals("fr", merged.originalLanguage)
+            assertEquals("fr", merged.effectiveOriginalLanguage)
+
+            // Same sequence when secondary already returned an ambiguous co-production ("Japan, USA") -> clears ja.
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Primary CoProd","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Secondary CoProd","country":"Japan, USA"}}"""),
+            )
+            val mergedCoProd = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "tt9999052")
+            assertNotNull(mergedCoProd)
+            assertEquals("Primary CoProd", mergedCoProd!!.name)
+            assertNull(mergedCoProd.originalLanguage)
+            assertTrue(mergedCoProd.countryMetadataPresent)
+            assertNull(mergedCoProd.countryLanguage)
+
+            // A lower-priority addon returning a DIFFERENT title ID must NOT pollute the preferred title's language.
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"fixture-a","type":"movie","name":"Fixture A","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-b","type":"movie","name":"Fixture B","language":"French"}}"""),
+            )
+            val mismatched = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-a")
+            assertNotNull(mismatched)
+            assertEquals("fixture-a", mismatched!!.id)
+            assertNull("mismatched lower-priority id must not inject explicit language", mismatched.originalLanguage)
+            assertEquals("ja", mismatched.countryLanguage)
+
+            // Same addon-local ID with DIFFERENT normalized media type (movie vs series) must NOT merge.
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"fixture-c","type":"movie","name":"Fixture Movie","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-c","type":"series","name":"Fixture Series","language":"French"}}"""),
+            )
+            val mismatchedType = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-c")
+            assertNotNull(mismatchedType)
+            assertNull("series response must not inject explicit language into movie with same id", mismatchedType!!.originalLanguage)
+            assertEquals("ja", mismatchedType.countryLanguage)
+
+            // Mismatched PRIMARY addon response (wrong id or wrong normalized type) must be rejected so
+            // a matching lower-priority addon supplies the requested title and its original language.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-b","type":"movie","name":"Wrong Primary","language":"English"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-a","type":"movie","name":"Matching Secondary","language":"Japanese"}}"""),
+            )
+            val rejectedPrimaryId = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-a")
+            assertNotNull(rejectedPrimaryId)
+            assertEquals("fixture-a", rejectedPrimaryId!!.id)
+            assertEquals("Matching secondary must win over mismatched primary id", "ja", rejectedPrimaryId.originalLanguage)
+
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-e","type":"series","name":"Wrong Primary Type","language":"English"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-e","type":"movie","name":"Matching Movie","language":"Japanese"}}"""),
+            )
+            val rejectedPrimaryType = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-e")
+            assertNotNull(rejectedPrimaryType)
+            assertEquals("movie", rejectedPrimaryType!!.type)
+            assertEquals("Matching secondary must win over mismatched primary type", "ja", rejectedPrimaryType.originalLanguage)
+
+            // Same ID with show/series alias DOES merge.
+            val seriesPrimaryAddon = AddonDescriptor(
+                transportUrl = primary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.series.primary", version = "1.0.0", name = "Series Primary", types = listOf("series"), resources = listOf(ManifestResource("meta"))),
+            )
+            val showSecondaryAddon = AddonDescriptor(
+                transportUrl = secondary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.show.secondary", version = "1.0.0", name = "Show Secondary", types = listOf("show"), resources = listOf(ManifestResource("meta"))),
+            )
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"fixture-d","type":"series","name":"Fixture Series","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-d","type":"show","name":"Fixture Show","language":"French"}}"""),
+            )
+            val aliasedSeries = client.fetchMetaParallel(listOf(seriesPrimaryAddon, showSecondaryAddon), "series", "fixture-d")
+            assertNotNull(aliasedSeries)
+            assertEquals("Fixture Series", aliasedSeries!!.name)
+            assertEquals("show/series alias must merge explicit language", "fr", aliasedSeries.originalLanguage)
+        } finally {
+            primary.shutdown(); secondary.shutdown()
+        }
+    }
+
+    @Test
+    fun fetchMetaParallelDeliversLateLowerPriorityLanguageWithoutDelayingPrimary() = kotlinx.coroutines.runBlocking {
+        val primary = MockWebServer().apply { start() }
+        val secondary = MockWebServer().apply { start() }
+        try {
+            val primaryAddon = AddonDescriptor(
+                transportUrl = primary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.primary", version = "1.0.0", name = "Primary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            val secondaryAddon = AddonDescriptor(
+                transportUrl = secondary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.secondary", version = "1.0.0", name = "Secondary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+
+            // Primary answers fast with country="Japan"; secondary is delayed 600ms with explicit French.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Primary Display","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBodyDelay(600L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Secondary Display","language":"French"}}"""),
+            )
+            val lateExplicit = CompletableDeferred<MetaItem>()
+            val startNs = System.nanoTime()
+            val initial = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999051",
+                lateScope = this,
+                onLateMeta = { lateExplicit.complete(it) },
+            )
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertNotNull(initial)
+            assertEquals("Primary Display", initial!!.name)
+            assertNull(initial.originalLanguage)
+            assertEquals("ja", initial.countryLanguage)
+            assertTrue("Primary hit must return promptly without waiting for 600ms secondary (took ${elapsedMs}ms)", elapsedMs < 400L)
+
+            val updated = withTimeout(3_000L) { lateExplicit.await() }
+            assertEquals("Primary Display", updated.name)
+            assertEquals("Delayed lower-priority addon must deliver explicit fr via onLateMeta", "fr", updated.originalLanguage)
+
+            // Same when delayed secondary reveals a mixed co-production ("Japan, USA") -> clears ja fallback.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Primary CoProd","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBodyDelay(400L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Secondary CoProd","country":"Japan, USA"}}"""),
+            )
+            val lateCoProd = CompletableDeferred<MetaItem>()
+            val initialCoProd = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999052",
+                lateScope = this,
+                onLateMeta = { lateCoProd.complete(it) },
+            )
+            assertEquals("ja", initialCoProd?.countryLanguage)
+            val updatedCoProd = withTimeout(3_000L) { lateCoProd.await() }
+            assertNull(updatedCoProd.originalLanguage)
+            assertTrue(updatedCoProd.countryMetadataPresent)
+            assertNull("Delayed co-production must clear country fallback", updatedCoProd.countryLanguage)
+
+            // If onLateMeta throws when persisting explicit language, onLateComplete must report allPersisted=false.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999053","type":"movie","name":"Primary Fail","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999053","type":"movie","name":"Secondary Fail","language":"French"}}"""),
+            )
+            val allPersistedResult = CompletableDeferred<Boolean>()
+            val initialFail = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999053",
+                lateScope = this,
+                onLateMeta = { throw IllegalStateException("simulated persistence failure") },
+                onLateComplete = { allPersistedResult.complete(it) },
+            )
+            assertEquals("ja", initialFail?.countryLanguage)
+            assertFalse(
+                "onLateComplete must report allPersisted=false when onLateMeta failed",
+                withTimeout(3_000L) { allPersistedResult.await() },
+            )
+
+            // Secondary addon timeout must report allPersisted=false so retry eligibility is preserved,
+            // whereas a definitive 404 reports allPersisted=true.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999054","type":"movie","name":"Primary No Lang"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setHeadersDelay(600L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999054","type":"movie","name":"Secondary Late","language":"Japanese"}}"""),
+            )
+            val timeoutComplete = CompletableDeferred<Boolean>()
+            val timeoutHit = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999054",
+                perAddonTimeoutMs = 200L,
+                lateScope = this,
+                onLateMeta = {},
+                onLateComplete = { timeoutComplete.complete(it) },
+            )
+            assertNotNull(timeoutHit)
+            assertFalse(
+                "Secondary timeout must report completedCleanly=false so cache stays retryable",
+                withTimeout(3_000L) { timeoutComplete.await() },
+            )
+
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999055","type":"movie","name":"Primary 404 Check"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setHeadersDelay(120L, TimeUnit.MILLISECONDS)
+                    .setResponseCode(404),
+            )
+            val notFoundComplete = CompletableDeferred<Boolean>()
+            client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999055",
+                perAddonTimeoutMs = 1_000L,
+                lateScope = this,
+                onLateMeta = {},
+                onLateComplete = { notFoundComplete.complete(it) },
+            )
+            assertTrue(
+                "Definitive 404 from secondary addon must report completedCleanly=true",
+                withTimeout(3_000L) { notFoundComplete.await() },
+            )
+
+            // Both 200 {} and zero-byte 200 "" from secondary addon are Absent (not transient failures)
+            // and must report completedCleanly=true so Room does not repeat lookups on restart.
+            for ((caseId, body) in listOf("tt9999056" to "{}", "tt9999057" to "")) {
+                primary.enqueue(
+                    MockResponse()
+                        .setBody("""{"meta":{"id":"$caseId","type":"movie","name":"Primary Empty Check"}}"""),
+                )
+                secondary.enqueue(
+                    MockResponse()
+                        .setHeadersDelay(120L, TimeUnit.MILLISECONDS)
+                        .setBody(body),
+                )
+                val emptyComplete = CompletableDeferred<Boolean>()
+                client.fetchMetaParallel(
+                    addons = listOf(primaryAddon, secondaryAddon),
+                    type = "movie",
+                    id = caseId,
+                    perAddonTimeoutMs = 1_000L,
+                    lateScope = this,
+                    onLateMeta = {},
+                    onLateComplete = { emptyComplete.complete(it) },
+                )
+                assertTrue(
+                    "HTTP 200 with body='$body' from secondary addon must report completedCleanly=true",
+                    withTimeout(3_000L) { emptyComplete.await() },
+                )
+            }
+        } finally {
+            primary.shutdown(); secondary.shutdown()
+        }
+    }
+
+    @Test
     fun parseSubtitleUsesDeclaredFormatAndMimeTypeForExtensionlessUrls() = kotlinx.coroutines.runBlocking {
         fastServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
@@ -382,6 +766,48 @@ class StremioAddonClientTest {
                 ).toList()
                 assertEquals(2, snapshots.size)
                 assertEquals(listOf("Heat A", "Shared A", "Heat B"), snapshots.last().map { it.name })
+            } finally {
+                a.shutdown(); b.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun searchCatalogsMergesDuplicateTitleLanguageAndCountryEvidenceInBothOrders() = kotlinx.coroutines.runBlocking {
+        for (firstIsSlow in listOf(true, false)) {
+            val a = MockWebServer().apply { start() }
+            val b = MockWebServer().apply { start() }
+            try {
+                // Addon A returns single-country Japan; Addon B returns co-production Japan, USA.
+                // Also test tt9999052 where Addon A omits language and Addon B supplies explicit English.
+                val bodyA = """{"metas":[{"id":"tt9999051","type":"movie","name":"Shared A","country":"Japan"},{"id":"tt9999052","type":"movie","name":"Bare A"}]}"""
+                val bodyB = """{"metas":[{"id":"tt9999051","type":"movie","name":"Shared B","country":"Japan, USA"},{"id":"tt9999052","type":"movie","name":"Explicit B","language":"English"}]}"""
+                a.enqueue(MockResponse().setBodyDelay(if (firstIsSlow) 200L else 0L, TimeUnit.MILLISECONDS).setBody(bodyA))
+                b.enqueue(MockResponse().setBodyDelay(if (firstIsSlow) 0L else 200L, TimeUnit.MILLISECONDS).setBody(bodyB))
+                val addons = listOf(
+                    searchAddon("a.search", a.url("/manifest.json").toString()),
+                    searchAddon("b.search", b.url("/manifest.json").toString()),
+                )
+
+                val snapshots = client.searchCatalogsIncremental(addons, "Shared").toList()
+                assertEquals(2, snapshots.size)
+                val finalById = snapshots.last().associateBy { it.id }
+                assertEquals(setOf("tt9999051", "tt9999052"), finalById.keys)
+                val shared = finalById.getValue("tt9999051")
+                assertEquals("installed-order card name preserved", "Shared A", shared.name)
+                assertTrue("merged card preserves countryMetadataPresent=true", shared.countryMetadataPresent)
+                assertNull("co-production from second addon clears single-country ja guess (firstIsSlow=$firstIsSlow)", shared.countryLanguage)
+                val explicit = finalById.getValue("tt9999052")
+                assertEquals("Bare A", explicit.name)
+                assertEquals("explicit language from second addon preserved", "en", explicit.originalLanguage)
+
+                // Same guarantee for searchCatalogsParallel.
+                a.enqueue(MockResponse().setBody(bodyA))
+                b.enqueue(MockResponse().setBody(bodyB))
+                val parallel = client.searchCatalogsParallel(addons, "Shared").items.associateBy { it.id }
+                assertTrue(parallel.getValue("tt9999051").countryMetadataPresent)
+                assertNull(parallel.getValue("tt9999051").countryLanguage)
+                assertEquals("en", parallel.getValue("tt9999052").originalLanguage)
             } finally {
                 a.shutdown(); b.shutdown()
             }
@@ -496,6 +922,75 @@ class StremioAddonClientTest {
             assertTrue("Expected fast cancel (<500ms), took ${elapsedMs}ms", elapsedMs < 500L)
         } finally {
             releaseHung.countDown()
+        }
+    }
+
+    @Test
+    fun fetchCatalogTracksPerCatalogLanguageSourcesSoSameCatalogReplacesAndDistinctCatalogsMerge() = kotlinx.coroutines.runBlocking {
+        val catA = MockWebServer().apply { start() }
+        val catB = MockWebServer().apply { start() }
+        try {
+            val addonA = AddonDescriptor(
+                transportUrl = catA.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "catalog.alpha",
+                    version = "1.0.0",
+                    name = "Alpha",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("catalog")),
+                    catalogs = listOf(
+                        ManifestCatalog(
+                            type = "movie",
+                            id = "top",
+                            name = "Top",
+                            extra = listOf(ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+            val addonB = AddonDescriptor(
+                transportUrl = catB.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "catalog.beta",
+                    version = "1.0.0",
+                    name = "Beta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("catalog")),
+                    catalogs = listOf(
+                        ManifestCatalog(
+                            type = "movie",
+                            id = "top",
+                            name = "Top",
+                            extra = listOf(ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+
+            // Same catalog corrects "Japan, USA" -> "Japan" -> merged preview replaces superseded ambiguity with "ja".
+            catA.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt9999066","type":"movie","name":"Source Replace","country":"Japan, USA"}]}"""))
+            catA.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt9999066","type":"movie","name":"Source Replace","country":"Japan"}]}"""))
+            val firstFromA = client.fetchCatalog(addonA, "movie", "top", mapOf("search" to "Source")).single()
+            val secondFromA = client.fetchCatalog(addonA, "movie", "top", mapOf("search" to "Source")).single()
+            assertEquals(1, firstFromA.languageSources.size)
+            assertFalse("Source key must not leak raw transport URL", firstFromA.languageSources.keys.single().contains("http"))
+            assertNull(firstFromA.countryLanguage)
+            assertTrue(firstFromA.countryMetadataPresent)
+            val corrected = firstFromA.mergeLanguageMetadata(secondFromA)
+            assertEquals("Same catalog correcting Japan, USA -> Japan must resolve to ja", "ja", corrected.countryLanguage)
+            assertTrue(corrected.countryMetadataPresent)
+
+            // Distinct catalogs (Alpha=Japan, Beta=Japan, USA) keep both sources and resolve to ambiguous in either order.
+            catB.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt9999066","type":"movie","name":"Source Replace","country":"Japan, USA"}]}"""))
+            val fromB = client.fetchCatalog(addonB, "movie", "top", mapOf("search" to "Source")).single()
+            val ab = secondFromA.mergeLanguageMetadata(fromB)
+            val ba = fromB.mergeLanguageMetadata(secondFromA)
+            assertNull("Distinct catalogs disagreeing must stay ambiguous (A then B)", ab.countryLanguage)
+            assertTrue(ab.countryMetadataPresent)
+            assertNull("Distinct catalogs disagreeing must stay ambiguous (B then A)", ba.countryLanguage)
+            assertTrue(ba.countryMetadataPresent)
+        } finally {
+            catA.shutdown(); catB.shutdown()
         }
     }
 

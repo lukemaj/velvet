@@ -6103,9 +6103,12 @@ class VelvetDataIntegrationTest {
         val served = AtomicReference("""[{"id":"tt_r17_ord:1:1","season":1,"episode":1},{"id":"tt_r17_ord:1:2","season":1,"episode":2}]""")
         val metaServer = MockWebServer().apply { start() }
         metaServer.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody(
-                """{"meta":{"id":"tt_r17_ord","type":"series","name":"Order Show","videos":${served.get()}}}""",
-            )
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val reqId = request.path?.substringAfterLast("/")?.removeSuffix(".json") ?: "tt_r17_ord"
+                return MockResponse().setBody(
+                    """{"meta":{"id":"$reqId","type":"series","name":"Order Show","videos":${served.get()}}}""",
+                )
+            }
         }
         fun cacheVideos(videos: List<VideoEpisode>) {
             val meta = MetaItem(id = "tt_r17_ord", type = "series", name = "Order Show", videos = videos)

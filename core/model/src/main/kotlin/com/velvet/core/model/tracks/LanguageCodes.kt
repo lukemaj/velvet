@@ -170,6 +170,186 @@ object LanguageCodes {
         return null
     }
 
+    /**
+     * Derives an original language from metadata country values only when every listed country
+     * unambiguously maps to the same single language (e.g. "Japan" -> "ja", "USA, UK" -> "en").
+     * Multilingual countries (Canada, Switzerland, Belgium, India, Hong Kong) and mixed
+     * co-productions ("Japan, USA") return null rather than guessing.
+     */
+    fun languageFromCountry(raw: String?): String? =
+        raw?.takeIf { it.isNotBlank() }?.let { languageFromCountries(listOf(it)) }
+
+    private fun isCountryPlaceholder(raw: String, start: Int, end: Int): Boolean {
+        var a = start; var b = end
+        while (a < b && isWs(raw[a])) a++
+        while (b > a && isWs(raw[b - 1])) b--
+        if (a >= b) return true
+        val compact = buildString(b - a) {
+            for (i in a until b) {
+                val c = raw[i]
+                if (!isWs(c)) append(if (c in 'A'..'Z') (c.code + 32).toChar() else c.lowercaseChar())
+            }
+        }
+        return compact == "n/a" || compact == "n.a." || compact == "n.a" ||
+            compact == "unknown" || compact == "none" || compact == "notavailable" ||
+            compact == "-" || compact == "--" || compact == "null"
+    }
+
+    private fun isSlashPlaceholder(raw: String, segStart: Int, slashIdx: Int, segEnd: Int): Boolean {
+        // Check that before '/' (within [segStart, slashIdx)) the only non-whitespace char is 'n'/'N'.
+        var i = segStart
+        while (i < slashIdx && isWs(raw[i])) i++
+        if (i >= slashIdx || (raw[i] != 'n' && raw[i] != 'N')) return false
+        i++
+        while (i < slashIdx && isWs(raw[i])) i++
+        if (i != slashIdx) return false
+        // Check that after '/' (up to segEnd or the next '/') the only non-whitespace char is 'a'/'A'.
+        var j = slashIdx + 1
+        while (j < segEnd && isWs(raw[j])) j++
+        if (j >= segEnd || (raw[j] != 'a' && raw[j] != 'A')) return false
+        j++
+        while (j < segEnd && isWs(raw[j])) j++
+        return j == segEnd || raw[j] == '/'
+    }
+
+    private fun countryTokens(rawValues: List<String>): List<String> {
+        if (rawValues.isEmpty()) return emptyList()
+        val tokens = ArrayList<String>(rawValues.size)
+        for (raw in rawValues) {
+            var pos = 0; val n = raw.length
+            while (pos < n) {
+                var end = pos
+                while (end < n && raw[end] != ',' && raw[end] != ';' && raw[end] != '&' && raw[end] != '|') end++
+                if (!isCountryPlaceholder(raw, pos, end)) {
+                    var subPos = pos
+                    while (subPos < end) {
+                        var subEnd = subPos
+                        while (subEnd < end) {
+                            if (raw[subEnd] == '/') {
+                                if (isSlashPlaceholder(raw, subPos, subEnd, end)) {
+                                    subEnd++
+                                    continue
+                                }
+                                break
+                            }
+                            subEnd++
+                        }
+                        if (!isCountryPlaceholder(raw, subPos, subEnd)) {
+                            normalizeCountryToken(raw, subPos, subEnd)?.let { tokens += it }
+                        }
+                        subPos = subEnd + 1
+                    }
+                }
+                pos = end + 1
+            }
+        }
+        return tokens
+    }
+
+    /** True when [rawValues] contain at least one non-placeholder country entry. */
+    fun hasCountryMetadata(rawValues: List<String>): Boolean = countryTokens(rawValues).isNotEmpty()
+
+    /**
+     * Commutative, associative join over country fallback evidence `(present, language)`:
+     * absent `(false, null)` is identity, ambiguous `(true, null)` absorbs, and two disagreeing
+     * languages yield ambiguous `(true, null)`.
+     */
+    fun mergeCountryEvidence(
+        aPresent: Boolean,
+        aLang: String?,
+        bPresent: Boolean,
+        bLang: String?,
+    ): Pair<Boolean, String?> {
+        val normA = normalizeMetadata(aLang)
+        val normB = normalizeMetadata(bLang)
+        val hasA = aPresent || normA != null
+        val hasB = bPresent || normB != null
+        if (!hasA) return hasB to normB
+        if (!hasB) return true to normA
+        if (normA == null || normB == null) return true to null
+        return true to if (normA == normB) normA else null
+    }
+
+    fun languageFromCountries(rawValues: List<String>): String? {
+        val tokens = countryTokens(rawValues)
+        if (tokens.isEmpty()) return null
+        var resolved: String? = null
+        for (token in tokens) {
+            val lang = staticCountryLanguage(token) ?: return null
+            if (resolved == null) resolved = lang else if (resolved != lang) return null
+        }
+        return resolved
+    }
+
+    private fun normalizeCountryToken(raw: String, start: Int, end: Int): String? {
+        var a = start; var b = end
+        while (a < b && isWs(raw[a])) a++
+        while (b > a && isWs(raw[b - 1])) b--
+        if (a >= b) return null
+        val sb = StringBuilder(b - a)
+        var prevSpace = false
+        for (i in a until b) {
+            val c = raw[i]
+            if (c == '.') continue
+            if (isWs(c)) {
+                if (!prevSpace && sb.isNotEmpty()) { sb.append(' '); prevSpace = true }
+            } else {
+                sb.append(if (c in 'A'..'Z') (c.code + 32).toChar() else c.lowercaseChar())
+                prevSpace = false
+            }
+        }
+        while (sb.isNotEmpty() && sb[sb.length - 1] == ' ') sb.setLength(sb.length - 1)
+        return sb.takeIf { it.isNotEmpty() }?.toString()
+    }
+
+    private fun staticCountryLanguage(country: String): String? = when (country) {
+        "japan", "jp" -> "ja"
+        "south korea", "north korea", "korea", "republic of korea", "kr", "kp" -> "ko"
+        "france", "fr" -> "fr"
+        "germany", "west germany", "east germany", "austria", "de", "at" -> "de"
+        "italy", "it" -> "it"
+        "mexico", "argentina", "colombia", "chile", "uruguay", "venezuela",
+        "cuba", "costa rica", "panama", "dominican republic",
+        "guatemala", "honduras", "el salvador", "nicaragua",
+        "mx", "ar", "co", "cl", "uy", "ve", "cu", "cr", "pa", "do", "gt", "hn", "sv", "ni" -> "es"
+        "brazil", "portugal", "br", "pt" -> "pt"
+        "poland", "pl" -> "pl"
+        "netherlands", "the netherlands", "holland", "nl" -> "nl"
+        "sweden", "se" -> "sv"
+        "norway", "no" -> "no"
+        "denmark", "dk" -> "da"
+        "iceland", "is" -> "is"
+        "russia", "russian federation", "ru" -> "ru"
+        "turkey", "türkiye", "turkiye", "tr" -> "tr"
+        "greece", "gr" -> "el"
+        "czech republic", "czechia", "cz" -> "cs"
+        "slovakia", "sk" -> "sk"
+        "hungary", "hu" -> "hu"
+        "romania", "ro" -> "ro"
+        "bulgaria", "bg" -> "bg"
+        "croatia", "hr" -> "hr"
+        "serbia", "rs" -> "sr"
+        "slovenia", "si" -> "sl"
+        "estonia", "ee" -> "et"
+        "latvia", "lv" -> "lv"
+        "lithuania", "lt" -> "lt"
+        "iran", "ir" -> "fa"
+        "thailand", "th" -> "th"
+        "vietnam", "viet nam", "vn" -> "vi"
+        "indonesia", "id" -> "id"
+        "egypt", "saudi arabia", "jordan", "kuwait", "qatar",
+        "eg", "sa", "jo", "kw", "qa" -> "ar"
+        "armenia", "am" -> "hy"
+        "albania", "al" -> "sq"
+        "mongolia", "mn" -> "mn"
+        "cambodia", "kh" -> "km"
+        "bangladesh", "bd" -> "bn"
+        "united states", "united states of america", "usa", "us",
+        "united kingdom", "uk", "great britain", "england", "gb",
+        "australia", "au" -> "en"
+        else -> null
+    }
+
     fun fullTag(tag: String?): String? = parse(tag)?.full()
 
     enum class Match { EXACT, COMPATIBLE, NONE }

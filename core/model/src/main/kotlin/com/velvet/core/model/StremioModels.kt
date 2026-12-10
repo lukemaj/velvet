@@ -69,8 +69,37 @@ data class MdbListRatings(
     val metacritic: Int? = null,
     val fetchedAtMs: Long? = null,
     val originalLanguage: String? = null,
+    val countryLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
 ) {
-    val isEmpty: Boolean get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null
+    val isEmpty: Boolean get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null && countryLanguage == null && !countryMetadataPresent
+}
+
+@Serializable
+data class CatalogLanguageEvidence(
+    val originalLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
+    val countryLanguage: String? = null,
+    val fetchedAtMs: Long = 0L,
+    val fromCache: Boolean = false,
+    val fetchSeq: Long = 0L,
+    val fetchEpoch: Long = 0L,
+) {
+    fun isNotOlderThan(prior: CatalogLanguageEvidence): Boolean =
+        when {
+            fetchedAtMs != prior.fetchedAtMs -> fetchedAtMs > prior.fetchedAtMs
+            fetchSeq != 0L && prior.fetchSeq != 0L && fetchEpoch == prior.fetchEpoch && fetchSeq != prior.fetchSeq ->
+                fetchSeq > prior.fetchSeq
+            fromCache != prior.fromCache -> !fromCache
+            else -> true
+        }
+
+    companion object {
+        private val seqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+        private val processEpoch: Long = java.util.UUID.randomUUID().mostSignificantBits.let { if (it == 0L) 1L else it }
+        fun nextFetchSeq(): Long = seqCounter.incrementAndGet()
+        fun currentProcessEpoch(): Long = processEpoch
+    }
 }
 
 @Serializable
@@ -90,8 +119,120 @@ data class MetaPreview(
     val mdbListRatings: MdbListRatings? = null,
     val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
+    val countryLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
+    val languageSources: Map<String, CatalogLanguageEvidence> = emptyMap(),
 ) {
+    val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
+
+    fun withCatalogFreshness(
+        fetchedAtMs: Long,
+        fromCache: Boolean,
+        fallbackSourceKey: String? = null,
+    ): MetaPreview {
+        val updatedSources = when {
+            languageSources.isNotEmpty() -> languageSources.mapValues { (_, ev) ->
+                ev.copy(fetchedAtMs = fetchedAtMs, fromCache = fromCache)
+            }
+            fallbackSourceKey != null -> mapOf(
+                fallbackSourceKey to CatalogLanguageEvidence(
+                    originalLanguage = originalLanguage,
+                    countryMetadataPresent = countryMetadataPresent,
+                    countryLanguage = countryLanguage,
+                    fetchedAtMs = fetchedAtMs,
+                    fromCache = fromCache,
+                ),
+            )
+            else -> return this
+        }
+        return if (updatedSources == languageSources) this else copy(languageSources = updatedSources)
+    }
+
+    /**
+     * Merges language, country fallback, and MDBList evidence from [incoming] without changing display fields.
+     * When catalog provenance is recorded in [languageSources], a fresh entry from the same catalog source
+     * replaces its own superseded entry only if it is at least as fresh (an older cached replay never overwrites
+     * newer live evidence), while distinct sources combine commutatively via
+     * [com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence]. Source-less previews combine
+     * commutatively.
+     */
+    fun mergeLanguageMetadata(incoming: MetaPreview): MetaPreview {
+        val mdb = mdbListRatings ?: incoming.mdbListRatings
+        if (languageSources.isEmpty() && incoming.languageSources.isEmpty()) {
+            val lang = originalLanguage ?: incoming.originalLanguage
+            val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+                countryMetadataPresent, countryLanguage, incoming.countryMetadataPresent, incoming.countryLanguage,
+            )
+            return if (
+                lang == originalLanguage &&
+                country == countryLanguage &&
+                countryPresent == countryMetadataPresent &&
+                mdb == mdbListRatings
+            ) {
+                this
+            } else {
+                copy(originalLanguage = lang, countryLanguage = country, countryMetadataPresent = countryPresent, mdbListRatings = mdb)
+            }
+        }
+        val combined = LinkedHashMap<String, CatalogLanguageEvidence>(languageSources.size + incoming.languageSources.size + 1)
+        if (languageSources.isNotEmpty()) {
+            combined.putAll(languageSources)
+        } else if (originalLanguage != null || countryMetadataPresent || countryLanguage != null) {
+            combined[""] = CatalogLanguageEvidence(originalLanguage, countryMetadataPresent, countryLanguage)
+        }
+        if (incoming.languageSources.isNotEmpty()) {
+            for ((key, incomingEv) in incoming.languageSources) {
+                val priorEv = combined[key]
+                if (priorEv == null || incomingEv.isNotOlderThan(priorEv)) {
+                    combined[key] = incomingEv
+                }
+            }
+        } else if (incoming.originalLanguage != null || incoming.countryMetadataPresent || incoming.countryLanguage != null) {
+            val prevAnon = combined[""]
+            val mergedAnonLang = prevAnon?.originalLanguage ?: incoming.originalLanguage
+            val (mergedAnonPresent, mergedAnonCountry) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+                prevAnon?.countryMetadataPresent == true,
+                prevAnon?.countryLanguage,
+                incoming.countryMetadataPresent,
+                incoming.countryLanguage,
+            )
+            combined[""] = CatalogLanguageEvidence(mergedAnonLang, mergedAnonPresent, mergedAnonCountry)
+        }
+        val lang = combined.values.firstNotNullOfOrNull { it.originalLanguage }
+        var countryPresent = false
+        var country: String? = null
+        for (ev in combined.values) {
+            val (p, c) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+                countryPresent, country, ev.countryMetadataPresent, ev.countryLanguage,
+            )
+            countryPresent = p
+            country = c
+        }
+        return if (
+            lang == originalLanguage &&
+            country == countryLanguage &&
+            countryPresent == countryMetadataPresent &&
+            combined == languageSources &&
+            mdb == mdbListRatings
+        ) {
+            this
+        } else {
+            copy(
+                originalLanguage = lang,
+                countryLanguage = country,
+                countryMetadataPresent = countryPresent,
+                languageSources = combined,
+                mdbListRatings = mdb,
+            )
+        }
+    }
+
     override fun toString(): String = "MetaPreview(id=${TelemetryRedactor.hashToken(id)}, type=$type, posterShape=$posterShape)"
+
+    companion object {
+        fun catalogSourceKey(addonId: String, transportUrl: String, type: String, catalogId: String): String =
+            "$addonId|${TelemetryRedactor.hashToken(transportUrl.trim())}|$type|$catalogId"
+    }
 }
 
 @Serializable
@@ -135,10 +276,38 @@ data class MetaItem(
     val writers: List<String> = emptyList(),
     val videos: List<VideoEpisode> = emptyList(),
     val behaviorHints: MetaBehaviorHints = MetaBehaviorHints(),
+    val countryLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
+    val languageLookupPending: Boolean = false,
 ) {
+    val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
+
+    /**
+     * Merges language, country fallback, and MDBList evidence from [incoming] without changing display fields.
+     * Country evidence combines commutatively via [com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence].
+     */
+    fun mergeLanguageMetadata(incoming: MetaItem): MetaItem {
+        val lang = originalLanguage ?: incoming.originalLanguage
+        val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+            countryMetadataPresent, countryLanguage, incoming.countryMetadataPresent, incoming.countryLanguage,
+        )
+        val mdb = mdbListRatings ?: incoming.mdbListRatings
+        return if (
+            lang == originalLanguage &&
+            country == countryLanguage &&
+            countryPresent == countryMetadataPresent &&
+            mdb == mdbListRatings
+        ) {
+            this
+        } else {
+            copy(originalLanguage = lang, countryLanguage = country, countryMetadataPresent = countryPresent, mdbListRatings = mdb)
+        }
+    }
+
     fun toPreview(): MetaPreview = MetaPreview(
         id, type, name, poster, posterShape, background, logo, description, releaseInfo,
-        imdbRating, traktRating, traktVotes, mdbListRatings, originalLanguage, genres,
+        imdbRating, traktRating, traktVotes, mdbListRatings, originalLanguage, genres, countryLanguage,
+        countryMetadataPresent,
     )
     override fun toString(): String = "MetaItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, videoCount=${videos.size})"
 }

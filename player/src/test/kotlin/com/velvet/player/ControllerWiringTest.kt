@@ -1151,4 +1151,114 @@ class ControllerWiringTest {
         controller.playerListenerForTest.onPlayerError(varintError)
         assertEquals("third crash exceeds 2-attempt cap", "ERROR", controller.uiState.value.status)
     }
+
+    @Test
+    fun updateOriginalLanguageSwitchesAudioAndSubtitlesUnlessUserPickedAudio() {
+        fun audioGroup(lang: String, label: String, selected: Boolean, isDefault: Boolean = false) = Tracks.Group(
+            TrackGroup(
+                Format.Builder()
+                    .setSampleMimeType(MimeTypes.AUDIO_AAC)
+                    .setLanguage(lang)
+                    .setLabel(label)
+                    .setChannelCount(2)
+                    .setSelectionFlags(if (isDefault) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build(),
+            ),
+            false,
+            intArrayOf(C.FORMAT_HANDLED),
+            booleanArrayOf(selected),
+        )
+        val enGroup = audioGroup("en", "English", selected = true, isDefault = true)
+        val jaGroup = audioGroup("ja", "Japanese", selected = false)
+        val enSubGroup = textGroup("en", selected = false)
+        val tracks = Tracks(listOf(enGroup, jaGroup, enSubGroup))
+        val prefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "en")
+
+        // 1. Cold start (originalLanguage = null) selects English + subs off; late "ja" switches to Japanese + English subs.
+        started(request(id = "late_lang", telemetry = true).copy(trackPreferences = prefs, originalLanguage = null))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull(controller.uiState.value.tracks.selectedTextTrack)
+
+        controller.updateOriginalLanguage("ja")
+        assertEquals("ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("en", controller.uiState.value.tracks.selectedTextTrack?.candidate?.language)
+        val selectorParams = controller.trackSelectorForTest!!.parameters
+        assertEquals(jaGroup.mediaTrackGroup, selectorParams.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }?.mediaTrackGroup)
+        assertEquals(enSubGroup.mediaTrackGroup, selectorParams.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_TEXT }?.mediaTrackGroup)
+
+        // 2. User manually selects English in-session -> late "ja" must NOT override user's pick.
+        started(request(id = "late_lang_manual").copy(trackPreferences = prefs, originalLanguage = null))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        controller.selectAudioTrack(TrackRef(0, 0))
+        controller.updateOriginalLanguage("ja")
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals(enGroup.mediaTrackGroup, controller.trackSelectorForTest!!.parameters.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }?.mediaTrackGroup)
+
+        // 3. Remembered audio pick from prior session -> late "ja" must NOT override.
+        val rememberedEn = AudioMemory(language = "en", codec = MimeTypes.AUDIO_AAC, channelCount = 2, label = "English", role = AudioRole.STANDARD, ordinal = 0)
+        started(request(id = "late_lang_mem").copy(trackPreferences = prefs, titleTrackMemory = TitleTrackMemory(audio = rememberedEn), originalLanguage = null))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        controller.updateOriginalLanguage("ja")
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // 4. Remembered subtitle-only choice (no audio pick) -> late "ja" switches audio while preserving SubtitleMemory.Off.
+        started(request(id = "late_lang_submem").copy(trackPreferences = prefs, titleTrackMemory = TitleTrackMemory(subtitle = SubtitleMemory.Off), originalLanguage = null))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        controller.updateOriginalLanguage("ja")
+        assertEquals("ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull("remembered SubtitleMemory.Off must stay off", controller.uiState.value.tracks.selectedTextTrack)
+
+        // 5. Late "ja" arriving BEFORE first onTracksChanged applies immediately on first track announcement.
+        started(request(id = "late_lang_before_tracks").copy(trackPreferences = prefs, originalLanguage = null))
+        controller.updateOriginalLanguage("ja")
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("en", controller.uiState.value.tracks.selectedTextTrack?.candidate?.language)
+
+        // 6. Same-player recovery announces Tracks.EMPTY, late "ja" arrives while tracks are empty,
+        // then non-empty tracks return -> pending reselection must switch audio to "ja" + "en" subs.
+        started(request(id = "late_lang_during_recovery").copy(trackPreferences = prefs, originalLanguage = null))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        controller.playerListenerForTest.onTracksChanged(Tracks.EMPTY)
+        controller.updateOriginalLanguage("ja")
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("en", controller.uiState.value.tracks.selectedTextTrack?.candidate?.language)
+        assertEquals(jaGroup.mediaTrackGroup, controller.trackSelectorForTest!!.parameters.overrides.values.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }?.mediaTrackGroup)
+
+        // 7. Known fallback language ("ja") corrected later by explicit language ("en") switches audio to "en" + subs off.
+        started(request(id = "late_lang_correction").copy(trackPreferences = prefs, originalLanguage = "ja"))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        controller.updateOriginalLanguage("en")
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull(controller.uiState.value.tracks.selectedTextTrack)
+
+        // 8. Inferred fallback ("ja") invalidated later (updateOriginalLanguage(null), e.g. co-production meta)
+        // switches audio back to preferred "en" + subs off, both live and across Tracks.EMPTY recovery,
+        // while preserving an explicit viewer pick.
+        started(request(id = "late_lang_cleared").copy(trackPreferences = prefs, originalLanguage = "ja"))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        controller.updateOriginalLanguage(null)
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull(controller.uiState.value.tracks.selectedTextTrack)
+
+        started(request(id = "late_lang_cleared_recovery").copy(trackPreferences = prefs, originalLanguage = "ja"))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        controller.playerListenerForTest.onTracksChanged(Tracks.EMPTY)
+        controller.updateOriginalLanguage(null)
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        assertEquals("en", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull(controller.uiState.value.tracks.selectedTextTrack)
+
+        started(request(id = "late_lang_cleared_manual").copy(trackPreferences = prefs, originalLanguage = "ja"))
+        controller.playerListenerForTest.onTracksChanged(tracks)
+        controller.selectAudioTrack(TrackRef(1, 0))
+        controller.updateOriginalLanguage(null)
+        assertEquals("manual ja pick must survive fallback invalidation", "ja", controller.uiState.value.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+    }
 }

@@ -195,10 +195,13 @@ internal class Fixture(
 
     /** Added to every title name the addons answer with, as another account's addons may describe a title differently. */
     var metaVariant = ""
+    var metaTransform: (suspend (MetaItem) -> MetaItem)? = null
+    val metaUpdates = kotlinx.coroutines.flow.MutableSharedFlow<com.velvet.core.data.MetaUpdate>(extraBufferCapacity = 8)
 
     /** When set, the account also has this catalog, from an addon that calls a series a "show". */
     var showCatalog: CatalogRef? = null
     val showCatalogItems = listOf(MetaPreview(id = "tt7700001", type = "show", name = "Fixture Show"))
+    var catalogPageOverride: ((CatalogRef) -> CatalogPage?)? = null
 
     /** When set, the only type word the account's addons answer to, as an addon does that declares "show" and not "series". */
     var addonsWord: String? = null
@@ -248,12 +251,17 @@ internal class Fixture(
             }
         }
         override val meta: MetaRepository = object : MetaRepository {
+            override fun observeMetaUpdates(): Flow<com.velvet.core.data.MetaUpdate> = metaUpdates
+
             override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? {
                 metaAskedWith += type
                 if (noDetails || (addonsWord != null && type != addonsWord)) return null
                 val variant = metaVariant
                 metaGate?.await()
-                return fake.meta.getMeta(type, id, forceRefresh)?.let { it.copy(name = it.name + variant) }
+                return fake.meta.getMeta(type, id, forceRefresh)?.let {
+                    val base = it.copy(name = it.name + variant)
+                    metaTransform?.invoke(base) ?: base
+                }
             }
 
             override suspend fun getTraktRating(type: String, id: String): com.velvet.core.model.TraktRating? =
@@ -290,7 +298,8 @@ internal class Fixture(
                 }
 
             override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage =
-                if (ref == showCatalog) CatalogPage(ref, showCatalogItems) else fake.catalogs.loadCatalogPage(ref, extra, forceRefresh)
+                catalogPageOverride?.invoke(ref)
+                    ?: if (ref == showCatalog) CatalogPage(ref, showCatalogItems) else fake.catalogs.loadCatalogPage(ref, extra, forceRefresh)
         }
     }
 

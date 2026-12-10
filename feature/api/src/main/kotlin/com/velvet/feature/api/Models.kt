@@ -47,6 +47,18 @@ private fun formatTenPointRating(value: Double): String? =
 
 enum class LogoStyle { Serif, Condensed, Wide, Spaced, Geometric }
 
+/** Resolved original language together with whether it came from an inferred country fallback. */
+sealed interface OriginalLanguage {
+    val code: String?
+    val inferred: Boolean get() = this is Inferred
+
+    data object Unknown : OriginalLanguage {
+        override val code: String? get() = null
+    }
+    data class Explicit(override val code: String) : OriginalLanguage
+    data class Inferred(override val code: String) : OriginalLanguage
+}
+
 data class Title(
     val id: String,
     val name: String,
@@ -65,6 +77,7 @@ data class Title(
     val backdrop: String? = null,
     val logoUrl: String? = null,
     val logoStyle: LogoStyle = LogoStyle.Serif,
+    val originalLanguageInferred: Boolean = false,
 ) {
     fun metaLine(tail: String?): String =
         (listOf(kind.label) + genres + listOfNotNull(tail?.takeIf { it.isNotBlank() })).joinToString(" · ")

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.2] - 2026-12-10
+
+### Changed
+
+- Original-language audio selection: unambiguous country fallback and live switch on late metadata arrival (#51)
+
 ## [0.6.1] - 2026-12-10
 
 ### Changed

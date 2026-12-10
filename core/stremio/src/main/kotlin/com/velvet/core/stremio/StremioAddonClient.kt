@@ -8,6 +8,8 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,18 +39,29 @@ class StremioAddonClient(
         catalogId: String,
         extra: Map<String, String> = emptyMap(),
         timeoutMs: Long = defaultTimeoutMs,
-    ): List<MetaPreview> =
-        getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
-            .arr("metas")?.mapNotNull { (it as? JsonObject)?.let(::parseMetaPreview) }.orEmpty()
+        clockMs: () -> Long = System::currentTimeMillis,
+        onFetched: ((fetchedAtMs: Long, fetchSeq: Long) -> Unit)? = null,
+    ): List<MetaPreview> {
+        val sourceKey = MetaPreview.catalogSourceKey(addon.manifest.id, addon.transportUrl, type, catalogId)
+        val obj = getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
+        val fetchedAtMs = clockMs()
+        val fetchSeq = CatalogLanguageEvidence.nextFetchSeq()
+        val fetchEpoch = CatalogLanguageEvidence.currentProcessEpoch()
+        onFetched?.invoke(fetchedAtMs, fetchSeq)
+        return obj.arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs, fetchSeq, fetchEpoch) } }.orEmpty()
+    }
 
     suspend fun fetchMeta(
         addon: AddonDescriptor,
         type: String,
         id: String,
         timeoutMs: Long = defaultTimeoutMs,
-    ): MetaItem? =
-        getJsonObject(buildResourceUrl(addon.baseUrl(), "meta", type, id, emptyMap()), timeoutMs)
+    ): MetaItem? {
+        val body = executeGet(buildResourceUrl(addon.baseUrl(), "meta", type, id, emptyMap()), timeoutMs)
+        if (body.isBlank()) return null
+        return json.parseObjectOrThrow(body) { StremioAddonException("invalid_json", cause = it) }
             .obj("meta")?.let(::parseMetaItem)
+    }
 
     suspend fun fetchStreams(
         addon: AddonDescriptor,
@@ -100,35 +113,175 @@ class StremioAddonClient(
 
     /**
      * Queries eligible meta addons concurrently and returns the first non-null [MetaItem] in addon
-     * priority order, cancelling slower lower-priority requests immediately once a higher-priority
-     * addon succeeds.
+     * priority order, merging language/country evidence from any already-completed lower-priority
+     * response with the same id and normalized media type. When [lateScope] and [onLateMeta] are
+     * provided and the initial hit has no explicit original language, slower lower-priority addon
+     * responses continue on [lateScope] without delaying return and invoke [onLateMeta] if they
+     * add explicit language or change country evidence; otherwise slower requests cancel immediately.
      */
     suspend fun fetchMetaParallel(
         addons: List<AddonDescriptor>,
         type: String,
         id: String,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
-    ): MetaItem? = supervisorScope {
+        lateScope: CoroutineScope? = null,
+        onLateStart: (() -> Unit)? = null,
+        onLateMeta: (suspend (MetaItem) -> Unit)? = null,
+        onLateComplete: (suspend (allPersisted: Boolean) -> Unit)? = null,
+    ): MetaItem? {
         val eligible = eligibleFor(addons, "meta", type, id)
-        if (eligible.isEmpty()) return@supervisorScope null
-        val jobs = eligible.map { (addon, addonType) ->
-            async(Dispatchers.IO) {
-                runCatching { fetchMeta(addon, addonType, id, perAddonTimeoutMs) }.getOrNull()
+        if (eligible.isEmpty()) return null
+        if (lateScope == null || onLateMeta == null) {
+            return supervisorScope {
+                runMetaParallel(
+                    this, eligible, type, id, perAddonTimeoutMs,
+                    lateScope = null, onLateStart = null, onLateMeta = null, onLateComplete = null,
+                )
             }
         }
-        try {
-            for (i in jobs.indices) {
-                val hit = jobs[i].await()
-                if (hit != null) {
-                    for (j in i + 1 until jobs.size) jobs[j].cancel()
-                    return@supervisorScope hit
+        return runMetaParallel(
+            lateScope, eligible, type, id, perAddonTimeoutMs,
+            lateScope = lateScope, onLateStart = onLateStart, onLateMeta = onLateMeta, onLateComplete = onLateComplete,
+        )
+    }
+
+    private sealed interface MetaFetchOutcome {
+        data class Hit(val item: MetaItem) : MetaFetchOutcome
+        data object Absent : MetaFetchOutcome
+        data object TransientFailure : MetaFetchOutcome
+    }
+
+    private suspend fun runMetaParallel(
+        launchScope: CoroutineScope,
+        eligible: List<Pair<AddonDescriptor, String>>,
+        requestedType: String,
+        id: String,
+        perAddonTimeoutMs: Long,
+        lateScope: CoroutineScope?,
+        onLateStart: (() -> Unit)?,
+        onLateMeta: (suspend (MetaItem) -> Unit)?,
+        onLateComplete: (suspend (allPersisted: Boolean) -> Unit)?,
+    ): MetaItem? {
+        val jobs = eligible.map { (addon, addonType) ->
+            launchScope.async(Dispatchers.IO) {
+                try {
+                    val item = fetchMeta(addon, addonType, id, perAddonTimeoutMs)
+                        ?.takeIf { matchesRequestedMeta(requestedType, id, it) }
+                    if (item != null) MetaFetchOutcome.Hit(item) else MetaFetchOutcome.Absent
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: StremioAddonException) {
+                    val status = e.httpStatus
+                    val transient = e.timedOut || status == null || status == 408 || status == 429 || status >= 500
+                    if (transient) MetaFetchOutcome.TransientFailure else MetaFetchOutcome.Absent
+                } catch (_: Throwable) {
+                    MetaFetchOutcome.TransientFailure
                 }
             }
-            null
+        }
+        var handedOff = false
+        var anyTransientFailure = false
+        try {
+            for (i in jobs.indices) {
+                val outcome = jobs[i].await()
+                if (outcome is MetaFetchOutcome.TransientFailure) {
+                    anyTransientFailure = true
+                    continue
+                }
+                if (outcome is MetaFetchOutcome.Hit) {
+                    var merged: MetaItem = outcome.item
+                    val pending = mutableListOf<Deferred<MetaFetchOutcome>>()
+                    for (j in i + 1 until jobs.size) {
+                        if (jobs[j].isCompleted && !jobs[j].isCancelled) {
+                            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                            when (val other = runCatching { jobs[j].getCompleted() }.getOrNull()) {
+                                is MetaFetchOutcome.Hit -> if (matchesSameMeta(merged, other.item)) {
+                                    merged = merged.mergeLanguageMetadata(other.item)
+                                }
+                                is MetaFetchOutcome.TransientFailure -> anyTransientFailure = true
+                                MetaFetchOutcome.Absent, null -> Unit
+                            }
+                        } else if (lateScope != null && onLateMeta != null && merged.originalLanguage == null) {
+                            pending.add(jobs[j])
+                        } else {
+                            jobs[j].cancel()
+                        }
+                    }
+                    if (lateScope != null && onLateMeta != null && merged.originalLanguage == null && (pending.isNotEmpty() || anyTransientFailure)) {
+                        handedOff = true
+                        onLateStart?.invoke()
+                        val baseline = merged
+                        val mergeMutex = Mutex()
+                        var latest = baseline
+                        val anyPersistFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val anyLateTransient = java.util.concurrent.atomic.AtomicBoolean(anyTransientFailure)
+                        lateScope.launch(Dispatchers.IO) {
+                            val watchers = pending.map { job ->
+                                launch {
+                                    val otherOutcome = try {
+                                        job.await()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        MetaFetchOutcome.TransientFailure
+                                    }
+                                    if (otherOutcome is MetaFetchOutcome.TransientFailure) {
+                                        anyLateTransient.set(true)
+                                        return@launch
+                                    }
+                                    val other = (otherOutcome as? MetaFetchOutcome.Hit)?.item ?: return@launch
+                                    if (!matchesSameMeta(baseline, other)) return@launch
+                                    val updated = mergeMutex.withLock {
+                                        if (latest.originalLanguage != null && !anyPersistFailed.get()) return@withLock null
+                                        val next = latest.mergeLanguageMetadata(other)
+                                        if (next == latest) null else {
+                                            latest = next
+                                            next
+                                        }
+                                    }
+                                    if (updated != null) {
+                                        val persisted = try {
+                                            onLateMeta(updated)
+                                            true
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Throwable) {
+                                            anyPersistFailed.set(true)
+                                            false
+                                        }
+                                        if (persisted && updated.originalLanguage != null) {
+                                            pending.forEach { it.cancel() }
+                                        }
+                                    }
+                                }
+                            }
+                            watchers.joinAll()
+                            val hasExplicit = mergeMutex.withLock { latest.originalLanguage != null }
+                            val completedCleanly = !anyPersistFailed.get() && (hasExplicit || !anyLateTransient.get())
+                            try {
+                                onLateComplete?.invoke(completedCleanly)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    } else {
+                        pending.forEach { it.cancel() }
+                    }
+                    return merged
+                }
+            }
+            return null
         } finally {
-            jobs.forEach { it.cancel() }
+            if (!handedOff) jobs.forEach { it.cancel() }
         }
     }
+
+    private fun matchesRequestedMeta(requestedType: String, requestedId: String, candidate: MetaItem): Boolean =
+        candidate.id == requestedId && WatchlistKey.normalizeType(candidate.type) == WatchlistKey.normalizeType(requestedType)
+
+    private fun matchesSameMeta(primary: MetaItem, other: MetaItem): Boolean =
+        other.id == primary.id && WatchlistKey.normalizeType(other.type) == WatchlistKey.normalizeType(primary.type)
 
     suspend fun fetchStreamsParallel(
         addons: List<AddonDescriptor>,
@@ -178,6 +331,7 @@ class StremioAddonClient(
         query: String,
         typeFilter: String? = null,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
+        clockMs: () -> Long = System::currentTimeMillis,
     ): Flow<List<MetaPreview>> = channelFlow {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@channelFlow
@@ -189,7 +343,7 @@ class StremioAddonClient(
         targets.forEachIndexed { position, (addon, catalog) ->
             launch(Dispatchers.IO) {
                 val items = try {
-                    fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
+                    fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs, clockMs = clockMs)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -201,7 +355,12 @@ class StremioAddonClient(
                 try {
                     answered[position] = items
                     val seen = LinkedHashMap<String, MetaPreview>()
-                    for (batch in answered) batch?.forEach { seen.putIfAbsent("${it.type}:${it.id}", it) }
+                    for (batch in answered) {
+                        batch?.forEach { item ->
+                            val key = "${item.type}:${item.id}"
+                            seen[key] = seen[key]?.mergeLanguageMetadata(item) ?: item
+                        }
+                    }
                     send(seen.values.toList())
                 } finally {
                     lock.unlock()
@@ -215,6 +374,7 @@ class StremioAddonClient(
         query: String,
         typeFilter: String? = null,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
+        clockMs: () -> Long = System::currentTimeMillis,
     ): AddonFanOutResult<MetaPreview> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return AddonFanOutResult(emptyList())
@@ -224,10 +384,13 @@ class StremioAddonClient(
                 .map { addon to it }
         }
         val raw = fanOut(targets) { (addon, catalog) ->
-            addon.manifest.id to fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
+            addon.manifest.id to fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs, clockMs = clockMs)
         }
         val seen = LinkedHashMap<String, MetaPreview>(raw.items.size)
-        for (meta in raw.items) seen.putIfAbsent("${meta.type}:${meta.id}", meta)
+        for (meta in raw.items) {
+            val key = "${meta.type}:${meta.id}"
+            seen[key] = seen[key]?.mergeLanguageMetadata(meta) ?: meta
+        }
         return AddonFanOutResult(items = seen.values.toList(), failures = raw.failures)
     }
 
@@ -360,16 +523,33 @@ class StremioAddonClient(
         return ManifestCatalog(type = type, id = id, name = obj.str("name"), extra = extras)
     }
 
-    private fun parseMetaPreview(obj: JsonObject): MetaPreview? {
+    private fun parseMetaPreview(obj: JsonObject, sourceKey: String, fetchedAtMs: Long, fetchSeq: Long, fetchEpoch: Long): MetaPreview? {
         val id = obj.str("id") ?: return null
         val type = obj.str("type") ?: return null
+        val explicitLang = obj.explicitOriginalLanguage()
+        val countries = countryValues(obj["country"]) + countryValues(obj["countries"])
+        val countryLanguage = LanguageCodes.languageFromCountries(countries)
+        val countryPresent = LanguageCodes.hasCountryMetadata(countries)
         return MetaPreview(
             id = id, type = type, name = obj.str("name") ?: id, poster = obj.str("poster"),
             posterShape = obj.str("posterShape") ?: "poster", background = obj.str("background"),
             logo = obj.str("logo"), description = obj.str("description"),
             releaseInfo = obj.strOrNum("releaseInfo"), imdbRating = obj.strOrNum("imdbRating"),
-            originalLanguage = LanguageCodes.normalizeMetadata(obj.str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(obj.str("language")),
+            originalLanguage = explicitLang,
             genres = obj.stringList("genres"),
+            countryLanguage = countryLanguage,
+            countryMetadataPresent = countryPresent,
+            languageSources = mapOf(
+                sourceKey to CatalogLanguageEvidence(
+                    originalLanguage = explicitLang,
+                    countryMetadataPresent = countryPresent,
+                    countryLanguage = countryLanguage,
+                    fetchedAtMs = fetchedAtMs,
+                    fromCache = false,
+                    fetchSeq = fetchSeq,
+                    fetchEpoch = fetchEpoch,
+                ),
+            ),
         )
     }
 
@@ -384,17 +564,29 @@ class StremioAddonClient(
             }
         }.orEmpty()
         val hints = obj.obj("behaviorHints")
+        val countries = countryValues(obj["country"]) + countryValues(obj["countries"])
         return MetaItem(
             id = id, type = type, name = obj.str("name") ?: id, poster = obj.str("poster"),
             posterShape = obj.str("posterShape") ?: "poster", background = obj.str("background"),
             logo = obj.str("logo"), description = obj.str("description"),
             releaseInfo = obj.strOrNum("releaseInfo"), runtime = obj.strOrNum("runtime"),
             releasedIso = obj.str("released"), imdbRating = obj.strOrNum("imdbRating"),
-            originalLanguage = LanguageCodes.normalizeMetadata(obj.str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(obj.str("language")),
+            originalLanguage = obj.explicitOriginalLanguage(),
             genres = obj.stringList("genres"), cast = obj.stringList("cast").ifEmpty { linkNames(obj, "Cast") },
             directors = obj.stringList("director"), writers = obj.stringList("writer"), videos = videos,
             behaviorHints = MetaBehaviorHints(hints?.str("defaultVideoId"), hints?.bool("hasScheduledVideos") ?: false),
+            countryLanguage = LanguageCodes.languageFromCountries(countries),
+            countryMetadataPresent = LanguageCodes.hasCountryMetadata(countries),
         )
+    }
+
+    private fun JsonObject.explicitOriginalLanguage(): String? =
+        LanguageCodes.normalizeMetadata(str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(str("language"))
+
+    private fun countryValues(el: JsonElement?): List<String> = when (el) {
+        is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let(::listOf).orEmpty()
+        is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+        else -> emptyList()
     }
 
     /** Names from the meta's `links` of [category] (Stremio's newer form of the `cast` list). */

@@ -156,12 +156,25 @@ interface CatalogRepository {
     ): CatalogPage
 }
 
+data class MetaUpdate(
+    val accountUserId: String?,
+    val item: MetaItem,
+    val authoritativeRefresh: Boolean = false,
+)
+
 interface MetaRepository {
     suspend fun getMeta(
         type: String,
         id: String,
         forceRefresh: Boolean = false,
     ): MetaItem?
+
+    /**
+     * Emits session-scoped [MetaUpdate] values when late-arriving metadata (such as a slower
+     * lower-priority addon response) adds explicit original language or changes country evidence
+     * for an already-returned title in the active session.
+     */
+    fun observeMetaUpdates(): Flow<MetaUpdate> = kotlinx.coroutines.flow.emptyFlow()
 
     /**
      * Fetches the Trakt community rating for ([type], [id]) and caches it on the stored
