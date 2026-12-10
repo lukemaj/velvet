@@ -79,7 +79,7 @@ fun Art(
             .allowRgb565(opaque)
             .apply {
                 if (scrim != null) {
-                    transformations(ScrimTransformation(scrim, w, h))
+                    transformations(ScrimTransformation(model, scrim, w, h))
                 }
             }
             .build()
@@ -138,14 +138,15 @@ private class OpaqueSrcPainter(private val image: ImageBitmap) : Painter() {
 }
 
 internal class ScrimTransformation(
+    private val model: String,
     private val scrim: ArtScrim,
     private val fullWidthPx: Int,
     private val fullHeightPx: Int,
 ) : Transformation() {
     override val cacheKey: String = when (scrim) {
-        ArtScrim.Hero -> "scrim:hero:${fullWidthPx}x${fullHeightPx}"
-        is ArtScrim.Details -> "scrim:details:${fullWidthPx}x${fullHeightPx}:${scrim.heightFraction}"
-        is ArtScrim.CardBottom -> "scrim:card:${fullWidthPx}x${fullHeightPx}:${scrim.fromFraction}:${scrim.alpha}"
+        ArtScrim.Hero -> "$model|scrim:hero:${fullWidthPx}x${fullHeightPx}"
+        is ArtScrim.Details -> "$model|scrim:details:${fullWidthPx}x${fullHeightPx}:${scrim.heightFraction}"
+        is ArtScrim.CardBottom -> "$model|scrim:card:${fullWidthPx}x${fullHeightPx}:${scrim.fromFraction}:${scrim.alpha}"
     }
 
     override suspend fun transform(input: Bitmap, size: CoilSize): Bitmap =

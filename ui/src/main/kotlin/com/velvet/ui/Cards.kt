@@ -66,6 +66,8 @@ class CardRowState(initialIndex: Int = 0) {
     internal var initialized by mutableStateOf(false)
     internal var prewarmed = false
     internal val scrollX = Animatable(0f)
+    val currentScrollX: Float get() = scrollX.value
+    internal var slideStartScrollX by mutableFloatStateOf(0f)
     internal var targetScrollX by mutableFloatStateOf(0f)
     internal var settledScrollX by mutableFloatStateOf(0f)
     internal var settledIndex by mutableIntStateOf(initialIndex.coerceAtLeast(0))
@@ -77,6 +79,7 @@ class CardRowState(initialIndex: Int = 0) {
         initialized = false
         prewarmed = false
         scrollX.snapTo(0f)
+        slideStartScrollX = 0f
         targetScrollX = 0f
         settledScrollX = 0f
         settledIndex = clamped
@@ -124,6 +127,7 @@ fun <T> CardRow(
             state.windowStart = 0
             state.windowEnd = -1
             state.scrollX.snapTo(0f)
+            state.slideStartScrollX = 0f
             state.targetScrollX = 0f
             state.settledScrollX = 0f
             state.initialized = true
@@ -134,6 +138,7 @@ fun <T> CardRow(
             val target = (selected * pitch).toFloat().coerceIn(0f, maxScroll)
             if (!state.initialized) {
                 state.scrollX.snapTo(target)
+                state.slideStartScrollX = target
                 state.targetScrollX = target
                 state.settledScrollX = target
                 state.settledIndex = selected
@@ -147,20 +152,31 @@ fun <T> CardRow(
                 }
                 state.initialized = true
             } else {
-                // Ensure the destination's visible items are mounted before sliding;
-                // never dispose off-screen items mid-slide.
+                // Ensure items across both current and destination viewports are mounted before
+                // sliding; snap window on long jumps (e.g. resuming episode 500 of 510) instead of
+                // mounting every intermediate card.
                 val visTarget = visibleRowRange(target, pitch, items.size)
-                if (state.windowEnd < state.windowStart) {
+                val visCurrent = visibleRowRange(state.scrollX.value, pitch, items.size)
+                val longJump = state.windowEnd < state.windowStart ||
+                    visTarget.first > state.windowEnd + ROW_BUFFER_AHEAD ||
+                    visTarget.last < state.windowStart - ROW_BUFFER_BEHIND
+                if (longJump) {
                     state.windowStart = visTarget.first
                     state.windowEnd = visTarget.last
+                    state.scrollX.snapTo(target)
+                    state.slideStartScrollX = target
                 } else {
-                    if (visTarget.first < state.windowStart) state.windowStart = visTarget.first
-                    if (visTarget.last > state.windowEnd) state.windowEnd = visTarget.last
+                    val needStart = minOf(visCurrent.first, visTarget.first)
+                    val needEnd = maxOf(visCurrent.last, visTarget.last)
+                    if (needStart < state.windowStart) state.windowStart = needStart
+                    if (needEnd > state.windowEnd) state.windowEnd = needEnd
+                    state.slideStartScrollX = state.scrollX.value
                 }
                 state.targetScrollX = target
                 if (state.scrollX.value != target) {
                     state.scrollX.animateTo(target, Motion.page())
                 }
+                state.slideStartScrollX = target
                 state.settledScrollX = target
                 state.settledIndex = selected
             }
@@ -302,8 +318,8 @@ private fun <T> CardRowItem(
     val raised by remember(state, index) { derivedStateOf { state.settledIndex == index } }
     val drawHidden by remember(state, itemX, itemWidth) {
         derivedStateOf {
-            val minScroll = minOf(state.targetScrollX, state.settledScrollX)
-            val maxScroll = maxOf(state.targetScrollX, state.settledScrollX)
+            val minScroll = minOf(state.slideStartScrollX, state.targetScrollX)
+            val maxScroll = maxOf(state.slideStartScrollX, state.targetScrollX)
             itemX + itemWidth + 80f <= minScroll || itemX - 80f >= maxScroll + ROW_VIEWPORT_WIDTH
         }
     }

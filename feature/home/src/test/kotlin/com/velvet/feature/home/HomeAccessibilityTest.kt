@@ -364,6 +364,105 @@ class HomeAccessibilityTest {
         }
     }
 
+    @Test
+    fun insertingContinueWatchingAboveSelectedRowKeepsFocusedCardExposedToTalkBack() {
+        val am = ApplicationProvider.getApplicationContext<Context>().getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        Shadows.shadowOf(am).apply {
+            setEnabled(true)
+            setTouchExplorationEnabled(true)
+            setEnabledAccessibilityServiceList(listOf(AccessibilityServiceInfo()))
+        }
+        val heroTitle = Title(id = "movie:hero", name = "Hollow Sun", kind = TitleKind.Movie, year = "2026")
+        val catalogItems = List(40) { i -> Title(id = "movie:cat-$i", name = "Catalog Film $i", kind = TitleKind.Movie) }
+        val catalogRow = HomeRow.Posters("catalog", "Popular", catalogItems)
+        val cwRow = HomeRow.ContinueWatching(
+            "cw",
+            "Continue Watching",
+            listOf(
+                com.velvet.feature.api.ContinueItem(
+                    title = Title(id = "series:cw0", name = "Inserted Show", kind = TitleKind.Series),
+                    progress = com.velvet.feature.api.WatchProgress(season = 1, episode = 2, fraction = 0.5f, remainingMinutes = 20),
+                ),
+            ),
+        )
+        val rowsFlow = MutableStateFlow<List<HomeRow>>(listOf(catalogRow))
+        val watchState = object : WatchStateRepository {
+            override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+            override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+            override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+        }
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(listOf(heroTitle))
+                override fun rows(section: Section): Flow<List<HomeRow>> = rowsFlow
+            },
+            watchState = watchState,
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+                override suspend fun episodes(titleId: String, season: Int) = emptyList<com.velvet.feature.api.Episode>()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?) = emptyList<com.velvet.feature.api.SourceOption>()
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?) = null
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val state = HomeState(
+                section = Section.Home,
+                data = data,
+                nav = object : HomeNavigator {
+                    override fun openDetails(titleId: String) = Unit
+                    override fun play(title: Title) = Unit
+                    override fun openTab(tab: Tab) = Unit
+                    override fun message(text: String) = Unit
+                },
+                scope = scope,
+            )
+            var composeView: View? = null
+            composeRule.setContent {
+                composeView = LocalView.current
+                CompositionLocalProvider(LocalDensity provides Density(2f, 1f)) {
+                    Box(Modifier.size(1920.px, 1080.px)) {
+                        HomeScreen(state, data.watchState)
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+            val view = requireNotNull(composeView)
+
+            // Move DOWN into the catalog row and settle on card 35.
+            composeRule.runOnIdle {
+                state.onRemoteKey(RemoteKey.Down)
+                repeat(35) { state.onRemoteKey(RemoteKey.Right) }
+            }
+            composeRule.mainClock.advanceTimeBy(1_500L)
+            composeRule.waitForIdle()
+            assertEquals("row:catalog", state.focus.zoneId)
+            assertEquals(35, state.focus.index)
+            val beforeInsert = dumpAccessibilityNodes(view).single { it.contentDesc == "Catalog Film 35" }
+            assertTrue("card 35 must be focused before insertion", beforeInsert.focused)
+
+            // Insert Continue Watching above the selected catalog row.
+            composeRule.runOnIdle { rowsFlow.value = listOf(cwRow, catalogRow) }
+            composeRule.mainClock.advanceTimeBy(1_500L)
+            composeRule.waitForIdle()
+
+            assertEquals("ZoneFocus retains catalog row after CW insertion", "row:catalog", state.focus.zoneId)
+            assertEquals("ZoneFocus retains card 35 after CW insertion", 35, state.focus.index)
+            val afterNodes = dumpAccessibilityNodes(view)
+            val focusedAfter = afterNodes.filter { it.contentDesc == "Catalog Film 35" }
+            assertEquals("Catalog Film 35 must stay exposed to TalkBack after CW insertion (exposed=${afterNodes.map { it.contentDesc }})", 1, focusedAfter.size)
+            assertTrue("Catalog Film 35 must remain focused and clickable", focusedAfter.single().focused && focusedAfter.single().clickable)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun fakeData(
         heroTitle: Title,
         rows: List<HomeRow> = listOf(HomeRow.Posters("popular", "Popular", listOf(heroTitle))),

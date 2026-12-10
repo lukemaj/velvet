@@ -190,14 +190,12 @@ private class ZoneItemNode(
  */
 fun Modifier.a11yHidden(hidden: () -> Boolean): Modifier = this then A11yHiddenElement(hidden)
 
-private class A11yHiddenElement(val hidden: () -> Boolean) : ModifierNodeElement<A11yHiddenNode>() {
+private data class A11yHiddenElement(val hidden: () -> Boolean) : ModifierNodeElement<A11yHiddenNode>() {
     override fun create() = A11yHiddenNode(hidden)
     override fun update(node: A11yHiddenNode) {
         node.hidden = hidden
         node.refresh(immediate = false)
     }
-    override fun equals(other: Any?): Boolean = other is A11yHiddenElement
-    override fun hashCode(): Int = 17
 }
 
 private class A11yHiddenNode(

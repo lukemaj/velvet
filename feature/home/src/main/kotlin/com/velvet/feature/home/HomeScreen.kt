@@ -22,6 +22,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +83,7 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
     val focusedRow by remember(state) { derivedStateOf { state.focusedRow } }
     val targetPageY = if (focusedRow > pinned && focusedRow >= 0) tops[focusedRow] - 210f else 0f
     val pageY = remember { Animatable(targetPageY) }
+    var slideStartPageY by remember { mutableFloatStateOf(targetPageY) }
     var settledRow by remember { mutableIntStateOf(focusedRow) }
     var mountedStart by remember { mutableIntStateOf(0) }
     var mountedEnd by remember { mutableIntStateOf(5) }
@@ -97,7 +99,9 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
             if (visStart < mountedStart) mountedStart = visStart
             if (visEnd > mountedEnd) mountedEnd = visEnd
         }
+        slideStartPageY = pageY.value
         if (pageY.value != targetPageY) pageY.animateTo(targetPageY, Motion.page())
+        slideStartPageY = targetPageY
         settledRow = focusedRow
         if (rows.isEmpty()) return@LaunchedEffect
         val wantStart = (anchor - 4).coerceAtLeast(0)
@@ -122,17 +126,20 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
     val activeStart = if (rows.isEmpty()) 0 else mountedStart.coerceIn(0, rows.lastIndex)
     val activeEnd = if (rows.isEmpty()) -1 else mountedEnd.coerceIn(activeStart, rows.lastIndex)
     val settledPageY = if (settledRow > pinned && settledRow >= 0 && settledRow < tops.size) tops[settledRow] - 210f else 0f
-    val minPageY = minOf(targetPageY, settledPageY)
-    val maxPageY = maxOf(targetPageY, settledPageY)
+    val minPageY = minOf(targetPageY, slideStartPageY)
+    val maxPageY = maxOf(targetPageY, slideStartPageY)
 
     Box(modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().graphicsLayer { translationY = -pageY.value.px.toPx() }) {
             if (state.hasHero) {
+                val heroA11yHidden = remember(state) {
+                    { state.focus.zoneId != HERO && settledRow > 0 }
+                }
                 HeroLayer(
                     state, watchState,
                     scrolled = focusedRow > 0,
                     backdropOffscreen = minPageY >= 760f,
-                    a11yHidden = { settledRow > 0 },
+                    a11yHidden = heroA11yHidden,
                 )
             }
             if (rows.isEmpty() && state.featured.isEmpty()) {
@@ -149,6 +156,18 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
                     val offscreenInitially = remember(row.id) {
                         rowTop - settledPageY >= 1080f
                     }
+                    val zoneId = rowZone(row.id)
+                    val rowA11yHidden = remember(state, zoneId, i, rowTop, tops, pinned) {
+                        {
+                            if (state.focus.zoneId == zoneId) {
+                                false
+                            } else {
+                                val sr = settledRow
+                                val sp = if (sr > pinned && sr >= 0 && sr < tops.size) tops[sr] - 210f else 0f
+                                i < sr || (rowTop - sp >= 1080f)
+                            }
+                        }
+                    }
                     RowSection(
                         state, row, top = rowTop, above = i < focusedRow, first = i == 0,
                         prewarmAhead = when {
@@ -157,11 +176,7 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
                             else -> 0
                         },
                         drawHidden = drawHidden,
-                        a11yHidden = {
-                            val sr = settledRow
-                            val sp = if (sr > pinned && sr >= 0 && sr < tops.size) tops[sr] - 210f else 0f
-                            i < sr || (rowTop - sp >= 1080f)
-                        },
+                        a11yHidden = rowA11yHidden,
                         initiallyOffscreen = offscreenInitially,
                     )
                 }
@@ -204,8 +219,8 @@ private fun Backdrop(state: HomeState) {
     var shown by remember { mutableStateOf(current) }
     var previous by remember { mutableStateOf<Title?>(null) }
     val transition = remember { Animatable(1f) }
-    LaunchedEffect(current?.id) {
-        if (shown?.id != current?.id) {
+    LaunchedEffect(current?.id, current?.backdrop) {
+        if (shown?.id != current?.id || shown?.backdrop != current?.backdrop) {
             previous = shown
             shown = current
             transition.snapTo(0f)
