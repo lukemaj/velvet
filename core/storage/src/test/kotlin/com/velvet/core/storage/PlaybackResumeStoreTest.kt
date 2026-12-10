@@ -137,7 +137,7 @@ class PlaybackResumeStoreTest {
     @Test
     fun version1DatabaseMigratesToVersion2KeepingExistingRowsAndAllowingNullDuration() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val dbName = "velvet_resume_migration_1_2_test.db"
+        val dbName = VelvetDatabase.DB_NAME
         context.deleteDatabase(dbName)
 
         val src = StreamSource.DirectHttp("https://example.invalid/v1.mp4")
@@ -165,10 +165,8 @@ class PlaybackResumeStoreTest {
             close()
         }
 
-        // Open without destructive fallback so Room validates MIGRATION_1_2 against PlaybackResumeEntity.
-        val migrated = Room.databaseBuilder(context, VelvetDatabase::class.java, dbName)
-            .addMigrations(*VelvetDatabase.MIGRATIONS)
-            .build()
+        // Open through the production Room factory so missing migration registration fails this test.
+        val migrated = VelvetDatabase.create(context)
         try {
             withContext(Dispatchers.IO) {
                 val migratedStore = PlaybackResumeStore(migrated.playbackResumeDao())
