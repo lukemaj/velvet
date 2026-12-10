@@ -61,8 +61,9 @@ import org.robolectric.annotation.Config
 
 /**
  * Renders the real [PlayerScreen] on a 1920x1080 TV surface in each of the cast overlay's three states.
- * Runs on SDK 35 so it gets its own Robolectric sandbox: sharing the SDK 34 sandbox made later
- * `ScreenRegressionTest` CardRow cases never reach idle (process-wide UI statics carried across tests).
+ * Runs on SDK 35 so it gets its own Robolectric sandbox. In the shared SDK 34 sandbox, four later
+ * `ScreenRegressionTest` CardRow cases timed out waiting for Compose to idle in the full :tv run;
+ * the cause is not identified (main alone passes, and the test passes alone or in small subsets).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w960dp-h540dp-xhdpi")
