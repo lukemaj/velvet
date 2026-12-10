@@ -307,10 +307,12 @@ fi
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
+  # Clear any prior attempt's artifacts for this fixture id so a failed retry never leaves mixed evidence.
+  rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png"
   if [[ "$OWNERSHIP_LOST" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
     printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
   fi
-  if [[ "$OWNERSHIP_LOST" -eq 0 && -n "$TMP_PNG" && -f "$TMP_PNG" ]]; then
+  if [[ "$OWNERSHIP_LOST" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && -n "$TMP_PNG" && -f "$TMP_PNG" ]]; then
     mv "$TMP_PNG" "${OUT_DIR}/${FIXTURE_ID}_post_window.png"
     TMP_PNG=""
   fi

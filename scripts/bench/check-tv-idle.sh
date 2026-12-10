@@ -27,7 +27,7 @@ echo "TV_IDLE_CHECK wakefulness=${WAKEFULNESS}"
 # Ordinary com.velvet.tv viewing must be treated as BUSY so benchmarks never interrupt a viewer.
 ACTIVE_PLAYING="$(echo "$MEDIA_OUT" | awk '
   /package=/ { pkg=$0 }
-  /state=PlaybackState \{state=PLAYING/ {
+  /state=PlaybackState \{state=(PLAYING|3([^0-9]|$))/ {
     if (pkg !~ /com\.velvet\.tv\.debug/) { print pkg " -> PLAYING" }
   }
 ')"

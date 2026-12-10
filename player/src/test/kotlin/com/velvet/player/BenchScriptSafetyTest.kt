@@ -152,6 +152,40 @@ class BenchScriptSafetyTest {
         """.trimIndent()
         val (shadeIdleCode, shadeIdleOut, _) = runWithFakeAdb("check-tv-idle.sh", shadeOverLauncher)
         assertEquals(shadeIdleOut, 0, shadeIdleCode)
+
+        val bgMediaPlayingNamed = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*)
+                echo "  package=com.spotify.tv.android"
+                echo "  state=PlaybackState {state=PLAYING(3), position=12000}"
+                ;;
+            esac
+        """.trimIndent()
+        val (bgNamedCode, bgNamedOut, _) = runWithFakeAdb("check-tv-idle.sh", bgMediaPlayingNamed)
+        assertEquals(bgNamedOut, 1, bgNamedCode)
+
+        val bgMediaPlayingNumeric = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*)
+                echo "  package=com.spotify.tv.android"
+                echo "  state=PlaybackState {state=3, position=12000}"
+                ;;
+            esac
+        """.trimIndent()
+        val (bgNumCode, bgNumOut, _) = runWithFakeAdb("check-tv-idle.sh", bgMediaPlayingNumeric)
+        assertEquals(bgNumOut, 1, bgNumCode)
     }
 
     private fun runBenchStubAdb(
@@ -435,5 +469,25 @@ class BenchScriptSafetyTest {
         assertNotEquals("early interference recorder exit must fail", 0, earlyIntCode)
         assertTrue(earlyIntOut, earlyIntOut.contains("INTERFERENCE_UNCHECKED"))
         assertFalse("early interference recorder exit must not save telemetry JSON", File(outDirEarlyIntExit, "sample_f_telemetry.json").exists())
+
+        // Reusing OUT_DIR + FIXTURE_ID for a failed retry after a prior pass must clear stale JSON/PNG so artifacts never mix.
+        val (retryFailCode, retryFailOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, interferenceLogcatExitsEarly = true),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirGood.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertNotEquals("failed retry in reused OUT_DIR must fail", 0, retryFailCode)
+        assertTrue(retryFailOut, retryFailOut.contains("INTERFERENCE_UNCHECKED"))
+        assertFalse("failed retry must remove stale telemetry JSON from prior run", File(outDirGood, "sample_f_telemetry.json").exists())
+        assertFalse("failed retry must remove stale post-window PNG from prior run", File(outDirGood, "sample_f_post_window.png").exists())
     }
 }

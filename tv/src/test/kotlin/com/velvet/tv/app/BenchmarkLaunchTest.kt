@@ -281,4 +281,16 @@ class BenchmarkLaunchTest {
         assertFalse(stubController.requests.single().telemetryEnabled)
         engine.release()
     }
+
+    @Test
+    fun apkBundlesGplLicenseAndThirdPartyNoticesInAssets() {
+        val gpl = context.assets.open("licenses/LICENSE").bufferedReader().use { it.readText() }
+        val notices = context.assets.open("licenses/THIRD_PARTY_NOTICES.md").bufferedReader().use { it.readText() }
+        val fonts = context.assets.open("licenses/FONTS-OFL.txt").bufferedReader().use { it.readText() }
+
+        assertTrue(gpl.contains("GNU GENERAL PUBLIC LICENSE"))
+        assertTrue(gpl.contains("Version 3, 29 June 2007"))
+        assertTrue(notices.contains("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1"))
+        assertTrue(fonts.contains("SIL OPEN FONT LICENSE Version 1.1"))
+    }
 }
