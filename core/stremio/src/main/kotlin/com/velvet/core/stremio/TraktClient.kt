@@ -12,10 +12,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 
-/** Captured Trakt session identity attached to every authenticated request via [TraktSessionInterceptor]. */
-data class TraktRequestSession(val sessionId: String, val accessToken: String)
+/** Captured Trakt session identity attached to every credential-bearing request via [TraktSessionInterceptor]. */
+data class TraktRequestSession(val sessionId: String, val attachBearer: Boolean = true)
 
-/** Coroutine-scoped Trakt session context read by [TraktClient] when building authenticated requests. */
+/** Coroutine-scoped Trakt session context read by [TraktClient] when building credential-bearing requests. */
 class TraktSessionContext(val session: TraktRequestSession) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<TraktSessionContext>
 }
@@ -24,10 +24,10 @@ class TraktSessionContext(val session: TraktRequestSession) : AbstractCoroutineC
 class TraktSessionInvalidatedException(message: String = "trakt_session_invalidated") : IOException(message)
 
 /**
- * Single enforcement boundary for authenticated Trakt requests: verifies the request's captured
- * [TraktRequestSession] tag right before network dispatch, attaches `Authorization: Bearer <token>`
- * from the verified live session, and aborts with [TraktSessionInvalidatedException] if the session
- * changed or its token was cleared.
+ * Single enforcement boundary for credential-bearing Trakt requests: verifies the request's captured
+ * [TraktRequestSession] tag right before network dispatch (including any OkHttp follow-up), attaches
+ * `Authorization: Bearer <token>` when [TraktRequestSession.attachBearer] is true, and aborts with
+ * [TraktSessionInvalidatedException] if the session changed or its token was cleared.
  */
 class TraktSessionInterceptor(
     private val resolveCurrentToken: (expectedSessionId: String) -> String?,
@@ -37,7 +37,9 @@ class TraktSessionInterceptor(
         val tagged = req.tag(TraktRequestSession::class.java) ?: return chain.proceed(req)
         val liveToken = resolveCurrentToken(tagged.sessionId)?.takeIf { it.isNotBlank() }
             ?: throw TraktSessionInvalidatedException()
-        return chain.proceed(req.newBuilder().header("authorization", "Bearer $liveToken").build())
+        val builder = req.newBuilder()
+        if (tagged.attachBearer) builder.header("authorization", "Bearer $liveToken") else builder.removeHeader("authorization")
+        return chain.proceed(builder.build())
     }
 }
 
@@ -82,14 +84,22 @@ class TraktClient private constructor(
         json: Json = SharedJson,
     ) : this(httpClient, apiBaseUrl, authBaseUrl, json, requireSessionContext = false)
 
-    /** Returns a [TraktClient] sharing the same connection pool with [TraktSessionInterceptor] enforcing every authenticated request. */
-    fun withSessionGuard(resolveCurrentToken: (expectedSessionId: String) -> String?): TraktClient = TraktClient(
-        httpClient = httpClient.newBuilder().addInterceptor(TraktSessionInterceptor(resolveCurrentToken)).build(),
-        apiBaseUrl = apiBaseUrl,
-        authBaseUrl = authBaseUrl,
-        json = json,
-        requireSessionContext = true,
-    )
+    /** Returns a [TraktClient] sharing the same connection pool with redirects disabled and [TraktSessionInterceptor] enforcing every credential-bearing network exchange. */
+    fun withSessionGuard(resolveCurrentToken: (expectedSessionId: String) -> String?): TraktClient {
+        val guard = TraktSessionInterceptor(resolveCurrentToken)
+        return TraktClient(
+            httpClient = httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor(guard)
+                .addNetworkInterceptor(guard)
+                .build(),
+            apiBaseUrl = apiBaseUrl,
+            authBaseUrl = authBaseUrl,
+            json = json,
+            requireSessionContext = true,
+        )
+    }
     suspend fun requestDeviceCode(credentials: TraktClientCredentials): TraktDeviceCode {
         val obj = parseObject(executeJson(authBaseUrl, "POST", "/oauth/device/code", credentials, null, buildJsonObject { put("client_id", JsonPrimitive(credentials.clientId)) }).body)
         return TraktDeviceCode(obj.str("device_code") ?: throw TraktApiException("missing_device_code"), obj.str("user_code") ?: throw TraktApiException("missing_user_code"), obj.str("verification_url") ?: "https://trakt.tv/activate", obj.int("expires_in") ?: 600, obj.int("interval") ?: 5)
@@ -112,7 +122,7 @@ class TraktClient private constructor(
         parseObject(executeJson(authBaseUrl, "POST", "/oauth/token", credentials, null, buildJsonObject {
             put("refresh_token", JsonPrimitive(refreshToken)); put("client_id", JsonPrimitive(credentials.clientId))
             put("client_secret", JsonPrimitive(credentials.clientSecret)); put("grant_type", JsonPrimitive("refresh_token"))
-        }).body),
+        }, requireSessionTag = true).body),
     )
 
     suspend fun fetchRatings(clientId: String, type: String, imdbId: String): TraktRating? {
@@ -291,17 +301,18 @@ class TraktClient private constructor(
         payload: JsonObject?,
         session: TraktRequestSession? = null,
         bypassSessionGuard: Boolean = false,
+        requireSessionTag: Boolean = false,
     ): Request = Request.Builder()
         .url("${baseUrl.trimEnd('/')}$path")
         .header("content-type", "application/json")
         .header("trakt-api-version", TRAKT_API_VERSION)
         .header("trakt-api-key", credentials.clientId)
         .apply {
-            if (!accessToken.isNullOrBlank()) {
+            if (!accessToken.isNullOrBlank() || requireSessionTag) {
                 when {
                     session != null -> tag(TraktRequestSession::class.java, session)
                     requireSessionContext && !bypassSessionGuard -> throw TraktSessionInvalidatedException("missing_trakt_session_context")
-                    else -> header("authorization", "Bearer $accessToken")
+                    !accessToken.isNullOrBlank() -> header("authorization", "Bearer $accessToken")
                 }
             }
             when (method) {
@@ -319,9 +330,10 @@ class TraktClient private constructor(
         accessToken: String?,
         payload: JsonObject?,
         bypassSessionGuard: Boolean = false,
+        requireSessionTag: Boolean = false,
     ): HttpTextResponse {
         val session = if (bypassSessionGuard) null else currentCoroutineContext()[TraktSessionContext]?.session
-        val req = buildRequest(baseUrl, method, path, credentials, accessToken, payload, session, bypassSessionGuard)
+        val req = buildRequest(baseUrl, method, path, credentials, accessToken, payload, session, bypassSessionGuard, requireSessionTag)
         return httpClient.executeBlocking(req, { if (it is TraktSessionInvalidatedException) it else TraktApiException("network_error", cause = it) }) { res ->
             if (!res.isSuccessful) {
                 throw TraktApiException("http_${res.code}", res.code, serverDateEpochMs = res.headers.getDate("Date")?.time)

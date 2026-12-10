@@ -640,7 +640,9 @@ class DefaultVelvetDataClient private constructor(
                     var outcome: TraktRefreshOutcome = TraktRefreshOutcome.Failed
                     try {
                         currentCoroutineContext().ensureActive()
-                        val refreshed = traktClient.refreshToken(plan.session.credentials, plan.session.token.refreshToken)
+                        val refreshed = withTraktSession(plan.session, attachBearer = false) {
+                            traktClient.refreshToken(plan.session.credentials, plan.session.token.refreshToken)
+                        }
                         val committed = runActorNonCancellable {
                             val latest = readTraktSessionInActor()
                             if (latest !is TraktSessionState.Connected || latest.key != plan.session.key || latest.token.refreshToken != plan.session.token.refreshToken) {
@@ -708,8 +710,11 @@ class DefaultVelvetDataClient private constructor(
         return if (traktSessionGen == expectedGen) token else null
     }
 
-    private suspend fun <T> withTraktSession(session: TraktSessionState.Connected, block: suspend () -> T): T =
-        withContext(TraktSessionContext(TraktRequestSession("${session.key.generation}:${session.accountSlug}", session.token.accessToken))) { block() }
+    private suspend fun <T> withTraktSession(
+        session: TraktSessionState.Connected,
+        attachBearer: Boolean = true,
+        block: suspend () -> T,
+    ): T = withContext(TraktSessionContext(TraktRequestSession("${session.key.generation}:${session.accountSlug}", attachBearer))) { block() }
 
     private suspend fun latestWatchlistRowInActor(scope: String, dedupeKey: String): OfflineMutationEntity? =
         database.offlineMutationDao().findLatestForDedupeKey(scope, OfflineMutationTypes.TRAKT_WATCHLIST_TYPES, dedupeKey)

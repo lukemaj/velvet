@@ -46,6 +46,7 @@ import com.velvet.core.stremio.TraktClient
 import com.velvet.core.stremio.TraktDevicePollResult
 import com.velvet.core.stremio.TraktRequestSession
 import com.velvet.core.stremio.TraktSessionContext
+import com.velvet.core.stremio.TraktSessionInterceptor
 import com.velvet.core.stremio.TraktSessionInvalidatedException
 import java.security.SecureRandom
 import java.time.Instant
@@ -9912,13 +9913,14 @@ class VelvetDataIntegrationTest {
             if (expectedId == activeSession.get()) activeToken.get() else null
         }
         val creds = TraktClientCredentials("cid", "csec")
-        val staleCtx = TraktSessionContext(TraktRequestSession("1:alice", "tok_stale_ignored"))
+        val staleCtx = TraktSessionContext(TraktRequestSession("1:alice"))
 
         // Matching session: interceptor attaches live token from resolver (not stale header) and proceeds.
         kotlinx.coroutines.withContext(staleCtx) {
             guarded.getLastActivities(creds, "tok_stale_ignored")
         }
         assertEquals(listOf("Bearer tok_live_verified"), receivedAuthHeaders.toList())
+        assertFalse("Request tag must not embed secret token", TraktRequestSession("1:alice").toString().contains("tok_"))
 
         // Session switched or cleared: interceptor aborts EVERY Trakt endpoint with zero network requests.
         for ((nextSession, nextToken) in listOf("2:bob" to "tok_bob", null to null)) {
@@ -9938,5 +9940,139 @@ class VelvetDataIntegrationTest {
             }
             assertEquals("Stale session=$nextSession must produce ZERO network requests", beforeCount, receivedAuthHeaders.size)
         }
+    }
+
+    @Test
+    fun review5_refreshTokenAbortedByGuardWhenSessionClearedAndResponseDiscardedAfterDisconnect(): Unit = runBlocking {
+        // Part A: TraktClient.refreshToken carries TraktRequestSession(attachBearer = false) and goes through TraktSessionInterceptor.
+        val oauthCalls = AtomicInteger(0)
+        val oauthAuthHeaders = Collections.synchronizedList(mutableListOf<String?>())
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/oauth/token" -> {
+                    oauthCalls.incrementAndGet()
+                    oauthAuthHeaders.add(request.getHeader("Authorization"))
+                    MockResponse().setBody("""{"access_token":"tok_refreshed","refresh_token":"ref_new","expires_in":7776000,"created_at":1760000000}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_expired_still_active")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val refreshCtx = TraktSessionContext(TraktRequestSession("1:alice", attachBearer = false))
+
+        // Active session with expired access token is allowed to refresh (without Bearer header).
+        val fresh = kotlinx.coroutines.withContext(refreshCtx) { guarded.refreshToken(creds, "ref_old") }
+        assertEquals("tok_refreshed", fresh.accessToken)
+        assertEquals(1, oauthCalls.get())
+        assertEquals(listOf<String?>(null), oauthAuthHeaders.toList())
+
+        // Once session is cleared or switched, refreshToken is aborted BEFORE sending /oauth/token.
+        for ((nextSession, nextToken) in listOf(null to null, "2:bob" to "tok_bob")) {
+            activeSession.set(nextSession)
+            activeToken.set(nextToken)
+            val err = runCatching { kotlinx.coroutines.withContext(refreshCtx) { guarded.refreshToken(creds, "ref_old") } }.exceptionOrNull()
+            assertTrue("Expected TraktSessionInvalidatedException on refresh for session=$nextSession, got $err", err is TraktSessionInvalidatedException)
+        }
+        assertEquals("Cleared/switched refresh must dispatch ZERO additional /oauth/token calls", 1, oauthCalls.get())
+
+        // Part B: End-to-end DefaultVelvetDataClient refresh response arriving after disconnect is discarded (never stored).
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(creds)
+        credsStore.saveTraktSession("alice", TraktToken("tok_exp", "ref_live", expiresInSec = 10L, createdAtEpochSec = 1_000L))
+        val refreshPaused = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/oauth/token" -> {
+                    refreshPaused.countDown()
+                    releaseRefresh.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"access_token":"tok_late_discard","refresh_token":"ref_late","expires_in":7776000,"created_at":1760000000}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val syncJob = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(refreshPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseRefresh.countDown()
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob.await())
+        assertNull("Refresh response arriving after disconnect must NEVER be stored", credsStore.getTraktToken())
+    }
+
+    @Test
+    fun review5_sameOriginHttpRedirectNeverResendsClearedBearerToken(): Unit = runBlocking {
+        // Part A: Guarded TraktClient disables HTTP redirects (307 never follows up with Bearer header).
+        val redirectedCalls = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/last_activities" -> MockResponse().setResponseCode(307).setHeader("Location", "/sync/last_activities_target")
+                "/sync/last_activities_target" -> {
+                    redirectedCalls.incrementAndGet()
+                    MockResponse().setBody("""{}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_live")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val err307 = runCatching {
+            kotlinx.coroutines.withContext(TraktSessionContext(TraktRequestSession("1:alice"))) {
+                guarded.getLastActivities(creds, "tok_live")
+            }
+        }.exceptionOrNull()
+        assertTrue("307 redirect on guarded TraktClient must fail as http_307, got $err307", err307 is TraktApiException && err307.httpStatus == 307)
+        assertEquals("Guarded TraktClient must never follow 307 redirect", 0, redirectedCalls.get())
+
+        // Part B: Even with followRedirects(true), TraktSessionInterceptor as a network interceptor aborts
+        // a same-origin 307 follow-up if the session was cleared between the first exchange and the follow-up.
+        val firstExchangeHit = CountDownLatch(1)
+        val releaseFirstExchange = CountDownLatch(1)
+        val followUpTargetHits = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/redirect-start" -> {
+                    firstExchangeHit.countDown()
+                    releaseFirstExchange.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(307).setHeader("Location", "/redirect-target")
+                }
+                "/redirect-target" -> {
+                    followUpTargetHits.incrementAndGet()
+                    MockResponse().setBody("""{"ok":true}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val rawClient = okhttp3.OkHttpClient.Builder()
+            .followRedirects(true)
+            .addNetworkInterceptor(TraktSessionInterceptor { expectedId -> if (expectedId == activeSession.get()) activeToken.get() else null })
+            .build()
+        val req = okhttp3.Request.Builder()
+            .url(traktServer.url("/redirect-start"))
+            .tag(TraktRequestSession::class.java, TraktRequestSession("1:alice"))
+            .get()
+            .build()
+        val callJob = async(Dispatchers.IO) { runCatching { rawClient.newCall(req).execute().use { it.code } } }
+        assertTrue(firstExchangeHit.await(5, TimeUnit.SECONDS))
+        activeSession.set(null)
+        activeToken.set(null)
+        releaseFirstExchange.countDown()
+        val res = callJob.await()
+        assertTrue("Network interceptor must abort 307 follow-up after session clear, got $res", res.exceptionOrNull() is TraktSessionInvalidatedException)
+        assertEquals("Same-origin 307 follow-up must NEVER hit target with cleared token", 0, followUpTargetHits.get())
     }
 }
