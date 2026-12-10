@@ -477,8 +477,8 @@ class RatingsCacheTest {
 
     @Test
     fun legacyRoomRowRefetchesCountryOnUpgradeAndOverlappingLateCompletionPreservesPendingFlag() = runBlocking {
-        // 1. Pre-0.6.2 Room row (no countryLanguage / countryMetadataPresent / languageMetadataVersion) must refetch
-        // once on upgrade instead of serving missing country metadata for 6 hours.
+        // 1. Pre-0.6.2 Room row (missing countryMetadataPresent key) must refetch once on upgrade instead of
+        // serving missing country metadata for 6 hours — even if a Trakt ratings write re-encodes the row first.
         installMetaAddon()
         val legacyJson = """{"id":"tt9999054","type":"movie","name":"Legacy Cached Movie"}"""
         db.metaCacheDao().upsert(
@@ -490,17 +490,23 @@ class RatingsCacheTest {
                 fetchedAtMs = clock.get(),
             ),
         )
+        traktServer.enqueue(MockResponse().setBody("""{"rating":8.6,"votes":1200}"""))
         addonServer.enqueue(
             MockResponse().setBody("""{"meta":{"id":"tt9999054","type":"movie","name":"Legacy Cached Movie","country":"Japan"}}"""),
         )
-        val upgradeClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        val upgradeClient = buildClient(defaultTraktClientId = "trakt-test-key", mdbListApiKey = "")
         try {
+            // Ratings write hits legacy row BEFORE getMeta -> must keep the row eligible for upgrade refetch.
+            val ratingBeforeMeta = upgradeClient.meta.getTraktRating("movie", "tt9999054")
+            assertEquals(8.6, ratingBeforeMeta!!.rating, 0.0001)
+
             val upgraded = upgradeClient.meta.getMeta("movie", "tt9999054")
-            assertEquals("Upgraded read must refetch and recover ja country fallback", "ja", upgraded?.countryLanguage)
+            assertEquals("Upgraded read after ratings write must refetch and recover ja country fallback", "ja", upgraded?.countryLanguage)
+            assertEquals("Upgraded read preserves Trakt rating", 8.6, upgraded?.traktRating ?: 0.0, 0.0001)
             assertEquals(1, addonServer.requestCount)
 
             // Subsequent read on a fresh client serves upgraded row from Room with zero extra HTTP calls.
-            val afterUpgrade = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val afterUpgrade = buildClient(defaultTraktClientId = "trakt-test-key", mdbListApiKey = "")
             try {
                 val cached = afterUpgrade.meta.getMeta("movie", "tt9999054")
                 assertEquals("ja", cached?.countryLanguage)
@@ -599,10 +605,16 @@ class RatingsCacheTest {
             j1.await()
             j2.await()
             assertEquals(true, bothSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(2, overlapClient.pendingLateMetaCountForTesting("movie|tt9999055"))
             allowFirstSecondary.countDown()
             assertEquals(true, firstSecondaryReleased.await(3, java.util.concurrent.TimeUnit.SECONDS))
-            // Give lookup 1's 404 onLateComplete a moment to run while lookup 2's secondary is still blocked.
-            kotlinx.coroutines.delay(150L)
+            // Wait deterministically until lookup 1's onLateComplete has decremented the refcount from 2 to 1.
+            withTimeout(3_000L) {
+                while (overlapClient.pendingLateMetaCountForTesting("movie|tt9999055") > 1) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+            assertEquals(1, overlapClient.pendingLateMetaCountForTesting("movie|tt9999055"))
             val rowMidOverlap = db.metaCacheDao().get("movie|tt9999055")
             val parsedMidOverlap = json.decodeFromString(MetaItem.serializer(), rowMidOverlap!!.metaJson)
             assertEquals("languageLookupPending must remain true while second overlapping lookup is active", true, parsedMidOverlap.languageLookupPending)
@@ -657,6 +669,68 @@ class RatingsCacheTest {
                 assertEquals(secondaryBeforeCached, secondaryServer.requestCount)
             } finally {
                 cachedClient.closeActor()
+            }
+
+            // 4. If persisting a late explicit language to Room fails, onLateComplete must NOT clear
+            // languageLookupPending so restarting retries and recovers the explicit language.
+            val failTriggerSql =
+                "CREATE TRIGGER fail_late_fr_write BEFORE INSERT ON meta_cache " +
+                    "WHEN NEW.id = 'tt9999058' AND NEW.metaJson LIKE '%\"originalLanguage\":\"fr\"%' " +
+                    "BEGIN SELECT RAISE(ABORT, 'simulated Room write failure'); END;"
+            db.openHelper.writableDatabase.execSQL(failTriggerSql)
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                    MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Fixture","country":"Japan"}}""")
+            }
+            val allowFailSecondary = java.util.concurrent.CountDownLatch(1)
+            val failSecondaryHit = java.util.concurrent.CountDownLatch(1)
+            secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    failSecondaryHit.countDown()
+                    allowFailSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    return MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Secondary","language":"French"}}""")
+                }
+            }
+            val writeFailClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            try {
+                val initial = writeFailClient.meta.getMeta("movie", "tt9999058")
+                assertEquals("ja", initial?.countryLanguage)
+                assertEquals(true, failSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                allowFailSecondary.countDown()
+                // Wait until onLateComplete(allPersisted = false) decrements the refcount back to 0.
+                withTimeout(3_000L) {
+                    while (writeFailClient.pendingLateMetaCountForTesting("movie|tt9999058") > 0) {
+                        kotlinx.coroutines.delay(15L)
+                    }
+                }
+                val rowAfterWriteFail = db.metaCacheDao().get("movie|tt9999058")
+                val parsedAfterWriteFail = json.decodeFromString(MetaItem.serializer(), rowAfterWriteFail!!.metaJson)
+                assertNull(parsedAfterWriteFail.originalLanguage)
+                assertEquals(
+                    "languageLookupPending must remain true when persisting late explicit language failed",
+                    true,
+                    parsedAfterWriteFail.languageLookupPending,
+                )
+            } finally {
+                allowFailSecondary.countDown()
+                writeFailClient.closeActor()
+                db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS fail_late_fr_write")
+            }
+
+            // Restart after the transient Room failure recovers explicit "fr".
+            val recoveredClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val lateRecoveredAfterFail = CompletableDeferred<MetaUpdate>()
+            val failRecoveryCollector = launch(Dispatchers.IO) {
+                recoveredClient.meta.observeMetaUpdates().collect { lateRecoveredAfterFail.complete(it) }
+            }
+            try {
+                val afterRestart = recoveredClient.meta.getMeta("movie", "tt9999058")
+                val resolved = afterRestart?.originalLanguage
+                    ?: withTimeout(5_000L) { lateRecoveredAfterFail.await() }.item.originalLanguage
+                assertEquals("Restart after failed late Room write must recover explicit fr", "fr", resolved)
+            } finally {
+                failRecoveryCollector.cancel()
+                recoveredClient.closeActor()
             }
         } finally {
             allowFirstSecondary.countDown()

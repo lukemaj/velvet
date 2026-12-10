@@ -543,6 +543,31 @@ class StremioAddonClientTest {
             assertNull(updatedCoProd.originalLanguage)
             assertTrue(updatedCoProd.countryMetadataPresent)
             assertNull("Delayed co-production must clear country fallback", updatedCoProd.countryLanguage)
+
+            // If onLateMeta throws when persisting explicit language, onLateComplete must report allPersisted=false.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999053","type":"movie","name":"Primary Fail","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999053","type":"movie","name":"Secondary Fail","language":"French"}}"""),
+            )
+            val allPersistedResult = CompletableDeferred<Boolean>()
+            val initialFail = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999053",
+                lateScope = this,
+                onLateMeta = { throw IllegalStateException("simulated persistence failure") },
+                onLateComplete = { allPersistedResult.complete(it) },
+            )
+            assertEquals("ja", initialFail?.countryLanguage)
+            assertFalse(
+                "onLateComplete must report allPersisted=false when onLateMeta failed",
+                withTimeout(3_000L) { allPersistedResult.await() },
+            )
         } finally {
             primary.shutdown(); secondary.shutdown()
         }

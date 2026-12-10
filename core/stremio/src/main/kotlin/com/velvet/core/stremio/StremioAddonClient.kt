@@ -116,7 +116,7 @@ class StremioAddonClient(
         lateScope: CoroutineScope? = null,
         onLateStart: (() -> Unit)? = null,
         onLateMeta: (suspend (MetaItem) -> Unit)? = null,
-        onLateComplete: (suspend () -> Unit)? = null,
+        onLateComplete: (suspend (allPersisted: Boolean) -> Unit)? = null,
     ): MetaItem? {
         val eligible = eligibleFor(addons, "meta", type, id)
         if (eligible.isEmpty()) return null
@@ -142,7 +142,7 @@ class StremioAddonClient(
         lateScope: CoroutineScope?,
         onLateStart: (() -> Unit)?,
         onLateMeta: (suspend (MetaItem) -> Unit)?,
-        onLateComplete: (suspend () -> Unit)?,
+        onLateComplete: (suspend (allPersisted: Boolean) -> Unit)?,
     ): MetaItem? {
         val jobs = eligible.map { (addon, addonType) ->
             launchScope.async(Dispatchers.IO) {
@@ -175,13 +175,14 @@ class StremioAddonClient(
                         val baseline = merged
                         val mergeMutex = Mutex()
                         var latest = baseline
+                        val anyPersistFailed = java.util.concurrent.atomic.AtomicBoolean(false)
                         lateScope.launch(Dispatchers.IO) {
                             val watchers = pending.map { job ->
                                 launch {
                                     val other = runCatching { job.await() }.getOrNull() ?: return@launch
                                     if (!matchesSameMeta(baseline, other)) return@launch
                                     val updated = mergeMutex.withLock {
-                                        if (latest.originalLanguage != null) return@withLock null
+                                        if (latest.originalLanguage != null && !anyPersistFailed.get()) return@withLock null
                                         val next = latest.mergeLanguageMetadata(other)
                                         if (next == latest) null else {
                                             latest = next
@@ -189,13 +190,16 @@ class StremioAddonClient(
                                         }
                                     }
                                     if (updated != null) {
-                                        try {
+                                        val persisted = try {
                                             onLateMeta(updated)
+                                            true
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (_: Throwable) {
+                                            anyPersistFailed.set(true)
+                                            false
                                         }
-                                        if (updated.originalLanguage != null) {
+                                        if (persisted && updated.originalLanguage != null) {
                                             pending.forEach { it.cancel() }
                                         }
                                     }
@@ -203,7 +207,7 @@ class StremioAddonClient(
                             }
                             watchers.joinAll()
                             try {
-                                onLateComplete?.invoke()
+                                onLateComplete?.invoke(!anyPersistFailed.get())
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Throwable) {
