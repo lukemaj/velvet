@@ -889,4 +889,69 @@ class MappingTest {
         assertNull("no metadata at all hides Cast", castInfo(null, emptyList()))
         assertNull(castInfo(emptyList(), listOf(" ", "")))
     }
+
+    @Test
+    fun resolveLanguageFromCombinesMetaPreviewAndMdbList() {
+        val metaJaCountry = MetaItem(
+            id = "tt9000001",
+            type = "movie",
+            name = "Fixture",
+            countryLanguage = "ja",
+            countryMetadataPresent = true,
+        )
+        val previewEnExplicit = MetaPreview(
+            id = "tt9000001",
+            type = "movie",
+            name = "Fixture",
+            originalLanguage = "en",
+        )
+        val previewAmbiguousCountry = MetaPreview(
+            id = "tt9000001",
+            type = "movie",
+            name = "Fixture",
+            countryLanguage = null,
+            countryMetadataPresent = true,
+        )
+        val mdbFrExplicit = com.velvet.core.model.MdbListRatings(originalLanguage = "fr", countryLanguage = "ja")
+        val mdbJaCountry = com.velvet.core.model.MdbListRatings(countryLanguage = "ja", countryMetadataPresent = true)
+        val mdbEnCountry = com.velvet.core.model.MdbListRatings(countryLanguage = "en", countryMetadataPresent = true)
+        val mdbAmbiguousCountry = com.velvet.core.model.MdbListRatings(countryLanguage = null, countryMetadataPresent = true)
+
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("fr"),
+            resolveLanguageFrom(metaJaCountry, previewEnExplicit, mdbOverride = mdbFrExplicit),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("de"),
+            resolveLanguageFrom(metaJaCountry.copy(originalLanguage = "de"), previewEnExplicit),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("en"),
+            resolveLanguageFrom(metaJaCountry, previewEnExplicit),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            resolveLanguageFrom(metaJaCountry, preview = null, mdbOverride = mdbJaCountry),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            resolveLanguageFrom(metaJaCountry, previewAmbiguousCountry),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            resolveLanguageFrom(metaJaCountry, preview = null, mdbOverride = mdbEnCountry),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            resolveLanguageFrom(metaJaCountry, preview = null, mdbOverride = mdbAmbiguousCountry),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            resolveLanguageFrom(meta = null, preview = null, mdbOverride = mdbJaCountry),
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            resolveLanguageFrom(meta = null, preview = null),
+        )
+    }
 }

@@ -1606,4 +1606,115 @@ class RatingsCacheTest {
             betaServer.shutdown()
         }
     }
+
+    @Test
+    fun mismatchedLegacyRoomRowIsIgnoredForCacheHitMergeAndOfflineFallback() = runBlocking {
+        installMetaAddon()
+        // 1. Legacy pre-0.6.2 Room row stored under movie|tt9999069 containing another title (tt9999070, explicit "en").
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "movie|tt9999069",
+                type = "movie",
+                id = "tt9999069",
+                metaJson = """{"id":"tt9999070","type":"movie","name":"Other Title","originalLanguage":"en"}""",
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        // 2. Fresh-schema mismatched row stored under movie|tt9999071 containing a series with explicit "en".
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "movie|tt9999071",
+                type = "movie",
+                id = "tt9999071",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999071",
+                        type = "series",
+                        name = "Wrong Type Variant",
+                        originalLanguage = "en",
+                        countryMetadataPresent = true,
+                    ),
+                ),
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        // 3. Valid fresh-schema alias row ("show" stored under "series|tt9999072") must still be accepted as a cache hit.
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "series|tt9999072",
+                type = "series",
+                id = "tt9999072",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999072",
+                        type = "show",
+                        name = "Alias Show Fixture",
+                        countryLanguage = "ja",
+                        countryMetadataPresent = true,
+                    ),
+                ),
+                fetchedAtMs = clock.get(),
+            ),
+        )
+
+        val failFirstFor069 = java.util.concurrent.atomic.AtomicInteger(0)
+        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when {
+                request.path?.contains("tt9999069") == true -> {
+                    if (failFirstFor069.incrementAndGet() == 1) {
+                        MockResponse().setResponseCode(500)
+                    } else {
+                        MockResponse().setBody("""{"meta":{"id":"tt9999069","type":"movie","name":"Fixture Movie","country":"Japan"}}""")
+                    }
+                }
+                request.path?.contains("tt9999071") == true ->
+                    MockResponse().setBody("""{"meta":{"id":"tt9999071","type":"movie","name":"Movie Variant","country":"Japan"}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        try {
+            // (a) Offline fallback must not return tt9999070's row when requesting tt9999069.
+            assertNull(
+                "Offline fallback must ignore mismatched Room row",
+                client.meta.getMeta("movie", "tt9999069"),
+            )
+
+            // (b) Upgrade refetch for tt9999069 must not copy tt9999070's explicit "en" into tt9999069.
+            val upgraded = client.meta.getMeta("movie", "tt9999069")
+            assertEquals("tt9999069", upgraded?.id)
+            assertNull("Must not copy explicit en from mismatched legacy row", upgraded?.originalLanguage)
+            assertEquals("ja", upgraded?.countryLanguage)
+
+            // Restarting reads the repaired tt9999069 row with zero extra addon requests.
+            val requestsBeforeRestart = addonServer.requestCount
+            val restarted = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            try {
+                val cached = restarted.meta.getMeta("movie", "tt9999069")
+                assertEquals("tt9999069", cached?.id)
+                assertNull(cached?.originalLanguage)
+                assertEquals("ja", cached?.countryLanguage)
+                assertEquals(requestsBeforeRestart, addonServer.requestCount)
+            } finally {
+                restarted.closeActor()
+            }
+
+            // (c) Fresh-schema row whose type is "series" under "movie|tt9999071" must not serve as a cache hit.
+            val refetchedMovie = client.meta.getMeta("movie", "tt9999071")
+            assertEquals("movie", refetchedMovie?.type)
+            assertNull("Must not copy explicit en from mismatched type row", refetchedMovie?.originalLanguage)
+            assertEquals("ja", refetchedMovie?.countryLanguage)
+
+            // (d) Valid show/series alias row still serves as a cache hit with zero extra requests.
+            val requestsBeforeAlias = addonServer.requestCount
+            val aliasHit = client.meta.getMeta("series", "tt9999072")
+            assertEquals("ja", aliasHit?.countryLanguage)
+            assertEquals(requestsBeforeAlias, addonServer.requestCount)
+        } finally {
+            client.closeActor()
+        }
+    }
 }

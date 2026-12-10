@@ -121,6 +121,14 @@ class DefaultVelvetDataClient private constructor(
             (json.parseToJsonElement(metaJson) as? kotlinx.serialization.json.JsonObject)?.containsKey("countryMetadataPresent") == true
         }.getOrDefault(false)
 
+    private fun decodeMatchingMeta(metaJson: String, expectedType: String, expectedId: String): MetaItem? =
+        runCatching { json.decodeFromString(MetaItem.serializer(), metaJson) }
+            .getOrNull()
+            ?.takeIf {
+                it.id == expectedId &&
+                    WatchlistKey.normalizeType(it.type) == WatchlistKey.normalizeType(expectedType)
+            }
+
     val titleTrackMemoryStore: TitleTrackMemoryStore by lazy { TitleTrackMemoryStore(database.titleTrackMemoryDao(), clockMs) }
     val subtitleOffsetStore: SubtitleOffsetStore by lazy { SubtitleOffsetStore(database.subtitleOffsetDao(), clockMs) }
     val kitsuMalCacheStore: KitsuMalCacheStore by lazy { KitsuMalCacheStore(database.kitsuMalCacheDao()) }
@@ -463,7 +471,7 @@ class DefaultVelvetDataClient private constructor(
 
     private suspend fun getOrderedVideoIdsFromCache(type: String, id: String): List<String> =
         database.metaCacheDao().get("$type|$id")?.let { row ->
-            runCatching { episodeWatchedOrder(json.decodeFromString(MetaItem.serializer(), row.metaJson).videos) }.getOrNull()
+            decodeMatchingMeta(row.metaJson, type, id)?.let { runCatching { episodeWatchedOrder(it.videos) }.getOrNull() }
         }.orEmpty()
 
     private suspend fun clearStremioLocalDataInActor() {
@@ -1255,7 +1263,7 @@ class DefaultVelvetDataClient private constructor(
         val snap = readStremioCoherentParallel<R?>(null) {
             memCache[memKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { return@readStremioCoherentParallel stampTime(it.second, it.first) }
             val row = database.metaCacheDao().get(cacheKey) ?: if (normType != type) database.metaCacheDao().get("$normType|$cleanId") else null
-            val parsed = row?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
+            val parsed = row?.let { decodeMatchingMeta(it.metaJson, type, cleanId) }
             if (row != null && parsed != null) {
                 extractCached(parsed, row.fetchedAtMs)?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { (_, value) ->
                     return@readStremioCoherentParallel value
@@ -1274,7 +1282,7 @@ class DefaultVelvetDataClient private constructor(
             if (current.isUnreadable || current.key != startSession.key) return@runActor false
             memCache[memKey] = now to stamped
             val existing = database.metaCacheDao().get(cacheKey) ?: if (normType != type) database.metaCacheDao().get("$normType|$cleanId") else null
-            val existingMeta = existing?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
+            val existingMeta = existing?.let { decodeMatchingMeta(it.metaJson, type, cleanId) }
             if (existing != null && existingMeta != null) {
                 val mergedRating = mergeIntoMeta(existingMeta, stamped, now).let { updated ->
                     if (hasCountryMetadataSchema(existing.metaJson)) updated else updated.copy(languageLookupPending = true)
@@ -1307,7 +1315,7 @@ class DefaultVelvetDataClient private constructor(
             if (expectedKey != null && session.key != expectedKey) return@readStremioCoherentParallel emptyMeta
             val seqBeforeRead = lastMetaWriteSeq[cacheKey] ?: 0L
             val cached = database.metaCacheDao().get(cacheKey)
-            val parsed = cached?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
+            val parsed = cached?.let { decodeMatchingMeta(it.metaJson, type, id) }
             val hasCountrySchema = cached?.metaJson?.let(::hasCountryMetadataSchema) == true
             val freshHit = !forceRefresh &&
                 cached != null &&
@@ -1341,9 +1349,7 @@ class DefaultVelvetDataClient private constructor(
                         val current = readStremioSessionInActor()
                         if (current.isUnreadable || current.key != startSession.key) return@runActor null
                         val latestRow = database.metaCacheDao().get(cacheKey)
-                        val latestParsed = latestRow?.let {
-                            runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
-                        } ?: return@runActor null
+                        val latestParsed = latestRow?.let { decodeMatchingMeta(it.metaJson, type, id) } ?: return@runActor null
                         val replaceCarriedForward = latestParsed.languageLookupPending && lateMerged.originalLanguage != null
                         val baseForMerge = if (replaceCarriedForward) latestParsed.copy(originalLanguage = null) else latestParsed
                         val mergedLate = baseForMerge.mergeLanguageMetadata(lateMerged)
@@ -1394,9 +1400,7 @@ class DefaultVelvetDataClient private constructor(
                         val hadFailure = failedLateMetaPersist.remove(pendingKey) || !allPersisted
                         if (!committed || hadFailure) return@runActor
                         val latestRow = database.metaCacheDao().get(cacheKey)
-                        val latestParsed = latestRow?.let {
-                            runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
-                        } ?: return@runActor
+                        val latestParsed = latestRow?.let { decodeMatchingMeta(it.metaJson, type, id) } ?: return@runActor
                         if (latestParsed.languageLookupPending) {
                             val cleared = latestParsed.copy(languageLookupPending = false)
                             database.metaCacheDao().upsert(
@@ -1420,7 +1424,7 @@ class DefaultVelvetDataClient private constructor(
                     val current = readStremioSessionInActor()
                     if (current.isUnreadable || current.key != startSession.key) return@runActor false
                     val latestRow = database.metaCacheDao().get(cacheKey)
-                    val latestParsed = latestRow?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
+                    val latestParsed = latestRow?.let { decodeMatchingMeta(it.metaJson, type, id) }
                     val overlappedWithFreshMeta = !forceRefresh &&
                         (lastMetaWriteSeq[cacheKey] ?: 0L) > startMetaSeq &&
                         latestRow != null &&
@@ -1437,7 +1441,7 @@ class DefaultVelvetDataClient private constructor(
                     } else if (stored.originalLanguage == null && latestParsed?.originalLanguage != null) {
                         stored = stored.copy(originalLanguage = latestParsed.originalLanguage)
                     }
-                    authoritativeRefresh = forceRefresh || ((!overlappedWithFreshMeta || replacedCarriedForward) && latestRow != null)
+                    authoritativeRefresh = forceRefresh || ((!overlappedWithFreshMeta || replacedCarriedForward) && latestParsed != null)
                     val thisPending = hasPendingLowerPriority && !freshHasExplicitLanguage
                     val anyPending = !freshHasExplicitLanguage && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
                     if (stored.languageLookupPending != anyPending) {
@@ -1648,7 +1652,8 @@ class DefaultVelvetDataClient private constructor(
             val candTw = maxOf(if (willReset) 0L else (base?.state?.timeWatchedMs ?: 0L), baseTw + slot.elapsedMs)
             val willComplete = clampedDur > 0L && !alreadyFlagged && LibraryProgressCalculator.crossesWatchedThresholdInThisPlay(baseTw, candTw, clampedDur)
             if (!willComplete && !alreadyFlagged) return EpisodeOrderNeed.NONE
-            val hasRow = database.metaCacheDao().get("${item.type}|${item.id}") != null
+            val hasRow = database.metaCacheDao().get("${item.type}|${item.id}")
+                ?.let { decodeMatchingMeta(it.metaJson, item.type, item.id) } != null
             if (getOrderedVideoIdsFromCache(item.type, item.id).contains(slot.videoId)) return EpisodeOrderNeed.NONE
             if (slot.episodeOrderFetched) return EpisodeOrderNeed.NONE
             if (slot.lastEpisodeOrderFailureMs?.let { clockMs() - it < EPISODE_ORDER_RETRY_SPACING_MS } == true) return EpisodeOrderNeed.NONE

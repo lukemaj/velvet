@@ -26,6 +26,7 @@ import com.velvet.feature.api.CastPerson
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.OriginalLanguage
 import com.velvet.feature.api.SkipSegment as UiSkipSegment
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
@@ -354,6 +355,35 @@ internal fun resolveOriginalLanguageWithSource(
         metaCountryPresent, metaCountryLanguage, mdbListCountryPresent, mdbListCountryLanguage,
     )
     return inferred to (inferred != null)
+}
+
+internal fun resolveLanguageFrom(
+    meta: MetaItem?,
+    preview: MetaPreview?,
+    mdbOverride: MdbListRatings? = null,
+): OriginalLanguage {
+    val mdb = mdbOverride ?: meta?.mdbListRatings ?: preview?.mdbListRatings
+    val explicitMeta = meta?.originalLanguage ?: preview?.originalLanguage
+    val (countryPresent, country) = LanguageCodes.mergeCountryEvidence(
+        meta?.countryMetadataPresent == true,
+        meta?.countryLanguage,
+        preview?.countryMetadataPresent == true,
+        preview?.countryLanguage,
+    )
+    val mdbCountryPresent = mdb != null && (mdb.countryMetadataPresent || mdb.countryLanguage != null)
+    val (lang, inferred) = resolveOriginalLanguageWithSource(
+        mdb?.originalLanguage,
+        explicitMeta,
+        country,
+        mdb?.countryLanguage,
+        metaCountryPresent = countryPresent,
+        mdbListCountryPresent = mdbCountryPresent,
+    )
+    return when {
+        lang == null -> OriginalLanguage.Unknown
+        inferred -> OriginalLanguage.Inferred(lang)
+        else -> OriginalLanguage.Explicit(lang)
+    }
 }
 
 private val SEEDERS = Regex("(?:\\uD83D\\uDC64|\\bseed(?:er)?s?\\b:?)\\s*(\\d+)", I)

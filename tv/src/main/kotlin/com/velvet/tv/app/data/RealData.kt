@@ -424,31 +424,6 @@ class RealData(
             scope.async(io) { runCatching { change() }.getOrDefault(WriteOutcome.Refused) }.await()
     }
 
-    private fun resolveLanguageFrom(m: MetaItem?, p: MetaPreview?, mdbOverride: MdbListRatings? = null): OriginalLanguage {
-        val mdb = mdbOverride ?: m?.mdbListRatings ?: p?.mdbListRatings
-        val explicitMeta = m?.originalLanguage ?: p?.originalLanguage
-        val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
-            m?.countryMetadataPresent == true,
-            m?.countryLanguage,
-            p?.countryMetadataPresent == true,
-            p?.countryLanguage,
-        )
-        val mdbCountryPresent = mdb != null && (mdb.countryMetadataPresent || mdb.countryLanguage != null)
-        val (lang, inferred) = resolveOriginalLanguageWithSource(
-            mdb?.originalLanguage,
-            explicitMeta,
-            country,
-            mdb?.countryLanguage,
-            metaCountryPresent = countryPresent,
-            mdbListCountryPresent = mdbCountryPresent,
-        )
-        return when {
-            lang == null -> OriginalLanguage.Unknown
-            inferred -> OriginalLanguage.Inferred(lang)
-            else -> OriginalLanguage.Explicit(lang)
-        }
-    }
-
     private fun resolvedLanguage(titleId: String): OriginalLanguage? {
         val key = ContentKey.parse(titleId) ?: return null
         val (m, p) = synchronized(caches) { metas[key.titleId] to previews[key.titleId] }
