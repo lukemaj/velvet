@@ -59,9 +59,13 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/** Renders the real [PlayerScreen] on a 1920x1080 TV surface in each of the cast overlay's three states. */
+/**
+ * Renders the real [PlayerScreen] on a 1920x1080 TV surface in each of the cast overlay's three states.
+ * Runs on SDK 35 so it gets its own Robolectric sandbox: sharing the SDK 34 sandbox made later
+ * `ScreenRegressionTest` CardRow cases never reach idle (process-wide UI statics carried across tests).
+ */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w960dp-h540dp-xhdpi")
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-xhdpi")
 class CastOverlayRenderTest {
     @get:Rule
     val compose = createEmptyComposeRule()
