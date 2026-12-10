@@ -157,6 +157,9 @@ class SecureCredentialsStore(
     fun readTraktAccountIdResult(): SecretReadResult<String> = readCachedString(KEY_TRAKT_ACCOUNT_ID)
     fun saveTraktSession(accountId: String, token: TraktToken) = putEncryptedPair(KEY_TRAKT_ACCOUNT_ID, accountId, KEY_TRAKT_TOKEN, json.encodeToString(TraktToken.serializer(), token))
     fun clearTraktToken(): Boolean = removeDurably(KEY_TRAKT_TOKEN, KEY_TRAKT_ACCOUNT_ID)
+    fun saveTmdbApiKey(key: String) = putEncrypted(KEY_TMDB_API_KEY, key)
+    fun getTmdbApiKey(): String? = (readCachedString(KEY_TMDB_API_KEY) as? SecretReadResult.Present)?.value?.trim()?.takeIf { it.isNotEmpty() }
+    fun clearTmdbApiKey(): Boolean = removeDurably(KEY_TMDB_API_KEY)
     fun saveRemoteServerConfig(config: RemoteServerConfig) = putEncrypted(KEY_REMOTE_SERVER_URL, config.baseUrl)
     fun getRemoteServerConfig(): RemoteServerConfig? = (readCachedString(KEY_REMOTE_SERVER_URL) as? SecretReadResult.Present)?.value?.let { RemoteServerConfig.parse(it).getOrNull() }
 
@@ -231,5 +234,6 @@ class SecureCredentialsStore(
         private const val KEY_TRAKT_TOKEN = "trakt_token_enc"
         private const val KEY_TRAKT_ACCOUNT_ID = "trakt_account_id_enc"
         private const val KEY_REMOTE_SERVER_URL = "remote_server_url_enc"
+        private const val KEY_TMDB_API_KEY = "tmdb_api_key_enc"
     }
 }

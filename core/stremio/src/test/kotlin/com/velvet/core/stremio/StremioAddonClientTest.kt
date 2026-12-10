@@ -266,6 +266,36 @@ class StremioAddonClientTest {
     }
 
     @Test
+    fun metaCastFallsBackToCastLinksWhenTheCastListIsMissing() = kotlinx.coroutines.runBlocking {
+        fastServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/meta/series/tt0002.json" -> MockResponse().setBody(
+                    """
+                    {
+                      "meta": {
+                        "id": "tt0002", "type": "series", "name": "Fixture",
+                        "links": [
+                          { "name": "Drama", "category": "Genres", "url": "stremio:///search?search=Drama" },
+                          { "name": "Wren Ashby", "category": "Cast", "url": "stremio:///search?search=Wren" },
+                          { "name": "Noor Kovan", "category": "cast", "url": "stremio:///search?search=Noor" },
+                          { "name": "Dario Marlowe", "category": "Directors", "url": "stremio:///search?search=Dario" }
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val addon = AddonDescriptor(
+            transportUrl = fastServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(id = "meta.only", version = "1.0.0", name = "Meta", types = listOf("series"), resources = listOf(ManifestResource("meta"))),
+        )
+        val meta = client.fetchMetaParallel(listOf(addon), "series", "tt0002")
+        assertEquals(listOf("Wren Ashby", "Noor Kovan"), meta!!.cast)
+    }
+
+    @Test
     fun parseSubtitleUsesDeclaredFormatAndMimeTypeForExtensionlessUrls() = kotlinx.coroutines.runBlocking {
         fastServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {

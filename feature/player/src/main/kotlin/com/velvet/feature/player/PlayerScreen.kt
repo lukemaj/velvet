@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -28,6 +30,8 @@ import androidx.compose.ui.zIndex
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.SubtitleView
+import com.velvet.feature.api.CastInfo
+import com.velvet.feature.api.CastPerson
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.formatRuntime
 import com.velvet.ui.*
@@ -129,7 +133,7 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
     ) {
         TopLine(state, item, engine)
         val segment = state.segment
-        val skipAlpha = animateFloatAsState(if (segment != null && !state.menu.isOpen && !state.timingOpen) 1f else 0f, tween(200), label = "skip")
+        val skipAlpha = animateFloatAsState(if (segment != null && !state.menu.isOpen && !state.timingOpen && !state.castOpen) 1f else 0f, tween(200), label = "skip")
         val skipPresent by remember { derivedStateOf { skipAlpha.value > 0f } }
         if (segment != null || skipPresent) {
             val skipFocused by focus.focusedState(SKIP, 0)
@@ -139,14 +143,17 @@ private fun Hud(state: PlayerState, item: PlaybackItem, engine: PlayerEngine) {
                 height = 84, textSize = 32, iconSize = 32, padding = PaddingValues(start = 32.px, end = 40.px), scale = 1.08f, origin = TransformOrigin(1f, 0.5f),
             )
         }
-        Row(Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 196.px), horizontalArrangement = Arrangement.spacedBy(14.px)) {
-            Option("Audio", VIcon.Audio, 0, state)
-            Option("Subtitles", VIcon.Subtitles, 1, state)
-            Option("Source", VIcon.Source, 2, state)
-            Option("Cast", VIcon.Cast, 3, state)
+        if (!state.castOpen) {
+            Row(Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 196.px), horizontalArrangement = Arrangement.spacedBy(14.px)) {
+                Option("Audio", VIcon.Audio, 0, state)
+                Option("Subtitles", VIcon.Subtitles, 1, state)
+                Option("Source", VIcon.Source, 2, state)
+                if (state.cast != null) Option("Cast", VIcon.Cast, CAST_OPTION, state)
+            }
+            PlayState(state, engine, Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 206.px))
+            Timeline(state, engine)
         }
-        PlayState(state, engine, Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 206.px))
-        Timeline(state, engine)
+        CastOverlay(state, item, Modifier.align(Alignment.BottomStart).padding(bottom = 72.px))
         PopupMenu(state.menu, focus, width = 620, Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 292.px))
         SubtitleTimingPanel(state, Modifier.align(Alignment.BottomEnd).padding(end = 80.px, bottom = 292.px))
     }
@@ -262,3 +269,91 @@ private fun BoxScope.Timeline(state: PlayerState, engine: PlayerEngine) {
 }
 
 private fun endsAt(remainingMs: Long): String = SimpleDateFormat("H:mm", Locale.getDefault()).format(Date(System.currentTimeMillis() + remainingMs))
+
+/** The pause cast overlay: who is in this film or episode, from metadata only, never from the picture. */
+@Composable
+private fun CastOverlay(state: PlayerState, item: PlaybackItem, modifier: Modifier = Modifier) {
+    AnimatedVisibility(
+        visible = state.castOpen, modifier = modifier.fillMaxWidth(),
+        enter = fadeIn(tween(200)) + slideInVertically(tween(220, easing = Motion.Ease)) { it / 10 },
+        exit = fadeOut(tween(180)),
+    ) {
+        val cast = state.cast ?: return@AnimatedVisibility
+        val rowState = remember(cast) { CardRowState() }
+        Column(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(start = 80.px, end = 80.px, bottom = 28.px)) {
+                VText("Cast", 40, weight = 700, maxLines = 1)
+                VText(castSubtitle(cast, item), 24, Modifier.padding(top = 6.px), color = VelvetColors.Dim, maxLines = 1)
+            }
+            when (cast) {
+                is CastInfo.Credited -> CardRow(
+                    cast.people, state.focus, CAST, rowState, itemWidth = CAST_CARD_W, key = { it.name }, label = { it.name },
+                    stateDescription = { p -> listOfNotNull(p.character, "Guest star".takeIf { p.guestStar }).joinToString(", ").ifEmpty { null } },
+                    gap = 32,
+                ) { person, _, focused, _ -> CreditedCard(person, focused) }
+                is CastInfo.NamesOnly -> CardRow(
+                    cast.names, state.focus, CAST, rowState, itemWidth = NAME_CARD_W, key = { it }, label = { it }, gap = 24,
+                ) { name, _, focused, _ -> NameCard(name, focused) }
+            }
+            val credit = if (cast is CastInfo.Credited) "Cast and photos from TMDB · " else ""
+            VText("${credit}Back returns to the video", 20, Modifier.padding(start = 80.px, end = 80.px, top = 30.px), color = VelvetColors.Dim, maxLines = 1)
+        }
+    }
+}
+
+internal fun castSubtitle(cast: CastInfo, item: PlaybackItem): String {
+    val ep = item.episode
+    val where = if (ep != null) "S${ep.season}, E${ep.number}" else item.title.name
+    val guests = (cast as? CastInfo.Credited)?.people?.count { it.guestStar } ?: 0
+    val count = when (guests) { 0 -> null; 1 -> "1 guest star"; else -> "$guests guest stars" }
+    return listOfNotNull(where, count, "Playback paused").joinToString(" · ")
+}
+
+private const val CAST_CARD_W = 210
+private const val CAST_PHOTO_H = 280
+private const val NAME_CARD_W = 340
+
+@Composable
+private fun CreditedCard(person: CastPerson, focused: Boolean) {
+    val p = focusProgress(focused)
+    val corner = 18.px
+    Column(Modifier.width(CAST_CARD_W.px)) {
+        Box(
+            Modifier.size(CAST_CARD_W.px, CAST_PHOTO_H.px)
+                .focusHalo({ p.value }, corner, 4.px)
+                .lift({ p.value }, 1.06f)
+                .drawBehind { drawRoundRect(VelvetColors.Glass, cornerRadius = CornerRadius(corner.toPx())) },
+            contentAlignment = Alignment.Center,
+        ) {
+            val photo = person.photo
+            if (photo != null) {
+                Art(photo, CAST_CARD_W, CAST_PHOTO_H, Modifier.fillMaxSize().clip(RoundedCornerShape(corner)), opaque = false)
+            } else {
+                VText(initials(person.name), 64, weight = 700, color = VelvetColors.white(0.7f), maxLines = 1)
+            }
+        }
+        VText(person.name, 24, Modifier.padding(top = 16.px), weight = 700, maxLines = 2)
+        person.character?.let { VText(it, 20, Modifier.padding(top = 4.px), color = VelvetColors.Dim, maxLines = 2) }
+        if (person.guestStar) VText("Guest star", 18, Modifier.padding(top = 6.px), weight = 700, color = VelvetColors.Amber, letterSpacingEm = 0.03f, maxLines = 1)
+    }
+}
+
+@Composable
+private fun NameCard(name: String, focused: Boolean) {
+    val p = focusProgress(focused)
+    val corner = 22.px
+    Box(
+        Modifier.size(NAME_CARD_W.px, 120.px)
+            .focusHalo({ p.value }, corner, 4.px)
+            .lift({ p.value }, 1.05f)
+            .drawBehind { drawRoundRect(focusFill(VelvetColors.Glass, p.value), cornerRadius = CornerRadius(corner.toPx())) }
+            .padding(horizontal = 26.px),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        VText(name, 28f, weight = 700, color = { focusInk(p.value) }, maxLines = 2)
+    }
+}
+
+internal fun initials(name: String): String =
+    name.split(' ').filter { it.isNotBlank() }.let { parts -> listOfNotNull(parts.firstOrNull(), parts.drop(1).lastOrNull()) }
+        .joinToString("") { it.take(1).uppercase() }

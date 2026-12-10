@@ -111,6 +111,7 @@ private val NOTICES = listOf(
     "Interface" to "Jetpack Compose and Coil (Apache 2.0). Fonts: Inter, Fraunces, Bebas Neue, Unbounded and Plus Jakarta Sans, under the SIL Open Font License 1.1.",
     "Catalogs and artwork" to "Titles, posters and streams come from the addons on your Stremio account. Velvet is not affiliated with Stremio or Trakt and bundles no content.",
     "Trakt" to "Optional. Uses the keys of your own Trakt API app; Velvet ships none.",
+    "TMDB" to "Optional. Cast photos, roles and guest stars use your own TMDB key; Velvet ships none. This product uses the TMDB API but is not endorsed or certified by TMDB.",
 )
 
 @Composable

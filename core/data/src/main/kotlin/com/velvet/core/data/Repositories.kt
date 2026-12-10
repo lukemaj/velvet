@@ -7,6 +7,7 @@ import com.velvet.core.model.CatalogPage
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.MdbListRatings
+import com.velvet.core.model.TmdbCastMember
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.PersonalList
@@ -181,6 +182,18 @@ interface MetaRepository {
         type: String,
         id: String,
     ): MdbListRatings? = null
+
+    /**
+     * Fetches the TMDB cast for ([type], [id]) with the viewer's own TMDB key; for a series episode
+     * ([season], [episode]) the episode's credits including guest stars. Returns null with no network
+     * call when no TMDB key is saved, and null when TMDB does not know the title or the call fails.
+     */
+    suspend fun getTmdbCast(
+        type: String,
+        id: String,
+        season: Int?,
+        episode: Int?,
+    ): List<TmdbCastMember>? = null
 }
 
 interface StreamRepository {
@@ -334,6 +347,8 @@ interface AccountRepository {
     suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult
     /** Throws [CredentialsNotPersistedException] (still connected) when the token removal cannot be persisted. */
     suspend fun disconnectTrakt()
+    /** Saves the viewer's own TMDB key, or removes it when [key] is null or blank. */
+    suspend fun setTmdbApiKey(key: String?)
     suspend fun getRemoteServerConfig(): RemoteServerConfig?
     suspend fun setRemoteServerConfig(config: RemoteServerConfig)
     suspend fun probeRemoteServer(config: RemoteServerConfig): ServerHealth

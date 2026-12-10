@@ -58,6 +58,8 @@ class SettingsState(
                 },
                 SettingRow("Trakt app keys", "Replace the client ID and secret", "Change") { enterTraktKeys() }.takeIf { state.traktCredentialsConfigured },
                 SettingRow("Trakt lists on Home", "Choose which of your personal lists become rows", "Choose") { nav.openTraktLists() }.takeIf { state.traktConnected },
+                if (state.tmdbKeyConfigured) SettingRow("TMDB", "Key saved. Cast in the player shows photos, roles and guest stars", "Change") { tmdbKeyMenu() }
+                else SettingRow("TMDB", "Optional. Your own TMDB key adds photos and guest stars to Cast in the player", "Add key") { enterTmdbKey() },
                 SettingRow("Audio and subtitles", LanguageCatalog.summary(trackPrefs), "Edit") { nav.openTrackSettings() },
                 SettingRow("Addons", "${state.installedAddonsCount} from your Stremio account", "View") { nav.openAddons() },
                 SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
@@ -134,6 +136,32 @@ class SettingsState(
             },
         )
     }
+
+    private fun enterTmdbKey() {
+        val repo = account ?: return
+        nav.openTextEntry(
+            TextEntrySpec("TMDB key", "An API key or read access token from themoviedb.org/settings/api. Velvet ships no shared key.", kind = TextEntrySpec.Kind.Password) { key ->
+                scope.launch {
+                    val saved = runCatching { repo.setTmdbApiKey(key) }.isSuccess
+                    nav.message(if (saved) "TMDB key saved" else "The TMDB key could not be saved")
+                }
+            },
+        )
+    }
+
+    private fun tmdbKeyMenu() = menu.open(
+        MenuModel("TMDB key", listOf(MenuItem("Replace the key"), MenuItem("Remove the key", "Cast shows names from your addons only")), selected = 0) { choice ->
+            when (choice) {
+                0 -> enterTmdbKey()
+                1 -> account?.let { repo ->
+                    scope.launch {
+                        val removed = runCatching { repo.setTmdbApiKey(null) }.isSuccess
+                        nav.message(if (removed) "TMDB key removed" else "The TMDB key could not be removed")
+                    }
+                }
+            }
+        },
+    )
 
     private fun disconnectTrakt() {
         val repo = account ?: return

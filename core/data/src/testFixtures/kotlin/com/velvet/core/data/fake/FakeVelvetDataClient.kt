@@ -301,6 +301,9 @@ class FakeVelvetDataClient(
         override suspend fun configureTraktCredentials(credentials: TraktClientCredentials) {
             fakeAccountState.value = fakeAccountState.value.copy(traktCredentialsConfigured = true)
         }
+        override suspend fun setTmdbApiKey(key: String?) {
+            fakeAccountState.value = fakeAccountState.value.copy(tmdbKeyConfigured = !key.isNullOrBlank())
+        }
         override suspend fun startTraktDeviceAuth(): TraktDeviceCode {
             devicePollAttempts["fake_device_code"] = 0
             return TraktDeviceCode("fake_device_code", "VELV-1234", "https://trakt.tv/activate", 600, 5)

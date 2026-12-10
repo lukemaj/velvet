@@ -97,7 +97,7 @@ class ScreenRegressionTest {
     }
 
     @Test
-    fun settingsScreenWithTraktConnectedScrollsRowEightInto1080pViewport() {
+    fun settingsScreenWithTraktConnectedScrollsLastRowInto1080pViewport() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         try {
             val fake = FakeVelvetDataClient()
@@ -128,10 +128,10 @@ class ScreenRegressionTest {
             }
             val state = SettingsState(account, nav, scope)
             withActivity(content = { SettingsScreen(state) }) {
-                compose.waitUntil(3_000L) { state.rows.size == 9 }
+                compose.waitUntil(3_000L) { state.rows.size == 10 }
                 compose.waitForIdle()
-                assertEquals(9, state.rows.size)
-                repeat(8) { state.onRemoteKey(RemoteKey.Down) }
+                assertEquals(10, state.rows.size)
+                repeat(9) { state.onRemoteKey(RemoteKey.Down) }
                 compose.mainClock.advanceTimeBy(1_000L)
                 compose.waitForIdle()
 
@@ -139,10 +139,10 @@ class ScreenRegressionTest {
                 val top = aboutRow.positionInRoot.y
                 val height = aboutRow.size.height
                 val bottom = top + height
-                assertTrue("row 8 full height must be rendered (not squished), was height=$height", height >= 108)
-                assertTrue("row 8 unclipped bottom must fit inside 1080p viewport, was [$top..$bottom]", top >= 0f && bottom <= 1080f)
-                assertEquals("row 8 must not be clipped at the bottom of the screen", height.toFloat(), aboutRow.boundsInRoot.height, 1f)
-                assertTrue("LazyColumn scrolled down to reveal row 8", state.listState.firstVisibleItemIndex > 0)
+                assertTrue("last row full height must be rendered (not squished), was height=$height", height >= 108)
+                assertTrue("last row unclipped bottom must fit inside 1080p viewport, was [$top..$bottom]", top >= 0f && bottom <= 1080f)
+                assertEquals("last row must not be clipped at the bottom of the screen", height.toFloat(), aboutRow.boundsInRoot.height, 1f)
+                assertTrue("LazyColumn scrolled down to reveal the last row", state.listState.firstVisibleItemIndex > 0)
             }
         } finally {
             scope.cancel()

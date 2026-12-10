@@ -127,6 +127,20 @@ data class TitleDetails(val title: Title, val seasons: List<Int>, val progress: 
 data class TrackOption(val label: String, val detail: String? = null, val tag: String? = null)
 data class SkipSegment(val startMs: Long, val endMs: Long, val label: String)
 
+/** One credited person. [photo] is null when there is no picture; nothing is drawn in its place. */
+data class CastPerson(val name: String, val character: String? = null, val photo: String? = null, val guestStar: Boolean = false)
+
+/** The cast the player's pause overlay shows. Metadata only: nothing is read from the video picture. */
+sealed interface CastInfo {
+    val size: Int
+
+    /** People from TMDB with roles and photos, including an episode's guest stars. Needs the viewer's TMDB key. */
+    data class Credited(val people: List<CastPerson>) : CastInfo { override val size: Int get() = people.size }
+
+    /** Names only, from the addon's metadata, when there is no TMDB key or TMDB had nothing. */
+    data class NamesOnly(val names: List<String>) : CastInfo { override val size: Int get() = names.size }
+}
+
 data class PlaybackItem(
     val title: Title,
     val episode: Episode?,

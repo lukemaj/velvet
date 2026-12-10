@@ -54,6 +54,8 @@ interface TitleRepository {
     suspend fun ratings(titleId: String): TitleRatings? = null
     fun cachedOriginalLanguage(titleId: String): String? = null
     fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = null
+    /** The cast for the title, or for one episode of a series; null when there is none to show. */
+    suspend fun cast(titleId: String, season: Int?, episode: Int?): CastInfo? = null
 }
 
 interface SearchRepository {
