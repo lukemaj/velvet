@@ -12,7 +12,7 @@ else
     echo "ERROR: TV_ADB environment variable is required when no log file is given." >&2
     exit 2
   fi
-  LOG_DUMP="$(adb -s "$TV_ADB" logcat -d -v time 2>/dev/null || true)"
+  LOG_DUMP="$(env -u ANDROID_LOG_TAGS adb -s "$TV_ADB" logcat -d -v time '*:V' 2>/dev/null || true)"
 fi
 
 SCREENCAP_MATCHES="$(printf '%s\n' "$LOG_DUMP" | grep -iE 'screencap|captureDisplay|SurfaceFlinger.*captureLayers' || true)"

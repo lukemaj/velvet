@@ -275,22 +275,39 @@ class BenchScriptSafetyTest {
           logcat)
             if [[ "${'$'}2" == "-c" ]]; then exit 0; fi
             if [[ "$*" == *"VelvetTelemetry:I"* ]]; then
+              if [[ -n "$interferenceLogLines" ]]; then
+                for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                  [[ -f "${'$'}TEST_TMP/interference_emitted" ]] && break
+                  sleep 0.05
+                done
+              fi
               $telemetryLog
             elif [[ "$interferenceLogcatExitsEarly" == "true" ]]; then
               exit 1
             elif [[ -n "$interferenceLogLines" ]]; then
-              # Emulate Android logcat -e: apply regex to the message body (after ": ") only, not the tag.
+              # Emulate Android logcat -e (message body only) and ANDROID_LOG_TAGS fallback when no CLI filter spec is given.
               expr=""
+              has_filter_spec=0
               shift
               while [[ "${'$'}#" -gt 0 ]]; do
-                if [[ "${'$'}1" == "-e" ]]; then expr="${'$'}2"; shift 2; else shift; fi
+                case "${'$'}1" in
+                  -e) expr="${'$'}2"; shift 2 ;;
+                  -v) shift 2 ;;
+                  *:*) has_filter_spec=1; shift ;;
+                  *) shift ;;
+                esac
               done
-              printf '%s\n' "$interferenceLogLines" | while IFS= read -r line; do
-                body="${'$'}{line#*: }"
-                if [[ -z "${'$'}expr" ]] || grep -qE "${'$'}expr" <<<"${'$'}body"; then
-                  printf '%s\n' "${'$'}line"
-                fi
-              done
+              if [[ "${'$'}has_filter_spec" -eq 0 && "${'$'}{ANDROID_LOG_TAGS:-}" == *"*:S"* ]]; then
+                :
+              else
+                printf '%s\n' "$interferenceLogLines" | while IFS= read -r line; do
+                  body="${'$'}{line#*: }"
+                  if [[ -z "${'$'}expr" ]] || grep -qE "${'$'}expr" <<<"${'$'}body"; then
+                    printf '%s\n' "${'$'}line"
+                  fi
+                done
+              fi
+              touch "${'$'}TEST_TMP/interference_emitted"
             fi
             sleep 30
             ;;
@@ -1088,5 +1105,26 @@ class BenchScriptSafetyTest {
         )
         assertEquals(gcOut, 0, gcCode)
         assertTrue(gcOut, gcOut.contains("velvet_gc=1"))
+
+        // Caller-exported ANDROID_LOG_TAGS='VelvetTelemetry:I *:S' must not suppress SurfaceFlinger interference capture.
+        val outDirLogTags = Files.createTempDirectory("velvet-out-logtags").toFile().also(tempDirs::add)
+        val screencapLine = "12-10 12:00:01.500 I/SurfaceFlinger(  500): captureDisplay requested"
+        val (logTagsCode, logTagsOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, interferenceLogLines = screencapLine),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirLogTags.path,
+                "ANDROID_LOG_TAGS" to "VelvetTelemetry:I *:S",
+            ),
+        )
+        assertEquals(logTagsOut, 3, logTagsCode)
+        assertTrue(logTagsOut, logTagsOut.contains("RUN_CONTAMINATED"))
+        assertFalse("contaminated run must not save telemetry JSON", File(outDirLogTags, "sample_f_telemetry.json").exists())
     }
 }

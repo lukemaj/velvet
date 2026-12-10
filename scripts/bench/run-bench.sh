@@ -233,7 +233,8 @@ adb -s "$TV_ADB" logcat -v time VelvetTelemetry:I DolbyModule:D PictureManager2:
 LOG_PID=$!
 
 # Stream interference and GC lines via single-process native logcat -e (matches message body only; check-interference.sh counts GC by tag).
-adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|(Background|Concurrent|Alloc|Explicit).*GC' > "$TMP_INT_LOG" 2>/dev/null &
+# Pass explicit '*:V' and unset ANDROID_LOG_TAGS so a caller-exported filter cannot hide interference lines.
+env -u ANDROID_LOG_TAGS adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|(Background|Concurrent|Alloc|Explicit).*GC' '*:V' > "$TMP_INT_LOG" 2>/dev/null &
 INT_PID=$!
 
 AM_ARGS=(am start -W -n "$ACTIVITY"
@@ -447,10 +448,10 @@ if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
   # Clear any prior attempt's artifacts for this fixture id so a failed retry never leaves mixed evidence.
   rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png"
-  if [[ "$OWNERSHIP_LOST" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
+  if [[ "$OWNERSHIP_LOST" -eq 0 && "$CONTAMINATED" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
     printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
   fi
-  if [[ "$OWNERSHIP_LOST" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && -n "$TMP_PNG" && -f "$TMP_PNG" ]]; then
+  if [[ "$OWNERSHIP_LOST" -eq 0 && "$CONTAMINATED" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && -n "$TMP_PNG" && -f "$TMP_PNG" ]]; then
     mv "$TMP_PNG" "${OUT_DIR}/${FIXTURE_ID}_post_window.png"
     TMP_PNG=""
   fi
