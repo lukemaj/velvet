@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.2] - 2026-12-10
+
+### Changed
+
+- Add full-app M4 release gate telemetry launch and third-party notices
+
 ## [0.5.1] - 2026-12-10
 
 ### Changed
