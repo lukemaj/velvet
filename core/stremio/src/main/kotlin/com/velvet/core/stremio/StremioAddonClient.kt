@@ -189,7 +189,12 @@ class StremioAddonClient(
                                         }
                                     }
                                     if (updated != null) {
-                                        runCatching { onLateMeta(updated) }
+                                        try {
+                                            onLateMeta(updated)
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Throwable) {
+                                        }
                                         if (updated.originalLanguage != null) {
                                             pending.forEach { it.cancel() }
                                         }
@@ -197,7 +202,12 @@ class StremioAddonClient(
                                 }
                             }
                             watchers.joinAll()
-                            onLateComplete?.invoke()
+                            try {
+                                onLateComplete?.invoke()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                            }
                         }
                     } else {
                         pending.forEach { it.cancel() }

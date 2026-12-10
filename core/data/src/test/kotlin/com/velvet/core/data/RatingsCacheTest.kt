@@ -474,4 +474,194 @@ class RatingsCacheTest {
             secondaryServer.shutdown()
         }
     }
+
+    @Test
+    fun legacyRoomRowRefetchesCountryOnUpgradeAndOverlappingLateCompletionPreservesPendingFlag() = runBlocking {
+        // 1. Pre-0.6.2 Room row (no countryLanguage / countryMetadataPresent / languageMetadataVersion) must refetch
+        // once on upgrade instead of serving missing country metadata for 6 hours.
+        installMetaAddon()
+        val legacyJson = """{"id":"tt9999054","type":"movie","name":"Legacy Cached Movie"}"""
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "movie|tt9999054",
+                type = "movie",
+                id = "tt9999054",
+                metaJson = legacyJson,
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        addonServer.enqueue(
+            MockResponse().setBody("""{"meta":{"id":"tt9999054","type":"movie","name":"Legacy Cached Movie","country":"Japan"}}"""),
+        )
+        val upgradeClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        try {
+            val upgraded = upgradeClient.meta.getMeta("movie", "tt9999054")
+            assertEquals("Upgraded read must refetch and recover ja country fallback", "ja", upgraded?.countryLanguage)
+            assertEquals(1, addonServer.requestCount)
+
+            // Subsequent read on a fresh client serves upgraded row from Room with zero extra HTTP calls.
+            val afterUpgrade = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            try {
+                val cached = afterUpgrade.meta.getMeta("movie", "tt9999054")
+                assertEquals("ja", cached?.countryLanguage)
+                assertEquals(1, addonServer.requestCount)
+            } finally {
+                afterUpgrade.closeActor()
+            }
+        } finally {
+            upgradeClient.closeActor()
+        }
+
+        // 2. Overlapping lookups: lookup 1's secondary returns 404 while lookup 2's secondary is still blocked.
+        // Lookup 1's onLateComplete must NOT clear languageLookupPending while lookup 2 is still active, so
+        // an app exit before lookup 2 completes still retries secondary on restart.
+        val secondaryServer = MockWebServer().apply { start() }
+        val bothPrimaryInFlight = java.util.concurrent.CountDownLatch(2)
+        val bothSecondaryHit = java.util.concurrent.CountDownLatch(2)
+        val allowFirstSecondary = java.util.concurrent.CountDownLatch(1)
+        val firstSecondaryReleased = java.util.concurrent.CountDownLatch(1)
+        val blockSecondSecondary = java.util.concurrent.CountDownLatch(1)
+        val secondaryCall = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            val primaryDescriptor = AddonDescriptor(
+                transportUrl = addonServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "meta.primary.ov",
+                    version = "1.0.0",
+                    name = "Primary Meta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("meta")),
+                ),
+            )
+            val secondaryDescriptor = AddonDescriptor(
+                transportUrl = secondaryServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "meta.secondary.ov",
+                    version = "1.0.0",
+                    name = "Secondary Meta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("meta")),
+                ),
+            )
+            db.installedAddonDao().replaceAll(
+                listOf(
+                    InstalledAddonEntity(
+                        transportUrl = primaryDescriptor.transportUrl,
+                        addonId = primaryDescriptor.manifest.id,
+                        orderIndex = 0,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), primaryDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                    InstalledAddonEntity(
+                        transportUrl = secondaryDescriptor.transportUrl,
+                        addonId = secondaryDescriptor.manifest.id,
+                        orderIndex = 1,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), secondaryDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                ),
+            )
+
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (request.path?.contains("tt9999055") == true) {
+                        bothPrimaryInFlight.countDown()
+                        bothPrimaryInFlight.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return MockResponse().setBody("""{"meta":{"id":"tt9999055","type":"movie","name":"Overlap Pending","country":"Japan"}}""")
+                }
+            }
+            secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (request.path?.contains("tt9999056") == true) {
+                        return MockResponse().setResponseCode(404)
+                    }
+                    return when (secondaryCall.incrementAndGet()) {
+                        1 -> {
+                            bothSecondaryHit.countDown()
+                            allowFirstSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            firstSecondaryReleased.countDown()
+                            MockResponse().setResponseCode(404)
+                        }
+                        2 -> {
+                            bothSecondaryHit.countDown()
+                            blockSecondSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            MockResponse().setResponseCode(404)
+                        }
+                        else -> MockResponse().setBody("""{"meta":{"id":"tt9999055","type":"movie","name":"Overlap Secondary","language":"French"}}""")
+                    }
+                }
+            }
+
+            val overlapClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val j1 = async(Dispatchers.IO) { overlapClient.meta.getMeta("movie", "tt9999055") }
+            val j2 = async(Dispatchers.IO) { overlapClient.meta.getMeta("movie", "tt9999055") }
+            j1.await()
+            j2.await()
+            assertEquals(true, bothSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            allowFirstSecondary.countDown()
+            assertEquals(true, firstSecondaryReleased.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            // Give lookup 1's 404 onLateComplete a moment to run while lookup 2's secondary is still blocked.
+            kotlinx.coroutines.delay(150L)
+            val rowMidOverlap = db.metaCacheDao().get("movie|tt9999055")
+            val parsedMidOverlap = json.decodeFromString(MetaItem.serializer(), rowMidOverlap!!.metaJson)
+            assertEquals("languageLookupPending must remain true while second overlapping lookup is active", true, parsedMidOverlap.languageLookupPending)
+            overlapClient.closeActor()
+            blockSecondSecondary.countDown()
+
+            // Restart recovers explicit "fr" from the secondary addon.
+            val restarted = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val lateRecovered = CompletableDeferred<MetaUpdate>()
+            val collector = launch(Dispatchers.IO) {
+                restarted.meta.observeMetaUpdates().collect { lateRecovered.complete(it) }
+            }
+            try {
+                val afterRestart = restarted.meta.getMeta("movie", "tt9999055")
+                val resolved = afterRestart?.originalLanguage
+                    ?: withTimeout(5_000L) { lateRecovered.await() }.item.originalLanguage
+                assertEquals("fr", resolved)
+            } finally {
+                collector.cancel()
+                restarted.closeActor()
+            }
+
+            // 3. When a lower-priority addon finishes cleanly without an explicit language (404),
+            // onLateComplete clears languageLookupPending so the next restart serves from Room with zero extra HTTP calls.
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                    MockResponse().setBody("""{"meta":{"id":"tt9999056","type":"movie","name":"No Lang Secondary","country":"Japan"}}""")
+            }
+            val cleanClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            try {
+                val initial = cleanClient.meta.getMeta("movie", "tt9999056")
+                assertEquals("ja", initial?.countryLanguage)
+                // Wait for onLateComplete to clear languageLookupPending in Room.
+                withTimeout(3_000L) {
+                    while (true) {
+                        val r = db.metaCacheDao().get("movie|tt9999056")
+                        val p = r?.let { json.decodeFromString(MetaItem.serializer(), it.metaJson) }
+                        if (p != null && !p.languageLookupPending) break
+                        kotlinx.coroutines.delay(25L)
+                    }
+                }
+            } finally {
+                cleanClient.closeActor()
+            }
+            val primaryBeforeCached = addonServer.requestCount
+            val secondaryBeforeCached = secondaryServer.requestCount
+            val cachedClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            try {
+                val cached = cachedClient.meta.getMeta("movie", "tt9999056")
+                assertEquals("ja", cached?.countryLanguage)
+                assertEquals(primaryBeforeCached, addonServer.requestCount)
+                assertEquals(secondaryBeforeCached, secondaryServer.requestCount)
+            } finally {
+                cachedClient.closeActor()
+            }
+        } finally {
+            allowFirstSecondary.countDown()
+            blockSecondSecondary.countDown()
+            secondaryServer.shutdown()
+        }
+    }
 }

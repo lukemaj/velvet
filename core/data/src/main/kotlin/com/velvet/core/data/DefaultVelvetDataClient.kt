@@ -105,6 +105,7 @@ class DefaultVelvetDataClient private constructor(
     private val traktRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, TraktRating>>()
     private val mdbListRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, MdbListRatings>>()
     private val tmdbCastMemoryCache = ConcurrentHashMap<String, List<TmdbCastMember>>()
+    private val pendingLateMetaCounts = mutableMapOf<Pair<StremioSessionKey?, String>, Int>()
 
     val titleTrackMemoryStore: TitleTrackMemoryStore by lazy { TitleTrackMemoryStore(database.titleTrackMemoryDao(), clockMs) }
     val subtitleOffsetStore: SubtitleOffsetStore by lazy { SubtitleOffsetStore(database.subtitleOffsetDao(), clockMs) }
@@ -1239,7 +1240,17 @@ class DefaultVelvetDataClient private constructor(
             if (expectedKey != null && session.key != expectedKey) return@readStremioCoherentParallel emptyMeta
             val cached = database.metaCacheDao().get(cacheKey)
             val parsed = cached?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
-            val freshHit = !forceRefresh && cached != null && parsed != null && !parsed.languageLookupPending && (now - cached.fetchedAtMs) <= metaCacheTtlMs
+            val hasCountrySchema = cached?.metaJson?.let {
+                runCatching {
+                    (json.parseToJsonElement(it) as? kotlinx.serialization.json.JsonObject)?.containsKey("countryMetadataPresent") == true
+                }.getOrDefault(false)
+            } == true
+            val freshHit = !forceRefresh &&
+                cached != null &&
+                parsed != null &&
+                hasCountrySchema &&
+                !parsed.languageLookupPending &&
+                (now - cached.fetchedAtMs) <= metaCacheTtlMs
             MetaSnap(cached, parsed, freshHit, if (freshHit) emptyList() else getInstalledAddonsDirect())
         }
         val startSession = snap.session
@@ -1248,6 +1259,8 @@ class DefaultVelvetDataClient private constructor(
         if (snap.value.freshHit) { reportFresh(true); return@withContext parsed }
 
         var hasPendingLowerPriority = false
+        var countedPending = false
+        val pendingKey = startSession.key to cacheKey
         val primaryCommitted = CompletableDeferred<Boolean>()
         val fresh = try {
             addonClient.fetchMetaParallel(
@@ -1267,6 +1280,7 @@ class DefaultVelvetDataClient private constructor(
                         } ?: return@runActor null
                         val mergedLate = latestParsed.mergeLanguageMetadata(lateMerged)
                         val resolvedLate = if (mergedLate.originalLanguage != null && mergedLate.languageLookupPending) {
+                            pendingLateMetaCounts.remove(pendingKey)
                             mergedLate.copy(languageLookupPending = false)
                         } else {
                             mergedLate
@@ -1284,6 +1298,11 @@ class DefaultVelvetDataClient private constructor(
                     runActor {
                         val current = readStremioSessionInActor()
                         if (current.isUnreadable || current.key != startSession.key) return@runActor
+                        if (!countedPending) return@runActor
+                        countedPending = false
+                        val remaining = ((pendingLateMetaCounts[pendingKey] ?: 0) - 1).coerceAtLeast(0)
+                        if (remaining == 0) pendingLateMetaCounts.remove(pendingKey) else pendingLateMetaCounts[pendingKey] = remaining
+                        if (remaining > 0) return@runActor
                         val latestRow = database.metaCacheDao().get(cacheKey)
                         val latestParsed = latestRow?.let {
                             runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
@@ -1314,9 +1333,16 @@ class DefaultVelvetDataClient private constructor(
                     if (mergeWithLatest) {
                         stored = latestParsed!!.mergeLanguageMetadata(stored)
                     }
-                    val stillPending = hasPendingLowerPriority && stored.originalLanguage == null
-                    if (stored.languageLookupPending != stillPending) {
-                        stored = stored.copy(languageLookupPending = stillPending)
+                    val thisPending = hasPendingLowerPriority && stored.originalLanguage == null
+                    if (thisPending) {
+                        pendingLateMetaCounts[pendingKey] = (pendingLateMetaCounts[pendingKey] ?: 0) + 1
+                        countedPending = true
+                    } else if (stored.originalLanguage != null) {
+                        pendingLateMetaCounts.remove(pendingKey)
+                    }
+                    val anyPending = stored.originalLanguage == null && (pendingLateMetaCounts[pendingKey] ?: 0) > 0
+                    if (stored.languageLookupPending != anyPending) {
+                        stored = stored.copy(languageLookupPending = anyPending)
                     }
                     val basePrev = latestParsed ?: parsed
                     val memTrakt = traktRatingsMemoryCache[normalizedKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }
