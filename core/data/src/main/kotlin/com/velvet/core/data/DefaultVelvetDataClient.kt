@@ -1378,7 +1378,7 @@ class DefaultVelvetDataClient private constructor(
                     if (overlappedWithFreshMeta) {
                         stored = latestParsed!!.mergeLanguageMetadata(stored)
                     }
-                    authoritativeRefresh = forceRefresh || (!overlappedWithFreshMeta && latestRow != null)
+                    authoritativeRefresh = (forceRefresh || (!overlappedWithFreshMeta && latestRow != null)) && stored.originalLanguage != null
                     val thisPending = hasPendingLowerPriority && stored.originalLanguage == null
                     val anyPending = stored.originalLanguage == null && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
                     if (stored.languageLookupPending != anyPending) {
@@ -1422,10 +1422,10 @@ class DefaultVelvetDataClient private constructor(
                 primaryCommitted.complete(false)
                 throw t
             }
-            primaryCommitted.complete(ok)
             if (ok && languageEvidenceChanged) {
                 metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, stored, authoritativeRefresh = authoritativeRefresh))
             }
+            primaryCommitted.complete(ok)
             reportFresh(ok)
             return@withContext if (ok) stored else null
         }

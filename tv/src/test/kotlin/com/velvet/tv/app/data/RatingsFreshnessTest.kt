@@ -915,6 +915,137 @@ class RatingsFreshnessTest {
             com.velvet.feature.api.OriginalLanguage.Explicit("ja"),
             fixtureCached.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
         )
+
+        // Case 3: Authoritative refresh with originalLanguage == null (both no country and mismatched country "en")
+        // must NOT erase the already-known explicit "ja" or flip audio away from Japanese.
+        fixtureCached.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = null,
+                    countryMetadataPresent = false,
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals("ja", cachedPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("ja"),
+            fixtureCached.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+
+        fixtureCached.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = "en",
+                    countryMetadataPresent = true,
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals("Mismatched country on language-less authoritative refresh must not flip audio from ja to en", "ja", cachedPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("ja"),
+            fixtureCached.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
         cachedPlayer.release()
+
+        // Case 4: Authoritative refresh correcting en -> ja arrives WHILE the first meta lookup is still in flight
+        // and about to return stale explicit "en". RealData must preserve authoritative "ja" and PlayerState selects "ja".
+        val fixtureInFlight = adapter(backgroundScope, dispatcher)
+        val firstLookupGate = CompletableDeferred<Unit>()
+        fixtureInFlight.metaGate = firstLookupGate
+        fixtureInFlight.metaTransform = { it.copy(originalLanguage = "en", countryLanguage = null, countryMetadataPresent = false) }
+        fixtureInFlight.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+
+        val inFlightLookup = async { fixtureInFlight.real.data.titles.details(cachedTitleId) }
+        runCurrent()
+
+        // Authoritative refresh arrives before the first lookup finishes.
+        fixtureInFlight.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = "ja",
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+
+        // Now the first lookup completes with stale explicit "en" -> authoritative "ja" must win.
+        firstLookupGate.complete(Unit)
+        runCurrent()
+        val detailsAfterInFlight = inFlightLookup.await()
+        assertEquals("Authoritative ja buffered during in-flight lookup must beat stale en", "ja", detailsAfterInFlight?.title?.originalLanguage)
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("ja"),
+            fixtureInFlight.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+        val inFlightPlayback = fixtureInFlight.real.data.titles.playback(cachedTitleId, null, null)
+        assertEquals("ja", inFlightPlayback?.title?.originalLanguage)
+
+        val inFlightBaseData = fixtureInFlight.real.data
+        val inFlightWrappedData = com.velvet.feature.api.VelvetData(
+            home = inFlightBaseData.home,
+            watchState = inFlightBaseData.watchState,
+            titles = object : com.velvet.feature.api.TitleRepository by inFlightBaseData.titles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): com.velvet.feature.api.PlaybackItem =
+                    coldItem.copy(
+                        title = com.velvet.feature.api.Title(
+                            cachedTitleId,
+                            "Orbital Horizon",
+                            com.velvet.feature.api.TitleKind.Movie,
+                            originalLanguage = inFlightBaseData.titles.cachedOriginalLanguage(cachedTitleId),
+                        ),
+                    )
+            },
+            search = inFlightBaseData.search,
+            playback = inFlightBaseData.playback,
+            sourcePicks = inFlightBaseData.sourcePicks,
+            trackPreferences = inFlightBaseData.trackPreferences,
+            trackMemory = inFlightBaseData.trackMemory,
+            subtitleOffsets = inFlightBaseData.subtitleOffsets,
+            skipSegments = inFlightBaseData.skipSegments,
+        )
+        val inFlightPlayer = com.velvet.feature.player.PlayerState(
+            titleId = cachedTitleId,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = inFlightWrappedData,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = inFlightWrappedData.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("ja", inFlightPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+        inFlightPlayer.release()
     }
 }

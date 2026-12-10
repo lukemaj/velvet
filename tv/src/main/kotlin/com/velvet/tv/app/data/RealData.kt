@@ -35,7 +35,7 @@ class RealData(
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
     private val metaActiveCounts = HashMap<String, Int>()
-    private val lateMetaEvidence = HashMap<String, MetaItem>()
+    private val lateMetaEvidence = HashMap<String, Pair<MetaItem, Boolean>>()
     private val sourceCache = ConcurrentHashMap<String, List<SourceOption>>()
     private val words = ConcurrentHashMap<String, String>()
     private val resumeEpisodes = ConcurrentHashMap<String, Pair<Int, Int>>()
@@ -473,7 +473,15 @@ class RealData(
                     commit(startedIn) {
                         val prev = previews[key.titleId]
                         val late = lateMetaEvidence.remove(key.titleId)
-                        val fetchedWithLate = if (late != null) fetched.mergeLanguageMetadata(late) else fetched
+                        val fetchedWithLate = when {
+                            late == null -> fetched
+                            late.second && late.first.originalLanguage != null -> fetched.copy(
+                                originalLanguage = late.first.originalLanguage,
+                                countryLanguage = late.first.countryLanguage,
+                                countryMetadataPresent = late.first.countryMetadataPresent,
+                            )
+                            else -> fetched.mergeLanguageMetadata(late.first)
+                        }
                         val existingMeta = metas[key.titleId]
                         val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetchedWithLate) else fetchedWithLate
                         val storedMeta = combined.copy(
@@ -802,8 +810,9 @@ class RealData(
                 synchronized(caches) {
                     if (pending != null || updateOwner != current) return@synchronized
                     val existing = metas[titleId]
+                    val isAuthoritativeExplicit = update.authoritativeRefresh && updated.originalLanguage != null
                     if (existing != null) {
-                        val merged = if (update.authoritativeRefresh) {
+                        val merged = if (isAuthoritativeExplicit) {
                             updated.copy(
                                 traktRating = updated.traktRating ?: existing.traktRating,
                                 traktVotes = updated.traktVotes ?: existing.traktVotes,
@@ -818,10 +827,12 @@ class RealData(
                         }
                     } else if ((metaActiveCounts[titleId] ?: 0) > 0) {
                         val prior = lateMetaEvidence[titleId]
-                        val merged = prior?.mergeLanguageMetadata(updated) ?: updated
-                        if (prior == null || merged != prior) {
-                            lateMetaEvidence[titleId] = merged
+                        val nextPair = when {
+                            prior == null -> updated to isAuthoritativeExplicit
+                            isAuthoritativeExplicit -> updated to true
+                            else -> prior.first.mergeLanguageMetadata(updated) to prior.second
                         }
+                        lateMetaEvidence[titleId] = nextPair
                     } else {
                         val prev = previews[titleId]
                         metas[titleId] = updated.copy(
