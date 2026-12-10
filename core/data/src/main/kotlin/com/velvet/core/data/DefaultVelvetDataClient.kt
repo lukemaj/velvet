@@ -92,6 +92,8 @@ class DefaultVelvetDataClient private constructor(
     private val queueMutex = Mutex()
     private val libraryLocks = ConcurrentHashMap<String, Mutex>()
     private val rowWaiters = mutableMapOf<Long, RowWaiter>()
+    private data class WatchlistKeyOutcome(val rowId: Long, val result: TraktMutationSendResult)
+    private val lastWatchlistOutcomes = mutableMapOf<Pair<String, String>, WatchlistKeyOutcome>()
     private var inFlightTraktRefresh: Pair<TraktSessionKey, CompletableDeferred<TraktRefreshOutcome>>? = null
     private val accountRevision = MutableStateFlow(0L)
     private val traktRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, TraktRating>>()
@@ -456,7 +458,7 @@ class DefaultVelvetDataClient private constructor(
             database.syncMetadataDao().deleteByKey(KEY_TRAKT_ACTIVITIES); database.syncMetadataDao().deleteByKey(KEY_TRAKT_DATA_OWNER)
             database.libraryItemDao().getVelvetAddedMirrorIds().forEach { database.libraryItemDao().setVelvetAddedMirror(it, false, null, null) }
         }
-        watchlistMutationEpoch++; recentWatchlistIntents.clear(); inFlightTraktRefresh = null
+        watchlistMutationEpoch++; recentWatchlistIntents.clear(); lastWatchlistOutcomes.clear(); inFlightTraktRefresh = null
         rowWaiters.values.forEach { if (!it.deferred.isCompleted) it.deferred.complete(TraktMutationSendResult.SESSION_CHANGED) }
         rowWaiters.clear()
     }
@@ -682,6 +684,17 @@ class DefaultVelvetDataClient private constructor(
         in 400..499 -> if (status == 401 || status == 408 || status == 429) null else "http_$status"
         else -> null
     }
+    private fun recordWatchlistOutcomeInActor(scope: String, dedupeKey: String, rowId: Long, result: TraktMutationSendResult) {
+        val k = scope to dedupeKey
+        val prev = lastWatchlistOutcomes[k]
+        if (prev == null || rowId >= prev.rowId) lastWatchlistOutcomes[k] = WatchlistKeyOutcome(rowId, result)
+    }
+
+    private suspend fun isTraktSessionActive(expectedKey: TraktSessionKey): Boolean = runActor {
+        val live = readTraktSessionInActor()
+        live is TraktSessionState.Connected && live.key == expectedKey
+    }
+
     private suspend fun latestWatchlistRowInActor(scope: String, dedupeKey: String): OfflineMutationEntity? =
         database.offlineMutationDao().findLatestForDedupeKey(scope, OfflineMutationTypes.TRAKT_WATCHLIST_TYPES, dedupeKey)
 
@@ -717,6 +730,7 @@ class DefaultVelvetDataClient private constructor(
     private suspend fun dropForeignWatchlistRowInActor(expectedTraktKey: TraktSessionKey, mutation: TraktWatchlistMutation, rowId: Long) {
         if (mutation.add) rollbackWatchlistAddInActor(expectedTraktKey, mutation, rowId) else restoreWatchlistRemovalInActor(mutation, rowId)
         database.offlineMutationDao().deleteById(rowId)
+        expectedTraktKey.accountScope?.let { recordWatchlistOutcomeInActor(it, WatchlistKey.of(mutation.type, mutation.itemId).storageKey, rowId, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT) }
         completeRowWaiterInActor(rowId, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT)
     }
 
@@ -735,7 +749,9 @@ class DefaultVelvetDataClient private constructor(
         }
         if (rejection != null && latestWatchlistRowInActor(live.accountScope, dedupeKey)?.id == rowId) {
             if (mutation.add) rollbackWatchlistAddInActor(expectedTraktKey, mutation, rowId) else restoreWatchlistRemovalInActor(mutation, rowId)
-            return TraktMutationSendResult.Rejected(rejection).also { completeRowWaiterInActor(rowId, it) }
+            val rejected = TraktMutationSendResult.Rejected(rejection)
+            recordWatchlistOutcomeInActor(live.accountScope, dedupeKey, rowId, rejected)
+            return rejected.also { completeRowWaiterInActor(rowId, it) }
         }
         return if (database.offlineMutationDao().findById(rowId) != null) {
             database.offlineMutationDao().recordFailure(rowId, errorCode)
@@ -829,7 +845,10 @@ class DefaultVelvetDataClient private constructor(
                     }
                     recordWatchlistIntentInActor(key, active.mutation.add, active.mutation.ids)
                     TraktMutationSendResult.SUCCEEDED
-                }.also { completeRowWaiterInActor(active.row.id, it) }
+                }.also {
+                    recordWatchlistOutcomeInActor(active.session.accountScope, dedupeKey, active.row.id, it)
+                    completeRowWaiterInActor(active.row.id, it)
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -870,6 +889,7 @@ class DefaultVelvetDataClient private constructor(
             }
             if (resolved.stremioUserId != stremioOwnerInMemory) {
                 database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                recordWatchlistOutcomeInActor(trakt.accountScope, liveRow.dedupeKey, rowId, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT)
                 return@runActorNonCancellable null to TraktMutationSendResult.DROPPED_OTHER_ACCOUNT
             }
             val sKey = stremio.key ?: return@runActorNonCancellable null to TraktMutationSendResult.QUEUED_OFFLINE
@@ -883,6 +903,7 @@ class DefaultVelvetDataClient private constructor(
 
         val key = WatchlistKey.of(ready.deferred.item.type, ready.deferred.item.id)
         var promotedRowId: Long? = null
+        var deferredNoOpConfirmed = false
         var traktCommitFailure: WatchlistToggleResult? = null
         var alreadyPromotedRow: Pair<Long, String>? = null
         var staleDeferred = false
@@ -902,12 +923,16 @@ class DefaultVelvetDataClient private constructor(
             (watchlist as DefaultWatchlistRepository).executeStremioWatchlistPartLocked(
                 revalidated.item, revalidated.add, revalidated.explicitIds, key,
                 ready.stremioKey, ready.trakt, rowId, { id, _ -> promotedRowId = id }, { traktCommitFailure = it },
+                onDeferredCancelled = { deferredNoOpConfirmed = true },
             )
         }
         if (staleDeferred || stremioRes == LibraryWriteResult.NotSaved(STALE_DEFERRED_ROW)) return TraktMutationSendResult.ALREADY_HANDLED
         alreadyPromotedRow?.let { (id, dk) -> return flushWatchlistRowLocked(expectedTraktKey, id, dk) }
         if (stremioRes == LibraryWriteResult.NotSaved(UNMAPPED_FOR_TRAKT)) {
-            runActorNonCancellable { database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) }
+            runActorNonCancellable {
+                database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                recordWatchlistOutcomeInActor(ready.trakt.accountScope, ready.dedupeKey, rowId, TraktMutationSendResult.UNMATCHED)
+            }
             return TraktMutationSendResult.UNMATCHED
         }
         if (stremioRes !is LibraryWriteResult.Saved && stremioRes !is LibraryWriteResult.SavedWithoutEpisodeBitfield && stremioRes !is LibraryWriteResult.Throttled) {
@@ -924,6 +949,7 @@ class DefaultVelvetDataClient private constructor(
                     val live = captureSessionInActor()
                     if (live.stremioOwnerKnown && ready.deferred.stremioOwnerKnown && ready.deferred.stremioUserId != live.stremioOwner) {
                         database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                        recordWatchlistOutcomeInActor(ready.trakt.accountScope, ready.dedupeKey, rowId, TraktMutationSendResult.DROPPED_OTHER_ACCOUNT)
                         TraktMutationSendResult.DROPPED_OTHER_ACCOUNT
                     } else {
                         TraktMutationSendResult.QUEUED_OFFLINE
@@ -932,8 +958,12 @@ class DefaultVelvetDataClient private constructor(
                 is LibraryWriteResult.NotSaved -> if (stremioRes.reason == "credentials_unreadable") {
                     TraktMutationSendResult.QUEUED_OFFLINE
                 } else {
-                    runActorNonCancellable { database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) }
-                    TraktMutationSendResult.Rejected(stremioRes.reason)
+                    val rejected = TraktMutationSendResult.Rejected(stremioRes.reason)
+                    runActorNonCancellable {
+                        database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                        recordWatchlistOutcomeInActor(ready.trakt.accountScope, ready.dedupeKey, rowId, rejected)
+                    }
+                    rejected
                 }
                 else -> TraktMutationSendResult.QUEUED_OFFLINE
             }
@@ -946,8 +976,16 @@ class DefaultVelvetDataClient private constructor(
             return TraktMutationSendResult.QUEUED_OFFLINE
         }
         val rowIdToSend = promotedRowId ?: run {
-            runActorNonCancellable { database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) }
-            return TraktMutationSendResult.SUCCEEDED
+            val confirmed = runActorNonCancellable {
+                val deleted = database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                if (deleted > 0 || deferredNoOpConfirmed) {
+                    recordWatchlistOutcomeInActor(ready.trakt.accountScope, ready.dedupeKey, rowId, TraktMutationSendResult.SUCCEEDED)
+                    true
+                } else {
+                    false
+                }
+            }
+            return if (confirmed) TraktMutationSendResult.SUCCEEDED else TraktMutationSendResult.ALREADY_HANDLED
         }
         return flushWatchlistRowLocked(expectedTraktKey, rowIdToSend, key.storageKey)
     }
@@ -1712,8 +1750,8 @@ class DefaultVelvetDataClient private constructor(
                 val waiter = trackedWaiter?.second
 
                 // Step 2: Flush through the ONE serialized flusher (outside libraryMutex -> zero lock cycles).
-                // Derive Synced structurally from the queue's state for (account, title, kind): never report
-                // Synced while any intent for that key remains pending in offline_mutations.
+                // Derive result structurally from queue state + recorded per-key outcome: Synced ONLY when
+                // the server confirmed the latest intent; QueuedOffline while pending; exact failure on rejection/drop.
                 val sendRes = queueMutex.withLock {
                     val raw = if (waiter != null && waiter.deferred.isCompleted) {
                         waiter.deferred.await()
@@ -1722,17 +1760,19 @@ class DefaultVelvetDataClient private constructor(
                             ?: if (waiter != null && waiter.deferred.isCompleted) waiter.deferred.await()
                             else TraktMutationSendResult.ALREADY_HANDLED
                     }
-                    if (raw == TraktMutationSendResult.SUCCEEDED || raw == TraktMutationSendResult.ALREADY_HANDLED) {
-                        runActorNonCancellable {
-                            val live = readTraktSessionInActor()
-                            when {
-                                live !is TraktSessionState.Connected || live.key != trakt.key -> TraktMutationSendResult.SESSION_CHANGED
-                                hasPendingWatchlistIntentInActor(trakt.accountScope, key.storageKey) -> TraktMutationSendResult.QUEUED_OFFLINE
-                                else -> raw
+                    runActorNonCancellable {
+                        val live = readTraktSessionInActor()
+                        when {
+                            live !is TraktSessionState.Connected || live.key != trakt.key -> TraktMutationSendResult.SESSION_CHANGED
+                            hasPendingWatchlistIntentInActor(trakt.accountScope, key.storageKey) ->
+                                if (raw == TraktMutationSendResult.SUCCEEDED || raw == TraktMutationSendResult.ALREADY_HANDLED) TraktMutationSendResult.QUEUED_OFFLINE else raw
+                            raw == TraktMutationSendResult.ALREADY_HANDLED -> {
+                                val last = lastWatchlistOutcomes[trakt.accountScope to key.storageKey]
+                                if (last != null && last.rowId >= targetRowId) last.result
+                                else TraktMutationSendResult.Rejected("intent_dropped")
                             }
+                            else -> raw
                         }
-                    } else {
-                        raw
                     }
                 }
                 return mapToggleWatchlistResult(item.id, LibraryWriteResult.Saved, sendRes)
@@ -1752,6 +1792,7 @@ class DefaultVelvetDataClient private constructor(
             deferredRowId: Long?,
             onRowReady: (Long, Boolean) -> Unit,
             onTraktCommitFailure: (WatchlistToggleResult) -> Unit,
+            onDeferredCancelled: (() -> Unit)? = null,
         ): LibraryWriteResult = executeOnlineStremioLibraryWriteLocked(
             itemId = item.id, pinnedKey = expectedStremioKey, expectedType = item.type,
             beforeRemoteCheckInActor = if (deferredRowId != null) {
@@ -1778,8 +1819,13 @@ class DefaultVelvetDataClient private constructor(
                         liveTrakt.isUnreadable -> onTraktCommitFailure(WatchlistToggleResult.NotSaved("credentials_unreadable"))
                         liveTrakt !is TraktSessionState.Connected || liveTrakt.key != startTrakt.key -> onTraktCommitFailure(WatchlistToggleResult.SessionChanged)
                         else -> {
-                            if (deferredRowId != null) database.offlineMutationDao().deleteByIdAndType(deferredRowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
-                            else database.offlineMutationDao().deleteByDedupeKey(liveTrakt.accountScope, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, key.storageKey)
+                            if (deferredRowId != null) {
+                                if (database.offlineMutationDao().deleteByIdAndType(deferredRowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) > 0) {
+                                    onDeferredCancelled?.invoke()
+                                }
+                            } else {
+                                database.offlineMutationDao().deleteByDedupeKey(liveTrakt.accountScope, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, key.storageKey)
+                            }
                             database.offlineMutationDao().findByDedupeKey(liveTrakt.accountScope, OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE, key.storageKey)?.id?.let { onRowReady(it, true) }
                             notifyAccountChangedInActor()
                         }
@@ -1858,14 +1904,21 @@ class DefaultVelvetDataClient private constructor(
             val creds = validTrakt.credentials; val token = validTrakt.token.accessToken
 
             val activities = try { traktClient.getLastActivities(creds, token) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            if (!isTraktSessionActive(startTrakt.key)) return WatchlistSyncOutcome(0, 0)
             val fp = activities?.let { listOf(it.moviesWatchlistedAtIso.orEmpty(), it.showsWatchlistedAtIso.orEmpty(), it.listsUpdatedAtIso.orEmpty()).joinToString("|") }
             if (!forceRefresh && fp != null && fp == snap.savedFp) {
-                return runActor { WatchlistSyncOutcome(database.watchlistDao().getAll().size, database.personalListDao().getLists().size, skippedUnchangedByLastActivities = true) }
+                return runActor {
+                    if (readTraktSessionInActor().key != startTrakt.key) WatchlistSyncOutcome(0, 0)
+                    else WatchlistSyncOutcome(database.watchlistDao().getAll().size, database.personalListDao().getLists().size, skippedUnchangedByLastActivities = true)
+                }
             }
             val traktWatchlist = traktClient.getWatchlist(creds, token)
+            if (!isTraktSessionActive(startTrakt.key)) return WatchlistSyncOutcome(0, 0)
             val remoteLists = traktClient.getPersonalLists(creds, token)
-            val remoteListItems = remoteLists.associate { list ->
-                list.id to try { traktClient.getPersonalListItems(creds, token, list.id) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
+            val remoteListItems = LinkedHashMap<String, List<PersonalListItem>>(remoteLists.size)
+            for (list in remoteLists) {
+                if (!isTraktSessionActive(startTrakt.key)) return WatchlistSyncOutcome(0, 0)
+                remoteListItems[list.id] = try { traktClient.getPersonalListItems(creds, token, list.id) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
             }
 
             data class SyncCommit(val itemCount: Int, val listsCount: Int, val stremio: StremioSessionState, val removals: List<Triple<String, Long, String>>)
@@ -2161,7 +2214,7 @@ class DefaultVelvetDataClient private constructor(
                         val lower = plan.attempt.historyLowerBoundMs()
                         val candidates = if (lower == null) emptyList() else {
                             val off = plan.attempt.serverClockOffsetMs()
-                            findMatchingHistoryCandidates(creds, accessToken, request, plan.attempt.allAttemptTimestamps().map { it + off }, lower)
+                            findMatchingHistoryCandidates(plan.session.key, creds, accessToken, request, plan.attempt.allAttemptTimestamps().map { it + off }, lower)
                         }
                         if (candidates.isNotEmpty()) {
                             val (claimed, abort) = claimHistory(candidates)
@@ -2191,14 +2244,21 @@ class DefaultVelvetDataClient private constructor(
                         unresolvedConflict = true, conflictWatchedAtEpochMs = cAt,
                         conflictExpiresAtEpochMs = result.conflictExpiresAtEpochMs ?: (clockMs() + DEFAULT_CONFLICT_PARK_DURATION_MS), conflictParked = false,
                     )
-                    runActorNonCancellable {
-                        if (readTraktSessionInActor().key == plan.session.key) {
-                            database.offlineMutationDao().findById(plan.rowId)?.let { existing ->
-                                database.offlineMutationDao().updatePayloadAndAttempt(plan.rowId, encode(persistedConflict), existing.attemptCount)
-                                database.offlineMutationDao().recordFailure(plan.rowId, "scrobble_conflict_unresolved_or_owned")
+                    val postConflictAbort = runActorNonCancellable {
+                        when (verifyTraktDispatchInActor(plan.session.key, plan.stremioOwner)) {
+                            DispatchCheck.TRAKT_CHANGED -> ScrobbleExecutionResult.Skipped("account_scope_mismatch")
+                            DispatchCheck.UNREADABLE -> ScrobbleExecutionResult.QueuedOffline(playId)
+                            DispatchCheck.DROPPED_OTHER_ACCOUNT -> { database.offlineMutationDao().deleteById(plan.rowId); ScrobbleExecutionResult.Skipped(DROPPED_OTHER_ACCOUNT_REASON) }
+                            DispatchCheck.READY -> {
+                                database.offlineMutationDao().findById(plan.rowId)?.let { existing ->
+                                    database.offlineMutationDao().updatePayloadAndAttempt(plan.rowId, encode(persistedConflict), existing.attemptCount)
+                                    database.offlineMutationDao().recordFailure(plan.rowId, "scrobble_conflict_unresolved_or_owned")
+                                }
+                                null
                             }
                         }
                     }
+                    if (postConflictAbort != null) return postConflictAbort
                     if (cAt != null) {
                         val exact = findExactConflictMatches(creds, accessToken, request, cAt)
                         if (exact.size == 1) {
@@ -2263,6 +2323,7 @@ class DefaultVelvetDataClient private constructor(
                 .distinctBy { it.historyId }.filter { matchesHistoryEntry(request, it) && it.watchedAtEpochMs == conflictWatchedAt }
 
         private suspend fun findMatchingHistoryCandidates(
+            expectedKey: TraktSessionKey,
             creds: TraktClientCredentials,
             accessToken: String,
             request: TraktScrobbleRequest,
@@ -2281,6 +2342,7 @@ class DefaultVelvetDataClient private constructor(
             windows.add(curStart to curEnd)
             val all = mutableListOf<TraktHistoryEntry>()
             for ((ws, we) in windows) {
+                if (!isTraktSessionActive(expectedKey)) return emptyList()
                 if (we >= lowerBoundMs) all.addAll(traktClient.getHistory(creds, accessToken, request.mediaType, request.ids, maxOf(ws, lowerBoundMs), we, 100))
             }
             return all.distinctBy { it.historyId }

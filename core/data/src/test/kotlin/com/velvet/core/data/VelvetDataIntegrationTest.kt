@@ -9667,4 +9667,182 @@ class VelvetDataIntegrationTest {
         assertEquals(0, flush.failed)
         assertEquals(0, db.offlineMutationDao().getPendingCount())
     }
+
+    @Test
+    fun review3_blocker_overlappingWatchlistAddsWithPermanent4xxNeverReportSynced(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        for (status in listOf(423, 404, 409, 422)) {
+            val movie = MetaPreview("tt_r3_perm_$status", "movie", "Permanent $status Add")
+            val blockerId = "tt_r3_blk_$status"
+            val blockerPaused = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            val movieRequests = AtomicInteger(0)
+
+            traktServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = request.body.readUtf8()
+                    return when (request.path) {
+                        "/sync/watchlist" -> when {
+                            body.contains(blockerId) -> {
+                                blockerPaused.countDown()
+                                releaseBlocker.await(5, TimeUnit.SECONDS)
+                                MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                            }
+                            body.contains(movie.id) -> {
+                                movieRequests.incrementAndGet()
+                                MockResponse().setResponseCode(status)
+                            }
+                            else -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+
+            // Blocker holds queueMutex; competingFlush is FIFO #1, caller1 is FIFO #2 (row 1), caller2 is FIFO #3 (replaces row 1 with row 2).
+            val blockerJob = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(MetaPreview(blockerId, "movie", "Blocker"), add = true) }
+            assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+
+            val competingFlush = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+            Thread.sleep(40)
+
+            val key = WatchlistKey.of("movie", movie.id).storageKey
+            val caller1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = true) }
+            val row1Id = withTimeout(5_000L) {
+                while (true) {
+                    db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, key)?.let { return@withTimeout it.id }
+                    kotlinx.coroutines.delay(5)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                0L
+            }
+            Thread.sleep(40)
+
+            val caller2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = true) }
+            withTimeout(5_000L) {
+                while (db.offlineMutationDao().findById(row1Id) != null) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            Thread.sleep(40)
+
+            // Release blocker: competingFlush sends the ONLY Trakt request (row 2) -> HTTP status -> drops row & removes bookmark.
+            releaseBlocker.countDown()
+            assertEquals(WatchlistToggleResult.Synced, blockerJob.await())
+            val flushRes = competingFlush.await()
+            assertEquals("Expected 1 rejected row for HTTP $status", 1, flushRes.rejected)
+            assertEquals("Trakt must receive exactly 1 request for ${movie.id}", 1, movieRequests.get())
+
+            val expected = WatchlistToggleResult.RejectedByTrakt(movie.id, "http_$status")
+            assertEquals("Superseded caller 1 must report $expected (NEVER Synced) on HTTP $status", expected, caller1.await())
+            assertEquals("Caller 2 must report $expected on HTTP $status", expected, caller2.await())
+            assertFalse("Bookmark must be absent after HTTP $status", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+        }
+    }
+
+    @Test
+    fun review3_disconnectDuringStop409AndSyncLastActivitiesNeverSendsFollowUpWithOldToken(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        // Subcase A: Disconnect while POST /scrobble/stop awaits HTTP 409 with watched_at -> ZERO /sync/history GETs.
+        val stopPaused = CountDownLatch(1)
+        val releaseStop = CountDownLatch(1)
+        val historyGets = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/scrobble/stop" -> {
+                    stopPaused.countDown()
+                    releaseStop.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(409).setBody("""{"watched_at":"2026-10-10T10:00:00.000Z","expires_at":"2026-10-11T10:00:00.000Z"}""")
+                }
+                request.path?.startsWith("/sync/history") == true -> {
+                    historyGets.incrementAndGet()
+                    MockResponse().setBody("[]")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val stopReq = TraktScrobbleRequest(
+            action = TraktScrobbleAction.STOP,
+            mediaType = TraktMediaType.MOVIE,
+            ids = TraktMediaIds(imdb = "tt_r3_409_disc"),
+            progressPercent = 95.0,
+            sessionId = "sess_r3_409_disc",
+            occurredAtEpochMs = clock.get(),
+        )
+        val stopJob = async(Dispatchers.IO) { client.scrobble.scrobble(stopReq) }
+        assertTrue(stopPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseStop.countDown()
+        val stopRes = stopJob.await()
+        assertEquals("Disconnect during 409 STOP must prevent follow-up /sync/history GET with old token", 0, historyGets.get())
+        assertEquals(ScrobbleExecutionResult.Skipped("account_scope_mismatch"), stopRes)
+
+        // Subcase B: Disconnect while GET /sync/last_activities is in flight -> ZERO follow-up watchlist/lists GETs.
+        credsStore.saveTraktSession("alice", TraktToken("tok_b", "ref_b", 7_776_000L, clock.get() / 1000L))
+        val activitiesPaused = CountDownLatch(1)
+        val releaseActivities = CountDownLatch(1)
+        val followUpGets = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/sync/last_activities" -> {
+                    activitiesPaused.countDown()
+                    releaseActivities.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"movies":{"watchlisted_at":"2026-10-10T10:00:00.000Z"}}""")
+                }
+                request.path?.startsWith("/sync/watchlist") == true || request.path?.startsWith("/users/me/lists") == true -> {
+                    followUpGets.incrementAndGet()
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val syncJob = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(activitiesPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseActivities.countDown()
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob.await())
+        assertEquals("Disconnect during /sync/last_activities must prevent follow-up watchlist/lists GETs with old token", 0, followUpGets.get())
+
+        // Subcase C: Disconnect while GET /sync/watchlist is in flight -> ZERO follow-up /users/me/lists GETs.
+        credsStore.saveTraktSession("alice", TraktToken("tok_c", "ref_c", 7_776_000L, clock.get() / 1000L))
+        val watchlistPaused = CountDownLatch(1)
+        val releaseWatchlist = CountDownLatch(1)
+        val listsGets = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/sync/last_activities" -> MockResponse().setBody("""{}""")
+                request.path?.startsWith("/sync/watchlist") == true -> {
+                    watchlistPaused.countDown()
+                    releaseWatchlist.await(5, TimeUnit.SECONDS)
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                }
+                request.path?.startsWith("/users/me/lists") == true -> {
+                    listsGets.incrementAndGet()
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val syncJob2 = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(watchlistPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseWatchlist.countDown()
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob2.await())
+        assertEquals("Disconnect during /sync/watchlist must prevent follow-up /users/me/lists GETs with old token", 0, listsGets.get())
+    }
 }
