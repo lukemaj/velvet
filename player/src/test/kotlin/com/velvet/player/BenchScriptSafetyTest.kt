@@ -109,6 +109,13 @@ class BenchScriptSafetyTest {
             fi
             sleep 30
             ;;
+          exec-out)
+            shift
+            if [[ "${'$'}1" == "screencap" ]]; then
+              echo "PNG_STUB"
+              touch "${'$'}TEST_TMP/screencap_called.txt"
+            fi
+            ;;
           shell)
             shift
             REMOTE_CMD="${'$'}*"
@@ -146,7 +153,10 @@ class BenchScriptSafetyTest {
               *"dumpsys activity"*"--velvet-telemetry"*)
                 $dumpBehavior
                 ;;
-              *"dumpsys meminfo"*) echo "        TOTAL PSS:   150000" ;;
+              *"dumpsys meminfo"*)
+                touch "${'$'}TEST_TMP/meminfo_called.txt"
+                echo "        TOTAL PSS:   150000"
+                ;;
               *) exit 0 ;;
             esac
             ;;
@@ -173,6 +183,7 @@ class BenchScriptSafetyTest {
                 "WINDOW_SEC" to "5",
                 "TAIL_SEC" to "1",
                 "OUT_DIR" to outDirGood.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
             ),
         )
         assertEquals(goodOut, 0, goodCode)
@@ -180,6 +191,8 @@ class BenchScriptSafetyTest {
         val savedJson = File(outDirGood, "sample_f_telemetry.json")
         assertTrue("validated JSON should be saved", savedJson.isFile)
         assertTrue(savedJson.readText().contains(""""fixtureId": "sample_f""""))
+        assertTrue("BenchmarkActivity focus should capture post-window png", File(outDirGood, "sample_f_post_window.png").isFile)
+        assertTrue("BenchmarkActivity focus should sample meminfo", File(goodTmp, "meminfo_called.txt").isFile)
         assertTrue("BenchmarkActivity focus should allow cleanup force-stop", File(goodTmp, "post_launch_force_stops.txt").isFile)
 
         val truncatedDump = """
@@ -230,12 +243,15 @@ class BenchScriptSafetyTest {
         assertTrue(optOut, optOut.contains("TELEMETRY_MISSING"))
         assertFalse("mismatched JSON must not be saved", File(outDirOpt, "sample_f_telemetry.json").exists())
 
-        // Incomplete run (PLAYER_ERROR) must not save stale report, and viewer takeover must skip force-stop.
-        val errorLog = """echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): PLAYER_ERROR fixture=sample_f""""
+        // Viewer takeover after WINDOW_CLOSED must skip screencap, meminfo, telemetry JSON write, and force-stop.
+        val takeoverLog = """
+            echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): WINDOW_CLOSED fixture=sample_f"
+            echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): PLAYER_ERROR fixture=sample_f"
+        """.trimIndent()
         val outDirErr = Files.createTempDirectory("velvet-out-err").toFile().apply { deleteOnExit() }
         val (errCode, errOut, errTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
-            fakeAdbScript = runBenchStubAdb(validDump, telemetryLog = errorLog, postLaunchFocus = "com.velvet.tv/com.velvet.tv.app.MainActivity"),
+            fakeAdbScript = runBenchStubAdb(validDump, telemetryLog = takeoverLog, postLaunchFocus = "com.velvet.tv/com.velvet.tv.app.MainActivity"),
             env = mapOf(
                 "PKG" to "com.velvet.tv",
                 "FIXTURE_ID" to "sample_f",
@@ -244,10 +260,15 @@ class BenchScriptSafetyTest {
                 "WINDOW_SEC" to "5",
                 "TAIL_SEC" to "1",
                 "OUT_DIR" to outDirErr.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
             ),
         )
-        assertNotEquals("PLAYER_ERROR must fail", 0, errCode)
-        assertFalse("incomplete run must not save telemetry JSON", File(outDirErr, "sample_f_telemetry.json").exists())
+        assertNotEquals("viewer takeover must fail", 0, errCode)
+        assertFalse("viewer takeover must not save telemetry JSON", File(outDirErr, "sample_f_telemetry.json").exists())
+        assertFalse("viewer takeover must not capture viewer screen", File(outDirErr, "sample_f_post_window.png").exists())
+        assertFalse("viewer takeover must not invoke screencap", File(errTmp, "screencap_called.txt").exists())
+        assertFalse("viewer takeover must not sample meminfo", File(errTmp, "meminfo_called.txt").exists())
+        assertTrue(errOut, errOut.contains("OWNERSHIP_LOST"))
         assertTrue(errOut, errOut.contains("SKIP_FORCE_STOP"))
         assertFalse("viewer MainActivity takeover must not be force-stopped", File(errTmp, "post_launch_force_stops.txt").exists())
     }

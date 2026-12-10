@@ -50,6 +50,14 @@ shq() {
   printf "'%s'" "${1//$sq/$rep}"
 }
 
+# For com.velvet.tv, confirm BenchmarkActivity still owns the foreground before touching display, memory, or process state.
+bench_owns_foreground() {
+  [[ "$PKG" != "com.velvet.tv" ]] && return 0
+  local focus
+  focus="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus"' 2>/dev/null || true)"
+  echo "$focus" | grep -qE 'com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity'
+}
+
 : "${TV_ADB:?TV_ADB is required}"
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
 : "${SOURCE_TYPE:?SOURCE_TYPE is required}"
@@ -131,6 +139,7 @@ AUDIO_HAL_SUMMARY=""
 MEDIA_METRICS_SUMMARY=""
 INTERFERENCE_REPORT=""
 CONTAMINATED=0
+OWNERSHIP_LOST=0
 
 while true; do
   NOW_TS="$(date +%s)"
@@ -151,14 +160,26 @@ while true; do
     CONTAMINATED=0
     INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
 
+    if ! bench_owns_foreground; then
+      OWNERSHIP_LOST=1
+      echo "OWNERSHIP_LOST fixture=${FIXTURE_ID}: BenchmarkActivity lost focus before tail capture; aborting collection." >&2
+      break
+    fi
+
     SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk -v pkg="$PKG" 'index($0, "SurfaceView[" pkg "/") > 0 && index($0, "(BLAST)") > 0 {p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
     # Secondary drop cross-check required by the spec; post-window only, never inside the scored window.
     MEDIA_METRICS_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.metrics' 2>/dev/null | LC_ALL=C grep -E 'android.media.mediacodec\.(frames-rendered|frames-dropped|codec|mime)' | tail -n 8 || true)"
     AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | LC_ALL=C awk '/^Output thread/{p=25} p>0{print;p--}' | LC_ALL=C grep -iE 'Output thread|HAL format|Processing format|Standby:|underrun|xrun|Frames written' | head -n 25 || true)"
 
     if [[ -n "${OUT_DIR:-}" && "${CAPTURE_POST_WINDOW_PNG:-0}" == "1" ]]; then
-      mkdir -p "$OUT_DIR"
-      adb -s "$TV_ADB" exec-out screencap -p > "${OUT_DIR}/${FIXTURE_ID}_post_window.png" || true
+      if bench_owns_foreground; then
+        mkdir -p "$OUT_DIR"
+        adb -s "$TV_ADB" exec-out screencap -p > "${OUT_DIR}/${FIXTURE_ID}_post_window.png" || true
+      else
+        OWNERSHIP_LOST=1
+        echo "OWNERSHIP_LOST fixture=${FIXTURE_ID}: BenchmarkActivity lost focus before screencap; skipping capture." >&2
+        break
+      fi
     fi
   fi
 
@@ -177,36 +198,46 @@ while true; do
   sleep 2
 done
 
-# Single end-of-run dumpsys meminfo call only (never mid-run).
-MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo $(shq "$PKG")" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
-CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b" 2>/dev/null | grep -E "(^|[[:space:]])${PKG_REGEX}(\$|[[:space:]])" | head -n 1 || true)"
-TELEMETRY_FETCH_OK=1
+MEMINFO_LINE=""
+CPU_LINE=""
+TELEMETRY_FETCH_OK=0
 TELEMETRY_JSON=""
-if [[ "$PKG" == "com.velvet.tv" ]]; then
-  if DUMP_RAW="$(adb -s "$TV_ADB" shell "dumpsys activity $(shq "$ACTIVITY") --velvet-telemetry" 2>/dev/null)"; then
-    if ! TELEMETRY_JSON="$(printf '%s\n' "$DUMP_RAW" | tr -d '\r' | LC_ALL=C awk '
-      /^[[:space:]]*VELVET_TELEMETRY_JSON_BEGIN$/ { seen_begin=1; p=1; next }
-      /^[[:space:]]*VELVET_TELEMETRY_JSON_END$/ { if (p) { seen_end=1; p=0 } next }
-      p { print }
-      END { exit !(seen_begin && seen_end) }
-    ')"; then
-      TELEMETRY_JSON=""
+if [[ "$OWNERSHIP_LOST" -eq 0 ]] && ! bench_owns_foreground; then
+  OWNERSHIP_LOST=1
+  echo "OWNERSHIP_LOST fixture=${FIXTURE_ID}: BenchmarkActivity is no longer focused; skipping meminfo, telemetry dump, and force-stop." >&2
+fi
+
+if [[ "$OWNERSHIP_LOST" -eq 0 ]]; then
+  # Single end-of-run dumpsys meminfo call only (never mid-run, and never if a viewer took over).
+  MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo $(shq "$PKG")" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
+  CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b" 2>/dev/null | grep -E "(^|[[:space:]])${PKG_REGEX}(\$|[[:space:]])" | head -n 1 || true)"
+  TELEMETRY_FETCH_OK=1
+  if [[ "$PKG" == "com.velvet.tv" ]]; then
+    if DUMP_RAW="$(adb -s "$TV_ADB" shell "dumpsys activity $(shq "$ACTIVITY") --velvet-telemetry" 2>/dev/null)"; then
+      if ! TELEMETRY_JSON="$(printf '%s\n' "$DUMP_RAW" | tr -d '\r' | LC_ALL=C awk '
+        /^[[:space:]]*VELVET_TELEMETRY_JSON_BEGIN$/ { seen_begin=1; p=1; next }
+        /^[[:space:]]*VELVET_TELEMETRY_JSON_END$/ { if (p) { seen_end=1; p=0 } next }
+        p { print }
+        END { exit !(seen_begin && seen_end) }
+      ')"; then
+        TELEMETRY_JSON=""
+        TELEMETRY_FETCH_OK=0
+      fi
+    else
       TELEMETRY_FETCH_OK=0
     fi
   else
-    TELEMETRY_FETCH_OK=0
-  fi
-else
-  if ! TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null)"; then
-    TELEMETRY_JSON=""
-    TELEMETRY_FETCH_OK=0
+    if ! TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null)"; then
+      TELEMETRY_JSON=""
+      TELEMETRY_FETCH_OK=0
+    fi
   fi
 fi
 TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
 
 TELEMETRY_OK=0
-if [[ "$BENCH_DONE_SEEN" -eq 1 ]]; then
+if [[ "$OWNERSHIP_LOST" -eq 0 && "$BENCH_DONE_SEEN" -eq 1 ]]; then
   TELEMETRY_OK=1
   if [[ -z "$TELEMETRY_SUMMARY_LINE" ]]; then
     echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: SUMMARY log line missing" >&2
@@ -238,7 +269,7 @@ echo "${MEDIA_METRICS_SUMMARY:-}"
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
-  if [[ "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
+  if [[ "$OWNERSHIP_LOST" -eq 0 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
     printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
   fi
   # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
@@ -246,14 +277,17 @@ if [[ -n "${OUT_DIR:-}" ]]; then
 fi
 
 if [[ "$PKG" == "com.velvet.tv" ]]; then
-  CLEANUP_FOCUS="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus"' 2>/dev/null || true)"
-  if echo "$CLEANUP_FOCUS" | grep -qE 'com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity'; then
+  if [[ "$OWNERSHIP_LOST" -eq 0 ]] && bench_owns_foreground; then
     adb -s "$TV_ADB" shell am force-stop "$PKG" || true
   else
     echo "SKIP_FORCE_STOP pkg=${PKG}: BenchmarkActivity is no longer focused; preserving viewer session." >&2
   fi
 else
   adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+fi
+if [[ "$OWNERSHIP_LOST" -eq 1 ]]; then
+  echo "RUN_INTERRUPTED fixture=${FIXTURE_ID}: viewer took over or focus lost; evidence skipped." >&2
+  exit 4
 fi
 if [[ "$CONTAMINATED" -eq 1 ]]; then
   echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
