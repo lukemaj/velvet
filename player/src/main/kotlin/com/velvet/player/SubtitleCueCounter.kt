@@ -1,41 +1,22 @@
 package com.velvet.player
 
-/**
- * Counts visible subtitle cues for the subtitle gate: only cues shown inside the scored window
- * count, and those after the window's first seek are counted separately, so subtitles that
- * vanish after a seek leave that count at zero.
- */
+/** Counts visible subtitle cues inside the scored window and after its first seek. */
 internal class SubtitleCueCounter {
-    var inWindow: Int = 0
+    var inWindow = 0
         private set
-    var inWindowAfterSeek: Int = 0
+    var inWindowAfterSeek = 0
         private set
-    private var windowOpen = false
-    val isWindowOpen: Boolean get() = windowOpen
+    var isWindowOpen = false
+        private set
     private var seekSeen = false
 
-    fun reset() {
-        inWindow = 0
-        inWindowAfterSeek = 0
-        windowOpen = false
-        seekSeen = false
-    }
-
-    fun onWindowStarted() {
-        windowOpen = true
-    }
-
-    fun onWindowClosed() {
-        windowOpen = false
-    }
-
-    /** A seek inside the scored window (seeks before it do not count). */
-    fun onSeekStarted() {
-        if (windowOpen) seekSeen = true
-    }
+    fun reset() { inWindow = 0; inWindowAfterSeek = 0; isWindowOpen = false; seekSeen = false }
+    fun onWindowStarted() { isWindowOpen = true }
+    fun onWindowClosed() { isWindowOpen = false }
+    fun onSeekStarted() { if (isWindowOpen) seekSeen = true }
 
     fun onCues(hasVisibleCue: Boolean) {
-        if (!hasVisibleCue || !windowOpen) return
+        if (!hasVisibleCue || !isWindowOpen) return
         inWindow++
         if (seekSeen) inWindowAfterSeek++
     }

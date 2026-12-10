@@ -1,15 +1,70 @@
 package com.velvet.player
 
+/** First moment video is visible after the startup cover lifts (render time if already uncovered). */
+internal object VideoVisibleClock {
+    fun visibleAtNs(revealNs: Long, firstRenderNs: Long): Long = maxOf(revealNs, firstRenderNs)
+}
+
 /**
- * Owns what the viewer sees at the start of playback (main thread only):
- * - the black cover over the video until audio playout starts ([StartupVideoGate]);
- * - the reveal, reported once with the time the first frame stayed covered;
- * - the first moment video is actually on screen after the reveal, which is where the scored
- *   window starts (a frame rendered while covered is visible at the reveal; if audio came first,
- *   the screen stays black until the first frame is rendered);
- * - a fresh startup after a player rebuild (PCM one-shot retry), which covers the video again.
- * The controller forwards events and performs the [Effects].
+ * Decides when the first decoded video frame may become visible at startup.
+ * Keeps video covered until audio playout advances (preventing a still first frame during
+ * passthrough AudioTrack bring-up), or reveals on frame 2 without audio, frame 1 when paused, or timeout.
  */
+internal class StartupVideoGate {
+    enum class Reason { AUDIO_PLAYOUT_STARTED, NO_AUDIO_TRACK, PAUSED, TIMEOUT }
+
+    var revealed: Boolean = false
+        private set
+    private var audioExpected: Boolean = true
+    private var framesRendered: Int = 0
+    private var paused: Boolean = false
+
+    fun reset() {
+        revealed = false
+        audioExpected = true
+        framesRendered = 0
+        paused = false
+    }
+
+    fun onResumed() {
+        paused = false
+    }
+
+    fun onPausedStartup(): Reason? {
+        paused = true
+        return if (framesRendered >= 1) reveal(Reason.PAUSED) else null
+    }
+
+    fun onFrameRendered(): Reason? {
+        framesRendered++
+        return when {
+            paused -> reveal(Reason.PAUSED)
+            !audioExpected && framesRendered >= 2 -> reveal(Reason.NO_AUDIO_TRACK)
+            else -> null
+        }
+    }
+
+    fun onAudioPositionAdvancing(): Reason? = reveal(Reason.AUDIO_PLAYOUT_STARTED)
+
+    fun onAudioTrackSelected(selected: Boolean): Reason? {
+        audioExpected = selected
+        return if (!selected && framesRendered >= 2) reveal(Reason.NO_AUDIO_TRACK) else null
+    }
+
+    fun onTimeout(): Reason? = if (framesRendered > 0) reveal(Reason.TIMEOUT) else null
+
+    private fun reveal(reason: Reason): Reason? {
+        if (revealed) return null
+        revealed = true
+        return reason
+    }
+
+    companion object {
+        const val REVEAL_TIMEOUT_MS = 3_000L
+    }
+}
+
+/** Coordinates startup black cover, reveal timeout, and first-visible-video reporting (main thread). */
 internal class StartupCoordinator(private val effects: Effects) {
     interface Effects {
         fun setCovered(covered: Boolean)
@@ -26,7 +81,6 @@ internal class StartupCoordinator(private val effects: Effects) {
 
     val revealed: Boolean get() = gate.revealed
 
-    /** A new startup (new request or a rebuilt player): cover the video until audio plays again. */
     fun reset() {
         gate.reset()
         firstRenderNs = -1L
@@ -36,33 +90,19 @@ internal class StartupCoordinator(private val effects: Effects) {
         effects.setCovered(true)
     }
 
-    /**
-     * A rendered frame's render time (posted from the codec callback thread), processed at [nowNs].
-     * A reveal triggered by a frame (no audio track) uncovers the video now, so that is when the
-     * viewer first sees it, not the frame's earlier render time.
-     */
     fun onFrameRendered(renderNs: Long, nowNs: Long) {
         if (firstRenderNs < 0L) {
             firstRenderNs = renderNs
             if (!gate.revealed) effects.scheduleRevealTimeout(StartupVideoGate.REVEAL_TIMEOUT_MS)
         }
-        if (gate.revealed) {
-            reportVisible(VideoVisibleClock.visibleAtNs(revealNs, renderNs))
-        } else {
-            reveal(gate.onFrameRendered(), nowNs)
-        }
+        if (gate.revealed) reportVisible(VideoVisibleClock.visibleAtNs(revealNs, renderNs))
+        else reveal(gate.onFrameRendered(), nowNs)
     }
 
     fun onAudioPlayoutStarted(nowNs: Long) = reveal(gate.onAudioPositionAdvancing(), nowNs)
-
     fun onAudioTrackSelected(selected: Boolean, nowNs: Long) = reveal(gate.onAudioTrackSelected(selected), nowNs)
-
     fun onRevealTimeout(nowNs: Long) = reveal(gate.onTimeout(), nowNs)
-
-    /** The startup runs paused (a rebuild while the viewer had paused): reveal at the first frame. */
     fun onPausedStartup(nowNs: Long) = reveal(gate.onPausedStartup(), nowNs)
-
-    /** The viewer resumed before the reveal: wait for audio playout again. */
     fun onPlaybackResumed() = gate.onResumed()
 
     private fun reveal(reason: StartupVideoGate.Reason?, nowNs: Long) {
