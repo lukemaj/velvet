@@ -25,6 +25,9 @@ import com.velvet.feature.api.InMemorySubtitleOffsetRepository
 import com.velvet.feature.api.InMemoryTrackMemoryRepository
 import com.velvet.feature.api.InMemoryTrackPreferencesRepository
 import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.PlaybackMoment
+import com.velvet.feature.api.PlaybackReport
+import com.velvet.feature.api.PlaybackReporter
 import com.velvet.feature.api.SearchRepository
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.Section
@@ -189,6 +192,7 @@ class PlayerM4WiringTest {
         trackMemory: com.velvet.feature.api.TrackMemoryRepository = InMemoryTrackMemoryRepository(),
         offsets: com.velvet.feature.api.SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
         skipLoader: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
+        onReport: (PlaybackReport) -> Unit = {},
     ): PlayerState {
         var count = 0
         val data = VelvetData(
@@ -213,6 +217,7 @@ class PlayerM4WiringTest {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
                 override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
             },
+            playback = PlaybackReporter(onReport),
             trackPreferences = trackPrefs,
             trackMemory = trackMemory,
             subtitleOffsets = offsets,
@@ -2197,5 +2202,233 @@ class PlayerM4WiringTest {
         unknownEndState.syncPlaybackMetadata()
         runCurrent()
         assertEquals(emptyList<SkipSegment>(), unknownEndState.skipSegments)
+    }
+
+    @Test
+    fun initialSegmentGuardAppliesAfterStartEngineReplacesEngine() = runTest {
+        val initialCredits = listOf(SkipSegment(1_260_000L, 1_440_000L, "Skip credits"))
+        val engine1 = FakeEngine(measuredDurationMs = 0L).apply {
+            chapters = listOf(ContainerChapter.fromMs("Post-Credits Scene", startMs = 1_320_000L, endMs = 1_350_000L))
+        }
+        val engine2 = FakeEngine(measuredDurationMs = 0L)
+        val engine3 = FakeEngine(measuredDurationMs = 0L).apply {
+            chapters = listOf(ContainerChapter.fromMs("Post-Credits Scene", startMs = 1_380_000L, endMs = 1_410_000L))
+        }
+        val item = PlaybackItem(
+            title = Title("movie:tt3200001", "Initial Guard Movie", TitleKind.Movie),
+            episode = null,
+            durationMs = 1_440_000L,
+            startPositionMs = 0L,
+            sources = listOf(
+                SourceOption("s0", "4K", "HDR", "E-AC-3 5.1", 10_000_000_000L, "AddonA", stream = streamA),
+                SourceOption("s1", "1080p", "", "AAC 2.0", 2_000_000_000L, "AddonB", stream = streamB),
+                SourceOption("s2", "720p", "", "AAC 2.0", 1_000_000_000L, "AddonC", stream = StreamSource.DirectHttp("https://cdn.invalid/s2.mkv")),
+            ),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = initialCredits,
+            videoId = "tt3200001",
+            imdbId = null,
+        )
+        val enginesList = listOf(engine1, engine2, engine3)
+        var created = 0
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = item.sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = item
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        val state = PlayerState(
+            titleId = item.title.id,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, _, _, _, _ -> enginesList[created++] },
+        )
+        runCurrent()
+        // Initial engine1 has Post-Credits Scene at 22:00 -> initial credits clipped to 22:00.
+        assertEquals(listOf(SkipSegment(1_260_000L, 1_320_000L, "Skip credits")), state.skipSegments)
+
+        // Switch to source 1 (engine2 has NO chapters): engine1's old chapters must NOT clip engine2's initial segments.
+        state.onRemoteKey(RemoteKey.Up) // TIMELINE -> OPTIONS
+        state.onRemoteKey(RemoteKey.Right) // Audio -> Subtitles
+        state.onRemoteKey(RemoteKey.Right) // Subtitles -> Source
+        state.onRemoteKey(RemoteKey.Enter) // Open Source menu
+        state.onRemoteKey(RemoteKey.Down) // Highlight source 1
+        state.onRemoteKey(RemoteKey.Enter) // Pick source 1 -> replaces engine with engine2
+        runCurrent()
+        assertEquals(
+            "replacing engine must guard initial segments against the NEW engine, not the outgoing engine",
+            initialCredits,
+            state.skipSegments,
+        )
+
+        // Switch to source 2 (engine3 has Post-Credits Scene at 23:00): initial credits must be clipped to 23:00 immediately.
+        state.onRemoteKey(RemoteKey.Enter) // Open Source menu (focus stays on Source option)
+        state.onRemoteKey(RemoteKey.Down) // Highlight source 2
+        state.onRemoteKey(RemoteKey.Enter) // Pick source 2 -> replaces engine with engine3
+        runCurrent()
+        assertEquals(
+            listOf(SkipSegment(1_260_000L, 1_380_000L, "Skip credits")),
+            state.skipSegments,
+        )
+    }
+
+    @Test
+    fun chapterEvidenceIsCachedAcrossSteadyPlaybackTicksUntilChaptersOrDurationChange() = runTest {
+        val chapters = listOf(
+            ContainerChapter.fromMs("Opening", 0L, 90_000L),
+            ContainerChapter.fromMs("Episode", 90_000L, 1_260_000L),
+            ContainerChapter.fromMs("End Credits", 1_260_000L, 1_380_000L),
+            ContainerChapter.fromMs("Post-Credits Scene", 1_380_000L, 1_410_000L),
+        )
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply {
+            this.chapters = chapters
+            posMs = 300_000L
+        }
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader.withProtected {
+                com.velvet.feature.api.LoadedSkipSegments(
+                    segments = listOf(
+                        SkipSegment(0L, 90_000L, "Skip intro"),
+                        SkipSegment(1_260_000L, 1_380_000L, "Skip credits"),
+                    ),
+                )
+            },
+        )
+        runCurrent()
+        val parsesAfterStart = state.chapterEvidenceParseCount
+        assertEquals("chapters must be parsed at most once on startup", 1, parsesAfterStart)
+
+        // Simulate 20 steady playback ticks (HUD refresh + hidden polls) with unchanged chapters.
+        repeat(10) {
+            engine.posMs += 3_000L
+            state.refresh()
+            state.hiddenPoll()
+            state.syncPlaybackMetadata()
+        }
+        assertEquals("zero chapterEvidence re-parses during steady playback ticks", parsesAfterStart, state.chapterEvidenceParseCount)
+
+        // Updating chapters triggers exactly one re-parse.
+        engine.chapters = chapters + ContainerChapter.fromMs("Credits", 1_410_000L, 1_440_000L)
+        state.syncPlaybackMetadata()
+        runCurrent()
+        assertEquals(parsesAfterStart + 1, state.chapterEvidenceParseCount)
+    }
+
+    @Test
+    fun pendingRefreshDropsStaleIntroWhenFileChaptersPlaceIntroElsewhere() = runTest {
+        val refreshGate = kotlinx.coroutines.CompletableDeferred<List<SkipSegment>>()
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 15_000L } // 0:15
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader { query ->
+                if (query.chapters.isEmpty()) {
+                    listOf(SkipSegment(0L, 90_000L, "Skip intro")) // remote intro 0:00..1:30
+                } else {
+                    refreshGate.await()
+                }
+            },
+        )
+        runCurrent()
+        assertEquals(SkipSegment(0L, 90_000L, "Skip intro"), state.segment)
+
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+
+        // File chapters place Opening at 2:00..3:30 (contradicting remote 0:00..1:30).
+        engine.chapters = listOf(
+            ContainerChapter.fromMs("Cold Open", startMs = 0L),
+            ContainerChapter.fromMs("Opening", startMs = 120_000L),
+            ContainerChapter.fromMs("Episode", startMs = 210_000L),
+        )
+        state.syncPlaybackMetadata()
+        runCurrent()
+
+        assertNull("contradicted stale remote intro must be dropped while refresh is pending", state.segment)
+        assertFalse(state.skipPromptVisible)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("Skip at 0:15 must NOT jump 75s over story to 1:30", 15_000L, engine.posMs)
+        refreshGate.cancel()
+    }
+
+    @Test
+    fun terminalStoppedAndFinishedReportsLatchFirstPictureBeforeClosingSession() = runTest {
+        val finishedReports = mutableListOf<PlaybackReport>()
+        val finishEngine = FakeEngine(measuredDurationMs = 1_440_000L).apply {
+            hasPlayed = false
+            posMs = 1_435_000L
+        }
+        val finishState = makePlayer(
+            engineFactory = { _, _ -> finishEngine },
+            onReport = { finishedReports += it },
+        )
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started), finishedReports.map { it.moment })
+        assertFalse(finishedReports.single().played)
+
+        // First picture appears right before playback finishes with no intermediate Progress report.
+        finishEngine.hasPlayed = true
+        finishEngine.ended = true
+        finishState.refresh()
+        runCurrent()
+
+        val finished = finishedReports.last()
+        assertEquals(PlaybackMoment.Finished, finished.moment)
+        assertTrue("Finished report must latch played=true when first picture appeared just before end", finished.played)
+
+        // Same when first picture appears right before onStop() closes the session.
+        val stoppedReports = mutableListOf<PlaybackReport>()
+        val stopEngine = FakeEngine(measuredDurationMs = 1_440_000L).apply {
+            hasPlayed = false
+            posMs = 600_000L
+        }
+        val stopState = makePlayer(
+            engineFactory = { _, _ -> stopEngine },
+            onReport = { stoppedReports += it },
+        )
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started), stoppedReports.map { it.moment })
+        assertFalse(stoppedReports.single().played)
+
+        stopEngine.hasPlayed = true
+        stopState.onStop()
+        runCurrent()
+
+        val stopped = stoppedReports.last()
+        assertEquals(PlaybackMoment.Stopped, stopped.moment)
+        assertTrue("Stopped report must latch played=true when first picture appeared just before stop", stopped.played)
     }
 }

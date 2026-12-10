@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.8] - 2026-12-10
+
+### Changed
+
+- Lane C (#21, #32): unify skip protected-interval guard, cache chapter evidence, fix #32 chapter/guard follow-ups, replace eager LanguageCodes ICU init with static tables + lazy fallback, and simplify feature:player
+
 ## [0.4.7] - 2026-12-10
 
 ### Changed
