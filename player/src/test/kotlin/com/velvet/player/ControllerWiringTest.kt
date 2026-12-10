@@ -1046,4 +1046,109 @@ class ControllerWiringTest {
         assertEquals(listOf("eng", "pol"), configs.map { it.language })
         assertEquals(listOf("application/x-subrip", "text/vtt"), configs.map { it.mimeType })
     }
+
+    @Test
+    fun corruptTorrentStreamRecoversOnceThenSurfacesReadableUnwrappedError() {
+        val videoUrl = "http://127.0.0.1:1/video.mkv"
+        val torrentReq = request().copy(
+            source = StreamSource.RemoteTorrent(infoHash = "b".repeat(40), fileIdx = 0),
+            serverConfig = com.velvet.core.model.RemoteServerConfig.parse("http://127.0.0.1:1").getOrThrow(),
+            simulateExpiredUrl = videoUrl,
+        )
+        started(torrentReq)
+        val varintError = PlaybackException(
+            "Source error",
+            androidx.media3.exoplayer.upstream.Loader.UnexpectedLoaderException(
+                IllegalStateException("No valid varint length mask found"),
+            ),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        )
+
+        // First corrupt-piece crash on a RemoteTorrent enters bounded recovery instead of dying immediately.
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("RECOVERING_CORRUPT_STREAM", controller.uiState.value.status)
+        assertNull("must not surface fatal error during recovery", controller.uiState.value.lastError)
+
+        // Advance past the retry delay so the player re-prepares at the current position.
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3))
+        assertEquals("PREPARING", controller.uiState.value.status)
+
+        // A second crash at the same unadvanced position stops retrying and surfaces a readable cause
+        // (unwrapped from Loader.UnexpectedLoaderException so R8 never turns it into a 1-letter name).
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("ERROR", controller.uiState.value.status)
+        assertEquals("ERROR_CODE_IO_UNSPECIFIED: IllegalStateException", controller.uiState.value.lastError)
+
+        // DirectHttp streams do not trigger torrent corrupt-stream recovery, and still unwrap the cause.
+        started(request())
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("ERROR", controller.uiState.value.status)
+        assertEquals("ERROR_CODE_IO_UNSPECIFIED: IllegalStateException", controller.uiState.value.lastError)
+    }
+
+    @Test
+    fun formatPlayerErrorNeverLeaksObfuscatedClassNameOrRendererTrackLabel() {
+        @Suppress("ClassName")
+        class o : Exception("raw-internal")
+        val err = PlaybackException(
+            "MediaCodecAudioRenderer error, format=Format(1, private-marker-track-label, audio/eac3)",
+            o(),
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        )
+        val formatted = VelvetPlayerController.formatPlayerError(err)
+        assertEquals("ERROR_CODE_AUDIO_TRACK_INIT_FAILED", formatted)
+        assertFalse("must not leak track label from renderer message", formatted.contains("private-marker"))
+    }
+
+    @Test
+    fun corruptTorrentStreamRequiresForwardProgressForSecondRecoveryAndCapsAtTwo() {
+        val videoUrl = "http://127.0.0.1:1/video.mkv"
+        val torrentReq = request().copy(
+            source = StreamSource.RemoteTorrent(infoHash = "c".repeat(40), fileIdx = 0),
+            serverConfig = com.velvet.core.model.RemoteServerConfig.parse("http://127.0.0.1:1").getOrThrow(),
+            simulateExpiredUrl = videoUrl,
+        )
+        val varintError = PlaybackException(
+            "Source error",
+            androidx.media3.exoplayer.upstream.Loader.UnexpectedLoaderException(
+                IllegalStateException("No valid varint length mask found"),
+            ),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        )
+
+        // Backward seek after attempt 1 must NOT qualify for a second recovery.
+        started(torrentReq)
+        controller.seekTo(20_000L)
+        idle()
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("RECOVERING_CORRUPT_STREAM", controller.uiState.value.status)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3))
+        assertEquals("PREPARING", controller.uiState.value.status)
+
+        controller.seekTo(5_000L)
+        idle()
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("backward seek must not earn another recovery", "ERROR", controller.uiState.value.status)
+
+        // Forward advance >= 5 s earns attempt 2; a 3rd crash hits the 2-attempt cap.
+        started(torrentReq)
+        controller.seekTo(10_000L)
+        idle()
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("RECOVERING_CORRUPT_STREAM", controller.uiState.value.status)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3))
+        assertEquals("PREPARING", controller.uiState.value.status)
+
+        controller.seekTo(20_000L)
+        idle()
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("forward progress >= 5s qualifies for attempt 2", "RECOVERING_CORRUPT_STREAM", controller.uiState.value.status)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3))
+        assertEquals("PREPARING", controller.uiState.value.status)
+
+        controller.seekTo(40_000L)
+        idle()
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("third crash exceeds 2-attempt cap", "ERROR", controller.uiState.value.status)
+    }
 }

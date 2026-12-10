@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.14] - 2026-12-10
+
+### Changed
+
+- Recover corrupt torrent stream pieces, auto-fallback on mid-playback errors, fix error-screen source picker focus/HUD, and require muted TV playback in AGENTS.md (#39)
+
 ## [0.4.13] - 2026-12-10
 
 ### Changed
