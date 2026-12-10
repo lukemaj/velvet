@@ -496,5 +496,17 @@ class DetailsStateTest {
         assertEquals("invalidated fallback clears Details originalLanguage to null", null, state.details?.title?.originalLanguage)
         assertEquals(false, state.details?.title?.originalLanguageInferred)
         assertEquals("selected source updates to match Play (4K English source)", 0, state.sourceIndex)
+
+        // Explicit language replaced by Unknown after a successful refresh also clears Details and re-ranks sources.
+        langFlow.value = com.velvet.feature.api.OriginalLanguage.Explicit("ja")
+        runCurrent()
+        assertEquals("ja", state.details?.title?.originalLanguage)
+        assertEquals(false, state.details?.title?.originalLanguageInferred)
+        assertEquals(1, state.sourceIndex)
+
+        langFlow.value = com.velvet.feature.api.OriginalLanguage.Unknown
+        runCurrent()
+        assertEquals("refresh replacing explicit ja with Unknown clears Details language", null, state.details?.title?.originalLanguage)
+        assertEquals(0, state.sourceIndex)
     }
 }

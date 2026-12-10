@@ -134,7 +134,6 @@ class DetailsState(
     private fun applyOriginalLanguageState(state: OriginalLanguage) {
         val curDetails = details ?: return
         val nextLanguage = state.code
-        if (nextLanguage == null && !curDetails.title.originalLanguageInferred) return
         val nextInferred = state.inferred
         val langChanged = nextLanguage != curDetails.title.originalLanguage
         if (langChanged || curDetails.title.originalLanguageInferred != nextInferred) {

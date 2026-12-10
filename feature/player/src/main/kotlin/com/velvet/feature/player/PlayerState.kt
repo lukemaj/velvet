@@ -368,7 +368,6 @@ class PlayerState(
             is OriginalLanguage.Explicit -> LanguageCodes.normalizeMetadata(state.code) ?: return
             is OriginalLanguage.Inferred -> LanguageCodes.normalizeMetadata(state.code) ?: return
         }
-        if (normalized == null && !cur.title.originalLanguageInferred) return
         val nextInferred = state is OriginalLanguage.Inferred
         val curNormalized = LanguageCodes.normalizeMetadata(cur.title.originalLanguage)
         if (curNormalized != normalized || cur.title.originalLanguageInferred != nextInferred) {

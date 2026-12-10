@@ -1682,6 +1682,95 @@ class RatingsFreshnessTest {
         )
         play2.release()
 
+        // Play 3 on same RealData instance: cached explicit "ja" is replaced by a successful refresh with
+        // ambiguous country metadata (repository resolves to Unknown) -> active playback switches live back
+        // to preferred English when the viewer made no manual pick.
+        val play3Gate = CompletableDeferred<MdbListRatings?>()
+        fixtureSameSession.mdbListRatingsProvider = { _, _ ->
+            sameSessionMdbCalls++
+            play3Gate.await()
+        }
+        val play3 = com.velvet.feature.player.PlayerState(
+            titleId = "movie:tt9000001",
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = fixtureSameSession.real.data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("Play 3 starts on cached explicit ja", "ja", play3.engine!!.tracks.audio.first { it.selected }.candidate.language)
+        play3Gate.complete(MdbListRatings(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true))
+        runCurrent()
+        assertEquals(
+            "Repository must report Unknown after ambiguous country refresh replaces explicit ja",
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            fixtureSameSession.real.data.titles.cachedOriginalLanguageState("movie:tt9000001"),
+        )
+        assertEquals(
+            "Active playback must switch back to preferred English when refreshed repository state becomes Unknown",
+            "en",
+            play3.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        play3.release()
+
+        // Play 4 on same RealData instance: prime explicit "ja" again, viewer manually picks "ja" before
+        // an Unknown refresh arrives -> manual audio pick must stay preserved.
+        fixtureSameSession.mdbListRatingsProvider = { _, _ -> MdbListRatings(originalLanguage = "ja") }
+        fixtureSameSession.real.data.titles.ratings("movie:tt9000001")
+        runCurrent()
+        val play4Gate = CompletableDeferred<MdbListRatings?>()
+        fixtureSameSession.mdbListRatingsProvider = { _, _ -> play4Gate.await() }
+        val play4 = com.velvet.feature.player.PlayerState(
+            titleId = "movie:tt9000001",
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = fixtureSameSession.real.data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        // Viewer opens Audio menu and manually picks Japanese (track index 1).
+        play4.onRemoteKey(com.velvet.ui.RemoteKey.Up)
+        play4.onRemoteKey(com.velvet.ui.RemoteKey.Enter)
+        play4.onRemoteKey(com.velvet.ui.RemoteKey.Down)
+        play4.onRemoteKey(com.velvet.ui.RemoteKey.Enter)
+        runCurrent()
+        play4Gate.complete(MdbListRatings(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true))
+        runCurrent()
+        assertEquals(
+            "Manual viewer pick must stay preserved even when refreshed repository state becomes Unknown",
+            "ja",
+            play4.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        play4.release()
+
         // Case 3: Direct play where expired MDBList rating was cleared on getMeta ->
         // PlayerState fetches fresh "ja" from ratings() and switches audio live to Japanese.
         val fixtureExpired = adapter(backgroundScope, dispatcher)
