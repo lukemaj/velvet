@@ -120,7 +120,7 @@ class PlayerCastOverlayTest {
             },
             search = object : SearchRepository {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                override fun search(query: String) = flowOf(SearchResults(query, emptyList(), emptyList()))
             },
             playback = PlaybackReporter { rec.reports += it },
         )
