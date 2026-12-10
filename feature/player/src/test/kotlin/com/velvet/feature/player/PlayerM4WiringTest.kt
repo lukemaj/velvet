@@ -2691,8 +2691,9 @@ class PlayerM4WiringTest {
         assertEquals("conflicting explicit MDBList language corrects country fallback to en", "en", player4.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
         assertNull("switching to spoken en turns subtitles off", player4.engine!!.tracks.selectedTextTrack)
 
-        // Case 5: Direct play with EXPLICIT original language (originalLanguageInferred=false) makes zero ratings() calls.
-        val explicitItem = coldItem.copy(title = coldItem.title.copy(originalLanguage = "ja", originalLanguageInferred = false))
+        // Case 5: Direct play with cached explicit original language (originalLanguageInferred=false) still
+        // revalidates ratings() in the background so an expired MDBList rating can correct the audio track.
+        val explicitItem = coldItem.copy(title = coldItem.title.copy(originalLanguage = "en", originalLanguageInferred = false))
         var explicitRatingsCalls = 0
         val data5 = VelvetData(
             home = data1.home,
@@ -2701,7 +2702,7 @@ class PlayerM4WiringTest {
                 override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = explicitItem
                 override suspend fun ratings(titleId: String): TitleRatings? {
                     explicitRatingsCalls++
-                    return TitleRatings(originalLanguage = "en")
+                    return TitleRatings(originalLanguage = "ja")
                 }
             },
             search = data1.search,
@@ -2728,7 +2729,7 @@ class PlayerM4WiringTest {
             },
         )
         runCurrent()
-        assertEquals("explicit original language must not trigger extra ratings() call", 0, explicitRatingsCalls)
+        assertEquals("direct play must revalidate ratings() even when cached language was explicit", 1, explicitRatingsCalls)
         assertEquals("ja", player5.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
 
         // Case 6: Late failed/stale ratings() result ("ja") must NOT revert an explicit correction ("en")

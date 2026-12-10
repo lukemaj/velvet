@@ -342,8 +342,7 @@ class PlayerState(
     private fun watchOriginalLanguage() {
         originalLanguageJob?.cancel()
         originalLanguageJob = scope.launch {
-            val title = item?.title
-            if (title != null && (title.originalLanguage == null || title.originalLanguageInferred)) {
+            if (item?.title != null) {
                 launch {
                     val fetched = try { data.titles.ratings(titleId) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
                     if (released || !isActive) return@launch

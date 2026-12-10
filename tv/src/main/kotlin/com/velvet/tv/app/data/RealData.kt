@@ -545,7 +545,15 @@ class RealData(
             }
             if (traktRating != null || mdbRatings != null) {
                 commit(startedIn) {
-                    metas[key.titleId]?.let { m -> metas[key.titleId] = m.copy(traktRating = traktRating?.rating ?: m.traktRating, traktVotes = traktRating?.votes ?: m.traktVotes, mdbListRatings = mdbRatings ?: m.mdbListRatings) }
+                    metas[key.titleId]?.let { m ->
+                        metas[key.titleId] = m.copy(
+                            traktRating = traktRating?.rating ?: m.traktRating,
+                            traktVotes = traktRating?.votes ?: m.traktVotes,
+                            traktRatingFetchedAtMs = traktRating?.fetchedAtMs ?: m.traktRatingFetchedAtMs,
+                            mdbListRatings = mdbRatings ?: m.mdbListRatings,
+                            mdbListFetchedAtMs = mdbRatings?.fetchedAtMs ?: m.mdbListFetchedAtMs,
+                        )
+                    }
                     previews[key.titleId]?.let { p -> previews[key.titleId] = p.copy(traktRating = traktRating?.rating ?: p.traktRating, traktVotes = traktRating?.votes ?: p.traktVotes, mdbListRatings = mdbRatings ?: p.mdbListRatings) }
                 }
                 if (mdbRatings != null) originalLanguageVersion.update { it + 1 }

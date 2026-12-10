@@ -1602,10 +1602,87 @@ class RatingsFreshnessTest {
             "ja",
             playerAlias.engine!!.tracks.audio.first { it.selected }.candidate.language,
         )
-        assertEquals("Explicit cached rating needs zero extra ratings calls", 0, mdbCalls1)
+        assertEquals("Background revalidation queries client.meta without overwriting cached ja when offline", 1, mdbCalls1)
         playerAlias.release()
 
-        // Case 2: Direct play where expired MDBList rating was cleared on getMeta ->
+        // Case 2: Two direct plays using the SAME RealData instance when cached MDBList rating expires
+        // in-session (Play 1 primes explicit "en", then client.meta TTL expires and returns "ja" on Play 2).
+        val fixtureSameSession = adapter(backgroundScope, dispatcher)
+        var currentMdb: MdbListRatings? = MdbListRatings(originalLanguage = "en")
+        var sameSessionMdbCalls = 0
+        fixtureSameSession.metaTransform = {
+            it.copy(
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = false,
+                mdbListRatings = null,
+            )
+        }
+        fixtureSameSession.mdbListRatingsProvider = { _, _ ->
+            sameSessionMdbCalls++
+            currentMdb
+        }
+        runCurrent()
+
+        val play1 = com.velvet.feature.player.PlayerState(
+            titleId = "movie:tt9000001",
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = fixtureSameSession.real.data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("Play 1 starts and stays on primed English rating", "en", play1.engine!!.tracks.audio.first { it.selected }.candidate.language)
+        assertEquals(1, sameSessionMdbCalls)
+        play1.release()
+
+        // Simulate 24h ratings TTL expiry in client.meta: MDBList now reports explicit "ja".
+        currentMdb = MdbListRatings(originalLanguage = "ja")
+        val play2 = com.velvet.feature.player.PlayerState(
+            titleId = "movie:tt9000001",
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = fixtureSameSession.real.data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("Play 2 on same RealData instance must revalidate ratings", 2, sameSessionMdbCalls)
+        assertEquals(
+            "Play 2 on same RealData instance must switch audio live to refreshed Japanese rating",
+            "ja",
+            play2.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        play2.release()
+
+        // Case 3: Direct play where expired MDBList rating was cleared on getMeta ->
         // PlayerState fetches fresh "ja" from ratings() and switches audio live to Japanese.
         val fixtureExpired = adapter(backgroundScope, dispatcher)
         val mdbGate = CompletableDeferred<MdbListRatings?>()
