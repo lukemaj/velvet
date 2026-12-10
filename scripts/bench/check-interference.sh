@@ -12,7 +12,7 @@ else
     echo "ERROR: TV_ADB environment variable is required when no log file is given." >&2
     exit 2
   fi
-  LOG_DUMP="$(adb -s "$TV_ADB" logcat -d -v time 2>/dev/null || true)"
+  LOG_DUMP="$(env -u ANDROID_LOG_TAGS adb -s "$TV_ADB" logcat -d -v time '*:V' 2>/dev/null || true)"
 fi
 
 SCREENCAP_MATCHES="$(printf '%s\n' "$LOG_DUMP" | grep -iE 'screencap|captureDisplay|SurfaceFlinger.*captureLayers' || true)"
@@ -20,7 +20,7 @@ SCREENCAP_HITS="$(printf '%s\n' "$SCREENCAP_MATCHES" | sed '/^$/d' | wc -l | tr 
 FENCE_MATCHES="$(printf '%s\n' "$LOG_DUMP" | grep -iE 'no present fence' || true)"
 FENCE_HITS="$(printf '%s\n' "$FENCE_MATCHES" | sed '/^$/d' | wc -l | tr -d ' ')"
 SYSTEM_GC_HITS="$( (printf '%s\n' "$LOG_DUMP" | grep -E 'system_server.*(Background|Explicit|Alloc).*GC' || true) | sed '/^$/d' | wc -l | tr -d ' ')"
-APP_BG_GC_HITS="$( (printf '%s\n' "$LOG_DUMP" | grep -E 'velvet\.tv\.debug.*(Background|Concurrent|Alloc|Explicit).*GC' || true) | sed '/^$/d' | wc -l | tr -d ' ')"
+APP_BG_GC_HITS="$( (printf '%s\n' "$LOG_DUMP" | grep -E 'velvet\.tv(\.debug)?.*(Background|Concurrent|Alloc|Explicit).*GC' || true) | sed '/^$/d' | wc -l | tr -d ' ')"
 
 echo "INTERFERENCE screencap_hits=${SCREENCAP_HITS} fence_warn=${FENCE_HITS} system_server_gc=${SYSTEM_GC_HITS} velvet_gc=${APP_BG_GC_HITS}"
 

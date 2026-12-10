@@ -74,6 +74,16 @@ class CoreModelTest {
             TelemetryRedactor.sanitizeFixtureId("0123456789abcdef0123456789abcdef01234567")
                 .startsWith("fixture_"),
         )
+        val prefixedHash = "prefix_0123456789abcdef0123456789abcdef01234567"
+        assertTrue(TelemetryRedactor.sanitizeFixtureId(prefixedHash).startsWith("fixture_"))
+        assertFalse(TelemetryRedactor.sanitizeFixtureId(prefixedHash).contains("0123456789abcdef0123456789abcdef01234567"))
+        assertFalse(TelemetryRedactor.redactText("id=$prefixedHash").contains("0123456789abcdef0123456789abcdef01234567"))
+        assertTrue(TelemetryRedactor.sanitizeFixtureId("ip_192.0.2.1").startsWith("fixture_"))
+        assertFalse(TelemetryRedactor.redactText("host=ip_192.0.2.1").contains("192.0.2.1"))
+        assertTrue(TelemetryRedactor.sanitizeFixtureId("example.local").startsWith("fixture_"))
+        assertFalse(TelemetryRedactor.sanitizeFixtureId("example.local").contains("example.local"))
+        assertFalse(TelemetryRedactor.redactText("server=nas.home").contains("nas.home"))
+        assertTrue(TelemetryRedactor.sanitizeFixtureId("localhost").startsWith("fixture_"))
         assertTrue(
             TelemetryRedactor.sanitizeFixtureId("My Private Movie Title (2026)")
                 .startsWith("fixture_"),

@@ -225,6 +225,7 @@ class ControllerEngine(
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     private val titleTrackMemory: TitleTrackMemory? = null,
     private val originalLanguage: String? = null,
+    private val requestOverrides: (PlaybackRequest) -> PlaybackRequest = { it },
 ) : PlayerEngine, VideoOutput {
     private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows()))
     private val controller = controllers(store)
@@ -284,10 +285,12 @@ class ControllerEngine(
             if (stopped) return@launch
             chosenStart.complete(startAt)
             controller.start(
-                PlaybackRequest(
-                    fixtureId = "app", contentKey = contentKey, source = stream, serverConfig = deps.serverConfig(),
-                    subtitlesEnabled = subtitlesEnabled, telemetryEnabled = false, externalSubtitles = externalSubtitles,
-                    trackPreferences = trackPreferences, titleTrackMemory = titleTrackMemory, originalLanguage = originalLanguage,
+                requestOverrides(
+                    PlaybackRequest(
+                        fixtureId = "app", contentKey = contentKey, source = stream, serverConfig = deps.serverConfig(),
+                        subtitlesEnabled = subtitlesEnabled, telemetryEnabled = false, externalSubtitles = externalSubtitles,
+                        trackPreferences = trackPreferences, titleTrackMemory = titleTrackMemory, originalLanguage = originalLanguage,
+                    ),
                 ),
             )
             controller.uiState.collect { ui ->

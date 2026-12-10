@@ -1,4 +1,31 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 import java.util.Properties
+
+abstract class CopyLicenseAssetsTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val licenseFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val target = outputDir.get().asFile.resolve("licenses")
+        target.deleteRecursively()
+        target.mkdirs()
+        licenseFiles.files.forEach { src ->
+            src.copyTo(target.resolve(src.name), overwrite = true)
+        }
+    }
+}
 
 plugins {
     alias(libs.plugins.android.application)
@@ -88,6 +115,23 @@ baselineProfile {
     // The profile is generated on request and committed, not on every build.
     automaticGenerationDuringBuild = false
     saveInSrc = true
+}
+
+androidComponents {
+    onVariants { variant ->
+        val taskName = "copy${variant.name.replaceFirstChar(Char::uppercase)}LicenseAssets"
+        val copyTask = tasks.register<CopyLicenseAssetsTask>(taskName) {
+            licenseFiles.from(
+                rootProject.file("LICENSE"),
+                rootProject.file("THIRD_PARTY_NOTICES.md"),
+                rootProject.file("licenses/LGPL-2.1.txt"),
+                rootProject.file("licenses/APACHE-2.0.txt"),
+                rootProject.file("licenses/MPL-2.0.txt"),
+                rootProject.file("ui/licenses/FONTS-OFL.txt"),
+            )
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(copyTask, CopyLicenseAssetsTask::outputDir)
+    }
 }
 
 dependencies {

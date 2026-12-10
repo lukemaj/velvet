@@ -10,8 +10,9 @@ object TelemetryRedactor {
     private val URL_REGEX = Regex("""(?i)\b(?:https?|udp|ws|wss)://[^\s"'<>]+""")
     private val MAGNET_REGEX = Regex("""(?i)\bmagnet:\?[^\s"'<>]+""")
     private val TRACKER_OR_DHT_REGEX = Regex("""(?i)\b(?:tracker|dht):[^\s"'<>,]+""")
-    private val IPV4_REGEX = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b""")
-    private val HEX_HASH_REGEX = Regex("""(?i)\b[0-9a-f]{40}\b""")
+    private val IPV4_REGEX = Regex("""(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![0-9])""")
+    private val HEX_HASH_REGEX = Regex("""(?i)(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])""")
+    private val LOCAL_HOST_REGEX = Regex("""(?i)(?<![a-z0-9-])(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|lan|home|arpa|internal|localdomain))(?![a-z0-9-])""")
     private val SAFE_FIXTURE_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,64}$""")
 
     private val SENSITIVE_HEADER_NAMES = setOf(
@@ -49,6 +50,7 @@ object TelemetryRedactor {
         out = TRACKER_OR_DHT_REGEX.replace(out) { "[REDACTED_PEER:${hashToken(it.value)}]" }
         out = URL_REGEX.replace(out) { "[REDACTED_URL:${hashToken(it.value)}]" }
         out = IPV4_REGEX.replace(out) { "[REDACTED_IP:${hashToken(it.value)}]" }
+        out = LOCAL_HOST_REGEX.replace(out) { "[REDACTED_HOST:${hashToken(it.value)}]" }
         out = HEX_HASH_REGEX.replace(out) { "[REDACTED_HASH:${hashToken(it.value)}]" }
         return out
     }
@@ -56,7 +58,12 @@ object TelemetryRedactor {
     fun sanitizeFixtureId(raw: String?): String {
         val candidate = raw?.trim().orEmpty()
         if (candidate.isEmpty()) return "fixture_unnamed"
-        if (HEX_HASH_REGEX.containsMatchIn(candidate) || IPV4_REGEX.containsMatchIn(candidate) || URL_REGEX.containsMatchIn(candidate)) {
+        if (
+            HEX_HASH_REGEX.containsMatchIn(candidate) ||
+            IPV4_REGEX.containsMatchIn(candidate) ||
+            LOCAL_HOST_REGEX.containsMatchIn(candidate) ||
+            URL_REGEX.containsMatchIn(candidate)
+        ) {
             return "fixture_${hashToken(candidate)}"
         }
         return if (SAFE_FIXTURE_ID_REGEX.matches(candidate)) {
