@@ -260,9 +260,9 @@ class PlayerState(
             var waitedMs = 0L; var before: TorrentProgress? = null; var goingNowhere = false
             while (true) {
                 delay(WATCH_STEP_MS); waitedMs += WATCH_STEP_MS
-                if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
+                if (engine !== watched || viewerChose || !started) return@launch
                 if (watched.error != null) { if (!menu.isOpen) break else continue }
-                if (torrent == null) continue
+                if (watched.hasPlayed || torrent == null) continue
                 if (waitedMs == NO_PICTURE_MS - PROGRESS_STEP_MS) before = torrentProgress(torrent)
                 if (waitedMs >= NO_PICTURE_MS && (waitedMs - NO_PICTURE_MS) % PROGRESS_STEP_MS == 0L) {
                     val now = torrentProgress(torrent)
@@ -300,7 +300,7 @@ class PlayerState(
         }
         nav.message("Trying another source")
         sourceIndex = next
-        activateEngine(loaded, carried(), watch = true, paused = viewerPaused)
+        activateEngine(loaded, carried(), watch = true, paused = viewerPaused, hideAfter = true)
     }
 
     private fun withLatestOriginalLanguage(loaded: PlaybackItem): PlaybackItem {
@@ -341,7 +341,7 @@ class PlayerState(
             if (fromAutoFallback && stillFailed) { sourceIndex = chosen; return@launch giveUpOnSources(updated) }
             if (fromAutoFallback) {
                 triedByItself.clear(); sourceIndex = chosen
-                activateEngine(updated, from, watch = true, paused = paused)
+                activateEngine(updated, from, watch = true, paused = paused, hideAfter = true)
             } else {
                 startPickedSource(updated, chosen, from, paused = false)
             }
@@ -367,6 +367,7 @@ class PlayerState(
             return
         }
         engine?.release(); problem = null; closePanelsAndRestoreFocus()
+        hudVisible = true; hideJob?.cancel()
         subtitleOffsetMs = 0L; lastSyncedOffsetKey = null; lastSyncedOffsetEngine = null; pendingSubtitlePick = null; offsetEditedForKey = false
         offsetLoadJob?.cancel(); skipLoadJob?.cancel()
         loadedSkipEngine = null; loadedSkipDurationMs = 0L; loadedSkipChapters = emptyList(); loadedProtectedIntervals = emptyList()
@@ -618,7 +619,7 @@ class PlayerState(
     }
 
     private fun openOption(i: Int) = when (i) {
-        0 -> openAudioMenu(); 1 -> openSubtitlesMenu(); 2 -> openSourceList(sourceIndex); else -> nav.notAvailable("Cast")
+        0 -> openAudioMenu(); 1 -> openSubtitlesMenu(); 2 -> item?.let { openSourceList(initialSourceListFocus(it)) }; else -> nav.notAvailable("Cast")
     }
 
     private fun openAudioMenu() {
@@ -675,6 +676,12 @@ class PlayerState(
         persistScope.launch { offsetWriteMutex.withLock { latestOffsetByKey[key]?.let { runCatching { subtitleOffsets.set(key, it) } } } }
     }
 
+    private fun initialSourceListFocus(loaded: PlaybackItem): Int {
+        if (failure == null || loaded.sources.size <= 1) return sourceIndex
+        if (source?.stream is StreamSource.DirectHttp) return sourceIndex
+        return untried(loaded, withinGroup = false).firstOrNull { it != sourceIndex } ?: sourceIndex
+    }
+
     private fun openSourceList(highlighted: Int) {
         val loaded = item ?: return
         menu.open(
@@ -688,6 +695,7 @@ class PlayerState(
 
     private fun pickSource(i: Int) {
         val loaded = item ?: return
+        if (engine?.error != null && sourceIndex !in triedByItself) triedByItself += sourceIndex
         viewerChose = true; pictureJob?.cancel(); refreshJob?.cancel(); pendingRefresh = null
         if (i == sourceIndex && engine != null && failure == null) return
         val picked = loaded.sources.getOrNull(i)
@@ -705,7 +713,7 @@ class PlayerState(
         if (failure != null || item == null) {
             if (key == RemoteKey.Back) return if (menu.isOpen) { menu.close(); true } else false
             if (menu.isOpen) return focus.handle(key)
-            if (key == RemoteKey.Enter && canChooseSource) openSourceList(sourceIndex)
+            if (key == RemoteKey.Enter && canChooseSource) item?.let { openSourceList(initialSourceListFocus(it)) }
             return true
         }
         val playing = engine?.playing == true

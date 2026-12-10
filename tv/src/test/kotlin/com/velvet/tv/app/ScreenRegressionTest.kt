@@ -814,4 +814,143 @@ class ScreenRegressionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun playerErrorScreenChooseAnotherSourceOpensPickerAndShowsLoadingHudForAlternative() {
+        val sources = listOf(
+            SourceOption(
+                id = "s0", quality = "1080p", dynamicRange = "", audio = "E-AC-3 5.1 Atmos",
+                sizeBytes = 1_500_000_000L, addonName = "FixtureAddon",
+                stream = com.velvet.core.model.StreamSource.RemoteTorrent("a".repeat(40), fileIdx = 0),
+                seeders = 8,
+            ),
+            SourceOption(
+                id = "s1", quality = "1080p", dynamicRange = "", audio = "E-AC-3 5.1",
+                sizeBytes = 1_600_000_000L, addonName = "FixtureAddon",
+                stream = com.velvet.core.model.StreamSource.RemoteTorrent("b".repeat(40), fileIdx = 0),
+                seeders = 7,
+            ),
+        )
+        val item = PlaybackItem(
+            title = Title("series:fixture-err", "Fixture Series", TitleKind.Series),
+            episode = Episode(1, 1, "Pilot", 33, null),
+            durationMs = 1_800_000L,
+            startPositionMs = 0L,
+            sources = sources,
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            imdbId = null,
+            malId = null,
+        )
+        class FakeErrorEngine(initialHasPlayed: Boolean, initialBuffering: Boolean) : PlayerEngine {
+            override var playing by mutableStateOf(true)
+            override val ended = false
+            override val durationMs = 1_800_000L
+            override val measuredDurationMs = 1_800_000L
+            override val startMeasuredMs = 0L
+            override val startRecordAtMs = 0L
+            override val decodingToPcm: Boolean? = null
+            override var buffering by mutableStateOf(initialBuffering)
+            override var hasPlayed by mutableStateOf(initialHasPlayed)
+            override val endsOnStop = true
+            override var error by mutableStateOf<String?>(null)
+            override val video: VideoOutput? = null
+            override suspend fun awaitStart(): Long = 0L
+            override fun bufferedMs(): Long? = null
+            override fun positionMs(): Long = 15_000L
+            override fun togglePlay() { playing = !playing }
+            override fun seekTo(positionMs: Long) = Unit
+            override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+            override fun onStop() = Unit
+            override fun release() = Unit
+        }
+        val engines = mutableListOf<FakeErrorEngine>()
+        val data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String): TitleDetails? = null
+                override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = sources
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = item
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            },
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val state = PlayerState(
+                titleId = item.title.id,
+                season = 1,
+                episode = 1,
+                initialSourceIndex = 0,
+                data = data,
+                nav = nav,
+                scope = scope,
+                deps = null,
+                sourceChosenByViewer = true,
+                engines = { _, _, _, _, _, _ ->
+                    val first = engines.isEmpty()
+                    FakeErrorEngine(initialHasPlayed = first, initialBuffering = !first).also { engines += it }
+                },
+            )
+            compose.mainClock.autoAdvance = false
+            try {
+                withActivity(content = { PlayerScreen(state) }) {
+                    fun pump() {
+                        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                        compose.mainClock.advanceTimeBy(500L)
+                    }
+                    pump()
+                    // Trigger mid-playback fatal error on source 0.
+                    engines.single().error = "ERROR_CODE_IO_UNSPECIFIED: IllegalStateException"
+                    pump()
+                    compose.onNodeWithContentDescription("Choose another source").assertExists()
+
+                    // Enter opens the Source popup focused on alternative source 1.
+                    assertTrue(state.onRemoteKey(RemoteKey.Enter))
+                    pump()
+                    compose.onNodeWithText("Source").assertExists()
+                    assertEquals(1, state.focus.index)
+
+                    // Back closes the popup; a second Back exits the player screen.
+                    assertTrue(state.onRemoteKey(RemoteKey.Back))
+                    pump()
+                    assertEquals(false, state.menu.isOpen)
+                    assertEquals(false, state.onRemoteKey(RemoteKey.Back))
+
+                    // Opening again and confirming starts source 1 with the Loading HUD visible.
+                    assertTrue(state.onRemoteKey(RemoteKey.Enter))
+                    assertTrue(state.onRemoteKey(RemoteKey.Enter))
+                    pump()
+                    assertEquals(1, state.sourceIndex)
+                    assertTrue(state.hudVisible)
+                    compose.onNodeWithText("Loading…").assertExists()
+                }
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+            state.release()
+        } finally {
+            scope.cancel()
+        }
+    }
 }

@@ -1046,4 +1046,43 @@ class ControllerWiringTest {
         assertEquals(listOf("eng", "pol"), configs.map { it.language })
         assertEquals(listOf("application/x-subrip", "text/vtt"), configs.map { it.mimeType })
     }
+
+    @Test
+    fun corruptTorrentStreamRecoversOnceThenSurfacesReadableUnwrappedError() {
+        val videoUrl = "http://127.0.0.1:1/video.mkv"
+        val torrentReq = request().copy(
+            source = StreamSource.RemoteTorrent(infoHash = "b".repeat(40), fileIdx = 0),
+            serverConfig = com.velvet.core.model.RemoteServerConfig.parse("http://127.0.0.1:1").getOrThrow(),
+            simulateExpiredUrl = videoUrl,
+        )
+        started(torrentReq)
+        val varintError = PlaybackException(
+            "Source error",
+            androidx.media3.exoplayer.upstream.Loader.UnexpectedLoaderException(
+                IllegalStateException("No valid varint length mask found"),
+            ),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        )
+
+        // First corrupt-piece crash on a RemoteTorrent enters bounded recovery instead of dying immediately.
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("RECOVERING_CORRUPT_STREAM", controller.uiState.value.status)
+        assertNull("must not surface fatal error during recovery", controller.uiState.value.lastError)
+
+        // Advance past the retry delay so the player re-prepares at the current position.
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3))
+        assertEquals("PREPARING", controller.uiState.value.status)
+
+        // A second crash at the same unadvanced position stops retrying and surfaces a readable cause
+        // (unwrapped from Loader.UnexpectedLoaderException so R8 never turns it into a 1-letter name).
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("ERROR", controller.uiState.value.status)
+        assertEquals("ERROR_CODE_IO_UNSPECIFIED: IllegalStateException", controller.uiState.value.lastError)
+
+        // DirectHttp streams do not trigger torrent corrupt-stream recovery, and still unwrap the cause.
+        started(request())
+        controller.playerListenerForTest.onPlayerError(varintError)
+        assertEquals("ERROR", controller.uiState.value.status)
+        assertEquals("ERROR_CODE_IO_UNSPECIFIED: IllegalStateException", controller.uiState.value.lastError)
+    }
 }

@@ -2087,4 +2087,64 @@ class PlayerStartReportTest {
         runCurrent()
         assertEquals("cancelled/released start must never construct an engine", 0, enginesBuilt)
     }
+
+    @Test
+    fun midPlaybackFatalErrorOnAutoChosenSourceMovesToNextWorkingSourceAndShowsHud() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope)
+        runCurrent()
+        // Source A plays long enough for the HUD to auto-hide, then fails mid-stream.
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        engines.single().nowMs = 12_000L
+        advanceTimeBy(HUD_HIDE_MS + 1)
+        assertEquals("HUD hid during playback", false, state.hudVisible)
+
+        engines.single().error = "ERROR_CODE_IO_UNSPECIFIED: IllegalStateException"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+
+        assertEquals("automatically moved to next ranked source carrying playback position", listOf("a@0", "b@12000"), started)
+        assertEquals(1, state.sourceIndex)
+        assertNull("no error screen left up after fallback started", state.failure)
+        assertTrue("HUD is visible while the fallback source buffers", state.hudVisible)
+    }
+
+    @Test
+    fun choosingAnotherSourceFromMidPlaybackErrorFocusesAlternativeAndShowsLoadingHud() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(mutableListOf(), engines, started, backgroundScope, sourceIndex = 0, chosen = true)
+        runCurrent()
+        // Viewer-chosen source A plays, HUD hides, then A fails mid-stream.
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        engines.single().nowMs = 18_000L
+        advanceTimeBy(HUD_HIDE_MS + 1)
+        assertEquals(false, state.hudVisible)
+
+        engines.single().error = "ERROR_CODE_IO_UNSPECIFIED: IllegalStateException"
+        assertTrue(state.failure != null)
+
+        // Pressing OK on "Choose another source" opens the source list focused on the alternative, not the failed source.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue("source list opened from error screen", state.menu.isOpen)
+        assertEquals("focus starts on the best untried alternative rather than the failed source", 1, state.focus.index)
+        assertEquals("checkmark remains on the current failed source", 0, state.menu.menu!!.selected)
+
+        // Back closes the picker; Back again leaves the player.
+        assertTrue(state.onRemoteKey(RemoteKey.Back))
+        assertEquals(false, state.menu.isOpen)
+        assertEquals(false, state.onRemoteKey(RemoteKey.Back))
+
+        // Re-opening and confirming starts source B with HUD visible (not a blank black screen).
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("a@0", "b@18000"), started)
+        assertEquals(1, state.sourceIndex)
+        assertNull(state.failure)
+        assertTrue("loading HUD is shown while the newly picked source buffers", state.hudVisible)
+    }
 }

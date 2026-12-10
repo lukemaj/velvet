@@ -75,7 +75,8 @@ Before every ADB install, update, launch, or benchmark run on the reference TV:
 5. Check `logcat` and `dumpsys` on every run for external `screencap` or `dumpsys` polling interference (`scripts/bench/check-interference.sh`). Record and repeat any contaminated run.
 6. Run post-window `SurfaceFlinger` dumps and `screencap` checks only during a 10 s tail after the scored window closes.
 7. Run the on-TV `MediaCodec.OnFrameRenderedListener` injected-gap self-check (cross-checked against `DecoderCounters.renderedOutputBufferCount`) before scoring passes.
-8. Require human confirmation on the TV's own Dolby Vision and HDR10+ indicators for pre-flight HDR/DV calibration.
+8. Keep the TV muted for every playback: confirm `dumpsys audio` shows `STREAM_MUSIC` `Muted: true` before playing, mute it if not (`KEYCODE_VOLUME_MUTE` toggles, so check first), and leave it muted afterwards (user, 2026-12-10).
+9. Require human confirmation on the TV's own Dolby Vision and HDR10+ indicators for pre-flight HDR/DV calibration.
 
 ## Versioning and delivery
 

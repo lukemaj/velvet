@@ -24,9 +24,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.Loader
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.SubtitleView
@@ -116,6 +119,7 @@ class VelvetPlayerController(
         var prepareStartMonoMs = 0L; var startPositionMs = 0L; var pendingSeekCountRemaining = 0
         var firstFrameRendered = false; var ttffMs: Long? = null; var rebufferCount = 0; var subtitleCuesObserved = 0
         var pcmRetryCount = 0; var pcmFallbackActive = false; var expiredUrlRecoveries = 0
+        var corruptStreamRecoveries = 0; var lastCorruptRecoveryPosMs = -1L
         @Volatile var selfCheckGapInjected = false
         @Volatile var selfCheckInjectedAtNs = -1L
         @Volatile var firstRenderNs = -1L
@@ -777,6 +781,50 @@ class VelvetPlayerController(
         return true
     }
 
+    private fun handleCorruptStreamRecoveryIfApplicable(error: PlaybackException): Boolean {
+        val req = currentRequest ?: return false
+        val url = currentResolvedUrl ?: return false
+        if (req.source !is StreamSource.RemoteTorrent) return false
+        val isCorruptStream = (error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED) &&
+            (findCause<Loader.UnexpectedLoaderException>(error) != null || findCause<ParserException>(error) != null)
+        if (!isCorruptStream) return false
+        val httpError = findCause<HttpDataSource.HttpDataSourceException>(error)
+        if (httpError != null && httpError.dataSpec.uri.toString() in session.addonSubtitleUris) return false
+
+        val recoveringPlayer = player ?: return false
+        val resumePos = (viewerPosition(recoveringPlayer) ?: session.startPositionMs).coerceAtLeast(0L)
+        if (session.corruptStreamRecoveries >= MAX_CORRUPT_STREAM_RECOVERIES) return false
+        if (session.lastCorruptRecoveryPosMs >= 0L && kotlin.math.abs(resumePos - session.lastCorruptRecoveryPosMs) < MIN_CORRUPT_RECOVERY_ADVANCE_MS) {
+            return false
+        }
+
+        session.corruptStreamRecoveries++
+        session.lastCorruptRecoveryPosMs = resumePos
+        val sessionToken = sessionGuard.current()
+        markStartup("corruptStream")
+        logRedacted("CORRUPT_STREAM_RECOVERY fixture=${req.fixtureId} attempt=${session.corruptStreamRecoveries} posMs=$resumePos")
+        updateUiSnapshot("RECOVERING_CORRUPT_STREAM")
+
+        scope.launch {
+            delay(CORRUPT_STREAM_RETRY_DELAY_MS)
+            if (!sessionGuard.isCurrent(sessionToken)) return@launch
+            val applied = RecoveryTarget.applyIfSame(current = player, recovering = recoveringPlayer) { existing ->
+                val now = currentRequest ?: req
+                session.prepareStartMonoMs = SystemClock.elapsedRealtime()
+                val startPos = (viewerPosition(existing) ?: resumePos).coerceAtLeast(0L)
+                existing.setMediaItem(buildMediaItem(url, now), startPos)
+                ShiftedTextRenderer.setSubtitleOffsetMs(existing, session.subtitleOffsetMs)
+                existing.prepare()
+                markStartup("corruptRecoverPrepare")
+                logRedacted("PREPARE fixture=${now.fixtureId} subs=${now.subtitlesEnabled} forcePcm=${session.pcmFallbackActive} startPosMs=$startPos modes=$supportedDisplayModesCount reusedPlayer=true corruptRecover=true")
+                updateUiSnapshot("PREPARING")
+            }
+            if (!applied) logRedacted("CORRUPT_STREAM_RECOVERY_ABANDONED fixture=${req.fixtureId} reason=superseded")
+        }
+        return true
+    }
+
     private fun viewerPosition(player: ExoPlayer?): Long? =
         if (player != null && (session.resumeSaveArmed || session.viewerSought)) player.currentPosition.coerceAtLeast(0L) else null
 
@@ -1125,8 +1173,11 @@ class VelvetPlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            if (handleOneShotPcmRetryIfApplicable(error) || handleExpiredUrlRecoveryIfApplicable(error)) return
-            val safeError = TelemetryRedactor.redactText("${error.errorCodeName}: ${error.cause?.javaClass?.simpleName ?: error.message.orEmpty()}")
+            if (handleOneShotPcmRetryIfApplicable(error) ||
+                handleExpiredUrlRecoveryIfApplicable(error) ||
+                handleCorruptStreamRecoveryIfApplicable(error)
+            ) return
+            val safeError = formatPlayerError(error)
             session.playerErrors.add(safeError)
             logRedacted("PLAYER_ERROR fixture=${currentRequest?.fixtureId} error=$safeError")
             updateUiSnapshot("ERROR", safeError)
@@ -1209,6 +1260,30 @@ class VelvetPlayerController(
         private const val RESUME_LOOKUP_FALLBACK_MS = 500L
         private const val SELF_CHECK_MATCH_SLACK_NS = 50_000_000L
         private const val ADDON_TRACK_PREFIX = "addon:"
+        private const val MAX_CORRUPT_STREAM_RECOVERIES = 2
+        private const val MIN_CORRUPT_RECOVERY_ADVANCE_MS = 5_000L
+        private const val CORRUPT_STREAM_RETRY_DELAY_MS = 1_500L
+
+        internal fun formatPlayerError(error: PlaybackException): String {
+            val rawCause = error.cause
+            val detail = when (rawCause) {
+                is Loader.UnexpectedLoaderException -> describeCause(rawCause.cause) ?: "UnexpectedLoaderException"
+                else -> describeCause(rawCause)
+            } ?: error.message.orEmpty()
+            return TelemetryRedactor.redactText(if (detail.isNotEmpty()) "${error.errorCodeName}: $detail" else error.errorCodeName)
+        }
+
+        private fun describeCause(cause: Throwable?): String? = when (cause) {
+            null -> null
+            is HttpDataSource.InvalidResponseCodeException -> "HTTP ${cause.responseCode}"
+            is HttpDataSource.HttpDataSourceException -> describeCause(cause.cause) ?: "HttpDataSourceException"
+            is ParserException -> "ParserException"
+            is AudioSink.InitializationException -> "AudioSinkInitializationException"
+            is AudioSink.WriteException -> "AudioSinkWriteException"
+            is MediaCodecRenderer.DecoderInitializationException -> "DecoderInitializationException"
+            is MediaCodecDecoderException -> "MediaCodecDecoderException"
+            else -> cause.javaClass.simpleName.takeIf { it.length > 2 && it.first().isUpperCase() }
+        }
 
         internal fun extractAddonFormatId(formatId: String?): String? {
             if (formatId.isNullOrEmpty()) return null
