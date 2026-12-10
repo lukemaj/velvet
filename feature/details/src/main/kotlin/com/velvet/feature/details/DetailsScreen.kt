@@ -7,11 +7,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.zIndex
 import com.velvet.feature.api.LogoStyle
@@ -36,21 +35,20 @@ internal fun detailsLogoSize(title: Title): Float {
     return if (title.logoStyle == LogoStyle.Condensed) minOf(base, 96f) else base
 }
 
-private fun Modifier.detailsScrim(): Modifier = drawWithCache {
-    val horiz = Brush.horizontalGradient(
-        0f to Color.Black.copy(alpha = 0.92f), 0.34f to Color.Black.copy(alpha = 0.8f),
-        0.56f to Color.Black.copy(alpha = 0.35f), 0.74f to Color.Transparent,
-    )
-    val vert = Brush.verticalGradient(0.38f to Color.Transparent, 0.6f to Color.Black.copy(alpha = 0.6f), 0.78f to Color.Black, 1f to Color.Black)
-    onDrawWithContent { drawContent(); drawRect(horiz); drawRect(vert) }
-}
+private const val DETAILS_BACKDROP_HEIGHT = 848
+private const val DETAILS_BACKDROP_HEIGHT_FRACTION = DETAILS_BACKDROP_HEIGHT / 1080f
 
 @Composable
 fun DetailsScreen(state: DetailsState, watchState: WatchStateRepository, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
+    Box(modifier.fillMaxSize()) {
         val details = state.details ?: return@Box
         val title = details.title
-        Art(title.backdrop, 1280, 720, Modifier.fillMaxSize().detailsScrim())
+        Art(
+            title.backdrop, 960, 540,
+            Modifier.fillMaxWidth().height(DETAILS_BACKDROP_HEIGHT.px),
+            contentScale = ContentScale.FillBounds,
+            scrim = ArtScrim.Details(DETAILS_BACKDROP_HEIGHT_FRACTION),
+        )
         Hero(state, title, watchState)
         BottomRow(state)
         SourceSheet(state, title)

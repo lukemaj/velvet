@@ -14,7 +14,7 @@ fun TitleLogo(title: Title, size: Float, modifier: Modifier = Modifier, maxWidth
     var failed by remember(url) { mutableStateOf(false) }
     if (url != null && !failed) {
         val height = (size * 1.15f).toInt()
-        Art(url, maxWidth, height, modifier.size(maxWidth.px, height.px), ContentScale.Fit, Alignment.BottomStart, onError = { failed = true })
+        Art(url, maxWidth, height, modifier.size(maxWidth.px, height.px), ContentScale.Fit, Alignment.BottomStart, opaque = false, onError = { failed = true })
     } else {
         TitleLogo(title.name, title.logoStyle, size, modifier, maxLines, compact)
     }

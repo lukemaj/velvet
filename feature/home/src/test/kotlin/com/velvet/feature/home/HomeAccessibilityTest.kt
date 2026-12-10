@@ -296,6 +296,74 @@ class HomeAccessibilityTest {
         }
     }
 
+    @Test
+    fun scrolledOffRowsAndHeroAreHiddenFromAccessibilityWhileFocusedRowStaysExposed() {
+        val am = ApplicationProvider.getApplicationContext<Context>().getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        Shadows.shadowOf(am).apply {
+            setEnabled(true)
+            setTouchExplorationEnabled(true)
+            setEnabledAccessibilityServiceList(listOf(AccessibilityServiceInfo()))
+        }
+        val heroTitle = Title(id = "movie:hero", name = "Hollow Sun", kind = TitleKind.Movie, year = "2026")
+        val row0Title = Title(id = "movie:r0", name = "Row Zero Film", kind = TitleKind.Movie)
+        val row1Title = Title(id = "movie:r1", name = "Row One Film", kind = TitleKind.Movie)
+        val row2Title = Title(id = "movie:r2", name = "Row Two Film", kind = TitleKind.Movie)
+        val row3Title = Title(id = "movie:r3", name = "Row Three Film", kind = TitleKind.Movie)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val data = fakeData(
+                heroTitle,
+                rows = listOf(
+                    HomeRow.Posters("r0", "Row Zero", listOf(row0Title)),
+                    HomeRow.Posters("r1", "Row One", listOf(row1Title)),
+                    HomeRow.Posters("r2", "Row Two", listOf(row2Title)),
+                    HomeRow.Posters("r3", "Row Three", listOf(row3Title)),
+                ),
+            )
+            val state = HomeState(
+                section = Section.Home,
+                data = data,
+                nav = object : HomeNavigator {
+                    override fun openDetails(titleId: String) = Unit
+                    override fun play(title: Title) = Unit
+                    override fun openTab(tab: Tab) = Unit
+                    override fun message(text: String) = Unit
+                },
+                scope = scope,
+            )
+            var composeView: View? = null
+            composeRule.setContent {
+                composeView = LocalView.current
+                CompositionLocalProvider(LocalDensity provides Density(2f, 1f)) {
+                    Box(Modifier.size(1920.px, 1080.px)) {
+                        HomeScreen(state, data.watchState)
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+            val view = requireNotNull(composeView)
+
+            // At Hero, off-screen Row 2 (top = 1250 >= 1080) is hidden from accessibility.
+            val atHero = dumpAccessibilityNodes(view)
+            assertTrue("Row 0 visible at Hero", atHero.any { it.contentDesc == "Row Zero Film" })
+            assertTrue("off-screen Row 2 hidden at Hero", atHero.none { it.contentDesc == "Row Two Film" })
+
+            // Move DOWN to Row 0, then DOWN to Row 1 (scrolling Hero and Row 0 off-screen).
+            composeRule.runOnIdle {
+                state.onRemoteKey(RemoteKey.Down)
+                state.onRemoteKey(RemoteKey.Down)
+            }
+            composeRule.waitForIdle()
+            val atRow1 = dumpAccessibilityNodes(view)
+            assertTrue("scrolled Hero Play button hidden at Row 1", atRow1.none { it.contentDesc == "Play Hollow Sun" })
+            assertTrue("faded Row 0 hidden at Row 1", atRow1.none { it.contentDesc == "Row Zero Film" })
+            val focusedRow1 = atRow1.single { it.contentDesc == "Row One Film" }
+            assertTrue("focused Row 1 card stays exposed and focused", focusedRow1.focused && focusedRow1.clickable)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun fakeData(
         heroTitle: Title,
         rows: List<HomeRow> = listOf(HomeRow.Posters("popular", "Popular", listOf(heroTitle))),

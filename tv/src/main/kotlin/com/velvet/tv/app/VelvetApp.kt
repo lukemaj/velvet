@@ -4,12 +4,15 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Process
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
+import coil3.bitmapFactoryMaxParallelism
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
+import java.util.concurrent.Executors
 import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.tracks.*
@@ -259,6 +262,14 @@ fun decodePick(stored: String?): SourcePick? {
 
 class VelvetApp : Application(), SingletonImageLoader.Factory {
     val graph: AppGraph by lazy { AppGraph(applicationContext) }
+    private val imageDecodeDispatcher: CoroutineDispatcher by lazy {
+        Executors.newFixedThreadPool(IMAGE_DECODE_THREADS) { runnable ->
+            Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                runnable.run()
+            }, "velvet-img-dec").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val lowRam = (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isLowRamDevice
@@ -266,6 +277,8 @@ class VelvetApp : Application(), SingletonImageLoader.Factory {
         return ImageLoader.Builder(context)
             .memoryCache { MemoryCache.Builder().maxSizeBytes(capBytes).build() }
             .allowHardware(true)
+            .decoderCoroutineContext(imageDecodeDispatcher)
+            .bitmapFactoryMaxParallelism(IMAGE_DECODE_THREADS)
             .components {
                 add(GeneratedArtFetcher.Factory())
                 add(OkHttpNetworkFetcherFactory(callFactory = { graph.httpClient }))
@@ -276,5 +289,6 @@ class VelvetApp : Application(), SingletonImageLoader.Factory {
     companion object {
         const val IMAGE_CACHE_MB = 32
         const val IMAGE_CACHE_LOW_RAM_MB = 24
+        const val IMAGE_DECODE_THREADS = 2
     }
 }

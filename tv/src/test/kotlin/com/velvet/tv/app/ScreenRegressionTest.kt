@@ -4,7 +4,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -47,6 +46,7 @@ import com.velvet.feature.player.PlayerScreen
 import com.velvet.feature.player.PlayerState
 import com.velvet.feature.player.VideoOutput
 import com.velvet.ui.CardRow
+import com.velvet.ui.CardRowState
 import com.velvet.ui.PosterCard
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Tab
@@ -239,7 +239,7 @@ class ScreenRegressionTest {
             Title("movie:2", "Second Film", TitleKind.Movie),
         )
         val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
-        val rowState = LazyListState()
+        val rowState = CardRowState()
 
         withActivity(content = {
             CardRow(items, focus, "row", rowState, itemWidth = 190, key = { it.id }, label = { it.name }) { title, _, focused, after ->
@@ -265,6 +265,64 @@ class ScreenRegressionTest {
             assertEquals(0f, zIndexOnNode("First Film"))
             assertEquals(1f, zIndexOnNode("Second Film"))
         }
+    }
+
+    @Test
+    fun cardRowWindowedStripSlidesAcrossThirtyItemsWithoutMountingAll() {
+        val items = List(30) { i -> Title("movie:$i", "Film $i", TitleKind.Movie) }
+        val focus = ZoneFocus(listOf(Zone("row", count = { items.size })), start = "row")
+        val rowState = CardRowState()
+        val mounted = mutableSetOf<Int>()
+
+        withActivity(content = {
+            CardRow(items, focus, "row", rowState, itemWidth = 400, key = { it.id }, label = { it.name }, afterShift = 32) { title, idx, focused, after ->
+                mounted += idx
+                PosterCard(title, focused, after)
+            }
+        }) {
+            assertTrue("initial window mounts fewer than all 30 items (mounted=${mounted.size})", mounted.size < items.size)
+            assertTrue("item 0 mounted initially", 0 in mounted)
+            assertTrue("far-right item 29 not mounted initially", 29 !in mounted)
+
+            repeat(12) { focus.handle(RemoteKey.Right) }
+            compose.mainClock.advanceTimeBy(1_000L)
+            compose.waitForIdle()
+            assertEquals("focus landed on item 12", 12, focus.index)
+            compose.onNodeWithContentDescription("Film 12").assertExists()
+            assertTrue("far-left item 0 no longer exposed after scrolling to 12", compose.onNodeWithContentDescription("Film 0").let { runCatching { it.fetchSemanticsNode() }.isFailure })
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun precompositeScrimProducesOpaqueRgb565WithExpectedDarkening() {
+        val white = android.graphics.Bitmap.createBitmap(640, 360, android.graphics.Bitmap.Config.ARGB_8888)
+        white.eraseColor(android.graphics.Color.WHITE)
+
+        val hero = com.velvet.ui.precompositeScrim(white, com.velvet.ui.ArtScrim.Hero, 960, 380, allowHardware = false)
+        assertEquals(android.graphics.Bitmap.Config.RGB_565, hero.config)
+        assertEquals(960, hero.width)
+        assertEquals(380, hero.height)
+        assertTrue("hero bitmap must be opaque", !hero.hasAlpha())
+        val heroLeft = android.graphics.Color.red(hero.getPixel(4, 190))
+        val heroCenterRight = android.graphics.Color.red(hero.getPixel(760, 120))
+        val heroBottom = android.graphics.Color.red(hero.getPixel(760, 379))
+        assertTrue("hero left scrim darkens left edge ($heroLeft)", heroLeft < 60)
+        assertTrue("hero center-right stays bright ($heroCenterRight)", heroCenterRight > 200)
+        assertTrue("hero bottom fades to black ($heroBottom)", heroBottom < 12)
+
+        val details = com.velvet.ui.precompositeScrim(white, com.velvet.ui.ArtScrim.Details(848f / 1080f), 960, 540, allowHardware = false)
+        assertEquals(android.graphics.Bitmap.Config.RGB_565, details.config)
+        assertEquals(960, details.width)
+        assertEquals(424, details.height)
+        assertTrue("details bottom row is pure black", android.graphics.Color.red(details.getPixel(800, 423)) == 0)
+
+        val card = com.velvet.ui.precompositeScrim(white, com.velvet.ui.ArtScrim.CardBottom(0.3f, 0.86f), 400, 225, allowHardware = false)
+        assertEquals(android.graphics.Bitmap.Config.RGB_565, card.config)
+        assertEquals(400, card.width)
+        assertEquals(225, card.height)
+        assertTrue("card top stays bright", android.graphics.Color.red(card.getPixel(200, 20)) > 240)
+        assertTrue("card bottom darkened by ~86%", android.graphics.Color.red(card.getPixel(200, 224)) < 50)
     }
 
     @Test

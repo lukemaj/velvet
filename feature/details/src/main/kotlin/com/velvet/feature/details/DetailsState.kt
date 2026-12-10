@@ -48,7 +48,7 @@ class DetailsState(
     var watch by mutableStateOf(TitleWatch())
         private set
 
-    val rowState = LazyListState()
+    val rowState = CardRowState()
     val sheetState = LazyListState()
     val isSeries: Boolean get() = details?.title?.kind == TitleKind.Series
     val resumes: Boolean get() = watch.progress != null

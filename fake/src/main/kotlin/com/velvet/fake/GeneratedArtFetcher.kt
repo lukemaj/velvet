@@ -10,6 +10,8 @@ import coil3.fetch.FetchResult
 import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
 import coil3.request.Options
+import coil3.request.allowRgb565
+import coil3.request.transformations
 import coil3.size.pxOrElse
 import kotlin.math.max
 
@@ -25,15 +27,19 @@ class GeneratedArtFetcher private constructor(
     override suspend fun fetch(): FetchResult {
         val outW = options.size.width.pxOrElse { spec.width }.coerceIn(1, 1920)
         val outH = options.size.height.pxOrElse { spec.height }.coerceIn(1, 1080)
-        val software = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val config = if (options.allowRgb565 && options.transformations.isEmpty()) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        val software = Bitmap.createBitmap(outW, outH, config)
         val canvas = Canvas(software)
         // Cover the output, centred: the SVG source used "xMidYMid slice".
         val scale = max(outW / spec.width.toFloat(), outH / spec.height.toFloat())
         canvas.translate((outW - spec.width * scale) / 2f, (outH - spec.height * scale) / 2f)
         canvas.scale(scale, scale)
         ScenePainter.paint(canvas, spec)
-        val hardware = software.copy(Bitmap.Config.HARDWARE, false)
-        val bitmap = if (hardware != null) hardware.also { software.recycle() } else software
+        val bitmap = if (options.transformations.isEmpty()) {
+            software.copy(Bitmap.Config.HARDWARE, false)?.also { software.recycle() } ?: software
+        } else {
+            software
+        }
         return ImageFetchResult(image = bitmap.asImage(), isSampled = false, dataSource = DataSource.MEMORY)
     }
 
