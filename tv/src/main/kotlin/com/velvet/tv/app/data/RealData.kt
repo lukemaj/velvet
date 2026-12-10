@@ -457,6 +457,12 @@ class RealData(
 
         override fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = ContentKey.parse(titleId)?.let { resumeEpisodes[it.titleId] }
 
+        override suspend fun cast(titleId: String, season: Int?, episode: Int?): CastInfo? {
+            val key = ContentKey.parse(titleId) ?: return null
+            val tmdb = withContext(io) { safeCall { client.meta.getTmdbCast(addonType(key), key.id, season, episode) } }
+            return castInfo(tmdb, meta(key)?.cast.orEmpty())
+        }
+
         override suspend fun episodes(titleId: String, season: Int): List<Episode> =
             ContentKey.parse(titleId)?.let { episodesOf(meta(it)?.videos.orEmpty(), season) }.orEmpty()
 

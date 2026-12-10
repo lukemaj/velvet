@@ -39,4 +39,4 @@ Fonts bundled in `ui/src/main/res/font` (`inter.ttf`, `fraunces.ttf`, `bebas_neu
 ## Service attributions and non-affiliation
 
 - Velvet is not affiliated with, endorsed by, or sponsored by Stremio, Trakt, MDBList, TMDB, IntroDB, TheIntroDB, or AniSkip. Velvet bundles no media content and ships no third-party API keys in public APKs.
-- TMDB: Velvet does not ship a TMDB API key and does not call the TMDB API.
+- TMDB: Optional. Cast photos, roles, and guest stars use your own TMDB API key; Velvet ships no TMDB API key. This product uses the TMDB API but is not endorsed or certified by TMDB.

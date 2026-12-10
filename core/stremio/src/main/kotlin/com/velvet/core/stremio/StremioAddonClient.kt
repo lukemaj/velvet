@@ -391,11 +391,17 @@ class StremioAddonClient(
             releaseInfo = obj.strOrNum("releaseInfo"), runtime = obj.strOrNum("runtime"),
             releasedIso = obj.str("released"), imdbRating = obj.strOrNum("imdbRating"),
             originalLanguage = LanguageCodes.normalizeMetadata(obj.str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(obj.str("language")),
-            genres = obj.stringList("genres"), cast = obj.stringList("cast"),
+            genres = obj.stringList("genres"), cast = obj.stringList("cast").ifEmpty { linkNames(obj, "Cast") },
             directors = obj.stringList("director"), writers = obj.stringList("writer"), videos = videos,
             behaviorHints = MetaBehaviorHints(hints?.str("defaultVideoId"), hints?.bool("hasScheduledVideos") ?: false),
         )
     }
+
+    /** Names from the meta's `links` of [category] (Stremio's newer form of the `cast` list). */
+    private fun linkNames(obj: JsonObject, category: String): List<String> =
+        obj.arr("links").orEmpty().mapNotNull { el ->
+            (el as? JsonObject)?.takeIf { it.str("category").equals(category, ignoreCase = true) }?.str("name")?.trim()
+        }.distinct()
 
     private fun parseAddonStream(obj: JsonObject, addon: AddonDescriptor, seriesInfo: SeriesInfo?): AddonStream? {
         val hintsObj = obj.obj("behaviorHints")

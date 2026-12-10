@@ -183,4 +183,19 @@ class SettingsScreenRenderTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun aboutScreenShowsTheTmdbNoticeAndLogoInsideThe1080pViewport() {
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(2f, 1f)) {
+                Box(Modifier.size(1920.px, 1080.px).testTag("tv_root")) { AboutScreen(AboutState("test")) }
+            }
+        }
+        composeRule.waitForIdle()
+        val logo = composeRule.onNodeWithContentDescription("TMDB logo").assertIsDisplayed().getBoundsInRoot()
+        val notice = composeRule.onNodeWithText("This product uses the TMDB API but is not endorsed or certified by TMDB.", substring = true).getBoundsInRoot()
+        assertTrue("logo has a visible size", (logo.right - logo.left).value > 0f && (logo.bottom - logo.top).value > 0f)
+        assertTrue("logo fits the 1080p screen (bottom ${logo.bottom})", logo.bottom.value <= 540f)
+        assertTrue("notice fits the 1080p screen (bottom ${notice.bottom})", notice.bottom.value <= 540f)
+    }
 }

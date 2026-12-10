@@ -9,6 +9,8 @@ import com.velvet.core.model.tracks.LiveTextTrack
 import com.velvet.core.model.tracks.PlayerTracks
 import com.velvet.core.model.tracks.TextTrackCandidate
 import com.velvet.core.model.tracks.TrackRef
+import com.velvet.feature.api.CastInfo
+import com.velvet.feature.api.CastPerson
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.LogoStyle
@@ -126,6 +128,35 @@ object FakeCatalog {
     private fun still(seed: Seed, season: Int, n: Int): String {
         val i = n + ((season + 1) % 3) * 10
         return seed.art(800, 450, 0.3f + ((i * 37) % 40) / 100f, 0, scene = stillScenes[i % stillScenes.size], seed = seed.seed + i * 13)
+    }
+
+    private val castFirst = listOf("Ines", "Tobias", "Mara", "Jonah", "Selin", "Arlo", "Petra", "Caius", "Noor", "Elias", "Wren", "Dario")
+    private val castLast = listOf("Vey", "Arkwright", "Solano", "Brandt", "Okafor", "Lindqvist", "Marlowe", "Petrakis", "Hale", "Duret", "Ashby", "Kovan")
+    private val roles = listOf("The Surveyor", "Harbour Master", "Archivist", "Ferry Captain", "The Cartographer", "Keeper", "Night Clerk", "Diver", "Inspector", "Lamplighter")
+
+    private fun person(n: Int) = "${castFirst[n % castFirst.size]} ${castLast[(n * 7 + 3) % castLast.size]}"
+
+    /**
+     * Demo cast covering the overlay's three states with invented people: series get credited people
+     * with generated portraits and per-episode guest stars (the TMDB look), rated movies get names only
+     * (the addon look), and unrated movies have none, so the player hides Cast.
+     */
+    fun cast(titleId: String, season: Int?, episode: Int?): CastInfo? {
+        val seed = seedById[titleId] ?: return null
+        if (seed.kind == TitleKind.Series) {
+            val regulars = (0 until 6).map { i ->
+                CastPerson(person(seed.seed + i), roles[(seed.seed + i) % roles.size], seed.art(240, 320, 0.5f, 0, scene = "figure", seed = seed.seed + i * 17))
+            }
+            val ep = (season ?: 1) * 10 + (episode ?: 1)
+            val taken = regulars.map { it.name }.toMutableSet()
+            val guestNumbers = generateSequence(seed.seed + 40 + ep * 3) { it + 1 }.filter { taken.add(person(it)) }.take(2).toList()
+            val guests = guestNumbers.mapIndexed { i, n ->
+                CastPerson(person(n), roles[n % roles.size], seed.art(240, 320, 0.5f, 0, scene = "figure", seed = n * 31).takeIf { i == 0 }, guestStar = true)
+            }
+            return CastInfo.Credited(regulars + guests)
+        }
+        if (seed.imdbRating == null) return null
+        return CastInfo.NamesOnly((0 until 5).map { person(seed.seed + it) }.distinct())
     }
 
     fun episodes(titleId: String, season: Int): List<Episode> {
