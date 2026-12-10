@@ -685,6 +685,10 @@ class DefaultVelvetDataClient private constructor(
     private suspend fun latestWatchlistRowInActor(scope: String, dedupeKey: String): OfflineMutationEntity? =
         database.offlineMutationDao().findLatestForDedupeKey(scope, OfflineMutationTypes.TRAKT_WATCHLIST_TYPES, dedupeKey)
 
+    private suspend fun hasPendingWatchlistIntentInActor(scope: String, dedupeKey: String): Boolean =
+        latestWatchlistRowInActor(scope, dedupeKey) != null ||
+            database.offlineMutationDao().findByDedupeKey(scope, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, dedupeKey) != null
+
     private suspend fun rollbackWatchlistAddInActor(expectedTraktKey: TraktSessionKey, mutation: TraktWatchlistMutation, rowId: Long) {
         if (readTraktSessionInActor().key != expectedTraktKey) return
         val key = WatchlistKey.of(mutation.type, mutation.itemId)
@@ -735,6 +739,8 @@ class DefaultVelvetDataClient private constructor(
         }
         return if (database.offlineMutationDao().findById(rowId) != null) {
             database.offlineMutationDao().recordFailure(rowId, errorCode)
+            TraktMutationSendResult.QUEUED_OFFLINE
+        } else if (hasPendingWatchlistIntentInActor(live.accountScope, dedupeKey)) {
             TraktMutationSendResult.QUEUED_OFFLINE
         } else {
             TraktMutationSendResult.ALREADY_HANDLED
@@ -1692,24 +1698,41 @@ class DefaultVelvetDataClient private constructor(
                 if (preResult != null) return preResult
 
                 val trakt = startTrakt ?: return WatchlistToggleResult.Synced
-                val targetRowId = enqueuedRowId ?: pendingRemoveRowId ?: return WatchlistToggleResult.Synced
+                val targetRowId = enqueuedRowId ?: pendingRemoveRowId
+                if (targetRowId == null) {
+                    return runActorNonCancellable {
+                        val live = readTraktSessionInActor()
+                        when {
+                            live !is TraktSessionState.Connected || live.key != trakt.key -> WatchlistToggleResult.SessionChanged
+                            hasPendingWatchlistIntentInActor(trakt.accountScope, key.storageKey) -> WatchlistToggleResult.QueuedOffline
+                            else -> WatchlistToggleResult.Synced
+                        }
+                    }
+                }
                 val waiter = trackedWaiter?.second
 
                 // Step 2: Flush through the ONE serialized flusher (outside libraryMutex -> zero lock cycles).
+                // Derive Synced structurally from the queue's state for (account, title, kind): never report
+                // Synced while any intent for that key remains pending in offline_mutations.
                 val sendRes = queueMutex.withLock {
-                    if (waiter != null && waiter.deferred.isCompleted) {
+                    val raw = if (waiter != null && waiter.deferred.isCompleted) {
                         waiter.deferred.await()
                     } else {
                         drainWatchlistLocked(trakt.key, upToRowId = targetRowId)
                             ?: if (waiter != null && waiter.deferred.isCompleted) waiter.deferred.await()
-                            else runActorNonCancellable {
-                                val live = readTraktSessionInActor()
-                                when {
-                                    live !is TraktSessionState.Connected || live.key != trakt.key -> TraktMutationSendResult.SESSION_CHANGED
-                                    database.offlineMutationDao().findById(targetRowId) != null -> TraktMutationSendResult.QUEUED_OFFLINE
-                                    else -> TraktMutationSendResult.ALREADY_HANDLED
-                                }
+                            else TraktMutationSendResult.ALREADY_HANDLED
+                    }
+                    if (raw == TraktMutationSendResult.SUCCEEDED || raw == TraktMutationSendResult.ALREADY_HANDLED) {
+                        runActorNonCancellable {
+                            val live = readTraktSessionInActor()
+                            when {
+                                live !is TraktSessionState.Connected || live.key != trakt.key -> TraktMutationSendResult.SESSION_CHANGED
+                                hasPendingWatchlistIntentInActor(trakt.accountScope, key.storageKey) -> TraktMutationSendResult.QUEUED_OFFLINE
+                                else -> raw
                             }
+                        }
+                    } else {
+                        raw
                     }
                 }
                 return mapToggleWatchlistResult(item.id, LibraryWriteResult.Saved, sendRes)
