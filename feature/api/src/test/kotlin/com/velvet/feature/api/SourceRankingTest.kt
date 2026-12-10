@@ -653,11 +653,24 @@ class SourceRankingTest {
     }
 
     @Test
-    fun adjacentFlagsAfterUnmappedFlagRetainMappedFlagMatch() {
-        val caRu = parseSourceLanguages("\uD83C\uDDE8\uD83C\uDDE6\uD83C\uDDF7\uD83C\uDDFA") // 🇨🇦🇷🇺
-        assertEquals(setOf("ru", "es"), caRu)
-        val frUa = parseSourceLanguages("\uD83C\uDDEB\uD83C\uDDF7\uD83C\uDDFA\uD83C\uDDE6") // 🇫🇷🇺🇦
-        assertEquals(setOf("fr", "ru", "uk"), frUa)
+    fun adjacentFlagRunsPairStrictlyFromRunStartWithoutCrossingBoundaries() {
+        // FR + UA must never pair R + U across the boundary into Russian.
+        val frUa = parseSourceLanguages("2160p \uD83C\uDDEB\uD83C\uDDF7\uD83C\uDDFA\uD83C\uDDE6") // 🇫🇷🇺🇦
+        assertEquals(setOf("fr", "uk"), frUa)
+
+        val frUa4k = SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = frUa)
+        val ru1080 = SourceOption(
+            "s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon",
+            languages = parseSourceLanguages("1080p \uD83C\uDDF7\uD83C\uDDFA"), // 🇷🇺
+        )
+        assertEquals(1, chooseSource(listOf(frUa4k, ru1080), remembered = null, runtimeMs = 0L, originalLanguage = "ru"))
+
+        // Adjacent multi-flag runs pair strictly in order; unmapped pairs are consumed whole and odd leftovers ignored.
+        assertEquals(setOf("en", "ru", "ja"), parseSourceLanguages("\uD83C\uDDEC\uD83C\uDDE7\uD83C\uDDF7\uD83C\uDDFA\uD83C\uDDEF\uD83C\uDDF5")) // 🇬🇧🇷🇺🇯🇵
+        assertEquals(setOf("ru"), parseSourceLanguages("\uD83C\uDDE8\uD83C\uDDE6\uD83C\uDDF7\uD83C\uDDFA")) // 🇨🇦🇷🇺
+        assertEquals(setOf("en", "ru"), parseSourceLanguages("\uD83C\uDDFA\uD83C\uDDF8\uD83C\uDDF7\uD83C\uDDFA")) // 🇺🇸🇷🇺 (no SR across boundary)
+        assertEquals(setOf("fr"), parseSourceLanguages("\uD83C\uDDEB\uD83C\uDDF7\uD83C\uDDFA")) // 🇫🇷 + odd indicator U ignored
+        assertEquals(setOf("es"), parseSourceLanguages("\uD83C\uDDE6\uD83C\uDDF7\uD83C\uDDFA")) // odd run starts with AR -> es, leftover U ignored
     }
 
     @Test

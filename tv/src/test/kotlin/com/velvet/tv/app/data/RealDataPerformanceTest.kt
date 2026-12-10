@@ -227,14 +227,15 @@ class RealDataPerformanceTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val fake = FakeVelvetDataClient()
         var streamCalls = 0
-        val nonstandardVideoId = "kitsu:12345:2"
+        // Recognized resume episode ID (season=1, episode=2) whose wire videoId differs from the fallback "tt1234567:1:2".
+        val nonstandardVideoId = "tt1234567:01:02"
         val continuing = MutableStateFlow(
             listOf(
                 StremioLibraryItem(
-                    id = "kitsu:12345",
+                    id = "tt1234567",
                     type = "series",
-                    name = "Anime Fixture",
-                    state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 1_440_000L, videoId = nonstandardVideoId),
+                    name = "Series Fixture",
+                    state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 2_400_000L, videoId = nonstandardVideoId),
                     mtimeEpochMs = 1_000L,
                 ),
             ),
@@ -245,17 +246,14 @@ class RealDataPerformanceTest {
                 override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
             }
             override val meta: MetaRepository = object : MetaRepository by fake.meta {
-                override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? =
-                    MetaItem(
-                        id = id, type = type, name = "Anime Fixture",
-                        videos = listOf(VideoEpisode(id = nonstandardVideoId, season = 1, episode = 2, title = "Ep 2")),
-                    )
+                override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? = null
             }
             override val library: LibraryRepository = object : LibraryRepository by fake.library {
                 override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> = continuing
             }
             override val streams: StreamRepository = object : StreamRepository by fake.streams {
                 override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
+                    assertEquals(nonstandardVideoId, id)
                     streamCalls++
                     return AddonFanOutResult(
                         listOf(
@@ -270,23 +268,20 @@ class RealDataPerformanceTest {
         }
 
         val real = RealData(client, backgroundScope, io = dispatcher, work = dispatcher)
-        // Populate resumeVideoIds with a nonstandard episode ID (e.g., via Continue Watching with season/episode videoId).
         val cwCollector = backgroundScope.launch(dispatcher) { real.data.home.rows(Section.Home).collect {} }
         runCurrent()
+        assertEquals(1 to 2, real.data.titles.cachedResumeEpisode("series:tt1234567"))
 
-        // Use a series whose continue-watching item parses season/episode AND holds nonstandard videoId via meta,
-        // or test directly when meta is cleared / absent after resumeVideoIds populated.
-        // Here `tt9999999:1:2` would match fallback, so test nonstandard videoId cached via meta=null:
-        // First prime source cache for kitsu:12345 S1E2 (resolves via meta to kitsu:12345:2).
-        real.data.titles.sources("series:kitsu:12345", 1, 2)
+        // With metadata missing, sources() resolves via resumeVideoIds ("tt1234567:01:02") and caches under that key.
+        real.data.titles.sources("series:tt1234567", 1, 2)
         assertEquals(1, streamCalls)
-        // Cached hit
-        real.data.titles.sources("series:kitsu:12345", 1, 2)
+        real.data.titles.sources("series:tt1234567", 1, 2)
         assertEquals(1, streamCalls)
-        // Invalidate and confirm next call refetches
-        real.data.titles.invalidateSources("series:kitsu:12345", 1, 2)
-        real.data.titles.sources("series:kitsu:12345", 1, 2)
-        assertEquals(2, streamCalls)
+
+        // Direct invalidation without metadata must clear the nonstandard resume videoId entry, not only "tt1234567:1:2".
+        real.data.titles.invalidateSources("series:tt1234567", 1, 2)
+        real.data.titles.sources("series:tt1234567", 1, 2)
+        assertEquals("invalidation without metadata refetches nonstandard resume episode ID", 2, streamCalls)
         cwCollector.cancel()
     }
 }

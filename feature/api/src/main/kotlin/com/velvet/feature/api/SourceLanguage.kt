@@ -58,10 +58,12 @@ fun parseSourceLanguages(text: String): Set<String> {
     }
     var i = 0
     while (i < n) {
-        if (text[i] == '\uD83C' && i + 1 < n && text[i + 1] in '\uDDE6'..'\uDDFF') {
-            val flag = flagAt(text, i)
-            if (flag != null && !hasSub) (bare ?: LinkedHashSet<String>().also { bare = it }) += flag
-            i += 2
+        if (isRegionalIndicator(text, i)) {
+            while (isRegionalIndicator(text, i) && isRegionalIndicator(text, i + 2)) {
+                if (!hasSub) flagAt(text, i)?.let { (bare ?: LinkedHashSet<String>().also { bare = it }) += it }
+                i += 4
+            }
+            if (isRegionalIndicator(text, i)) i += 2
             continue
         }
         if (!text[i].isLetterOrDigit()) { i++; continue }
@@ -107,11 +109,14 @@ fun parseSourceLanguages(text: String): Set<String> {
     }
 }
 
+private fun isRegionalIndicator(text: String, pos: Int): Boolean =
+    pos + 1 < text.length && text[pos] == '\uD83C' && text[pos + 1] in '\uDDE6'..'\uDDFF'
+
 private fun flagAt(text: String, pos: Int): String? {
-    if (pos + 4 > text.length || text[pos] != '\uD83C' || text[pos + 2] != '\uD83C') return null
+    if (!isRegionalIndicator(text, pos) || !isRegionalIndicator(text, pos + 2)) return null
     val a = text[pos + 1].code - 0xDDE6
     val b = text[pos + 3].code - 0xDDE6
-    return if (a in 0..25 && b in 0..25) FLAG_TABLE[a * 26 + b] else null
+    return FLAG_TABLE[a * 26 + b]
 }
 
 private fun skipSpace(text: String, from: Int): Int {
