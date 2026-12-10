@@ -479,11 +479,21 @@ class RealData(
                                 originalLanguage = late.first.originalLanguage,
                                 countryLanguage = late.first.countryLanguage,
                                 countryMetadataPresent = late.first.countryMetadataPresent,
+                                languageLookupPending = false,
                             )
                             else -> fetched.mergeLanguageMetadata(late.first)
                         }
                         val existingMeta = metas[key.titleId]
-                        val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetchedWithLate) else fetchedWithLate
+                        val combined = when {
+                            existingMeta == null -> fetchedWithLate
+                            existingMeta.languageLookupPending && !fetchedWithLate.languageLookupPending && fetchedWithLate.originalLanguage != null ->
+                                fetchedWithLate.copy(
+                                    traktRating = fetchedWithLate.traktRating ?: existingMeta.traktRating,
+                                    traktVotes = fetchedWithLate.traktVotes ?: existingMeta.traktVotes,
+                                    mdbListRatings = fetchedWithLate.mdbListRatings ?: existingMeta.mdbListRatings,
+                                )
+                            else -> existingMeta.mergeLanguageMetadata(fetchedWithLate)
+                        }
                         val storedMeta = combined.copy(
                             traktRating = combined.traktRating ?: prev?.traktRating,
                             traktVotes = combined.traktVotes ?: prev?.traktVotes,

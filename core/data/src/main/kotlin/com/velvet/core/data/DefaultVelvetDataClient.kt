@@ -1291,6 +1291,7 @@ class DefaultVelvetDataClient private constructor(
                 onLateStart = { hasPendingLowerPriority = true },
                 onLateMeta = { lateMerged ->
                     if (!primaryCommitted.await()) return@fetchMetaParallel
+                    var emitAuthoritative = false
                     val updatedMeta = runActor {
                         val current = readStremioSessionInActor()
                         if (current.isUnreadable || current.key != startSession.key) return@runActor null
@@ -1298,8 +1299,10 @@ class DefaultVelvetDataClient private constructor(
                         val latestParsed = latestRow?.let {
                             runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
                         } ?: return@runActor null
-                        val mergedLate = latestParsed.mergeLanguageMetadata(lateMerged)
-                        val resolvedLate = if (mergedLate.originalLanguage != null && mergedLate.languageLookupPending) {
+                        val replaceCarriedForward = latestParsed.languageLookupPending && lateMerged.originalLanguage != null
+                        val baseForMerge = if (replaceCarriedForward) latestParsed.copy(originalLanguage = null) else latestParsed
+                        val mergedLate = baseForMerge.mergeLanguageMetadata(lateMerged)
+                        val resolvedLate = if (lateMerged.originalLanguage != null && mergedLate.languageLookupPending) {
                             mergedLate.copy(languageLookupPending = false)
                         } else {
                             mergedLate
@@ -1309,13 +1312,16 @@ class DefaultVelvetDataClient private constructor(
                             latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), resolvedLate)),
                         )
                         lastMetaWriteSeq[cacheKey] = metaWriteSeqCounter.incrementAndGet()
-                        if (resolvedLate.originalLanguage != null) {
+                        if (lateMerged.originalLanguage != null && !resolvedLate.languageLookupPending) {
                             pendingLateMetaCounts.remove(pendingKey)
                             failedLateMetaPersist.remove(pendingKey)
                         }
+                        emitAuthoritative = replaceCarriedForward
                         resolvedLate
                     }
-                    if (updatedMeta != null) metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, updatedMeta))
+                    if (updatedMeta != null) {
+                        metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, updatedMeta, authoritativeRefresh = emitAuthoritative))
+                    }
                 },
                 onLateComplete = { allPersisted ->
                     val committed = primaryCommitted.await()
@@ -1375,14 +1381,20 @@ class DefaultVelvetDataClient private constructor(
                         latestRow != null &&
                         latestParsed != null &&
                         (now - latestRow.fetchedAtMs) <= metaCacheTtlMs
+                    val freshHasExplicitLanguage = fresh.originalLanguage != null ||
+                        (overlappedWithFreshMeta && !latestParsed.languageLookupPending && latestParsed.originalLanguage != null)
+                    val replacedCarriedForward = overlappedWithFreshMeta &&
+                        latestParsed.languageLookupPending &&
+                        fresh.originalLanguage != null
                     if (overlappedWithFreshMeta) {
-                        stored = latestParsed!!.mergeLanguageMetadata(stored)
+                        val baseLatest = if (replacedCarriedForward) latestParsed.copy(originalLanguage = null) else latestParsed
+                        stored = baseLatest.mergeLanguageMetadata(stored)
                     } else if (stored.originalLanguage == null && latestParsed?.originalLanguage != null) {
                         stored = stored.copy(originalLanguage = latestParsed.originalLanguage)
                     }
-                    authoritativeRefresh = (forceRefresh || (!overlappedWithFreshMeta && latestRow != null)) && stored.originalLanguage != null
-                    val thisPending = hasPendingLowerPriority && stored.originalLanguage == null
-                    val anyPending = stored.originalLanguage == null && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
+                    authoritativeRefresh = (forceRefresh || ((!overlappedWithFreshMeta || replacedCarriedForward) && latestRow != null)) && freshHasExplicitLanguage
+                    val thisPending = hasPendingLowerPriority && !freshHasExplicitLanguage
+                    val anyPending = !freshHasExplicitLanguage && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
                     if (stored.languageLookupPending != anyPending) {
                         stored = stored.copy(languageLookupPending = anyPending)
                     }
@@ -1414,7 +1426,7 @@ class DefaultVelvetDataClient private constructor(
                     if (thisPending) {
                         pendingLateMetaCounts[pendingKey] = (pendingLateMetaCounts[pendingKey] ?: 0) + 1
                         countedPending = true
-                    } else if (stored.originalLanguage != null) {
+                    } else if (freshHasExplicitLanguage) {
                         pendingLateMetaCounts.remove(pendingKey)
                         failedLateMetaPersist.remove(pendingKey)
                     }

@@ -999,4 +999,190 @@ class RatingsCacheTest {
             stremioServer.shutdown()
         }
     }
+
+    @Test
+    fun refreshWithCachedEnResolvesSecondaryJaInEitherTimingAndPreservesEnOn404() = runBlocking {
+        val secondaryServer = MockWebServer().apply { start() }
+        val fastSecondaryServed = java.util.concurrent.CountDownLatch(1)
+        val lateSecondaryStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseLateSecondary = java.util.concurrent.CountDownLatch(1)
+        val notFoundSecondaryStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseNotFoundSecondary = java.util.concurrent.CountDownLatch(1)
+        try {
+            val primaryDescriptor = AddonDescriptor(
+                transportUrl = addonServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "meta.primary",
+                    version = "1.0.0",
+                    name = "Primary Meta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("meta")),
+                ),
+            )
+            val secondaryDescriptor = AddonDescriptor(
+                transportUrl = secondaryServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "meta.secondary",
+                    version = "1.0.0",
+                    name = "Secondary Meta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("meta")),
+                ),
+            )
+            db.installedAddonDao().replaceAll(
+                listOf(
+                    InstalledAddonEntity(
+                        transportUrl = primaryDescriptor.transportUrl,
+                        addonId = primaryDescriptor.manifest.id,
+                        orderIndex = 0,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), primaryDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                    InstalledAddonEntity(
+                        transportUrl = secondaryDescriptor.transportUrl,
+                        addonId = secondaryDescriptor.manifest.id,
+                        orderIndex = 1,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), secondaryDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                ),
+            )
+
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("tt9999062") -> {
+                            // Ensure secondary finishes responding and parsing before primary returns in Case A.
+                            fastSecondaryServed.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            MockResponse()
+                                .setHeadersDelay(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+                                .setBody("""{"meta":{"id":"tt9999062","type":"movie","name":"Fast Secondary Refresh"}}""")
+                        }
+                        path.contains("tt9999063") ->
+                            MockResponse().setBody("""{"meta":{"id":"tt9999063","type":"movie","name":"Late Secondary Refresh"}}""")
+                        path.contains("tt9999064") ->
+                            MockResponse().setBody("""{"meta":{"id":"tt9999064","type":"movie","name":"404 Secondary Refresh"}}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("tt9999062") -> {
+                            fastSecondaryServed.countDown()
+                            MockResponse().setBody("""{"meta":{"id":"tt9999062","type":"movie","name":"Fast Secondary","language":"Japanese"}}""")
+                        }
+                        path.contains("tt9999063") -> {
+                            lateSecondaryStarted.countDown()
+                            releaseLateSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            MockResponse().setBody("""{"meta":{"id":"tt9999063","type":"movie","name":"Late Secondary","language":"Japanese"}}""")
+                        }
+                        path.contains("tt9999064") -> {
+                            notFoundSecondaryStarted.countDown()
+                            releaseNotFoundSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            MockResponse().setResponseCode(404)
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+
+            suspend fun seedCachedEn(id: String) {
+                val item = MetaItem(
+                    id = id,
+                    type = "movie",
+                    name = "Cached En $id",
+                    originalLanguage = "en",
+                    countryLanguage = null,
+                    countryMetadataPresent = false,
+                )
+                db.metaCacheDao().upsert(
+                    com.velvet.core.storage.data.MetaCacheEntity(
+                        cacheKey = "movie|$id",
+                        type = "movie",
+                        id = id,
+                        metaJson = json.encodeToString(MetaItem.serializer(), item),
+                        fetchedAtMs = clock.get(),
+                    ),
+                )
+            }
+            seedCachedEn("tt9999062")
+            seedCachedEn("tt9999063")
+            seedCachedEn("tt9999064")
+
+            val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val fastUpdate = CompletableDeferred<MetaUpdate>()
+            val lateUpdate = CompletableDeferred<MetaUpdate>()
+            val collector = launch(Dispatchers.IO) {
+                client.meta.observeMetaUpdates().collect { update ->
+                    if (update.item.id == "tt9999062" && update.item.originalLanguage == "ja") fastUpdate.complete(update)
+                    if (update.item.id == "tt9999063" && update.item.originalLanguage == "ja") lateUpdate.complete(update)
+                }
+            }
+            try {
+                // Case A: secondary responds before primary -> stores ja and emits authoritative update.
+                val fastResult = client.meta.getMeta("movie", "tt9999062", forceRefresh = true)
+                assertEquals("ja", fastResult?.originalLanguage)
+                assertEquals(false, fastResult?.languageLookupPending)
+                val fastEmitted = withTimeout(5_000L) { fastUpdate.await() }
+                assertEquals(true, fastEmitted.authoritativeRefresh)
+
+                // Case B: secondary responds AFTER primary -> primary carries forward en while pending,
+                // then late secondary replaces carried-forward en with fresh ja and emits authoritative update.
+                val lateInitial = client.meta.getMeta("movie", "tt9999063", forceRefresh = true)
+                assertEquals("en", lateInitial?.originalLanguage)
+                assertEquals(true, lateInitial?.languageLookupPending)
+                assertEquals(true, lateSecondaryStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+                releaseLateSecondary.countDown()
+                val lateEmitted = withTimeout(5_000L) { lateUpdate.await() }
+                assertEquals("ja", lateEmitted.item.originalLanguage)
+                assertEquals(false, lateEmitted.item.languageLookupPending)
+                assertEquals("Late secondary replacement of carried-forward en must be authoritativeRefresh", true, lateEmitted.authoritativeRefresh)
+
+                // Case C: secondary responds AFTER primary with 404 -> preserves carried-forward en and clears pending.
+                val notFoundInitial = client.meta.getMeta("movie", "tt9999064", forceRefresh = true)
+                assertEquals("en", notFoundInitial?.originalLanguage)
+                assertEquals(true, notFoundInitial?.languageLookupPending)
+                assertEquals(true, notFoundSecondaryStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                releaseNotFoundSecondary.countDown()
+                withTimeout(5_000L) {
+                    while (client.pendingLateMetaCountForTesting("movie|tt9999064") > 0) kotlinx.coroutines.delay(10L)
+                }
+                withTimeout(5_000L) {
+                    while (true) {
+                        val row = db.metaCacheDao().get("movie|tt9999064")
+                        val parsed = row?.let { json.decodeFromString(MetaItem.serializer(), it.metaJson) }
+                        if (parsed != null && !parsed.languageLookupPending) break
+                        kotlinx.coroutines.delay(10L)
+                    }
+                }
+
+                // Fresh restarted client reads Room directly with zero extra HTTP requests.
+                val primaryCountBeforeRestart = addonServer.requestCount
+                val secondaryCountBeforeRestart = secondaryServer.requestCount
+                val restarted = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+                try {
+                    assertEquals("ja", restarted.meta.getMeta("movie", "tt9999062")?.originalLanguage)
+                    assertEquals("ja", restarted.meta.getMeta("movie", "tt9999063")?.originalLanguage)
+                    assertEquals("en", restarted.meta.getMeta("movie", "tt9999064")?.originalLanguage)
+                    assertEquals(primaryCountBeforeRestart, addonServer.requestCount)
+                    assertEquals(secondaryCountBeforeRestart, secondaryServer.requestCount)
+                } finally {
+                    restarted.closeActor()
+                }
+            } finally {
+                collector.cancel()
+                client.closeActor()
+            }
+        } finally {
+            fastSecondaryServed.countDown()
+            releaseLateSecondary.countDown()
+            releaseNotFoundSecondary.countDown()
+            secondaryServer.shutdown()
+        }
+    }
 }
