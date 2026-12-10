@@ -3,9 +3,18 @@ package com.velvet.player
 import android.content.Context
 import android.net.Uri
 import android.os.Looper
+import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.DataReader
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorInput
@@ -14,8 +23,9 @@ import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
-import androidx.media3.datasource.ByteArrayDataSource
-import androidx.media3.datasource.DataSpec
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.StreamSource
@@ -30,6 +40,7 @@ import com.velvet.core.storage.VelvetDatabase
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -167,18 +178,116 @@ class ContainerChaptersTest {
         assertEquals(emptyList<ContainerChapter>(), extractChaptersViaExoPlayer("black-16x16-60s.mp4"))
     }
 
+    @OptIn(UnstableApi::class)
+    private fun recordExtractorOpenPositions(bytes: ByteArray, extractor: Extractor): List<Long> {
+        val openPositions = mutableListOf<Long>()
+        val countingDataSource = object : DataSource {
+            private var inner: ByteArrayDataSource? = null
+            override fun addTransferListener(transferListener: TransferListener) = Unit
+            override fun open(dataSpec: DataSpec): Long {
+                openPositions += dataSpec.position
+                val ds = ByteArrayDataSource(bytes)
+                inner = ds
+                return ds.open(dataSpec)
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = inner!!.read(buffer, offset, length)
+            override fun getUri(): Uri? = inner?.uri
+            override fun close() {
+                inner?.close()
+                inner = null
+            }
+        }
+        val nullTrack = object : TrackOutput {
+            override fun format(format: Format) = Unit
+            override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+                val buf = ByteArray(minOf(length, 4096))
+                var rem = length
+                while (rem > 0) {
+                    val n = input.read(buf, 0, minOf(rem, buf.size))
+                    if (n == C.RESULT_END_OF_INPUT) return C.RESULT_END_OF_INPUT
+                    rem -= n
+                }
+                return length
+            }
+            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) = data.skipBytes(length)
+            override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) = Unit
+        }
+        extractor.init(
+            object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = nullTrack
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) = Unit
+            },
+        )
+        val posHolder = PositionHolder()
+        val maxSteps = 100_000
+        var position = 0L
+        var steps = 0
+        var reachedEndOfInput = false
+        try {
+            while (!reachedEndOfInput) {
+                check(steps++ < maxSteps) { "extractor did not reach RESULT_END_OF_INPUT within $maxSteps steps" }
+                val len = countingDataSource.open(DataSpec(Uri.parse("memory://fixture"), position, C.LENGTH_UNSET.toLong()))
+                val input = DefaultExtractorInput(countingDataSource, position, if (len == C.LENGTH_UNSET.toLong()) len else position + len)
+                var result = Extractor.RESULT_CONTINUE
+                while (result == Extractor.RESULT_CONTINUE) {
+                    check(steps++ < maxSteps) { "extractor did not reach RESULT_END_OF_INPUT within $maxSteps steps" }
+                    result = extractor.read(input, posHolder)
+                }
+                countingDataSource.close()
+                when (result) {
+                    Extractor.RESULT_SEEK -> position = posHolder.position
+                    Extractor.RESULT_END_OF_INPUT -> reachedEndOfInput = true
+                    else -> error("unexpected extractor result: $result")
+                }
+            }
+        } finally {
+            countingDataSource.close()
+            extractor.release()
+        }
+        return openPositions
+    }
+
+    @OptIn(UnstableApi::class)
     @Test
     fun controllerPublishesMkvAndMp4ChaptersWithZeroExtraHttpRangeRequests() {
         val mkvWithChapters = resourceBytes("chapters-16x16-20s.mkv")
         val mkvWithoutChapters = resourceBytes("black-16x16-120s.mkv")
         val mp4WithChapters = resourceBytes("chapters-16x16-20s.mp4")
-        val hitsByPath = HashMap<String, AtomicInteger>()
+
+        // Deterministic open-position parity: chapter extraction must issue the exact same DataSource opens
+        // as stock Media3 extractors on the same bytes (zero extra seeks/range requests, independent of thread timing).
+        val stockMkvOpens = recordExtractorOpenPositions(mkvWithChapters, MatroskaExtractor(DefaultSubtitleParserFactory(), 0))
+        val velvetMkvChapters = mutableListOf<ContainerChapter>()
+        val velvetMkvExtractor = VelvetExtractorsFactory(onChapters = { velvetMkvChapters += it })
+            .createExtractors()
+            .first { it is MatroskaJocAndFormatGuardExtractor }
+        val velvetMkvOpens = recordExtractorOpenPositions(mkvWithChapters, velvetMkvExtractor)
+        assertEquals("MKV chapters must add zero extra DataSource opens", stockMkvOpens, velvetMkvOpens)
+        assertEquals(
+            listOf("Opening", "Episode", "End Credits", "Post-Credits Scene", "Credits"),
+            velvetMkvChapters.map { it.title },
+        )
+
+        val stockMp4Opens = recordExtractorOpenPositions(mp4WithChapters, Mp4Extractor(DefaultSubtitleParserFactory()))
+        val velvetMp4Chapters = mutableListOf<ContainerChapter>()
+        val velvetMp4Extractor = VelvetExtractorsFactory(onChapters = { velvetMp4Chapters += it })
+            .createExtractors()
+            .first { it is Mp4ChaptersExtractor }
+        val velvetMp4Opens = recordExtractorOpenPositions(mp4WithChapters, velvetMp4Extractor)
+        assertEquals("MP4 chapters must add zero extra DataSource opens", stockMp4Opens, velvetMp4Opens)
+        assertEquals(
+            listOf("Opening", "Episode", "End Credits", "Post-Credits Scene", "Credits"),
+            velvetMp4Chapters.map { it.title },
+        )
+
+        val hitsByPath = ConcurrentHashMap<String, AtomicInteger>()
 
         val mockServer = MockWebServer().apply {
             dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.path.orEmpty()
-                    hitsByPath.getOrPut(path) { AtomicInteger(0) }.incrementAndGet()
+                    hitsByPath.computeIfAbsent(path) { AtomicInteger(0) }.incrementAndGet()
                     val payload = when (path) {
                         "/chapters.mkv" -> mkvWithChapters
                         "/plain.mkv" -> mkvWithoutChapters
@@ -229,29 +338,38 @@ class ContainerChaptersTest {
             idle()
         }
 
-        // 1. MKV with chapters: chapters published on uiState when duration is known, with zero extra HTTP opens.
+        // 1. MKV with chapters: chapters published on uiState when duration is known.
         startAndWaitForDuration("/chapters.mkv")
         assertTrue("MKV duration parsed", ctrl.uiState.value.durationMs > 0L)
         assertEquals(
             listOf("Opening", "Episode", "End Credits", "Post-Credits Scene", "Credits"),
             ctrl.uiState.value.chapters.map { it.title },
         )
-        val mkvChapterOpens = hitsByPath["/chapters.mkv"]?.get() ?: 0
 
-        // 2. Plain MKV without chapters: chapters reset to empty; open count matches (no extra range GET for chapters).
+        // 2. Plain MKV without chapters: chapters reset to empty.
         startAndWaitForDuration("/plain.mkv")
+        assertTrue("plain MKV duration parsed", ctrl.uiState.value.durationMs > 0L)
         assertEquals(emptyList<ContainerChapter>(), ctrl.uiState.value.chapters)
-        val mkvPlainOpens = hitsByPath["/plain.mkv"]?.get() ?: 0
-        assertEquals("MKV chapters must add zero extra HTTP range requests", mkvPlainOpens, mkvChapterOpens)
 
-        // 3. MP4 with Nero chpl chapters: chapters published on uiState with single HTTP open.
+        // 3. MP4 with Nero chpl chapters: chapters published on uiState.
         startAndWaitForDuration("/chapters.mp4")
         assertTrue("MP4 duration parsed", ctrl.uiState.value.durationMs > 0L)
         assertEquals(
             listOf("Opening", "Episode", "End Credits", "Post-Credits Scene", "Credits"),
             ctrl.uiState.value.chapters.map { it.title },
         )
-        assertEquals("MP4 chapters must add zero extra HTTP range requests", 1, hitsByPath["/chapters.mp4"]?.get())
+
+        // Release controller before checking HTTP open counts so no loader can issue further requests.
+        ctrl.release()
+        controller = null
+        idle()
+
+        val mkvChapterOpens = hitsByPath["/chapters.mkv"]?.get() ?: 0
+        assertTrue(
+            "MKV HTTP opens ($mkvChapterOpens) must stay within extractor open sequence (${velvetMkvOpens.size})",
+            mkvChapterOpens in 1..velvetMkvOpens.size,
+        )
+        assertEquals("MP4 chapters must add zero extra HTTP range requests", velvetMp4Opens.size, hitsByPath["/chapters.mp4"]?.get())
     }
 
     @Test
