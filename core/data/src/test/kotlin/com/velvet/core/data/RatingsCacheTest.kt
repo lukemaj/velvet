@@ -1895,5 +1895,120 @@ class RatingsCacheTest {
         } finally {
             offlineAliasClient.closeActor()
         }
+
+        // (g) Direct-play meta read honors freshest alias cached rating:
+        // older fresh "en" on show|id vs newer fresh "ja" on series|id -> getMeta("show", id) returns "ja",
+        // and TrackSelectionEngine selects Japanese over English preference with zero viewer pick.
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "show|tt9999079",
+                type = "show",
+                id = "tt9999079",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999079",
+                        type = "show",
+                        name = "Alias Show Direct Play",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "en"),
+                        mdbListFetchedAtMs = nowMs - (2L * 60L * 60L * 1000L),
+                    ),
+                ),
+                fetchedAtMs = nowMs - (1L * 60L * 60L * 1000L),
+            ),
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "series|tt9999079",
+                type = "series",
+                id = "tt9999079",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999079",
+                        type = "series",
+                        name = "Alias Show Direct Play",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
+                        mdbListFetchedAtMs = nowMs,
+                    ),
+                ),
+                fetchedAtMs = nowMs,
+            ),
+        )
+        // Expired "en" rating (25h old) on a fresh show|id meta row (1h old) must be cleared on getMeta
+        // so direct play does not skip fetching fresh MDBList ratings.
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "show|tt9999080",
+                type = "show",
+                id = "tt9999080",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999080",
+                        type = "show",
+                        name = "Expired Rating Show",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "en"),
+                        mdbListFetchedAtMs = nowMs - (25L * 60L * 60L * 1000L),
+                    ),
+                ),
+                fetchedAtMs = nowMs - (1L * 60L * 60L * 1000L),
+            ),
+        )
+        mdbServer.enqueue(
+            MockResponse().setBody("""{"title":"Expired Rating Show","spoken_language":"ja"}"""),
+        )
+        val directPlayClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "mdb-test-key")
+        try {
+            val loadedShow = directPlayClient.meta.getMeta("show", "tt9999079")
+            assertEquals(
+                "getMeta(show, id) must surface newer series|id ja rating over older show|id en rating",
+                "ja",
+                loadedShow?.mdbListRatings?.originalLanguage,
+            )
+            val dualAudio = listOf(
+                com.velvet.core.model.tracks.AudioTrackCandidate(
+                    ref = com.velvet.core.model.tracks.TrackRef(1, 0),
+                    language = "en",
+                    label = "English",
+                    codec = "mp4a.40.2",
+                    channelCount = 2,
+                    isDefault = true,
+                ),
+                com.velvet.core.model.tracks.AudioTrackCandidate(
+                    ref = com.velvet.core.model.tracks.TrackRef(2, 0),
+                    language = "ja",
+                    label = "Japanese",
+                    codec = "mp4a.40.2",
+                    channelCount = 2,
+                    isDefault = false,
+                ),
+            )
+            val selection = com.velvet.core.model.tracks.TrackSelectionEngine.select(
+                audio = dualAudio,
+                text = emptyList(),
+                preferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                memory = null,
+                originalLanguage = loadedShow?.mdbListRatings?.originalLanguage,
+            )
+            assertEquals(
+                "Direct play must select Japanese track when newer alias rating is ja",
+                com.velvet.core.model.tracks.AudioChoice.Track(com.velvet.core.model.tracks.TrackRef(2, 0)),
+                selection.audio,
+            )
+
+            val expiredShow = directPlayClient.meta.getMeta("show", "tt9999080")
+            assertNull(
+                "Expired show|id MDBList rating must be cleared on getMeta so playback refreshes ratings",
+                expiredShow?.mdbListRatings,
+            )
+            val refreshed = directPlayClient.meta.getMdbListRatings("show", "tt9999080")
+            assertEquals("ja", refreshed?.originalLanguage)
+        } finally {
+            directPlayClient.closeActor()
+        }
     }
 }

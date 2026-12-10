@@ -142,6 +142,69 @@ class DefaultVelvetDataClient private constructor(
         }
     }
 
+    private suspend fun mergeFreshestCachedRatings(
+        type: String,
+        id: String,
+        now: Long,
+        meta: MetaItem,
+        metaRowFetchedAtMs: Long?,
+    ): MetaItem {
+        val cleanId = id.trim()
+        val normType = WatchlistKey.normalizeType(type)
+        val memKey = "$normType|$cleanId"
+        val rows = findMatchingMetaRows(type, cleanId)
+
+        val bestTrakt = buildList {
+            traktRatingsMemoryCache[memKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { (at, r) ->
+                add(at to (r.rating to r.votes))
+            }
+            for ((row, parsed) in rows) {
+                val at = parsed.traktRatingFetchedAtMs ?: row.fetchedAtMs
+                val rating = parsed.traktRating
+                if (rating != null && (now - at) <= ratingsCacheTtlMs) {
+                    add(at to (rating to parsed.traktVotes))
+                }
+            }
+        }.maxByOrNull { it.first }
+
+        val bestMdb = buildList {
+            mdbListRatingsMemoryCache[memKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { (at, m) ->
+                add(at to m)
+            }
+            for ((row, parsed) in rows) {
+                val at = parsed.mdbListFetchedAtMs ?: row.fetchedAtMs
+                val mdb = parsed.mdbListRatings
+                if (mdb != null && (now - at) <= ratingsCacheTtlMs) {
+                    add(at to mdb)
+                }
+            }
+        }.maxByOrNull { it.first }
+
+        var out = meta
+        val curTraktAt = out.traktRatingFetchedAtMs ?: metaRowFetchedAtMs
+        val curTraktFresh = out.traktRating != null && curTraktAt != null && (now - curTraktAt) <= ratingsCacheTtlMs
+        if (bestTrakt != null && (!curTraktFresh || bestTrakt.first > curTraktAt!!)) {
+            out = out.copy(
+                traktRating = bestTrakt.second.first,
+                traktVotes = bestTrakt.second.second,
+                traktRatingFetchedAtMs = bestTrakt.first,
+            )
+        } else if (!curTraktFresh && out.traktRating != null) {
+            out = out.copy(traktRating = null, traktVotes = null, traktRatingFetchedAtMs = null)
+        }
+        val curMdbAt = out.mdbListFetchedAtMs ?: metaRowFetchedAtMs
+        val curMdbFresh = out.mdbListRatings != null && curMdbAt != null && (now - curMdbAt) <= ratingsCacheTtlMs
+        if (bestMdb != null && (!curMdbFresh || bestMdb.first > curMdbAt!!)) {
+            out = out.copy(
+                mdbListRatings = bestMdb.second,
+                mdbListFetchedAtMs = bestMdb.first,
+            )
+        } else if (!curMdbFresh && out.mdbListRatings != null) {
+            out = out.copy(mdbListRatings = null, mdbListFetchedAtMs = null)
+        }
+        return out
+    }
+
     val titleTrackMemoryStore: TitleTrackMemoryStore by lazy { TitleTrackMemoryStore(database.titleTrackMemoryDao(), clockMs) }
     val subtitleOffsetStore: SubtitleOffsetStore by lazy { SubtitleOffsetStore(database.subtitleOffsetDao(), clockMs) }
     val kitsuMalCacheStore: KitsuMalCacheStore by lazy { KitsuMalCacheStore(database.kitsuMalCacheDao()) }
@@ -1324,6 +1387,7 @@ class DefaultVelvetDataClient private constructor(
             val seqBeforeRead = lastMetaWriteSeq[cacheKey] ?: 0L
             val cached = database.metaCacheDao().get(cacheKey)
             val parsed = cached?.let { decodeMatchingMeta(it.metaJson, type, id) }
+                ?.let { mergeFreshestCachedRatings(type, id, now, it, cached.fetchedAtMs) }
             val hasCountrySchema = cached?.metaJson?.let(::hasCountryMetadataSchema) == true
             val freshHit = !forceRefresh &&
                 cached != null &&
@@ -1365,7 +1429,7 @@ class DefaultVelvetDataClient private constructor(
                             mergedLate.copy(languageLookupPending = false)
                         } else {
                             mergedLate
-                        }
+                        }.let { mergeFreshestCachedRatings(type, id, clockMs(), it, latestRow.fetchedAtMs) }
                         if (resolvedLate == latestParsed) return@runActor null
                         database.metaCacheDao().upsert(
                             latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), resolvedLate)),
@@ -1423,7 +1487,6 @@ class DefaultVelvetDataClient private constructor(
             throw t
         }
         if (fresh != null) {
-            val normalizedKey = "${WatchlistKey.normalizeType(type)}|${id.trim()}"
             var stored: MetaItem = fresh
             var languageEvidenceChanged = false
             var authoritativeRefresh = forceRefresh
@@ -1455,21 +1518,7 @@ class DefaultVelvetDataClient private constructor(
                     if (stored.languageLookupPending != anyPending) {
                         stored = stored.copy(languageLookupPending = anyPending)
                     }
-                    val basePrev = latestParsed ?: parsed
-                    val memTrakt = traktRatingsMemoryCache[normalizedKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }
-                    val prevTraktAt = basePrev?.traktRatingFetchedAtMs
-                    if (stored.traktRating == null && memTrakt != null) {
-                        stored = stored.copy(traktRating = memTrakt.second.rating, traktVotes = memTrakt.second.votes, traktRatingFetchedAtMs = memTrakt.first)
-                    } else if (stored.traktRating == null && prevTraktAt != null && (now - prevTraktAt) <= ratingsCacheTtlMs && basePrev.traktRating != null) {
-                        stored = stored.copy(traktRating = basePrev.traktRating, traktVotes = basePrev.traktVotes, traktRatingFetchedAtMs = prevTraktAt)
-                    }
-                    val memMdb = mdbListRatingsMemoryCache[normalizedKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }
-                    val prevMdbAt = basePrev?.mdbListFetchedAtMs
-                    if (stored.mdbListRatings == null && memMdb != null) {
-                        stored = stored.copy(mdbListRatings = memMdb.second, mdbListFetchedAtMs = memMdb.first)
-                    } else if (stored.mdbListRatings == null && prevMdbAt != null && (now - prevMdbAt) <= ratingsCacheTtlMs && basePrev.mdbListRatings != null) {
-                        stored = stored.copy(mdbListRatings = basePrev.mdbListRatings, mdbListFetchedAtMs = prevMdbAt)
-                    }
+                    stored = mergeFreshestCachedRatings(type, id, now, stored, metaRowFetchedAtMs = null)
                     val persistedAt = if (overlappedWithFreshMeta) maxOf(now, latestRow!!.fetchedAtMs) else now
                     database.metaCacheDao().upsert(MetaCacheEntity(cacheKey, type, id, json.encodeToString(MetaItem.serializer(), stored), persistedAt))
                     lastMetaWriteSeq[cacheKey] = metaWriteSeqCounter.incrementAndGet()

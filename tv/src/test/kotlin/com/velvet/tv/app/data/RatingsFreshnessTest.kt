@@ -1516,4 +1516,139 @@ class RatingsFreshnessTest {
         )
         catPlayer.release()
     }
+
+    @Test
+    fun directPlayFromHomeSelectsJapaneseTrackWithFreshestCachedOrRefreshedRating() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dualTracks = com.velvet.core.model.tracks.PlayerTracks(
+            audio = listOf(
+                com.velvet.core.model.tracks.LiveAudioTrack(
+                    ref = com.velvet.core.model.tracks.TrackRef(0, 0),
+                    candidate = com.velvet.core.model.tracks.AudioTrackCandidate(
+                        ref = com.velvet.core.model.tracks.TrackRef(0, 0),
+                        language = "en",
+                        label = "English",
+                        output = com.velvet.core.model.tracks.AudioOutput.DECODED,
+                        codec = "audio/mp4a-latm",
+                        channelCount = 2,
+                        isDefault = true,
+                    ),
+                    selected = true,
+                ),
+                com.velvet.core.model.tracks.LiveAudioTrack(
+                    ref = com.velvet.core.model.tracks.TrackRef(1, 0),
+                    candidate = com.velvet.core.model.tracks.AudioTrackCandidate(
+                        ref = com.velvet.core.model.tracks.TrackRef(1, 0),
+                        language = "ja",
+                        label = "Japanese",
+                        output = com.velvet.core.model.tracks.AudioOutput.DECODED,
+                        codec = "audio/mp4a-latm",
+                        channelCount = 2,
+                        isDefault = false,
+                    ),
+                    selected = false,
+                ),
+            ),
+            text = emptyList(),
+        )
+        val nav = object : com.velvet.feature.player.PlayerNavigator {
+            override fun close(screen: com.velvet.ui.KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        // Case 1: Direct play (Home Play action) where getMeta surfaces the freshest alias cached
+        // MDBList "ja" rating with MDBList offline/unconfigured -> Japanese track wins at start.
+        val fixtureAlias = adapter(backgroundScope, dispatcher)
+        var mdbCalls1 = 0
+        fixtureAlias.metaTransform = {
+            it.copy(
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = true,
+                mdbListRatings = MdbListRatings(originalLanguage = "ja"),
+            )
+        }
+        fixtureAlias.mdbListRatingsProvider = { _, _ ->
+            mdbCalls1++
+            null
+        }
+        runCurrent()
+        val playerAlias = com.velvet.feature.player.PlayerState(
+            titleId = "movie:tt9000001",
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = fixtureAlias.real.data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals(
+            "Direct play must select Japanese track from freshest cached alias rating",
+            "ja",
+            playerAlias.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        assertEquals("Explicit cached rating needs zero extra ratings calls", 0, mdbCalls1)
+        playerAlias.release()
+
+        // Case 2: Direct play where expired MDBList rating was cleared on getMeta ->
+        // PlayerState fetches fresh "ja" from ratings() and switches audio live to Japanese.
+        val fixtureExpired = adapter(backgroundScope, dispatcher)
+        val mdbGate = CompletableDeferred<MdbListRatings?>()
+        fixtureExpired.metaTransform = {
+            it.copy(
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = true,
+                mdbListRatings = null,
+            )
+        }
+        fixtureExpired.mdbListRatingsProvider = { _, _ -> mdbGate.await() }
+        runCurrent()
+        val playerExpired = com.velvet.feature.player.PlayerState(
+            titleId = "movie:tt9000001",
+            season = null,
+            episode = null,
+            initialSourceIndex = null,
+            data = fixtureExpired.real.data,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = com.velvet.core.model.tracks.TrackPreferences(audioLanguages = listOf("en")),
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("en", playerExpired.engine!!.tracks.audio.first { it.selected }.candidate.language)
+        mdbGate.complete(MdbListRatings(originalLanguage = "ja"))
+        runCurrent()
+        assertEquals(
+            "Direct play after expired rating refresh must switch audio live to Japanese",
+            "ja",
+            playerExpired.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        playerExpired.release()
+    }
 }
