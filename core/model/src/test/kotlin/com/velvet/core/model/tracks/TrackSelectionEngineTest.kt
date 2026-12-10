@@ -828,5 +828,8 @@ class TrackSelectionEngineTest {
             TrackSelection(pick(2), subPick(3)),
             TrackSelectionEngine.select(listOf(enAtmos, nno51), listOf(enSub), prefs, originalLanguage = "nb"),
         )
+        // Rare ISO-3 codes and uncommon English names resolve via lazy fallback.
+        assertEquals("am", LanguageCodes.normalize("amh"))
+        assertEquals("am", LanguageCodes.normalizeMetadata("Amharic"))
     }
 }
