@@ -9,6 +9,8 @@ set -euo pipefail
 #   FIXTURE_ID=<sanitized_fixture_id>
 #   SOURCE_TYPE=remote_torrent|direct_http
 # Optional env:
+#   PKG=<package>                  (default com.velvet.tv.debug; set com.velvet.tv for full-app M4 release gate)
+#   ACTIVITY=<pkg/activity>        (optional; auto-selected from PKG)
 #   SERVER_URL=<http://...>        (required for remote_torrent)
 #   INFO_HASH=<hash>               (required for remote_torrent)
 #   FILE_IDX=<int>                 (optional; omit for guessFileIdx)
@@ -31,8 +33,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Log lines match this fixture id as an exact field (pass_a2_r1 never matches pass_a2_r10).
 seen() { [[ -n "$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" "$1" "$FIXTURE_ID")" ]]; }
-PKG="com.velvet.tv.debug"
-ACTIVITY="com.velvet.tv.debug/com.velvet.tv.MainActivity"
+PKG="${PKG:-com.velvet.tv.debug}"
+if [[ -z "${ACTIVITY:-}" ]]; then
+  if [[ "$PKG" == "com.velvet.tv" ]]; then
+    ACTIVITY="com.velvet.tv/com.velvet.tv.app.MainActivity"
+  else
+    ACTIVITY="${PKG}/com.velvet.tv.MainActivity"
+  fi
+fi
+PKG_REGEX="${PKG//./\\.}"
 
 : "${TV_ADB:?TV_ADB is required}"
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
@@ -68,7 +77,7 @@ adb -s "$TV_ADB" logcat -v time VelvetTelemetry:I DolbyModule:D PictureManager2:
 LOG_PID=$!
 
 # Stream interference and GC lines via single-process native logcat -e (cleanly killable, no pipeline hang).
-adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|velvet\.tv\.debug.*GC|system_server.*GC' > "$TMP_INT_LOG" 2>/dev/null &
+adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|velvet\.tv(\.debug)?.*GC|system_server.*GC' > "$TMP_INT_LOG" 2>/dev/null &
 INT_PID=$!
 
 CMD=(adb -s "$TV_ADB" shell am start -W -n "$ACTIVITY"
@@ -85,6 +94,7 @@ CMD=(adb -s "$TV_ADB" shell am start -W -n "$ACTIVITY"
   --ez resume_from_saved false
   --ez telemetry_enabled true
 )
+[[ "$PKG" == "com.velvet.tv" ]] && CMD+=(--ez velvet.bench true)
 
 [[ -n "${SERVER_URL:-}" ]] && CMD+=(--es server_url "$SERVER_URL")
 [[ -n "${INFO_HASH:-}" ]] && CMD+=(--es info_hash "$INFO_HASH")
@@ -129,7 +139,7 @@ while true; do
     CONTAMINATED=0
     INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
 
-    SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk '/SurfaceView\[com\.velvet\.tv\.debug.*\(BLAST\)/{p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
+    SF_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys SurfaceFlinger' 2>/dev/null | LC_ALL=C awk -v pkg="$PKG" 'index($0, "SurfaceView[" pkg "/") > 0 && index($0, "(BLAST)") > 0 {p=25} p>0{print;p--}' | LC_ALL=C grep -E 'SurfaceView|dataspace|hdr|composition|geomBufferSize' | head -n 12 || true)"
     # Secondary drop cross-check required by the spec; post-window only, never inside the scored window.
     MEDIA_METRICS_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.metrics' 2>/dev/null | LC_ALL=C grep -E 'android.media.mediacodec\.(frames-rendered|frames-dropped|codec|mime)' | tail -n 8 || true)"
     AUDIO_HAL_SUMMARY="$(adb -s "$TV_ADB" shell 'dumpsys media.audio_flinger' 2>/dev/null | LC_ALL=C awk '/^Output thread/{p=25} p>0{print;p--}' | LC_ALL=C grep -iE 'Output thread|HAL format|Processing format|Standby:|underrun|xrun|Frames written' | head -n 25 || true)"
@@ -157,7 +167,7 @@ done
 
 # Single end-of-run dumpsys meminfo call only (never mid-run).
 MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo ${PKG}" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
-CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b | grep ${PKG}" 2>/dev/null | head -n 1 || true)"
+CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b" 2>/dev/null | grep -E "(^|[[:space:]])${PKG_REGEX}(\$|[[:space:]])" | head -n 1 || true)"
 TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
 TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"

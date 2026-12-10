@@ -18,6 +18,7 @@ import com.velvet.feature.home.HomeState
 import com.velvet.feature.player.PlaybackDeps
 import com.velvet.feature.player.PlayerNavigator
 import com.velvet.feature.player.PlayerState
+import com.velvet.feature.player.StreamController
 import com.velvet.feature.search.SearchNavigator
 import com.velvet.feature.search.SearchState
 import com.velvet.tv.app.data.RealData
@@ -42,6 +43,7 @@ class AppNavigator(
     private val real: RealData? = null,
     private val version: String = "",
     private val knowsTitle: (String) -> Boolean = { true },
+    private val benchmarkControllers: ((com.velvet.core.storage.PlaybackResumeStore) -> StreamController)? = null,
 ) : HomeNavigator, DetailsNavigator, SearchNavigator, PlayerNavigator, AccountNavigator {
     private val appScope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main.immediate)
     val stack = mutableStateListOf<Entry>()
@@ -51,6 +53,7 @@ class AppNavigator(
     private var nextId = 0
     private var pendingLink: PlayLink? = null
     private var pendingLinkRoot: RealData.Root? = null
+    private var pendingBenchmark: BenchmarkLaunch? = null
     private var started = true
     private var rootShown: RealData.Root? = null
     private var linkJob: Job? = null
@@ -73,6 +76,8 @@ class AppNavigator(
         val first = rootShown == null
         rootShown = root
         val initialLink = if (first && gate == RealData.Gate.SignedIn) pendingLink else null
+        val initialBenchmark = if (first) pendingBenchmark else null
+        pendingBenchmark = null
         resetTo { scope ->
             when (gate) {
                 RealData.Gate.SignedIn -> HomeState(data, this, scope)
@@ -80,7 +85,8 @@ class AppNavigator(
                 else -> SignInState(account!!, this, scope)
             }
         }
-        if (initialLink != null) openPlayback(initialLink)
+        if (initialBenchmark != null) openBenchmark(initialBenchmark)
+        else if (initialLink != null) openPlayback(initialLink)
     }
 
     private fun resetTo(build: (CoroutineScope) -> KeyTarget) {
@@ -202,6 +208,30 @@ class AppNavigator(
     fun dispose() {
         cancelPendingLink()
         while (stack.isNotEmpty()) dispose(stack.removeAt(stack.lastIndex))
+    }
+
+    fun openBenchmark(bench: BenchmarkLaunch) {
+        val deps = playbackDeps ?: return
+        cancelPendingLink()
+        if (stack.isEmpty()) { pendingBenchmark = bench; return }
+        pendingBenchmark = null
+        while (stack.size > 1) dispose(stack.removeAt(stack.lastIndex))
+        push {
+            PlayerState(
+                titleId = bench.fixtureId,
+                season = null,
+                episode = null,
+                initialSourceIndex = 0,
+                data = bench.data(),
+                nav = this,
+                scope = it,
+                deps = deps,
+                engines = bench.engineFactory(deps, benchmarkControllers),
+                serverMissing = { false },
+                sourceChosenByViewer = true,
+                initiallyStarted = started,
+            )
+        }
     }
 
     fun openPlayback(link: PlayLink) {

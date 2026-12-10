@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
     private val activityJob = SupervisorJob()
     private val activityScope = CoroutineScope(activityJob + Dispatchers.Main.immediate)
     private lateinit var navigator: AppNavigator
+    private var realServerConfig: () -> com.velvet.core.model.RemoteServerConfig? = { null }
     private var handledDown = false
     private var lastRepeatAt = 0L
 
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
             }
         } else {
             val real = graph.real
+            realServerConfig = { real.serverConfig }
             data = real.data
             navigator = AppNavigator(
                 data,
@@ -98,7 +100,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handleIntent(intent) }
-    private fun handleIntent(intent: Intent?) { intent?.data?.let(PlayLink::parse)?.let(navigator::openPlayback) }
+    private fun handleIntent(intent: Intent?) {
+        BenchmarkLaunch.parse(intent, realServerConfig)?.let { navigator.openBenchmark(it); return }
+        intent?.data?.let(PlayLink::parse)?.let(navigator::openPlayback)
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val key = remoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
