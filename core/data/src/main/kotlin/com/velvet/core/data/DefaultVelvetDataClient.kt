@@ -1392,7 +1392,7 @@ class DefaultVelvetDataClient private constructor(
                     } else if (stored.originalLanguage == null && latestParsed?.originalLanguage != null) {
                         stored = stored.copy(originalLanguage = latestParsed.originalLanguage)
                     }
-                    authoritativeRefresh = (forceRefresh || ((!overlappedWithFreshMeta || replacedCarriedForward) && latestRow != null)) && freshHasExplicitLanguage
+                    authoritativeRefresh = forceRefresh || ((!overlappedWithFreshMeta || replacedCarriedForward) && latestRow != null)
                     val thisPending = hasPendingLowerPriority && !freshHasExplicitLanguage
                     val anyPending = !freshHasExplicitLanguage && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
                     if (stored.languageLookupPending != anyPending) {

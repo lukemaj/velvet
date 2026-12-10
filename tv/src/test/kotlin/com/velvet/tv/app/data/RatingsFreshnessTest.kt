@@ -1047,5 +1047,111 @@ class RatingsFreshnessTest {
         runCurrent()
         assertEquals("ja", inFlightPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
         inFlightPlayer.release()
+
+        // Case 5: Addon previously returned ambiguous country ("Japan, USA") in both preview and full meta.
+        // An authoritative refresh correcting country to "Japan" must replace obsolete country evidence in RealData
+        // (transitioning Unknown -> Inferred("ja")) and switch playback audio live from English to Japanese.
+        val fixtureCountryFix = adapter(backgroundScope, dispatcher)
+        fixtureCountryFix.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(
+                id = "tt9000001",
+                type = "movie",
+                name = "Orbital Horizon",
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = true,
+            ),
+        )
+        fixtureCountryFix.metaTransform = {
+            it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true)
+        }
+        fixtureCountryFix.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+
+        // Populate both previews[titleId] and metas[titleId] with obsolete ambiguous country ("Japan, USA").
+        val countryFixSearch = async { fixtureCountryFix.real.data.search.search("Orbital").collect { } }
+        runCurrent()
+        countryFixSearch.cancel()
+        val detailsBeforeCountryFix = fixtureCountryFix.real.data.titles.details(cachedTitleId)
+        assertEquals(null, detailsBeforeCountryFix?.title?.originalLanguage)
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            fixtureCountryFix.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+
+        val countryFixBase = fixtureCountryFix.real.data
+        val countryFixData = com.velvet.feature.api.VelvetData(
+            home = countryFixBase.home,
+            watchState = countryFixBase.watchState,
+            titles = object : com.velvet.feature.api.TitleRepository by countryFixBase.titles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): com.velvet.feature.api.PlaybackItem =
+                    coldItem.copy(
+                        title = com.velvet.feature.api.Title(
+                            cachedTitleId,
+                            "Orbital Horizon",
+                            com.velvet.feature.api.TitleKind.Movie,
+                            originalLanguage = countryFixBase.titles.cachedOriginalLanguage(cachedTitleId),
+                        ),
+                    )
+            },
+            search = countryFixBase.search,
+            playback = countryFixBase.playback,
+            sourcePicks = countryFixBase.sourcePicks,
+            trackPreferences = countryFixBase.trackPreferences,
+            trackMemory = countryFixBase.trackMemory,
+            subtitleOffsets = countryFixBase.subtitleOffsets,
+            skipSegments = countryFixBase.skipSegments,
+        )
+        val countryFixPlayer = com.velvet.feature.player.PlayerState(
+            titleId = cachedTitleId,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = countryFixData,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = countryFixData.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("en", countryFixPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+
+        // Addon refreshes with corrected country="Japan" (originalLanguage still null).
+        fixtureCountryFix.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = "ja",
+                    countryMetadataPresent = true,
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            "Authoritative country correction from ambiguous to Japan must resolve to Inferred(ja)",
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            fixtureCountryFix.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+        assertEquals(
+            "Authoritative country correction must switch playback audio live from English to Japanese",
+            "ja",
+            countryFixPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        countryFixPlayer.release()
     }
 }

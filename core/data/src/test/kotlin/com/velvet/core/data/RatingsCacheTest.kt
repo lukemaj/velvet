@@ -1185,4 +1185,51 @@ class RatingsCacheTest {
             secondaryServer.shutdown()
         }
     }
+
+    @Test
+    fun refreshCorrectingAmbiguousCountryToSingleCountryEmitsAuthoritativeUpdate() = runBlocking {
+        installMetaAddon()
+        val cachedAmbiguous = MetaItem(
+            id = "tt9999065",
+            type = "movie",
+            name = "Country Correction Fixture",
+            originalLanguage = null,
+            countryLanguage = null,
+            countryMetadataPresent = true,
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "movie|tt9999065",
+                type = "movie",
+                id = "tt9999065",
+                metaJson = json.encodeToString(MetaItem.serializer(), cachedAmbiguous),
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        addonServer.enqueue(
+            MockResponse().setBody(
+                """{"meta":{"id":"tt9999065","type":"movie","name":"Country Correction Fixture","country":"Japan"}}""",
+            ),
+        )
+        val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        val emitted = CompletableDeferred<MetaUpdate>()
+        val collector = launch(Dispatchers.IO) {
+            client.meta.observeMetaUpdates().collect { update ->
+                if (update.item.id == "tt9999065") emitted.complete(update)
+            }
+        }
+        try {
+            val refreshed = client.meta.getMeta("movie", "tt9999065", forceRefresh = true)
+            assertNull(refreshed?.originalLanguage)
+            assertEquals("ja", refreshed?.countryLanguage)
+            assertEquals(true, refreshed?.countryMetadataPresent)
+            val update = withTimeout(5_000L) { emitted.await() }
+            assertEquals("ja", update.item.countryLanguage)
+            assertEquals(true, update.item.countryMetadataPresent)
+            assertEquals("Country correction refresh must emit authoritativeRefresh=true", true, update.authoritativeRefresh)
+        } finally {
+            collector.cancel()
+            client.closeActor()
+        }
+    }
 }

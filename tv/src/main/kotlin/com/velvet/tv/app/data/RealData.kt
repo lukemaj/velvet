@@ -475,11 +475,11 @@ class RealData(
                         val late = lateMetaEvidence.remove(key.titleId)
                         val fetchedWithLate = when {
                             late == null -> fetched
-                            late.second && late.first.originalLanguage != null -> fetched.copy(
-                                originalLanguage = late.first.originalLanguage,
+                            late.second -> fetched.copy(
+                                originalLanguage = late.first.originalLanguage ?: fetched.originalLanguage,
                                 countryLanguage = late.first.countryLanguage,
                                 countryMetadataPresent = late.first.countryMetadataPresent,
-                                languageLookupPending = false,
+                                languageLookupPending = if (late.first.originalLanguage != null) false else late.first.languageLookupPending,
                             )
                             else -> fetched.mergeLanguageMetadata(late.first)
                         }
@@ -500,10 +500,12 @@ class RealData(
                             mdbListRatings = combined.mdbListRatings ?: prev?.mdbListRatings,
                         )
                         metas[key.titleId] = storedMeta
+                        val previewCountryLang = if (late?.second == true && late.first.countryMetadataPresent) late.first.countryLanguage else prev?.countryLanguage
+                        val previewCountryPresent = if (late?.second == true && late.first.countryMetadataPresent) true else (prev?.countryMetadataPresent ?: false)
                         previews[key.titleId] = storedMeta.toPreview().copy(
                             originalLanguage = prev?.originalLanguage,
-                            countryLanguage = prev?.countryLanguage,
-                            countryMetadataPresent = prev?.countryMetadataPresent ?: false,
+                            countryLanguage = previewCountryLang,
+                            countryMetadataPresent = previewCountryPresent,
                         )
                         result = storedMeta
                         committed = true
@@ -820,10 +822,10 @@ class RealData(
                 synchronized(caches) {
                     if (pending != null || updateOwner != current) return@synchronized
                     val existing = metas[titleId]
-                    val isAuthoritativeExplicit = update.authoritativeRefresh && updated.originalLanguage != null
                     if (existing != null) {
-                        val merged = if (isAuthoritativeExplicit) {
+                        val merged = if (update.authoritativeRefresh) {
                             updated.copy(
+                                originalLanguage = updated.originalLanguage ?: existing.originalLanguage,
                                 traktRating = updated.traktRating ?: existing.traktRating,
                                 traktVotes = updated.traktVotes ?: existing.traktVotes,
                                 mdbListRatings = updated.mdbListRatings ?: existing.mdbListRatings,
@@ -835,11 +837,23 @@ class RealData(
                             metas[titleId] = merged
                             changed = true
                         }
+                        if (update.authoritativeRefresh && updated.countryMetadataPresent) {
+                            val prev = previews[titleId]
+                            if (prev != null && (prev.countryLanguage != updated.countryLanguage || !prev.countryMetadataPresent)) {
+                                previews[titleId] = prev.copy(
+                                    countryLanguage = updated.countryLanguage,
+                                    countryMetadataPresent = true,
+                                )
+                                changed = true
+                            }
+                        }
                     } else if ((metaActiveCounts[titleId] ?: 0) > 0) {
                         val prior = lateMetaEvidence[titleId]
                         val nextPair = when {
-                            prior == null -> updated to isAuthoritativeExplicit
-                            isAuthoritativeExplicit -> updated to true
+                            prior == null -> updated to update.authoritativeRefresh
+                            update.authoritativeRefresh -> updated.copy(
+                                originalLanguage = updated.originalLanguage ?: prior.first.originalLanguage,
+                            ) to true
                             else -> prior.first.mergeLanguageMetadata(updated) to prior.second
                         }
                         lateMetaEvidence[titleId] = nextPair
@@ -850,6 +864,12 @@ class RealData(
                             traktVotes = updated.traktVotes ?: prev?.traktVotes,
                             mdbListRatings = updated.mdbListRatings ?: prev?.mdbListRatings,
                         )
+                        if (update.authoritativeRefresh && updated.countryMetadataPresent && prev != null) {
+                            previews[titleId] = prev.copy(
+                                countryLanguage = updated.countryLanguage,
+                                countryMetadataPresent = true,
+                            )
+                        }
                         changed = true
                     }
                 }
