@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.16] - 2026-12-10
+
+### Changed
+
+- Prefer original audio during next-episode autoplay
+
 ## [0.4.15] - 2026-12-10
 
 ### Changed

@@ -68,7 +68,7 @@ class NextEpisodeTest {
     }
 
     @Test
-    fun autoplayAppliesPlayabilityGatesBeforeOriginalLanguage() {
+    fun autoplayPrefersOriginalLanguageToPlayabilityGates() {
         fun torrent(
             id: String,
             group: String?,
@@ -94,30 +94,45 @@ class NextEpisodeTest {
 
         val previous = torrent("ep1", "anime-pack", seeders = 50, languages = setOf("ja"))
 
-        // A 1-seeder Japanese torrent must NOT beat a 50-seeder torrent in the same binge group.
+        // Original language wins even when the torrent is poorly seeded.
         val jpnDead = torrent("ep2-jpn-dead", "anime-pack", seeders = 1, languages = setOf("ja"))
         val unmarkedHealthy = torrent("ep2-unmarked", "anime-pack", seeders = 50)
         val rusHealthy = torrent("ep2-rus", "anime-pack", seeders = 50, languages = setOf("ru"))
         assertEquals(
-            "healthy unmarked torrent beats 1-seeder Japanese torrent",
-            "ep2-unmarked",
+            "original language beats a healthy unmarked torrent",
+            "ep2-jpn-dead",
             autoplaySource(previous, listOf(jpnDead, unmarkedHealthy), originalLanguage = "ja")?.id,
         )
         assertEquals(
-            "healthy Russian torrent beats 1-seeder Japanese torrent",
-            "ep2-rus",
+            "original language beats a healthy dub",
+            "ep2-jpn-dead",
             autoplaySource(previous, listOf(jpnDead, rusHealthy), originalLanguage = "ja")?.id,
         )
 
-        // An over-bitrate-cap Japanese torrent (30 GB over 50 min = 80 Mbit/s > 60 Mbit/s) must NOT
-        // beat a within-cap candidate in the same binge group.
+        // Original language wins even when its bitrate exceeds the cap.
         val episodeRuntimeMs = 50 * 60_000L
         val jpnOverCap = torrent("ep2-jpn-overcap", "anime-pack", size = "30 GB", seeders = 50, languages = setOf("ja"))
         val withinCap = torrent("ep2-within-cap", "anime-pack", size = "4 GB", seeders = 50)
         assertEquals(
-            "within-cap torrent beats over-bitrate-cap Japanese torrent",
-            "ep2-within-cap",
+            "original language beats an unmarked torrent within the cap",
+            "ep2-jpn-overcap",
             autoplaySource(previous, listOf(jpnOverCap, withinCap), runtimeMs = episodeRuntimeMs, originalLanguage = "ja")?.id,
+        )
+
+        assertEquals(
+            "original language beats a dub within the bitrate cap",
+            "ep2-jpn-overcap",
+            autoplaySource(previous, listOf(rusHealthy, jpnOverCap), runtimeMs = episodeRuntimeMs, originalLanguage = "ja")?.id,
+        )
+        assertEquals(
+            "unknown original language retains the seeding preference",
+            "ep2-rus",
+            autoplaySource(previous, listOf(jpnDead, rusHealthy), originalLanguage = null)?.id,
+        )
+        assertEquals(
+            "unknown original language retains the bitrate preference",
+            "ep2-rus",
+            autoplaySource(previous, listOf(jpnOverCap, rusHealthy), runtimeMs = episodeRuntimeMs, originalLanguage = null)?.id,
         )
 
         // When both pass playability gates, original language still wins.
