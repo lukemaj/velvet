@@ -706,6 +706,83 @@ class RatingsCacheTest {
                 cachedClient.closeActor()
             }
 
+            // 3b. Unlike 404, a secondary addon timeout is transient and must keep languageLookupPending=true
+            // in Room so that restarting after the secondary addon recovers retrieves explicit "ja".
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                    MockResponse().setBody("""{"meta":{"id":"tt9999081","type":"movie","name":"Timeout Retry Fixture"}}""")
+            }
+            val secondaryTimeoutAttempt = java.util.concurrent.atomic.AtomicInteger(0)
+            secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                    if (secondaryTimeoutAttempt.incrementAndGet() == 1) {
+                        MockResponse()
+                            .setHeadersDelay(800L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .setBody("""{"meta":{"id":"tt9999081","type":"movie","name":"Slow Secondary","language":"Japanese"}}""")
+                    } else {
+                        MockResponse()
+                            .setBody("""{"meta":{"id":"tt9999081","type":"movie","name":"Recovered Secondary","language":"Japanese"}}""")
+                    }
+            }
+            val timeoutClient = DefaultVelvetDataClient.createForTesting(
+                database = db,
+                credentialsStore = creds,
+                addonClient = StremioAddonClient(defaultTimeoutMs = 250L),
+                accountClient = StremioAccountClient(),
+                traktClient = TraktClient(
+                    apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+                    authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+                ),
+                mdbListClient = MdbListClient(
+                    apiBaseUrl = mdbServer.url("/").toString().trimEnd('/'),
+                    minRequestIntervalMs = 0L,
+                ),
+                defaultTraktClientId = "",
+                mdbListApiKey = "",
+                clockMs = { clock.get() },
+            )
+            try {
+                val initialTimeout = timeoutClient.meta.getMeta("movie", "tt9999081")
+                assertNull(initialTimeout?.originalLanguage)
+                // Wait for the timed-out secondary watcher to finish and invoke onLateComplete(false).
+                withTimeout(3_000L) {
+                    while (timeoutClient.pendingLateMetaCountForTesting("movie|tt9999081") > 0) {
+                        kotlinx.coroutines.delay(20L)
+                    }
+                }
+                val rowAfterTimeout = db.metaCacheDao().get("movie|tt9999081")!!
+                val parsedAfterTimeout = json.decodeFromString(MetaItem.serializer(), rowAfterTimeout.metaJson)
+                assertEquals(
+                    "Transient secondary timeout must keep languageLookupPending=true for retry after restart",
+                    true,
+                    parsedAfterTimeout.languageLookupPending,
+                )
+            } finally {
+                timeoutClient.closeActor()
+            }
+
+            // Restart after the secondary addon recovers -> must retry and retrieve explicit "ja".
+            val recoveredTimeoutClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val lateRecoveredJa = CompletableDeferred<MetaUpdate>()
+            val timeoutRecoveryCollector = launch(Dispatchers.IO) {
+                recoveredTimeoutClient.meta.observeMetaUpdates().collect {
+                    if (it.item.id == "tt9999081" && it.item.originalLanguage != null) lateRecoveredJa.complete(it)
+                }
+            }
+            try {
+                val afterTimeoutRestart = recoveredTimeoutClient.meta.getMeta("movie", "tt9999081")
+                val resolvedAfterTimeout = afterTimeoutRestart?.originalLanguage
+                    ?: withTimeout(5_000L) { lateRecoveredJa.await() }.item.originalLanguage
+                assertEquals(
+                    "Restart after secondary timeout must recover explicit ja",
+                    "ja",
+                    resolvedAfterTimeout,
+                )
+            } finally {
+                timeoutRecoveryCollector.cancel()
+                recoveredTimeoutClient.closeActor()
+            }
+
             // 4. Overlapping lookups where lookup 1 receives explicit "fr" whose Room write fails, and lookup 2's
             // secondary finishes with 404 -> lookup 2's onLateComplete(true) must NOT clear languageLookupPending,
             // so restarting recovers explicit "fr".

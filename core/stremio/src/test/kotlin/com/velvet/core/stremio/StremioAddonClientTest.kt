@@ -596,6 +596,57 @@ class StremioAddonClientTest {
                 "onLateComplete must report allPersisted=false when onLateMeta failed",
                 withTimeout(3_000L) { allPersistedResult.await() },
             )
+
+            // Secondary addon timeout must report allPersisted=false so retry eligibility is preserved,
+            // whereas a definitive 404 reports allPersisted=true.
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999054","type":"movie","name":"Primary No Lang"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setHeadersDelay(600L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999054","type":"movie","name":"Secondary Late","language":"Japanese"}}"""),
+            )
+            val timeoutComplete = CompletableDeferred<Boolean>()
+            val timeoutHit = client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999054",
+                perAddonTimeoutMs = 200L,
+                lateScope = this,
+                onLateMeta = {},
+                onLateComplete = { timeoutComplete.complete(it) },
+            )
+            assertNotNull(timeoutHit)
+            assertFalse(
+                "Secondary timeout must report completedCleanly=false so cache stays retryable",
+                withTimeout(3_000L) { timeoutComplete.await() },
+            )
+
+            primary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999055","type":"movie","name":"Primary 404 Check"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setHeadersDelay(120L, TimeUnit.MILLISECONDS)
+                    .setResponseCode(404),
+            )
+            val notFoundComplete = CompletableDeferred<Boolean>()
+            client.fetchMetaParallel(
+                addons = listOf(primaryAddon, secondaryAddon),
+                type = "movie",
+                id = "tt9999055",
+                perAddonTimeoutMs = 1_000L,
+                lateScope = this,
+                onLateMeta = {},
+                onLateComplete = { notFoundComplete.complete(it) },
+            )
+            assertTrue(
+                "Definitive 404 from secondary addon must report completedCleanly=true",
+                withTimeout(3_000L) { notFoundComplete.await() },
+            )
         } finally {
             primary.shutdown(); secondary.shutdown()
         }

@@ -142,6 +142,12 @@ class StremioAddonClient(
         )
     }
 
+    private sealed interface MetaFetchOutcome {
+        data class Hit(val item: MetaItem) : MetaFetchOutcome
+        data object Absent : MetaFetchOutcome
+        data object TransientFailure : MetaFetchOutcome
+    }
+
     private suspend fun runMetaParallel(
         launchScope: CoroutineScope,
         eligible: List<Pair<AddonDescriptor, String>>,
@@ -155,24 +161,42 @@ class StremioAddonClient(
     ): MetaItem? {
         val jobs = eligible.map { (addon, addonType) ->
             launchScope.async(Dispatchers.IO) {
-                runCatching { fetchMeta(addon, addonType, id, perAddonTimeoutMs) }
-                    .getOrNull()
-                    ?.takeIf { matchesRequestedMeta(requestedType, id, it) }
+                try {
+                    val item = fetchMeta(addon, addonType, id, perAddonTimeoutMs)
+                        ?.takeIf { matchesRequestedMeta(requestedType, id, it) }
+                    if (item != null) MetaFetchOutcome.Hit(item) else MetaFetchOutcome.Absent
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: StremioAddonException) {
+                    val status = e.httpStatus
+                    val transient = e.timedOut || status == null || status == 408 || status == 429 || status >= 500
+                    if (transient) MetaFetchOutcome.TransientFailure else MetaFetchOutcome.Absent
+                } catch (_: Throwable) {
+                    MetaFetchOutcome.TransientFailure
+                }
             }
         }
         var handedOff = false
+        var anyTransientFailure = false
         try {
             for (i in jobs.indices) {
-                val hit = jobs[i].await()
-                if (hit != null) {
-                    var merged: MetaItem = hit
-                    val pending = mutableListOf<Deferred<MetaItem?>>()
+                val outcome = jobs[i].await()
+                if (outcome is MetaFetchOutcome.TransientFailure) {
+                    anyTransientFailure = true
+                    continue
+                }
+                if (outcome is MetaFetchOutcome.Hit) {
+                    var merged: MetaItem = outcome.item
+                    val pending = mutableListOf<Deferred<MetaFetchOutcome>>()
                     for (j in i + 1 until jobs.size) {
                         if (jobs[j].isCompleted && !jobs[j].isCancelled) {
                             @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-                            val other = runCatching { jobs[j].getCompleted() }.getOrNull()
-                            if (other != null && matchesSameMeta(merged, other)) {
-                                merged = merged.mergeLanguageMetadata(other)
+                            when (val other = runCatching { jobs[j].getCompleted() }.getOrNull()) {
+                                is MetaFetchOutcome.Hit -> if (matchesSameMeta(merged, other.item)) {
+                                    merged = merged.mergeLanguageMetadata(other.item)
+                                }
+                                is MetaFetchOutcome.TransientFailure -> anyTransientFailure = true
+                                MetaFetchOutcome.Absent, null -> Unit
                             }
                         } else if (lateScope != null && onLateMeta != null && merged.originalLanguage == null) {
                             pending.add(jobs[j])
@@ -180,17 +204,29 @@ class StremioAddonClient(
                             jobs[j].cancel()
                         }
                     }
-                    if (lateScope != null && onLateMeta != null && merged.originalLanguage == null && pending.isNotEmpty()) {
+                    if (lateScope != null && onLateMeta != null && merged.originalLanguage == null && (pending.isNotEmpty() || anyTransientFailure)) {
                         handedOff = true
                         onLateStart?.invoke()
                         val baseline = merged
                         val mergeMutex = Mutex()
                         var latest = baseline
                         val anyPersistFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val anyLateTransient = java.util.concurrent.atomic.AtomicBoolean(anyTransientFailure)
                         lateScope.launch(Dispatchers.IO) {
                             val watchers = pending.map { job ->
                                 launch {
-                                    val other = runCatching { job.await() }.getOrNull() ?: return@launch
+                                    val otherOutcome = try {
+                                        job.await()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        MetaFetchOutcome.TransientFailure
+                                    }
+                                    if (otherOutcome is MetaFetchOutcome.TransientFailure) {
+                                        anyLateTransient.set(true)
+                                        return@launch
+                                    }
+                                    val other = (otherOutcome as? MetaFetchOutcome.Hit)?.item ?: return@launch
                                     if (!matchesSameMeta(baseline, other)) return@launch
                                     val updated = mergeMutex.withLock {
                                         if (latest.originalLanguage != null && !anyPersistFailed.get()) return@withLock null
@@ -217,8 +253,10 @@ class StremioAddonClient(
                                 }
                             }
                             watchers.joinAll()
+                            val hasExplicit = mergeMutex.withLock { latest.originalLanguage != null }
+                            val completedCleanly = !anyPersistFailed.get() && (hasExplicit || !anyLateTransient.get())
                             try {
-                                onLateComplete?.invoke(!anyPersistFailed.get())
+                                onLateComplete?.invoke(completedCleanly)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Throwable) {
