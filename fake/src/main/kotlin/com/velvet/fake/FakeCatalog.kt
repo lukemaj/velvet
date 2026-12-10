@@ -26,26 +26,10 @@ import com.velvet.feature.api.catalogRuntimeMs
 import com.velvet.feature.api.formatImdbRating
 import com.velvet.feature.api.parseSizeBytes
 
-/**
- * The synthetic catalog from the Direction B prototype
- * (docs/design/visual-directions). Every title, plot, episode, addon name and
- * file size is invented; artwork is drawn by [ScenePainter].
- */
 internal class Seed(
-    val id: String,
-    val name: String,
-    val year: String,
-    val kind: TitleKind,
-    val genres: List<String>,
-    val runtime: Int,
-    val age: String,
-    val scene: String,
-    val palette: String,
-    val seed: Int,
-    val logo: LogoStyle,
-    val fx: Float,
-    val synopsis: String,
-    val imdbRating: String? = null,
+    val id: String, val name: String, val year: String, val kind: TitleKind, val genres: List<String>,
+    val runtime: Int, val age: String, val scene: String, val palette: String, val seed: Int,
+    val logo: LogoStyle, val fx: Float, val synopsis: String, val imdbRating: String? = null,
 )
 
 object FakeCatalog {
@@ -104,13 +88,9 @@ object FakeCatalog {
         ArtSpec(scene, palette, seed, fx, variant, w, h).toUri()
 
     private fun Seed.toTitle() = Title(
-        id = id, name = name, kind = kind, year = year, genres = genres, runtimeMinutes = runtime,
-        ageRating = age, synopsis = synopsis, badges = listOf("4K", "Dolby Vision", "Atmos"),
-        ratings = TitleRatings(imdb = formatImdbRating(imdbRating)),
-        poster = art(400, 600, 0.5f, 1),
-        landscape = art(800, 450, fx, 3),
-        backdrop = art(1920, 1080, 0.7f, 0),
-        logoStyle = logo,
+        id = id, name = name, kind = kind, year = year, genres = genres, runtimeMinutes = runtime, ageRating = age,
+        synopsis = synopsis, badges = listOf("4K", "Dolby Vision", "Atmos"), ratings = TitleRatings(imdb = formatImdbRating(imdbRating)),
+        poster = art(400, 600, 0.5f, 1), landscape = art(800, 450, fx, 3), backdrop = art(1920, 1080, 0.7f, 0), logoStyle = logo,
     )
 
     val titles: List<Title> = seeds.map { it.toTitle() }
@@ -119,7 +99,6 @@ object FakeCatalog {
     private fun ids(vararg id: String) = id.map { byId.getValue(it) }
 
     val featured: List<Title> = ids("hollow", "lantern", "meridian", "ashfall", "halcyon", "static")
-
     val progress: Map<String, WatchProgress> = mapOf(
         "meridian" to WatchProgress(2, 4, 0.41f, 31),
         "winters" to WatchProgress(1, 7, 0.84f, 9),
@@ -135,16 +114,13 @@ object FakeCatalog {
     val thrillers: List<Title> = titles.filter { "Thriller" in it.genres || "Mystery" in it.genres }
     val initialWatchlist: Set<String> = linkedSetOf("orchard", "lighthouse", "static", "halcyon", "sable", "copper")
 
-    // ---- episodes ----
     const val SEASONS = 3
     private val pool = listOf(
         "Dead Reckoning", "The Long Fetch", "Ground Swell", "Lee Shore", "Soundings", "Half Light", "Borrowed Hours", "Night Signals",
         "Undertow", "A Fair Wind", "Paper Charts", "The Narrow Channel", "Salt Road", "First Frost", "What the Map Kept", "Slow Fuse",
     )
     private val named = mapOf("winters.1.7" to "Thaw", "paper.3.2" to "Stapler")
-    private val meridianSeason2 = listOf(
-        "Slack Water" to 54, "What the Chart Omits" to 51, "Neap" to 49, "The Tide Ledger" to 52, "Spring Line" to 56, "Low Water Mark" to 58,
-    )
+    private val meridianSeason2 = listOf("Slack Water" to 54, "What the Chart Omits" to 51, "Neap" to 49, "The Tide Ledger" to 52, "Spring Line" to 56, "Low Water Mark" to 58)
     private val stillScenes = listOf("figure", "sea", "city", "peaks", "forest", "road", "dunes")
 
     private fun still(seed: Seed, season: Int, n: Int): String {
@@ -160,16 +136,10 @@ object FakeCatalog {
         }
         val off = seed.seed + season * 5
         return (1..8).map { n ->
-            Episode(
-                season = season, number = n,
-                name = named["$titleId.$season.$n"] ?: pool[(off + n) % pool.size],
-                runtimeMinutes = seed.runtime + ((n * 7 + season) % 9) - 4,
-                still = still(seed, season, n),
-            )
+            Episode(season, n, named["$titleId.$season.$n"] ?: pool[(off + n) % pool.size], seed.runtime + ((n * 7 + season) % 9) - 4, still(seed, season, n))
         }
     }
 
-    // ---- sources and tracks ----
     private class Src(val q: String, val hdr: String, val audio: String, val size: String, val addon: String)
     private val sourceSeeds = listOf(
         Src("4K", "Dolby Vision", "TrueHD 7.1 Atmos", "61.2 GB", "Relay"),
@@ -178,22 +148,17 @@ object FakeCatalog {
         Src("1080p", "SDR", "E-AC-3 5.1", "6.1 GB", "Harbor"),
     )
 
-    /** [demoStreamUrl], when set, makes every source play that one stream. */
     fun sources(demoStreamUrl: String? = null): List<SourceOption> = sourceSeeds.mapIndexed { i, s ->
         val group = "${s.addon}-${s.q}-${s.hdr}".lowercase().replace(' ', '-')
         SourceOption(
-            id = "src$i", quality = s.q, dynamicRange = s.hdr, audio = s.audio, sizeBytes = parseSizeBytes(s.size), addonName = s.addon,
-            decodesToPcm = "TrueHD" in s.audio,
-            stream = demoStreamUrl?.let { StreamSource.DirectHttp(url = it, bingeGroup = group) },
-            bingeGroup = group,
+            "src$i", s.q, s.hdr, s.audio, parseSizeBytes(s.size), s.addon, "TrueHD" in s.audio,
+            demoStreamUrl?.let { StreamSource.DirectHttp(url = it, bingeGroup = group) }, group,
         )
     }
 
     fun audioTracks(source: SourceOption): List<TrackOption> = listOf(
         TrackOption("English", source.audio, if (source.decodesToPcm) "PCM 7.1" else null),
-        TrackOption("English", "AC-3 5.1"),
-        TrackOption("Spanish", "E-AC-3 5.1"),
-        TrackOption("Commentary", "AAC 2.0"),
+        TrackOption("English", "AC-3 5.1"), TrackOption("Spanish", "E-AC-3 5.1"), TrackOption("Commentary", "AAC 2.0"),
     )
     val subtitleTracks: List<TrackOption> = listOf(
         TrackOption("Off"), TrackOption("English"), TrackOption("English", "For the deaf and hard of hearing"),
@@ -201,94 +166,32 @@ object FakeCatalog {
     )
     val introSegment = SkipSegment(50_000L, 181_000L, "Skip intro")
 
-    /** Synthetic live tracks for demo mode (adjustable SRT, addon SRT, and non-adjustable PGS). */
+    private fun audio(g: Int, lang: String, label: String, out: AudioOutput, ch: Int, codec: String, def: Boolean = false, atmos: Boolean = false, comm: Boolean = false) =
+        LiveAudioTrack(TrackRef(g, 0), AudioTrackCandidate(TrackRef(g, 0), lang, label, isDefault = def, flaggedCommentary = comm, output = out, isAtmos = atmos, channelCount = ch, codec = codec), false)
+
+    private fun text(g: Int, lang: String, label: String, key: String, mime: String, hi: Boolean = false, ext: Boolean = false, adj: Boolean = true) =
+        LiveTextTrack(TrackRef(g, 0), TextTrackCandidate(TrackRef(g, 0), lang, label, flaggedHearingImpaired = hi, external = ext), false, adj,
+            if (ext) SubtitleOffsetKey.addonTrack(key) else SubtitleOffsetKey.embeddedTrack(key), mime)
+
     fun previewTracks(): PlayerTracks = PlayerTracks(
         audio = listOf(
-            LiveAudioTrack(
-                ref = TrackRef(0, 0),
-                candidate = AudioTrackCandidate(
-                    ref = TrackRef(0, 0), language = "en", label = "DDP 5.1 Atmos",
-                    isDefault = true, output = AudioOutput.PASSTHROUGH, isAtmos = true, channelCount = 6,
-                    codec = "audio/eac3-joc",
-                ),
-                selected = false,
-            ),
-            LiveAudioTrack(
-                ref = TrackRef(1, 0),
-                candidate = AudioTrackCandidate(
-                    ref = TrackRef(1, 0), language = "en", label = "TrueHD 7.1 Atmos",
-                    output = AudioOutput.DECODED, isAtmos = true, channelCount = 8,
-                    codec = "audio/true-hd",
-                ),
-                selected = false,
-            ),
-            LiveAudioTrack(
-                ref = TrackRef(2, 0),
-                candidate = AudioTrackCandidate(
-                    ref = TrackRef(2, 0), language = "pl", label = "Polish 5.1",
-                    output = AudioOutput.PASSTHROUGH, channelCount = 6, codec = "audio/ac3",
-                ),
-                selected = false,
-            ),
-            LiveAudioTrack(
-                ref = TrackRef(3, 0),
-                candidate = AudioTrackCandidate(
-                    ref = TrackRef(3, 0), language = "en", label = "Director Commentary",
-                    flaggedCommentary = true, output = AudioOutput.DECODED, channelCount = 2,
-                    codec = "audio/mp4a-latm",
-                ),
-                selected = false,
-            ),
+            audio(0, "en", "DDP 5.1 Atmos", AudioOutput.PASSTHROUGH, 6, "audio/eac3-joc", def = true, atmos = true),
+            audio(1, "en", "TrueHD 7.1 Atmos", AudioOutput.DECODED, 8, "audio/true-hd", atmos = true),
+            audio(2, "pl", "Polish 5.1", AudioOutput.PASSTHROUGH, 6, "audio/ac3"),
+            audio(3, "en", "Director Commentary", AudioOutput.DECODED, 2, "audio/mp4a-latm", comm = true),
         ),
         text = listOf(
-            LiveTextTrack(
-                ref = TrackRef(4, 0),
-                candidate = TextTrackCandidate(ref = TrackRef(4, 0), language = "en", label = "English"),
-                selected = false,
-                offsetAdjustable = true,
-                offsetTrackKey = SubtitleOffsetKey.embeddedTrack("demo-en-srt"),
-                mimeType = "application/x-subrip",
-            ),
-            LiveTextTrack(
-                ref = TrackRef(5, 0),
-                candidate = TextTrackCandidate(
-                    ref = TrackRef(5, 0), language = "en", label = "English SDH",
-                    flaggedHearingImpaired = true, external = true,
-                ),
-                selected = false,
-                offsetAdjustable = true,
-                offsetTrackKey = SubtitleOffsetKey.addonTrack("demo-en-sdh"),
-                mimeType = "application/x-subrip",
-            ),
-            LiveTextTrack(
-                ref = TrackRef(6, 0),
-                candidate = TextTrackCandidate(
-                    ref = TrackRef(6, 0), language = "pl", label = "Polish", external = true,
-                ),
-                selected = false,
-                offsetAdjustable = true,
-                offsetTrackKey = SubtitleOffsetKey.addonTrack("demo-pl-srt"),
-                mimeType = "application/x-subrip",
-            ),
-            LiveTextTrack(
-                ref = TrackRef(7, 0),
-                candidate = TextTrackCandidate(ref = TrackRef(7, 0), language = "en", label = "English PGS"),
-                selected = false,
-                offsetAdjustable = false,
-                offsetTrackKey = SubtitleOffsetKey.embeddedTrack("demo-en-pgs"),
-                mimeType = "application/pgs",
-            ),
+            text(4, "en", "English", "demo-en-srt", "application/x-subrip"),
+            text(5, "en", "English SDH", "demo-en-sdh", "application/x-subrip", hi = true, ext = true),
+            text(6, "pl", "Polish", "demo-pl-srt", "application/x-subrip", ext = true),
+            text(7, "en", "English PGS", "demo-en-pgs", "application/pgs", adj = false),
         ),
     )
 
     fun details(titleId: String): TitleDetails? {
         val t = byId[titleId] ?: return null
-        return TitleDetails(
-            title = t,
-            seasons = if (t.kind == TitleKind.Series) (1..SEASONS).toList() else emptyList(),
-            progress = progress[titleId],
-            related = titles.filter { x -> x != t && x.genres.any { it in t.genres } }.take(8),
-        )
+        return TitleDetails(t, if (t.kind == TitleKind.Series) (1..SEASONS).toList() else emptyList(), progress[titleId],
+            titles.filter { x -> x != t && x.genres.any { it in t.genres } }.take(8))
     }
 
     fun playback(titleId: String, season: Int?, episode: Int?, demoStreamUrl: String? = null): PlaybackItem? {
@@ -297,18 +200,14 @@ object FakeCatalog {
         val durationMs = catalogRuntimeMs(t, ep)
         val p = progress[titleId]?.takeIf { it.season == season && it.episode == episode }
         val all = sources(demoStreamUrl)
-        val videoId = if (ep != null) "${t.id}:${ep.season}:${ep.number}" else t.id
         return PlaybackItem(
-            title = t, episode = ep, durationMs = durationMs,
-            startPositionMs = p?.let { (durationMs * it.fraction).toLong() } ?: 0L,
+            t, ep, durationMs, p?.let { (durationMs * it.fraction).toLong() } ?: 0L,
             sources = all, audioTracks = audioTracks(all.first()), subtitleTracks = subtitleTracks,
-            skipSegments = listOf(introSegment),
-            videoId = videoId,
+            skipSegments = listOf(introSegment), videoId = if (ep != null) "${t.id}:${ep.season}:${ep.number}" else t.id,
             previewTracks = previewTracks(),
         )
     }
 
-    // ---- search: title matches first, then titles filed under a topic word ----
     private val topics = mapOf(
         "tide" to listOf("meridian", "lighthouse", "sable", "halcyon"), "sea" to listOf("meridian", "tidewake", "lighthouse", "sable"),
         "space" to listOf("paper", "lullaby", "halcyon", "hollow"), "night" to listOf("lantern", "kestrel", "ghosts", "ashfall"),

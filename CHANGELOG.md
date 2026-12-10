@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Lane B (#21, #16): unified account-stamped intent queue, parallel read-only cache path, cached Keystore credentials, shared OkHttp pool, and fast-cancelling priority fetchMetaParallel
+- Lane D UI, data adapter, and SourceLanguage speed and simplification pass (#21)
 
 ## [0.4.9] - 2026-12-10
 
