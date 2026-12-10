@@ -109,6 +109,7 @@ class DefaultVelvetDataClient private constructor(
     private val failedLateMetaPersist = mutableSetOf<Pair<StremioSessionKey?, String>>()
     private val metaWriteSeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
     private val lastMetaWriteSeq = ConcurrentHashMap<String, Long>()
+    private val lastCatalogWriteStamp = mutableMapOf<String, Pair<Long, Long>>()
 
     internal suspend fun pendingLateMetaCountForTesting(cacheKey: String): Int = runActor {
         val current = readStremioSessionInActor()
@@ -1130,9 +1131,25 @@ class DefaultVelvetDataClient private constructor(
             }
 
             try {
-                val fetched = addonClient.fetchCatalog(ownedAddon, ref.type, ref.catalogId, extra, clockMs = clockMs)
-                val fetchedAt = fetched.firstOrNull()?.languageSources?.values?.firstOrNull()?.fetchedAtMs
-                    ?.takeIf { it > 0L } ?: clockMs()
+                var capturedFetchedAt = 0L
+                var capturedFetchSeq = 0L
+                val fetched = addonClient.fetchCatalog(
+                    addon = ownedAddon,
+                    type = ref.type,
+                    catalogId = ref.catalogId,
+                    extra = extra,
+                    clockMs = clockMs,
+                    onFetched = { at, seq ->
+                        capturedFetchedAt = at
+                        capturedFetchSeq = seq
+                    },
+                )
+                val fetchedAt = capturedFetchedAt.takeIf { it > 0L }
+                    ?: fetched.firstOrNull()?.languageSources?.values?.firstOrNull()?.fetchedAtMs?.takeIf { it > 0L }
+                    ?: now
+                val fetchSeq = capturedFetchSeq.takeIf { it > 0L }
+                    ?: fetched.firstOrNull()?.languageSources?.values?.firstOrNull()?.fetchSeq
+                    ?: 0L
                 val items = fetched.map { item ->
                     if (item.languageSources.isEmpty()) item.withCatalogFreshness(fetchedAt, fromCache = false, fallbackSourceKey = sourceKey)
                     else item
@@ -1141,8 +1158,23 @@ class DefaultVelvetDataClient private constructor(
                 val ok = runActor {
                     if (readStremioSessionInActor().key != startSession.key) return@runActor false
                     val existingRow = database.catalogCacheDao().get(cacheKey)
-                    if (existingRow == null || fetchedAt >= existingRow.fetchedAtMs) {
+                    val shouldWrite = if (existingRow == null) {
+                        true
+                    } else if (fetchedAt != existingRow.fetchedAtMs) {
+                        fetchedAt > existingRow.fetchedAtMs
+                    } else {
+                        val existingStamp = lastCatalogWriteStamp[cacheKey]?.takeIf { it.first == existingRow.fetchedAtMs }
+                        val existingSeq = existingStamp?.second
+                            ?: runCatching {
+                                json.decodeFromString(ListSerializer(MetaPreview.serializer()), existingRow.itemsJson)
+                            }.getOrNull()?.firstOrNull()?.languageSources?.values?.firstOrNull()?.takeIf {
+                                it.fetchEpoch == CatalogLanguageEvidence.currentProcessEpoch()
+                            }?.fetchSeq ?: 0L
+                        existingSeq == 0L || fetchSeq == 0L || fetchSeq >= existingSeq
+                    }
+                    if (shouldWrite) {
                         database.catalogCacheDao().upsert(CatalogCacheEntity(cacheKey, ref.addonId, ref.type, ref.catalogId, encoded, fetchedAt))
+                        if (fetchSeq > 0L) lastCatalogWriteStamp[cacheKey] = fetchedAt to fetchSeq
                     }
                     true
                 }

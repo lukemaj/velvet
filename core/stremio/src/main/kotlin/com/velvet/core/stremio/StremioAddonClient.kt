@@ -40,12 +40,15 @@ class StremioAddonClient(
         extra: Map<String, String> = emptyMap(),
         timeoutMs: Long = defaultTimeoutMs,
         clockMs: () -> Long = System::currentTimeMillis,
+        onFetched: ((fetchedAtMs: Long, fetchSeq: Long) -> Unit)? = null,
     ): List<MetaPreview> {
         val sourceKey = MetaPreview.catalogSourceKey(addon.manifest.id, addon.transportUrl, type, catalogId)
         val obj = getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
         val fetchedAtMs = clockMs()
         val fetchSeq = CatalogLanguageEvidence.nextFetchSeq()
-        return obj.arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs, fetchSeq) } }.orEmpty()
+        val fetchEpoch = CatalogLanguageEvidence.currentProcessEpoch()
+        onFetched?.invoke(fetchedAtMs, fetchSeq)
+        return obj.arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs, fetchSeq, fetchEpoch) } }.orEmpty()
     }
 
     suspend fun fetchMeta(
@@ -473,7 +476,7 @@ class StremioAddonClient(
         return ManifestCatalog(type = type, id = id, name = obj.str("name"), extra = extras)
     }
 
-    private fun parseMetaPreview(obj: JsonObject, sourceKey: String, fetchedAtMs: Long, fetchSeq: Long): MetaPreview? {
+    private fun parseMetaPreview(obj: JsonObject, sourceKey: String, fetchedAtMs: Long, fetchSeq: Long, fetchEpoch: Long): MetaPreview? {
         val id = obj.str("id") ?: return null
         val type = obj.str("type") ?: return null
         val explicitLang = obj.explicitOriginalLanguage()
@@ -497,6 +500,7 @@ class StremioAddonClient(
                     fetchedAtMs = fetchedAtMs,
                     fromCache = false,
                     fetchSeq = fetchSeq,
+                    fetchEpoch = fetchEpoch,
                 ),
             ),
         )

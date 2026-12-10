@@ -1453,6 +1453,134 @@ class RatingsCacheTest {
                         "ja",
                         searchAt20k.mergeLanguageMetadata(homeItem).countryLanguage,
                     )
+
+                    // Case 4: An older empty catalog response fetched at 10_000 and resumed at 30_000 must NOT
+                    // overwrite a newer 20_000 page in Room.
+                    clock.set(20_000L)
+                    addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                        override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                            MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Fresh At 20k","country":"Japan"}]}""")
+                    }
+                    val page20k = client.catalogs.loadCatalogPage(alphaRef, forceRefresh = true)
+                    assertEquals(1, page20k.items.size)
+                    assertEquals("ja", page20k.items.single().countryLanguage)
+
+                    val emptyClockReads = java.util.concurrent.atomic.AtomicInteger(0)
+                    val emptyOverlapClient = DefaultVelvetDataClient.createForTesting(
+                        database = db,
+                        credentialsStore = creds,
+                        addonClient = StremioAddonClient(),
+                        clockMs = { if (emptyClockReads.incrementAndGet() <= 2) 10_000L else 30_000L },
+                    )
+                    try {
+                        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                                MockResponse().setBody("""{"metas":[]}""")
+                        }
+                        val emptyPage = emptyOverlapClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = true)
+                        assertEquals(0, emptyPage.items.size)
+                        assertEquals(10_000L, emptyPage.fetchedAtEpochMs)
+
+                        // Cache read must still return the 20_000 page with "ja", NOT the older empty response.
+                        val cachedAfterEmpty = client.catalogs.loadCatalogPage(alphaRef, forceRefresh = false)
+                        assertEquals(true, cachedAfterEmpty.fromCache)
+                        assertEquals("Older empty response must not overwrite newer 20_000 Room page", 1, cachedAfterEmpty.items.size)
+                        assertEquals("ja", cachedAfterEmpty.items.single().countryLanguage)
+                    } finally {
+                        emptyOverlapClient.closeActor()
+                    }
+
+                    // Case 5: Same-millisecond Room write guard — newer fetchSeq writes first, older fetchSeq writes second:
+                    // Room must keep the newer fetchSeq ("ja").
+                    val sameMsRoomTime = 40_000L
+                    clock.set(sameMsRoomTime)
+                    val olderSeqItem = MetaPreview(
+                        id = "tt9999067",
+                        type = "movie",
+                        name = "Older Seq",
+                        countryLanguage = null,
+                        countryMetadataPresent = true,
+                        languageSources = mapOf(
+                            alphaKey to com.velvet.core.model.CatalogLanguageEvidence(
+                                countryMetadataPresent = true,
+                                countryLanguage = null,
+                                fetchedAtMs = sameMsRoomTime,
+                                fromCache = false,
+                                fetchSeq = com.velvet.core.model.CatalogLanguageEvidence.nextFetchSeq(),
+                                fetchEpoch = com.velvet.core.model.CatalogLanguageEvidence.currentProcessEpoch(),
+                            ),
+                        ),
+                    )
+                    val newerSeqItem = MetaPreview(
+                        id = "tt9999067",
+                        type = "movie",
+                        name = "Newer Seq",
+                        countryLanguage = "ja",
+                        countryMetadataPresent = true,
+                        languageSources = mapOf(
+                            alphaKey to com.velvet.core.model.CatalogLanguageEvidence(
+                                countryMetadataPresent = true,
+                                countryLanguage = "ja",
+                                fetchedAtMs = sameMsRoomTime,
+                                fromCache = false,
+                                fetchSeq = com.velvet.core.model.CatalogLanguageEvidence.nextFetchSeq(),
+                                fetchEpoch = com.velvet.core.model.CatalogLanguageEvidence.currentProcessEpoch(),
+                            ),
+                        ),
+                    )
+                    // Case 6: Cached newer fetchSeq beats older live fetchSeq in BOTH merge orders.
+                    val cachedNewerSeq = newerSeqItem.withCatalogFreshness(sameMsRoomTime, fromCache = true)
+                    assertEquals(
+                        "Cached newer seq must beat older live seq (cached.merge(live))",
+                        "ja",
+                        cachedNewerSeq.mergeLanguageMetadata(olderSeqItem).countryLanguage,
+                    )
+                    assertEquals(
+                        "Cached newer seq must beat older live seq (live.merge(cached))",
+                        "ja",
+                        olderSeqItem.mergeLanguageMetadata(cachedNewerSeq).countryLanguage,
+                    )
+
+                    // Seed Room with a higher fetchSeq at sameMsRoomTime, then run a real loadCatalogPage whose fetchSeq
+                    // is smaller than the seeded same-millisecond row (simulating out-of-order actor commits).
+                    val futureSeq = com.velvet.core.model.CatalogLanguageEvidence.nextFetchSeq() + 100L
+                    val newerRowItem = newerSeqItem.copy(
+                        languageSources = mapOf(
+                            alphaKey to com.velvet.core.model.CatalogLanguageEvidence(
+                                countryMetadataPresent = true,
+                                countryLanguage = "ja",
+                                fetchedAtMs = sameMsRoomTime,
+                                fromCache = false,
+                                fetchSeq = futureSeq,
+                                fetchEpoch = com.velvet.core.model.CatalogLanguageEvidence.currentProcessEpoch(),
+                            ),
+                        ),
+                    )
+                    val encodedNewer = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(MetaPreview.serializer()), listOf(newerRowItem))
+                    val urlHash = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(alphaRef.transportUrl.trim().toByteArray(Charsets.UTF_8))
+                        .joinToString("") { "%02x".format(it) }
+                    val alphaCacheKey = "$urlHash|${alphaRef.addonId}|${alphaRef.type}|${alphaRef.catalogId}|"
+                    val existingAlphaRow = db.catalogCacheDao().get(alphaCacheKey)!!
+                    db.catalogCacheDao().upsert(existingAlphaRow.copy(itemsJson = encodedNewer, fetchedAtMs = sameMsRoomTime))
+
+                    addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                        override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                            MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Older Seq Writer","country":"Japan, USA"}]}""")
+                    }
+                    val olderWriterClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+                    try {
+                        olderWriterClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = true)
+                        val cachedSameMs = olderWriterClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = false)
+                        assertEquals(true, cachedSameMs.fromCache)
+                        assertEquals(
+                            "Older same-millisecond fetchSeq must not overwrite newer fetchSeq in Room",
+                            "ja",
+                            cachedSameMs.items.single().countryLanguage,
+                        )
+                    } finally {
+                        olderWriterClient.closeActor()
+                    }
                 } finally {
                     overlapClient.closeActor()
                 }

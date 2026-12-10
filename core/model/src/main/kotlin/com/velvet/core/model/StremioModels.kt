@@ -83,18 +83,22 @@ data class CatalogLanguageEvidence(
     val fetchedAtMs: Long = 0L,
     val fromCache: Boolean = false,
     val fetchSeq: Long = 0L,
+    val fetchEpoch: Long = 0L,
 ) {
     fun isNotOlderThan(prior: CatalogLanguageEvidence): Boolean =
         when {
             fetchedAtMs != prior.fetchedAtMs -> fetchedAtMs > prior.fetchedAtMs
+            fetchSeq != 0L && prior.fetchSeq != 0L && fetchEpoch == prior.fetchEpoch && fetchSeq != prior.fetchSeq ->
+                fetchSeq > prior.fetchSeq
             fromCache != prior.fromCache -> !fromCache
-            fetchSeq != 0L && prior.fetchSeq != 0L -> fetchSeq >= prior.fetchSeq
             else -> true
         }
 
     companion object {
         private val seqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+        private val processEpoch: Long = java.util.UUID.randomUUID().mostSignificantBits.let { if (it == 0L) 1L else it }
         fun nextFetchSeq(): Long = seqCounter.incrementAndGet()
+        fun currentProcessEpoch(): Long = processEpoch
     }
 }
 
