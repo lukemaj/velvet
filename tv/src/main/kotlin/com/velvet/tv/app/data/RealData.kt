@@ -465,12 +465,15 @@ class RealData(
         return withContext(io) {
             inItsWord<MetaItem?>(key, startedIn, nothing = { it == null }) { word -> runCatching { client.meta.getMeta(word, key.id) }.getOrNull() }?.let { fetched ->
                 var result = fetched
+                var committed = false
                 commit(startedIn) {
                     val prev = previews[key.titleId]
-                    val storedMeta = fetched.copy(
-                        traktRating = fetched.traktRating ?: prev?.traktRating,
-                        traktVotes = fetched.traktVotes ?: prev?.traktVotes,
-                        mdbListRatings = fetched.mdbListRatings ?: prev?.mdbListRatings,
+                    val existingMeta = metas[key.titleId]
+                    val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetched) else fetched
+                    val storedMeta = combined.copy(
+                        traktRating = combined.traktRating ?: prev?.traktRating,
+                        traktVotes = combined.traktVotes ?: prev?.traktVotes,
+                        mdbListRatings = combined.mdbListRatings ?: prev?.mdbListRatings,
                     )
                     metas[key.titleId] = storedMeta
                     previews[key.titleId] = storedMeta.toPreview().copy(
@@ -479,8 +482,9 @@ class RealData(
                         countryMetadataPresent = prev?.countryMetadataPresent ?: false,
                     )
                     result = storedMeta
+                    committed = true
                 }
-                originalLanguageVersion.update { v -> v + 1 }
+                if (committed) originalLanguageVersion.update { v -> v + 1 }
                 result
             }
         }

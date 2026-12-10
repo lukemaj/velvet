@@ -553,5 +553,39 @@ class RatingsFreshnessTest {
         runCurrent()
         assertEquals("failed concurrent ratings() must still report live explicit en, not stale ja", "en", playerRatings.await()?.originalLanguage)
         assertEquals("en", fixture.real.data.titles.cachedOriginalLanguage(titleId))
+
+        // Overlapping uncached meta() calls (e.g., Details and ratings() in flight together):
+        // First returns explicit French; second returns only country="Japan" and must NOT overwrite "fr".
+        val overlap = adapter(backgroundScope, dispatcher)
+        val firstMetaGate = CompletableDeferred<Unit>()
+        val secondMetaGate = CompletableDeferred<Unit>()
+        var metaCall = 0
+        overlap.metaTransform = { base ->
+            if (++metaCall == 1) {
+                firstMetaGate.await()
+                base.copy(originalLanguage = "fr", countryLanguage = null, countryMetadataPresent = false)
+            } else {
+                secondMetaGate.await()
+                base.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true)
+            }
+        }
+        runCurrent()
+
+        val firstDetails = async { overlap.real.data.titles.details(titleId) }
+        val secondRatings = async { overlap.real.data.titles.ratings(titleId) }
+        runCurrent()
+        // First overlapping meta() finishes with explicit French; cache now holds "fr".
+        firstMetaGate.complete(Unit)
+        runCurrent()
+        assertEquals("fr", overlap.real.data.titles.cachedOriginalLanguage(titleId))
+
+        // Second overlapping meta() finishes later with country="Japan" only; must NOT overwrite "fr".
+        secondMetaGate.complete(Unit)
+        runCurrent()
+        assertEquals("fr", firstDetails.await()?.title?.originalLanguage)
+        assertEquals("fr", secondRatings.await()?.originalLanguage)
+        assertEquals("overlapping country-only meta must not overwrite explicit fr", "fr", overlap.real.data.titles.cachedOriginalLanguage(titleId))
+        assertEquals("fr", overlap.real.data.titles.details(titleId)?.title?.originalLanguage)
+        assertEquals("fr", overlap.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
     }
 }

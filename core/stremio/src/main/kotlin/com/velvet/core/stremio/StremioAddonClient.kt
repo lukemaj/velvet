@@ -100,8 +100,8 @@ class StremioAddonClient(
 
     /**
      * Queries eligible meta addons concurrently and returns the first non-null [MetaItem] in addon
-     * priority order, cancelling slower lower-priority requests immediately once a higher-priority
-     * addon succeeds.
+     * priority order, merging language/country evidence from any already-completed lower-priority
+     * response with the same id and cancelling slower lower-priority requests immediately.
      */
     suspend fun fetchMetaParallel(
         addons: List<AddonDescriptor>,
@@ -128,7 +128,7 @@ class StremioAddonClient(
                         } else {
                             null
                         }
-                        if (other != null) merged = merged.mergeLanguageMetadata(other)
+                        if (other != null && other.id == merged.id) merged = merged.mergeLanguageMetadata(other)
                         jobs[j].cancel()
                     }
                     return@supervisorScope merged

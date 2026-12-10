@@ -195,7 +195,7 @@ internal class Fixture(
 
     /** Added to every title name the addons answer with, as another account's addons may describe a title differently. */
     var metaVariant = ""
-    var metaTransform: ((MetaItem) -> MetaItem)? = null
+    var metaTransform: (suspend (MetaItem) -> MetaItem)? = null
 
     /** When set, the account also has this catalog, from an addon that calls a series a "show". */
     var showCatalog: CatalogRef? = null

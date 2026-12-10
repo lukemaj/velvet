@@ -414,6 +414,22 @@ class StremioAddonClientTest {
             assertNull(mergedCoProd.originalLanguage)
             assertTrue(mergedCoProd.countryMetadataPresent)
             assertNull(mergedCoProd.countryLanguage)
+
+            // A lower-priority addon returning a DIFFERENT title ID must NOT pollute the preferred title's language.
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"fixture-a","type":"movie","name":"Fixture A","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-b","type":"movie","name":"Fixture B","language":"French"}}"""),
+            )
+            val mismatched = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-a")
+            assertNotNull(mismatched)
+            assertEquals("fixture-a", mismatched!!.id)
+            assertNull("mismatched lower-priority id must not inject explicit language", mismatched.originalLanguage)
+            assertEquals("ja", mismatched.countryLanguage)
         } finally {
             primary.shutdown(); secondary.shutdown()
         }
