@@ -1,10 +1,10 @@
 # Changelog
 
-## [0.4.17] - 2026-12-10
+## [0.5.0] - 2026-12-10
 
-### Changed
+### Added
 
-- Add full-app M4 release gate telemetry launch and third-party notices
+- Search uses the TV's own keyboard with title suggestions, shows each addon's results as they arrive, ranks name matches and your library first, and voice search shows what it hears and picks the hypothesis that names a real title
 
 ## [0.4.16] - 2026-12-10
 

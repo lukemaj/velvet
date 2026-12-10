@@ -1,0 +1,108 @@
+package com.velvet.tv.app.data
+
+import com.velvet.core.model.LibraryItemState
+import com.velvet.core.model.MetaPreview
+import com.velvet.core.model.StremioLibraryItem
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SearchRankingDataTest {
+    @Test
+    fun aTitleOnlyInContinueWatchingRanksAheadOfAnEquallyNamedOne() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.searchAnswer = listOf(MetaPreview("tt7100001", "movie", "Heat"), MetaPreview("tt7100002", "movie", "Heat"))
+        // Watched once but never added to the library: Continue Watching holds it, the library does not.
+        f.library.continuing.value = listOf(
+            StremioLibraryItem(
+                id = "tt7100002", name = "Heat", type = "movie", removed = true, temp = true, mtimeEpochMs = 5L,
+                state = LibraryItemState(timeOffsetMs = 90_000L, durationMs = 6_000_000L),
+            ),
+        )
+        val found = f.real.data.search.search("heat").last()
+        assertEquals(
+            listOf(ContentKey("movie", "tt7100002").titleId, ContentKey("movie", "tt7100001").titleId),
+            found.top.map { it.id },
+        )
+    }
+
+    @Test
+    fun aSearchNoAddonAnswersEndsWithNoResultsForThatQuery() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.searchAnswer = emptyList()
+        val found = f.real.data.search.search("nothing").last()
+        assertEquals("nothing", found.query)
+        assertEquals(true, found.isEmpty)
+    }
+
+    @Test
+    fun aSlowLibraryReadNeitherHoldsBackResultsNorDropsAContinueWatchingPrior() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.library.arrives.value = false // the library read never finishes
+        f.searchAnswer = listOf(MetaPreview("tt7100001", "movie", "Heat"), MetaPreview("tt7100002", "movie", "Heat"))
+        f.library.continuing.value = listOf(
+            StremioLibraryItem(
+                id = "tt7100002", name = "Heat", type = "movie", removed = true, temp = true, mtimeEpochMs = 5L,
+                state = LibraryItemState(timeOffsetMs = 90_000L, durationMs = 6_000_000L),
+            ),
+        )
+        val shownAt = mutableListOf<Long>()
+        val emitted = f.real.data.search.search("heat").onEach { shownAt += testScheduler.currentTime }.toList()
+        assertTrue("results showed at ${shownAt.first()} ms, before the library read gave up", shownAt.first() < 500L)
+        assertEquals(ContentKey("movie", "tt7100002").titleId, emitted.last().top.first().id)
+    }
+
+    @Test
+    fun theCardAndItsDetailsShowTheSameVersionWhicheverCatalogAnsweredFirst() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.noDetails = true
+        f.searchSnapshots = listOf(
+            listOf(MetaPreview("tt7200001", "movie", "Second Catalog Name")),
+            listOf(MetaPreview("tt7200001", "movie", "First Catalog Name")),
+        )
+        val shown = f.real.data.search.search("name").last().top.single()
+        assertEquals(shown.name, f.real.data.titles.details(shown.id)?.title?.name)
+    }
+
+    @Test
+    fun aSeriesAndAShowWithOneIdShowOneVersionOnTheCardAndInDetails() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.noDetails = true
+        f.searchSnapshots = listOf(listOf(MetaPreview("tt7300001", "series", "Series Name"), MetaPreview("tt7300001", "show", "Show Name")))
+        val shown = f.real.data.search.search("name").last().let { it.top + it.more }.single()
+        assertEquals(shown.name, f.real.data.titles.details(shown.id)?.title?.name)
+    }
+
+    @Test
+    fun aLaterSearchNeverReplacesThePreviewAnEarlierCardOpens() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.noDetails = true
+        f.searchSnapshots = listOf(listOf(MetaPreview("tt7400001", "movie", "Name From Before")))
+        val first = f.real.data.search.search("name").last().top.single()
+        f.searchSnapshots = listOf(listOf(MetaPreview("tt7400001", "movie", "Another Catalog's Name")))
+        val again = f.real.data.search.search("name").last().top.single()
+        assertEquals("Name From Before", again.name)
+        assertEquals("Name From Before", f.real.data.titles.details(first.id)?.title?.name)
+    }
+
+    @Test
+    fun rankingAndSuggestionsUseTheMatchedNameWhicheverCatalogAnsweredFirst() = runTest {
+        val exact = MetaPreview("tt7500001", "movie", "Moon Harbor")
+        val sequel = MetaPreview("tt7500002", "movie", "Moon Harbor Returns")
+        val otherName = MetaPreview("tt7500001", "movie", "Port of Dreams") // the second catalog's name for the same title
+        for (secondAnswersFirst in listOf(false, true)) {
+            val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+            f.searchSnapshots = if (secondAnswersFirst) listOf(listOf(otherName), listOf(exact, sequel)) else listOf(listOf(exact, sequel), listOf(exact, sequel))
+            val found = f.real.data.search.search("moon harbor").last()
+            assertEquals("second answers first: $secondAnswersFirst", listOf("Moon Harbor", "Moon Harbor Returns"), found.matchedNames)
+            assertEquals(listOf(ContentKey("movie", "tt7500001").titleId, ContentKey("movie", "tt7500002").titleId), found.top.map { it.id })
+        }
+    }
+}

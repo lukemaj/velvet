@@ -10,6 +10,7 @@ import com.velvet.core.model.StreamSource
 import com.velvet.core.model.SubtitleFormat
 import com.velvet.core.model.SubtitleParseResult
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -315,6 +316,56 @@ class StremioAddonClientTest {
         }
         assertEquals(listOf("fast-1"), collected.map { it.id })
     }
+
+    @Test
+    fun searchCatalogsIncrementalEmitsFastAddonBeforeSlowAddonAnswers() = kotlinx.coroutines.runBlocking {
+        fastServer.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt0001","type":"movie","name":"Orbit"}]}"""))
+        slowServer.enqueue(
+            MockResponse()
+                .setBodyDelay(5_000, TimeUnit.MILLISECONDS)
+                .setBody("""{"metas":[{"id":"tt0002","type":"movie","name":"Orbit Two"}]}"""),
+        )
+        val fast = searchAddon("fast.search", fastServer.url("/manifest.json").toString())
+        val slow = searchAddon("slow.search", slowServer.url("/manifest.json").toString())
+
+        val collected = mutableListOf<List<String>>()
+        kotlinx.coroutines.withTimeoutOrNull(1_000L) {
+            client.searchCatalogsIncremental(listOf(slow, fast), "Orbit", perAddonTimeoutMs = 5_000L).collect { snapshot -> collected += snapshot.map { it.id } }
+        }
+        assertEquals(listOf(listOf("tt0001")), collected)
+        assertEquals("/catalog/movie/top/search=Orbit.json", fastServer.takeRequest().path)
+    }
+
+    @Test
+    fun searchCatalogsIncrementalEndsInInstalledOrderWhicheverCatalogAnswersFirst() = kotlinx.coroutines.runBlocking {
+        for (firstIsSlow in listOf(true, false)) {
+            val a = MockWebServer().apply { start() }
+            val b = MockWebServer().apply { start() }
+            try {
+                a.enqueue(MockResponse().setBodyDelay(if (firstIsSlow) 300L else 0L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"metas":[{"id":"tt0001","type":"movie","name":"Heat A"},{"id":"tt0009","type":"movie","name":"Shared A"}]}"""))
+                b.enqueue(MockResponse().setBodyDelay(if (firstIsSlow) 0L else 300L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"metas":[{"id":"tt0009","type":"movie","name":"Shared B"},{"id":"tt0002","type":"movie","name":"Heat B"}]}"""))
+                val snapshots = client.searchCatalogsIncremental(
+                    listOf(searchAddon("a.search", a.url("/manifest.json").toString()), searchAddon("b.search", b.url("/manifest.json").toString())),
+                    "Heat",
+                ).toList()
+                assertEquals(2, snapshots.size)
+                assertEquals(listOf("Heat A", "Shared A", "Heat B"), snapshots.last().map { it.name })
+            } finally {
+                a.shutdown(); b.shutdown()
+            }
+        }
+    }
+
+    private fun searchAddon(id: String, url: String) = AddonDescriptor(
+        transportUrl = url,
+        manifest = AddonManifest(
+            id = id, version = "1.0.0", name = id, types = listOf("movie"),
+            resources = listOf(ManifestResource("catalog")),
+            catalogs = listOf(ManifestCatalog(type = "movie", id = "top", extra = listOf(ManifestCatalogExtra("search")))),
+        ),
+    )
 
     @Test
     fun parallelQueriesAskEachAddonInItsOwnSeriesOrShowWord() = runTest {

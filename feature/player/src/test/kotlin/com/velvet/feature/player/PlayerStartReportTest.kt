@@ -152,7 +152,7 @@ class PlayerStartReportTest {
         },
         search = object : SearchRepository {
             override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-            override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
         },
         playback = PlaybackReporter { reports += it },
     )

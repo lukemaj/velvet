@@ -23,6 +23,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -865,14 +866,14 @@ class AccountSessionTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val f = Fixture(backgroundScope, dispatcher)
         // Found without the gate first, to know a title the search returns.
-        val found = f.real.data.search.search("a").let { it.top + it.more }.first()
+        val found = f.real.data.search.search("a").last().let { it.top + it.more }.first()
         // The addons cannot describe titles, so Details can only show what a row or a search remembered.
         f.noDetails = true
         assertEquals("a title the account searched for can be opened", found.name, f.real.data.titles.details(found.id)?.title?.name)
 
         // A searches again; the answer is slow. B takes over, and only then does it arrive.
         f.searchGate = CompletableDeferred()
-        val lateForA = backgroundScope.async(dispatcher) { f.real.data.search.search("a") }
+        val lateForA = backgroundScope.async(dispatcher) { f.real.data.search.search("a").last() }
         f.account.value = signedInAs("user-b")
         f.searchGate!!.complete(Unit)
         assertTrue(lateForA.await().let { it.top + it.more }.any { it.id == found.id })

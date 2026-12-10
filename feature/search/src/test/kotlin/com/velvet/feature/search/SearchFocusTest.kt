@@ -60,9 +60,9 @@ class SearchFocusTest {
         },
         search = object : SearchRepository {
             override suspend fun trending() = trendingResults
-            override suspend fun search(query: String): SearchResults {
+            override fun search(query: String): Flow<SearchResults> = kotlinx.coroutines.flow.flow {
                 searchGate?.await()
-                return nextSearchResults
+                emit(nextSearchResults)
             }
         },
     )
@@ -80,7 +80,7 @@ class SearchFocusTest {
         // Type 'a' (debounce pending) and move down into MORE on the old trending results.
         nextSearchResults = SearchResults("a", top = listOf(title("hit1"), title("hit2")), more = emptyList())
         searchGate = CompletableDeferred()
-        state.onRemoteKey(RemoteKey.Enter) // types 'a'
+        state.typed(state.query + "a")
         state.onRemoteKey(RemoteKey.Down) // TOP
         state.onRemoteKey(RemoteKey.Down) // MORE
         state.onRemoteKey(RemoteKey.Right) // MORE index 1
@@ -110,7 +110,7 @@ class SearchFocusTest {
         // Move to TOP index 3 while a search with only 1 top hit is pending.
         nextSearchResults = SearchResults("a", top = listOf(title("only")), more = emptyList())
         searchGate = CompletableDeferred()
-        state.onRemoteKey(RemoteKey.Enter) // types 'a'
+        state.typed(state.query + "a")
         state.onRemoteKey(RemoteKey.Down) // TOP[0]
         repeat(3) { state.onRemoteKey(RemoteKey.Right) } // TOP[3]
         assertEquals(3, state.focus.index)
@@ -124,11 +124,11 @@ class SearchFocusTest {
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf("only"), opened)
 
-        // Now move to keyboard, type another char, go back to TOP, and get empty results -> focus returns to KEYBOARD.
+        // Now move to the query field, type another char, go back to TOP, and get empty results -> focus returns to the query field.
         state.onRemoteKey(RemoteKey.Up)
         nextSearchResults = SearchResults("aa", top = emptyList(), more = emptyList())
         searchGate = CompletableDeferred()
-        state.onRemoteKey(RemoteKey.Enter) // types 'a'
+        state.typed(state.query + "a")
         state.onRemoteKey(RemoteKey.Down) // TOP[0]
         assertEquals(TOP, state.focus.zoneId)
 
@@ -136,6 +136,6 @@ class SearchFocusTest {
         searchGate!!.complete(Unit)
         runCurrent()
 
-        assertEquals(KEYBOARD, state.focus.zoneId)
+        assertEquals(QUERY, state.focus.zoneId)
     }
 }
