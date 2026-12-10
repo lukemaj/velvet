@@ -97,6 +97,7 @@ class BenchScriptSafetyTest {
               echo "12-10 12:00:03.000 I/VelvetTelemetry( 1): BENCH_COMPLETE fixture=sample_f"
         """.trimIndent(),
         postLaunchFocus: String = "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity",
+        takeoverOn: String = "",
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -112,7 +113,12 @@ class BenchScriptSafetyTest {
           exec-out)
             shift
             if [[ "${'$'}1" == "screencap" ]]; then
-              echo "PNG_STUB"
+              if [[ "$takeoverOn" == "screencap" ]]; then
+                touch "${'$'}TEST_TMP/viewer_took_over"
+                echo "VIEWER_FRAME"
+              else
+                echo "PNG_STUB"
+              fi
               touch "${'$'}TEST_TMP/screencap_called.txt"
             fi
             ;;
@@ -121,7 +127,9 @@ class BenchScriptSafetyTest {
             REMOTE_CMD="${'$'}*"
             case "${'$'}REMOTE_CMD" in
               *"dumpsys window"*)
-                if [[ -f "${'$'}TEST_TMP/launched" ]]; then
+                if [[ -f "${'$'}TEST_TMP/viewer_took_over" ]]; then
+                  echo "  mCurrentFocus=Window{3 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}"
+                elif [[ -f "${'$'}TEST_TMP/launched" ]]; then
                   echo "  mCurrentFocus=Window{2 u0 $postLaunchFocus}"
                 else
                   echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/.MainActivity}"
@@ -154,6 +162,9 @@ class BenchScriptSafetyTest {
                 $dumpBehavior
                 ;;
               *"dumpsys meminfo"*)
+                if [[ "$takeoverOn" == "meminfo" ]]; then
+                  touch "${'$'}TEST_TMP/viewer_took_over"
+                fi
                 touch "${'$'}TEST_TMP/meminfo_called.txt"
                 echo "        TOTAL PSS:   150000"
                 ;;
@@ -271,5 +282,48 @@ class BenchScriptSafetyTest {
         assertTrue(errOut, errOut.contains("OWNERSHIP_LOST"))
         assertTrue(errOut, errOut.contains("SKIP_FORCE_STOP"))
         assertFalse("viewer MainActivity takeover must not be force-stopped", File(errTmp, "post_launch_force_stops.txt").exists())
+
+        // Viewer takes over during screencap: provisional viewer frame must be discarded, exit 4, no JSON, no force-stop.
+        val outDirCapRace = Files.createTempDirectory("velvet-out-cap-race").toFile().apply { deleteOnExit() }
+        val (capRaceCode, capRaceOut, capRaceTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, takeoverOn = "screencap"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirCapRace.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertEquals(capRaceOut, 4, capRaceCode)
+        assertFalse("viewer frame during screencap must be discarded", File(outDirCapRace, "sample_f_post_window.png").exists())
+        assertFalse("screencap takeover must not write telemetry JSON", File(outDirCapRace, "sample_f_telemetry.json").exists())
+        assertFalse("screencap takeover must not sample meminfo", File(capRaceTmp, "meminfo_called.txt").exists())
+        assertFalse("screencap takeover must not force-stop viewer", File(capRaceTmp, "post_launch_force_stops.txt").exists())
+
+        // Viewer takes over during end-of-run meminfo: interrupted run must exit 4, discard PNG & JSON, and preserve viewer.
+        val outDirMemRace = Files.createTempDirectory("velvet-out-mem-race").toFile().apply { deleteOnExit() }
+        val (memRaceCode, memRaceOut, memRaceTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, takeoverOn = "meminfo"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirMemRace.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertEquals(memRaceOut, 4, memRaceCode)
+        assertFalse("meminfo takeover must discard provisional PNG", File(outDirMemRace, "sample_f_post_window.png").exists())
+        assertFalse("meminfo takeover must not write telemetry JSON", File(outDirMemRace, "sample_f_telemetry.json").exists())
+        assertFalse("meminfo takeover must not force-stop viewer", File(memRaceTmp, "post_launch_force_stops.txt").exists())
     }
 }

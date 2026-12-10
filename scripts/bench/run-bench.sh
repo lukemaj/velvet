@@ -75,12 +75,13 @@ TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
 
 TMP_LOG="$(mktemp)"
 TMP_INT_LOG="$(mktemp)"
+TMP_PNG=""
 LOG_PID=""
 INT_PID=""
 cleanup() {
   [[ -n "$LOG_PID" ]] && kill "$LOG_PID" 2>/dev/null || true
   [[ -n "$INT_PID" ]] && kill "$INT_PID" 2>/dev/null || true
-  rm -f "$TMP_LOG" "$TMP_INT_LOG"
+  rm -f "$TMP_LOG" "$TMP_INT_LOG" ${TMP_PNG:+"$TMP_PNG"}
 }
 trap cleanup EXIT
 
@@ -173,8 +174,17 @@ while true; do
 
     if [[ -n "${OUT_DIR:-}" && "${CAPTURE_POST_WINDOW_PNG:-0}" == "1" ]]; then
       if bench_owns_foreground; then
-        mkdir -p "$OUT_DIR"
-        adb -s "$TV_ADB" exec-out screencap -p > "${OUT_DIR}/${FIXTURE_ID}_post_window.png" || true
+        TMP_PNG="$(mktemp)"
+        if ! adb -s "$TV_ADB" exec-out screencap -p > "$TMP_PNG"; then
+          rm -f "$TMP_PNG"
+          TMP_PNG=""
+        elif ! bench_owns_foreground; then
+          rm -f "$TMP_PNG"
+          TMP_PNG=""
+          OWNERSHIP_LOST=1
+          echo "OWNERSHIP_LOST fixture=${FIXTURE_ID}: BenchmarkActivity lost focus during screencap; discarding capture." >&2
+          break
+        fi
       else
         OWNERSHIP_LOST=1
         echo "OWNERSHIP_LOST fixture=${FIXTURE_ID}: BenchmarkActivity lost focus before screencap; skipping capture." >&2
@@ -232,6 +242,10 @@ if [[ "$OWNERSHIP_LOST" -eq 0 ]]; then
       TELEMETRY_FETCH_OK=0
     fi
   fi
+  if ! bench_owns_foreground; then
+    OWNERSHIP_LOST=1
+    echo "OWNERSHIP_LOST fixture=${FIXTURE_ID}: BenchmarkActivity lost focus during end-of-run collection; discarding provisional evidence." >&2
+  fi
 fi
 TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
@@ -267,24 +281,30 @@ echo "$SF_SUMMARY"
 echo "MEDIA_METRICS_TAIL:"
 echo "${MEDIA_METRICS_SUMMARY:-}"
 
-if [[ -n "${OUT_DIR:-}" ]]; then
-  mkdir -p "$OUT_DIR"
-  if [[ "$OWNERSHIP_LOST" -eq 0 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
-    printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
-  fi
-  # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
-  grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
-fi
-
 if [[ "$PKG" == "com.velvet.tv" ]]; then
   if [[ "$OWNERSHIP_LOST" -eq 0 ]] && bench_owns_foreground; then
     adb -s "$TV_ADB" shell am force-stop "$PKG" || true
   else
+    OWNERSHIP_LOST=1
     echo "SKIP_FORCE_STOP pkg=${PKG}: BenchmarkActivity is no longer focused; preserving viewer session." >&2
   fi
 else
   adb -s "$TV_ADB" shell am force-stop "$PKG" || true
 fi
+
+if [[ -n "${OUT_DIR:-}" ]]; then
+  mkdir -p "$OUT_DIR"
+  if [[ "$OWNERSHIP_LOST" -eq 0 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
+    printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
+  fi
+  if [[ "$OWNERSHIP_LOST" -eq 0 && -n "$TMP_PNG" && -f "$TMP_PNG" ]]; then
+    mv "$TMP_PNG" "${OUT_DIR}/${FIXTURE_ID}_post_window.png"
+    TMP_PNG=""
+  fi
+  # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
+  grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
+fi
+
 if [[ "$OWNERSHIP_LOST" -eq 1 ]]; then
   echo "RUN_INTERRUPTED fixture=${FIXTURE_ID}: viewer took over or focus lost; evidence skipped." >&2
   exit 4
