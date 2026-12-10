@@ -44,6 +44,9 @@ import com.velvet.core.stremio.StremioAddonClient
 import com.velvet.core.stremio.TraktApiException
 import com.velvet.core.stremio.TraktClient
 import com.velvet.core.stremio.TraktDevicePollResult
+import com.velvet.core.stremio.TraktRequestSession
+import com.velvet.core.stremio.TraktSessionContext
+import com.velvet.core.stremio.TraktSessionInvalidatedException
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Collections
@@ -9844,5 +9847,96 @@ class VelvetDataIntegrationTest {
         releaseWatchlist.countDown()
         assertEquals(WatchlistSyncOutcome(0, 0), syncJob2.await())
         assertEquals("Disconnect during /sync/watchlist must prevent follow-up /users/me/lists GETs with old token", 0, listsGets.get())
+    }
+
+    @Test
+    fun review4_disconnectDuringPaginatedTraktPageOneNeverSendsPageTwoWithClearedToken(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_page_1", "ref_p", 7_776_000L, clock.get() / 1000L))
+
+        val page1Paused = CountDownLatch(1)
+        val releasePage1 = CountDownLatch(1)
+        val page2Requests = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/sync/last_activities" -> MockResponse().setBody("""{"movies":{"watchlisted_at":"2026-10-10T10:00:00.000Z"}}""")
+                request.path?.startsWith("/sync/watchlist") == true && request.path?.contains("page=1") == true -> {
+                    page1Paused.countDown()
+                    releasePage1.await(5, TimeUnit.SECONDS)
+                    MockResponse()
+                        .setHeader("X-Pagination-Page-Count", "2")
+                        .setBody("""[{"type":"movie","listed_at":"2026-10-10T10:00:00.000Z","movie":{"title":"Page One","year":2025,"ids":{"imdb":"tt9940001"}}}]""")
+                }
+                request.path?.startsWith("/sync/watchlist") == true && request.path?.contains("page=2") == true -> {
+                    page2Requests.incrementAndGet()
+                    MockResponse().setHeader("X-Pagination-Page-Count", "2").setBody("[]")
+                }
+                request.path?.startsWith("/users/me/lists") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val syncJob = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(page1Paused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releasePage1.countDown()
+
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob.await())
+        assertEquals("Disconnect during paginated page 1 must NEVER dispatch page 2 with cleared token", 0, page2Requests.get())
+        assertTrue(client.watchlist.observeWatchlist().first().isEmpty())
+    }
+
+    @Test
+    fun review4_traktSessionInterceptor_abortsAnyRequestWithStaleSessionAndAttachesLiveBearerHeader(): Unit = runBlocking {
+        val receivedAuthHeaders = Collections.synchronizedList(mutableListOf<String?>())
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                receivedAuthHeaders.add(request.getHeader("Authorization"))
+                return when {
+                    request.path == "/sync/last_activities" -> MockResponse().setBody("""{}""")
+                    request.path?.startsWith("/sync/watchlist") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                    request.path?.startsWith("/sync/history") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                    request.path?.startsWith("/scrobble/") == true -> MockResponse().setBody("""{"id":1,"action":"start","progress":10.0}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_live_verified")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val staleCtx = TraktSessionContext(TraktRequestSession("1:alice", "tok_stale_ignored"))
+
+        // Matching session: interceptor attaches live token from resolver (not stale header) and proceeds.
+        kotlinx.coroutines.withContext(staleCtx) {
+            guarded.getLastActivities(creds, "tok_stale_ignored")
+        }
+        assertEquals(listOf("Bearer tok_live_verified"), receivedAuthHeaders.toList())
+
+        // Session switched or cleared: interceptor aborts EVERY Trakt endpoint with zero network requests.
+        for ((nextSession, nextToken) in listOf("2:bob" to "tok_bob", null to null)) {
+            activeSession.set(nextSession)
+            activeToken.set(nextToken)
+            val beforeCount = receivedAuthHeaders.size
+            val calls: List<suspend () -> Unit> = listOf(
+                { guarded.getLastActivities(creds, "tok_stale_ignored") },
+                { guarded.getWatchlist(creds, "tok_stale_ignored") },
+                { guarded.addToWatchlist(creds, "tok_stale_ignored", TraktWatchlistMutation(true, "tt1234567", "movie", TraktMediaIds(imdb = "tt1234567"), clock.get())) },
+                { guarded.scrobble(creds, "tok_stale_ignored", TraktScrobbleRequest(TraktScrobbleAction.START, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt1234567"), progressPercent = 10.0, sessionId = "s1", occurredAtEpochMs = clock.get())) },
+                { guarded.getHistory(creds, "tok_stale_ignored") },
+            )
+            for (call in calls) {
+                val caught = runCatching { kotlinx.coroutines.withContext(staleCtx) { call() } }.exceptionOrNull()
+                assertTrue("Expected TraktSessionInvalidatedException for session=$nextSession, got $caught", caught is TraktSessionInvalidatedException)
+            }
+            assertEquals("Stale session=$nextSession must produce ZERO network requests", beforeCount, receivedAuthHeaders.size)
+        }
     }
 }

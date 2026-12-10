@@ -3,9 +3,43 @@ package com.velvet.core.stremio
 import com.velvet.core.model.*
 import java.io.IOException
 import java.time.Instant
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.json.*
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+
+/** Captured Trakt session identity attached to every authenticated request via [TraktSessionInterceptor]. */
+data class TraktRequestSession(val sessionId: String, val accessToken: String)
+
+/** Coroutine-scoped Trakt session context read by [TraktClient] when building authenticated requests. */
+class TraktSessionContext(val session: TraktRequestSession) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<TraktSessionContext>
+}
+
+/** Thrown by [TraktSessionInterceptor] when the live Trakt session no longer matches the request's captured session. */
+class TraktSessionInvalidatedException(message: String = "trakt_session_invalidated") : IOException(message)
+
+/**
+ * Single enforcement boundary for authenticated Trakt requests: verifies the request's captured
+ * [TraktRequestSession] tag right before network dispatch, attaches `Authorization: Bearer <token>`
+ * from the verified live session, and aborts with [TraktSessionInvalidatedException] if the session
+ * changed or its token was cleared.
+ */
+class TraktSessionInterceptor(
+    private val resolveCurrentToken: (expectedSessionId: String) -> String?,
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        val tagged = req.tag(TraktRequestSession::class.java) ?: return chain.proceed(req)
+        val liveToken = resolveCurrentToken(tagged.sessionId)?.takeIf { it.isNotBlank() }
+            ?: throw TraktSessionInvalidatedException()
+        return chain.proceed(req.newBuilder().header("authorization", "Bearer $liveToken").build())
+    }
+}
 
 sealed interface TraktDevicePollResult {
     data class Authorized(val token: TraktToken) : TraktDevicePollResult
@@ -34,158 +68,90 @@ class TraktApiException(val errorCode: String, val httpStatus: Int? = null, caus
 /**
  * Pure Kotlin Trakt API v2 client with zero embedded secrets.
  */
-class TraktClient(
-    private val httpClient: OkHttpClient = defaultHttpClient(),
-    private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
-    private val authBaseUrl: String = DEFAULT_AUTH_BASE_URL,
-    private val json: Json = SharedJson,
+class TraktClient private constructor(
+    private val httpClient: OkHttpClient,
+    private val apiBaseUrl: String,
+    private val authBaseUrl: String,
+    private val json: Json,
+    private val requireSessionContext: Boolean,
 ) {
+    constructor(
+        httpClient: OkHttpClient = defaultHttpClient(),
+        apiBaseUrl: String = DEFAULT_API_BASE_URL,
+        authBaseUrl: String = DEFAULT_AUTH_BASE_URL,
+        json: Json = SharedJson,
+    ) : this(httpClient, apiBaseUrl, authBaseUrl, json, requireSessionContext = false)
+
+    /** Returns a [TraktClient] sharing the same connection pool with [TraktSessionInterceptor] enforcing every authenticated request. */
+    fun withSessionGuard(resolveCurrentToken: (expectedSessionId: String) -> String?): TraktClient = TraktClient(
+        httpClient = httpClient.newBuilder().addInterceptor(TraktSessionInterceptor(resolveCurrentToken)).build(),
+        apiBaseUrl = apiBaseUrl,
+        authBaseUrl = authBaseUrl,
+        json = json,
+        requireSessionContext = true,
+    )
     suspend fun requestDeviceCode(credentials: TraktClientCredentials): TraktDeviceCode {
-        val obj = parseObject(
-            executeJson(
-                baseUrl = authBaseUrl,
-                method = "POST",
-                path = "/oauth/device/code",
-                credentials = credentials,
-                accessToken = null,
-                payload = buildJsonObject { put("client_id", JsonPrimitive(credentials.clientId)) },
-            ).body,
-        )
-        return TraktDeviceCode(
-            deviceCode = obj.str("device_code") ?: throw TraktApiException("missing_device_code"),
-            userCode = obj.str("user_code") ?: throw TraktApiException("missing_user_code"),
-            verificationUrl = obj.str("verification_url") ?: "https://trakt.tv/activate",
-            expiresInSec = obj.int("expires_in") ?: 600,
-            intervalSec = obj.int("interval") ?: 5,
-        )
+        val obj = parseObject(executeJson(authBaseUrl, "POST", "/oauth/device/code", credentials, null, buildJsonObject { put("client_id", JsonPrimitive(credentials.clientId)) }).body)
+        return TraktDeviceCode(obj.str("device_code") ?: throw TraktApiException("missing_device_code"), obj.str("user_code") ?: throw TraktApiException("missing_user_code"), obj.str("verification_url") ?: "https://trakt.tv/activate", obj.int("expires_in") ?: 600, obj.int("interval") ?: 5)
     }
 
     suspend fun pollDeviceToken(credentials: TraktClientCredentials, deviceCode: String): TraktDevicePollResult {
-        val request = buildRequest(
-            baseUrl = authBaseUrl,
-            method = "POST",
-            path = "/oauth/device/token",
-            credentials = credentials,
-            accessToken = null,
-            payload = buildJsonObject {
-                put("code", JsonPrimitive(deviceCode))
-                put("client_id", JsonPrimitive(credentials.clientId))
-                put("client_secret", JsonPrimitive(credentials.clientSecret))
-            },
-        )
+        val request = buildRequest(authBaseUrl, "POST", "/oauth/device/token", credentials, null, buildJsonObject {
+            put("code", JsonPrimitive(deviceCode)); put("client_id", JsonPrimitive(credentials.clientId)); put("client_secret", JsonPrimitive(credentials.clientSecret))
+        })
         val resp = httpClient.executeText(request, cancellable = false) { TraktApiException("network_error", cause = it) }
         return when (resp.code) {
             200 -> TraktDevicePollResult.Authorized(parseToken(parseObject(resp.body)))
-            400 -> TraktDevicePollResult.Pending
-            404 -> TraktDevicePollResult.InvalidCode
-            409 -> TraktDevicePollResult.AlreadyUsed
-            410 -> TraktDevicePollResult.Expired
-            418 -> TraktDevicePollResult.Denied
-            429 -> TraktDevicePollResult.SlowDown
+            400 -> TraktDevicePollResult.Pending; 404 -> TraktDevicePollResult.InvalidCode; 409 -> TraktDevicePollResult.AlreadyUsed
+            410 -> TraktDevicePollResult.Expired; 418 -> TraktDevicePollResult.Denied; 429 -> TraktDevicePollResult.SlowDown
             else -> throw TraktApiException("http_${resp.code}", httpStatus = resp.code)
         }
     }
 
     suspend fun refreshToken(credentials: TraktClientCredentials, refreshToken: String): TraktToken = parseToken(
-        parseObject(
-            executeJson(
-                baseUrl = authBaseUrl,
-                method = "POST",
-                path = "/oauth/token",
-                credentials = credentials,
-                accessToken = null,
-                payload = buildJsonObject {
-                    put("refresh_token", JsonPrimitive(refreshToken))
-                    put("client_id", JsonPrimitive(credentials.clientId))
-                    put("client_secret", JsonPrimitive(credentials.clientSecret))
-                    put("grant_type", JsonPrimitive("refresh_token"))
-                },
-            ).body,
-        ),
+        parseObject(executeJson(authBaseUrl, "POST", "/oauth/token", credentials, null, buildJsonObject {
+            put("refresh_token", JsonPrimitive(refreshToken)); put("client_id", JsonPrimitive(credentials.clientId))
+            put("client_secret", JsonPrimitive(credentials.clientSecret)); put("grant_type", JsonPrimitive("refresh_token"))
+        }).body),
     )
 
     suspend fun fetchRatings(clientId: String, type: String, imdbId: String): TraktRating? {
         val cleanClientId = clientId.trim().ifEmpty { return null }
         val cleanId = imdbId.trim().takeIf { IMDB_ID_REGEX.matches(it) } ?: return null
-        val segment = when (type.trim().lowercase()) {
-            "movie" -> "movies"
-            "series", "show" -> "shows"
-            else -> return null
-        }
-        val request = Request.Builder()
-            .url("${apiBaseUrl.trimEnd('/')}/$segment/$cleanId/ratings")
-            .header("content-type", "application/json")
-            .header("trakt-api-version", TRAKT_API_VERSION)
-            .header("trakt-api-key", cleanClientId)
-            .get()
-            .build()
+        val segment = when (type.trim().lowercase()) { "movie" -> "movies"; "series", "show" -> "shows"; else -> return null }
+        val request = Request.Builder().url("${apiBaseUrl.trimEnd('/')}/$segment/$cleanId/ratings")
+            .header("content-type", "application/json").header("trakt-api-version", TRAKT_API_VERSION).header("trakt-api-key", cleanClientId).get().build()
         val resp = httpClient.executeBlocking(request, { TraktApiException("network_error", cause = it) }) { res ->
             if (res.code == 404) return@executeBlocking null
-            if (!res.isSuccessful) {
-                throw TraktApiException("http_${res.code}", res.code, serverDateEpochMs = res.headers.getDate("Date")?.time)
-            }
+            if (!res.isSuccessful) throw TraktApiException("http_${res.code}", res.code, serverDateEpochMs = res.headers.getDate("Date")?.time)
             res.body?.string().orEmpty()
         } ?: return null
-        val obj = parseObject(resp)
-        val rating = obj.double("rating") ?: return null
-        val votes = obj.int("votes") ?: return null
-        if (!rating.isFinite() || rating <= 0.0 || rating > 10.0 || votes <= 0) return null
-        return TraktRating(rating = rating, votes = votes)
+        val obj = parseObject(resp); val rating = obj.double("rating") ?: return null; val votes = obj.int("votes") ?: return null
+        return if (!rating.isFinite() || rating <= 0.0 || rating > 10.0 || votes <= 0) null else TraktRating(rating, votes)
     }
 
-    suspend fun scrobble(
-        credentials: TraktClientCredentials,
-        accessToken: String,
-        request: TraktScrobbleRequest,
-    ): TraktScrobbleResult {
+    suspend fun scrobble(credentials: TraktClientCredentials, accessToken: String, request: TraktScrobbleRequest): TraktScrobbleResult {
         val endpoint = when (request.action) {
-            TraktScrobbleAction.START -> "/scrobble/start"
-            TraktScrobbleAction.PAUSE -> "/scrobble/pause"
-            TraktScrobbleAction.STOP -> "/scrobble/stop"
+            TraktScrobbleAction.START -> "/scrobble/start"; TraktScrobbleAction.PAUSE -> "/scrobble/pause"; TraktScrobbleAction.STOP -> "/scrobble/stop"
         }
-        val httpReq = buildRequest(apiBaseUrl, "POST", endpoint, credentials, accessToken, buildScrobblePayload(request))
-        return httpClient.executeBlocking(httpReq, { TraktApiException("network_error", cause = it) }) { res ->
+        val session = currentCoroutineContext()[TraktSessionContext]?.session
+        val httpReq = buildRequest(apiBaseUrl, "POST", endpoint, credentials, accessToken, buildScrobblePayload(request), session)
+        return httpClient.executeBlocking(httpReq, { if (it is TraktSessionInvalidatedException) it else TraktApiException("network_error", cause = it) }) { res ->
             val serverDate = res.headers.getDate("Date")?.time
-            if (!res.isSuccessful && res.code != 409) {
-                throw TraktApiException("http_${res.code}", res.code, serverDateEpochMs = serverDate)
-            }
+            if (!res.isSuccessful && res.code != 409) throw TraktApiException("http_${res.code}", res.code, serverDateEpochMs = serverDate)
             if (res.code == 409) {
-                val conflictObj = runCatching { res.body?.string()?.let(::parseObject) }.getOrNull()
-                return@executeBlocking TraktScrobbleResult(
-                    action = "scrobble",
-                    progressPercent = request.progressPercent,
-                    historyEntryRecorded = true,
-                    alreadyRecorded = true,
-                    historyId = null,
-                    conflictWatchedAtEpochMs = conflictObj?.str("watched_at")?.let(::parseIsoEpochMs),
-                    conflictExpiresAtEpochMs = conflictObj?.str("expires_at")?.let(::parseIsoEpochMs),
-                    serverDateEpochMs = serverDate,
-                )
+                val c = runCatching { res.body?.string()?.let(::parseObject) }.getOrNull()
+                return@executeBlocking TraktScrobbleResult("scrobble", request.progressPercent, true, true, null, c?.str("watched_at")?.let(::parseIsoEpochMs), c?.str("expires_at")?.let(::parseIsoEpochMs), serverDate)
             }
-            val raw = try {
-                res.body?.string().orEmpty()
-            } catch (e: IOException) {
-                throw TraktApiException("network_error", res.code, e, serverDate)
-            }
-            val obj = try {
-                parseObject(raw)
-            } catch (e: TraktApiException) {
-                throw TraktApiException(e.errorCode, res.code, e, serverDate)
-            }
+            val raw = try { res.body?.string().orEmpty() } catch (e: IOException) { throw TraktApiException("network_error", res.code, e, serverDate) }
+            val obj = try { parseObject(raw) } catch (e: TraktApiException) { throw TraktApiException(e.errorCode, res.code, e, serverDate) }
             val actionStr = obj.str("action") ?: request.action.name.lowercase()
-            TraktScrobbleResult(
-                action = actionStr,
-                progressPercent = obj.double("progress") ?: request.progressPercent,
-                historyEntryRecorded = actionStr.equals("scrobble", true) || request.completesHistoryEntry,
-                alreadyRecorded = false,
-                historyId = obj.long("id"),
-                serverDateEpochMs = serverDate,
-            )
+            TraktScrobbleResult(actionStr, obj.double("progress") ?: request.progressPercent, actionStr.equals("scrobble", true) || request.completesHistoryEntry, false, obj.long("id"), serverDateEpochMs = serverDate)
         }
     }
 
     suspend fun getAccountSlug(credentials: TraktClientCredentials, accessToken: String): String {
-        val user = parseObject(executeJson(apiBaseUrl, "GET", "/users/settings", credentials, accessToken, null).body).obj("user")
+        val user = parseObject(executeJson(apiBaseUrl, "GET", "/users/settings", credentials, accessToken, null, bypassSessionGuard = true).body).obj("user")
         return user?.obj("ids")?.str("slug") ?: user?.str("username") ?: throw TraktApiException("missing_user_slug")
     }
 
@@ -323,13 +289,21 @@ class TraktClient(
         credentials: TraktClientCredentials,
         accessToken: String?,
         payload: JsonObject?,
+        session: TraktRequestSession? = null,
+        bypassSessionGuard: Boolean = false,
     ): Request = Request.Builder()
         .url("${baseUrl.trimEnd('/')}$path")
         .header("content-type", "application/json")
         .header("trakt-api-version", TRAKT_API_VERSION)
         .header("trakt-api-key", credentials.clientId)
         .apply {
-            if (!accessToken.isNullOrBlank()) header("authorization", "Bearer $accessToken")
+            if (!accessToken.isNullOrBlank()) {
+                when {
+                    session != null -> tag(TraktRequestSession::class.java, session)
+                    requireSessionContext && !bypassSessionGuard -> throw TraktSessionInvalidatedException("missing_trakt_session_context")
+                    else -> header("authorization", "Bearer $accessToken")
+                }
+            }
             when (method) {
                 "GET" -> get()
                 "POST" -> post(oneShotJsonBody(json.encodeToString(JsonObject.serializer(), payload ?: buildJsonObject {})))
@@ -344,9 +318,11 @@ class TraktClient(
         credentials: TraktClientCredentials,
         accessToken: String?,
         payload: JsonObject?,
+        bypassSessionGuard: Boolean = false,
     ): HttpTextResponse {
-        val req = buildRequest(baseUrl, method, path, credentials, accessToken, payload)
-        return httpClient.executeBlocking(req, { TraktApiException("network_error", cause = it) }) { res ->
+        val session = if (bypassSessionGuard) null else currentCoroutineContext()[TraktSessionContext]?.session
+        val req = buildRequest(baseUrl, method, path, credentials, accessToken, payload, session, bypassSessionGuard)
+        return httpClient.executeBlocking(req, { if (it is TraktSessionInvalidatedException) it else TraktApiException("network_error", cause = it) }) { res ->
             if (!res.isSuccessful) {
                 throw TraktApiException("http_${res.code}", res.code, serverDateEpochMs = res.headers.getDate("Date")?.time)
             }
@@ -364,13 +340,8 @@ class TraktClient(
         createdAtEpochSec = obj.long("created_at") ?: Instant.now().epochSecond,
     )
 
-    private fun parseIds(obj: JsonObject?): TraktMediaIds = TraktMediaIds(
-        imdb = obj?.str("imdb"),
-        trakt = obj?.long("trakt"),
-        tmdb = obj?.long("tmdb"),
-        tvdb = obj?.long("tvdb"),
-        slug = obj?.str("slug"),
-    )
+    private fun parseIds(obj: JsonObject?): TraktMediaIds =
+        TraktMediaIds(obj?.str("imdb"), obj?.long("trakt"), obj?.long("tmdb"), obj?.long("tvdb"), obj?.str("slug"))
 
     private fun parseMediaEnvelope(obj: JsonObject): Triple<String, JsonObject, TraktMediaIds>? {
         val (stremioType, media) = when (obj.str("type")) {
@@ -378,60 +349,31 @@ class TraktClient(
             "show" -> "series" to obj.obj("show")
             else -> return null
         }
-        val m = media ?: return null
-        return Triple(stremioType, m, parseIds(m.obj("ids")))
+        return media?.let { Triple(stremioType, it, parseIds(it.obj("ids"))) }
     }
 
-    private fun parseWatchlistItem(obj: JsonObject): WatchlistItem? {
-        val (stremioType, media, ids) = parseMediaEnvelope(obj) ?: return null
-        val contentId = ids.primaryContentId()
-        return WatchlistItem(
-            id = contentId,
-            type = stremioType,
-            title = media.str("title") ?: contentId,
-            year = media.int("year"),
-            ids = ids,
-            listedAtEpochMs = obj.str("listed_at")?.let(::parseIsoEpochMs) ?: 0L,
-            source = WatchlistSource.TRAKT,
-        )
+    private fun parseWatchlistItem(obj: JsonObject): WatchlistItem? = parseMediaEnvelope(obj)?.let { (type, media, ids) ->
+        val id = ids.primaryContentId()
+        WatchlistItem(id, type, media.str("title") ?: id, media.int("year"), ids = ids, listedAtEpochMs = obj.str("listed_at")?.let(::parseIsoEpochMs) ?: 0L, source = WatchlistSource.TRAKT)
     }
 
     private fun parsePersonalList(obj: JsonObject): PersonalList? {
         val ids = obj.obj("ids") ?: return null
-        val traktId = ids.long("trakt")?.toString() ?: ids.str("slug") ?: return null
-        val slug = ids.str("slug") ?: traktId
-        return PersonalList(
-            id = traktId,
-            slug = slug,
-            name = obj.str("name") ?: slug,
-            description = obj.str("description"),
-            itemCount = obj.int("item_count") ?: 0,
-            updatedAtEpochMs = obj.str("updated_at")?.let(::parseIsoEpochMs) ?: 0L,
-        )
+        val id = ids.long("trakt")?.toString() ?: ids.str("slug") ?: return null
+        val slug = ids.str("slug") ?: id
+        return PersonalList(id, slug, obj.str("name") ?: slug, obj.str("description"), obj.int("item_count") ?: 0, obj.str("updated_at")?.let(::parseIsoEpochMs) ?: 0L)
     }
 
-    private fun parsePersonalListItem(listId: String, obj: JsonObject): PersonalListItem? {
-        val (stremioType, media, ids) = parseMediaEnvelope(obj) ?: return null
-        val contentId = ids.primaryContentId()
-        return PersonalListItem(
-            listId = listId,
-            rank = obj.int("rank") ?: 0,
-            id = contentId,
-            type = stremioType,
-            title = media.str("title") ?: contentId,
-            year = media.int("year"),
-            ids = ids,
-            listedAtEpochMs = obj.str("listed_at")?.let(::parseIsoEpochMs) ?: 0L,
-        )
+    private fun parsePersonalListItem(listId: String, obj: JsonObject): PersonalListItem? = parseMediaEnvelope(obj)?.let { (type, media, ids) ->
+        val id = ids.primaryContentId()
+        PersonalListItem(listId, obj.int("rank") ?: 0, id, type, media.str("title") ?: id, media.int("year"), ids = ids, listedAtEpochMs = obj.str("listed_at")?.let(::parseIsoEpochMs) ?: 0L)
     }
 
     private fun parseHistoryEntry(obj: JsonObject): TraktHistoryEntry? {
         val historyId = obj.long("id") ?: return null
         val watchedAt = obj.str("watched_at")?.let(::parseIsoEpochMs) ?: 0L
         return when (obj.str("type")) {
-            "movie" -> obj.obj("movie")?.let {
-                TraktHistoryEntry(historyId, watchedAt, TraktMediaType.MOVIE, parseIds(it.obj("ids")))
-            }
+            "movie" -> obj.obj("movie")?.let { TraktHistoryEntry(historyId, watchedAt, TraktMediaType.MOVIE, parseIds(it.obj("ids"))) }
             "episode" -> obj.obj("show")?.let { show ->
                 val ep = obj.obj("episode")
                 TraktHistoryEntry(historyId, watchedAt, TraktMediaType.EPISODE, parseIds(show.obj("ids")), ep?.int("season"), ep?.int("number"))
@@ -441,20 +383,8 @@ class TraktClient(
     }
 
     private fun parseSyncCounts(obj: JsonObject): TraktSyncCounts {
-        val added = obj.obj("added")
-        val existing = obj.obj("existing")
-        val deleted = obj.obj("deleted")
-        val notFound = obj.obj("not_found")
-        return TraktSyncCounts(
-            addedMovies = added?.int("movies") ?: 0,
-            addedShows = added?.int("shows") ?: 0,
-            existingMovies = existing?.int("movies") ?: 0,
-            existingShows = existing?.int("shows") ?: 0,
-            deletedMovies = deleted?.int("movies") ?: 0,
-            deletedShows = deleted?.int("shows") ?: 0,
-            notFoundMovies = notFound?.arr("movies")?.size ?: 0,
-            notFoundShows = notFound?.arr("shows")?.size ?: 0,
-        )
+        val a = obj.obj("added"); val e = obj.obj("existing"); val d = obj.obj("deleted"); val n = obj.obj("not_found")
+        return TraktSyncCounts(a?.int("movies") ?: 0, a?.int("shows") ?: 0, e?.int("movies") ?: 0, e?.int("shows") ?: 0, d?.int("movies") ?: 0, d?.int("shows") ?: 0, n?.arr("movies")?.size ?: 0, n?.arr("shows")?.size ?: 0)
     }
 
     companion object {

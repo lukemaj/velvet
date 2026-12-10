@@ -33,7 +33,7 @@ class DefaultVelvetDataClient private constructor(
     private val credentialsStore: SecureCredentialsStore,
     private val addonClient: StremioAddonClient,
     private val accountClient: StremioAccountClient,
-    private val traktClient: TraktClient,
+    rawTraktClient: TraktClient,
     private val mdbListClient: MdbListClient,
     private val remoteServerClient: RemoteStreamingServerClient,
     private val defaultTraktClientId: String = "",
@@ -46,6 +46,7 @@ class DefaultVelvetDataClient private constructor(
 ) : VelvetDataClient {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val traktClient: TraktClient = rawTraktClient.withSessionGuard(::resolveLiveTraktToken)
     private data class ActorCommand(val execute: suspend () -> Unit, val cancelWith: (Throwable) -> Unit)
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -93,7 +94,7 @@ class DefaultVelvetDataClient private constructor(
     private val libraryLocks = ConcurrentHashMap<String, Mutex>()
     private val rowWaiters = mutableMapOf<Long, RowWaiter>()
     private data class WatchlistKeyOutcome(val rowId: Long, val result: TraktMutationSendResult)
-    private val lastWatchlistOutcomes = mutableMapOf<Pair<String, String>, WatchlistKeyOutcome>()
+    private val lastWatchlistOutcomes = LinkedHashMap<Pair<String, String>, WatchlistKeyOutcome>()
     private var inFlightTraktRefresh: Pair<TraktSessionKey, CompletableDeferred<TraktRefreshOutcome>>? = null
     private val accountRevision = MutableStateFlow(0L)
     private val traktRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, TraktRating>>()
@@ -687,13 +688,28 @@ class DefaultVelvetDataClient private constructor(
     private fun recordWatchlistOutcomeInActor(scope: String, dedupeKey: String, rowId: Long, result: TraktMutationSendResult) {
         val k = scope to dedupeKey
         val prev = lastWatchlistOutcomes[k]
-        if (prev == null || rowId >= prev.rowId) lastWatchlistOutcomes[k] = WatchlistKeyOutcome(rowId, result)
+        if (prev == null || rowId >= prev.rowId) {
+            lastWatchlistOutcomes.remove(k)
+            if (lastWatchlistOutcomes.size >= 1024) lastWatchlistOutcomes.remove(lastWatchlistOutcomes.keys.first())
+            lastWatchlistOutcomes[k] = WatchlistKeyOutcome(rowId, result)
+        }
     }
 
-    private suspend fun isTraktSessionActive(expectedKey: TraktSessionKey): Boolean = runActor {
-        val live = readTraktSessionInActor()
-        live is TraktSessionState.Connected && live.key == expectedKey
+    /** Lock-free live-session lookup invoked by [TraktSessionInterceptor] right before every authenticated Trakt HTTP dispatch. */
+    private fun resolveLiveTraktToken(expectedSessionId: String): String? {
+        val sep = expectedSessionId.indexOf(':')
+        if (sep <= 0) return null
+        val expectedGen = expectedSessionId.substring(0, sep).toLongOrNull() ?: return null
+        val expectedSlug = expectedSessionId.substring(sep + 1)
+        if (traktSessionGen != expectedGen) return null
+        val slug = (credentialsStore.readTraktAccountIdResult() as? SecretReadResult.Present)?.value ?: return null
+        if (slug != expectedSlug) return null
+        val token = (credentialsStore.readTraktTokenResult() as? SecretReadResult.Present)?.value?.accessToken?.takeIf { it.isNotBlank() } ?: return null
+        return if (traktSessionGen == expectedGen) token else null
     }
+
+    private suspend fun <T> withTraktSession(session: TraktSessionState.Connected, block: suspend () -> T): T =
+        withContext(TraktSessionContext(TraktRequestSession("${session.key.generation}:${session.accountSlug}", session.token.accessToken))) { block() }
 
     private suspend fun latestWatchlistRowInActor(scope: String, dedupeKey: String): OfflineMutationEntity? =
         database.offlineMutationDao().findLatestForDedupeKey(scope, OfflineMutationTypes.TRAKT_WATCHLIST_TYPES, dedupeKey)
@@ -820,10 +836,9 @@ class DefaultVelvetDataClient private constructor(
         val ready = validTrakt!!
 
         return try {
-            val counts = if (active.mutation.add) {
-                traktClient.addToWatchlist(ready.credentials, ready.token.accessToken, active.mutation)
-            } else {
-                traktClient.removeFromWatchlist(ready.credentials, ready.token.accessToken, active.mutation)
+            val counts = withTraktSession(ready) {
+                if (active.mutation.add) traktClient.addToWatchlist(ready.credentials, ready.token.accessToken, active.mutation)
+                else traktClient.removeFromWatchlist(ready.credentials, ready.token.accessToken, active.mutation)
             }
             val unmatched = isTraktMutationUnmatched(active.mutation.add, counts)
             runActorNonCancellable {
@@ -852,6 +867,9 @@ class DefaultVelvetDataClient private constructor(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: TraktSessionInvalidatedException) {
+            runActorNonCancellable { completeRowWaiterInActor(active.row.id, TraktMutationSendResult.SESSION_CHANGED) }
+            TraktMutationSendResult.SESSION_CHANGED
         } catch (e: TraktApiException) {
             runActorNonCancellable { recordWatchlistSendErrorInActor(active.session.key, active.row.id, dedupeKey, active.mutation, terminalTraktRejectionReason(e), e.errorCode) }
         } catch (_: Exception) {
@@ -1753,12 +1771,21 @@ class DefaultVelvetDataClient private constructor(
                 // Derive result structurally from queue state + recorded per-key outcome: Synced ONLY when
                 // the server confirmed the latest intent; QueuedOffline while pending; exact failure on rejection/drop.
                 val sendRes = queueMutex.withLock {
-                    val raw = if (waiter != null && waiter.deferred.isCompleted) {
+                    var raw = if (waiter != null && waiter.deferred.isCompleted) {
                         waiter.deferred.await()
                     } else {
                         drainWatchlistLocked(trakt.key, upToRowId = targetRowId)
                             ?: if (waiter != null && waiter.deferred.isCompleted) waiter.deferred.await()
                             else TraktMutationSendResult.ALREADY_HANDLED
+                    }
+                    if (raw == TraktMutationSendResult.ALREADY_HANDLED) {
+                        val replacement = runActorNonCancellable {
+                            val live = readTraktSessionInActor()
+                            if (live is TraktSessionState.Connected && live.key == trakt.key) latestWatchlistRowInActor(trakt.accountScope, key.storageKey) else null
+                        }
+                        if (replacement != null && replacement.id > targetRowId) {
+                            raw = drainWatchlistLocked(trakt.key, upToRowId = replacement.id) ?: TraktMutationSendResult.ALREADY_HANDLED
+                        }
                     }
                     runActorNonCancellable {
                         val live = readTraktSessionInActor()
@@ -1901,25 +1928,31 @@ class DefaultVelvetDataClient private constructor(
             }
             val startTrakt = snap.trakt as? TraktSessionState.Connected ?: return WatchlistSyncOutcome(0, 0)
             val validTrakt = requireValidTraktSession(startTrakt.key) ?: return WatchlistSyncOutcome(0, 0)
+            data class SyncPayload(val fp: String?, val wl: List<WatchlistItem>, val lists: List<PersonalList>, val items: Map<String, List<PersonalListItem>>, val skipped: WatchlistSyncOutcome? = null)
             val creds = validTrakt.credentials; val token = validTrakt.token.accessToken
-
-            val activities = try { traktClient.getLastActivities(creds, token) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-            if (!isTraktSessionActive(startTrakt.key)) return WatchlistSyncOutcome(0, 0)
-            val fp = activities?.let { listOf(it.moviesWatchlistedAtIso.orEmpty(), it.showsWatchlistedAtIso.orEmpty(), it.listsUpdatedAtIso.orEmpty()).joinToString("|") }
-            if (!forceRefresh && fp != null && fp == snap.savedFp) {
-                return runActor {
-                    if (readTraktSessionInActor().key != startTrakt.key) WatchlistSyncOutcome(0, 0)
-                    else WatchlistSyncOutcome(database.watchlistDao().getAll().size, database.personalListDao().getLists().size, skippedUnchangedByLastActivities = true)
+            val payload = try {
+                withTraktSession(validTrakt) {
+                    val activities = try { traktClient.getLastActivities(creds, token) } catch (e: CancellationException) { throw e } catch (e: TraktSessionInvalidatedException) { throw e } catch (_: Exception) { null }
+                    val activityFp = activities?.let { listOf(it.moviesWatchlistedAtIso.orEmpty(), it.showsWatchlistedAtIso.orEmpty(), it.listsUpdatedAtIso.orEmpty()).joinToString("|") }
+                    if (!forceRefresh && activityFp != null && activityFp == snap.savedFp) {
+                        val skipped = runActor {
+                            if (readTraktSessionInActor().key != startTrakt.key) WatchlistSyncOutcome(0, 0)
+                            else WatchlistSyncOutcome(database.watchlistDao().getAll().size, database.personalListDao().getLists().size, skippedUnchangedByLastActivities = true)
+                        }
+                        return@withTraktSession SyncPayload(activityFp, emptyList(), emptyList(), emptyMap(), skipped)
+                    }
+                    val wl = traktClient.getWatchlist(creds, token)
+                    val lists = traktClient.getPersonalLists(creds, token)
+                    val listItems = lists.associate { list ->
+                        list.id to try { traktClient.getPersonalListItems(creds, token, list.id) } catch (e: CancellationException) { throw e } catch (e: TraktSessionInvalidatedException) { throw e } catch (_: Exception) { emptyList() }
+                    }
+                    SyncPayload(activityFp, wl, lists, listItems)
                 }
+            } catch (_: TraktSessionInvalidatedException) {
+                return WatchlistSyncOutcome(0, 0)
             }
-            val traktWatchlist = traktClient.getWatchlist(creds, token)
-            if (!isTraktSessionActive(startTrakt.key)) return WatchlistSyncOutcome(0, 0)
-            val remoteLists = traktClient.getPersonalLists(creds, token)
-            val remoteListItems = LinkedHashMap<String, List<PersonalListItem>>(remoteLists.size)
-            for (list in remoteLists) {
-                if (!isTraktSessionActive(startTrakt.key)) return WatchlistSyncOutcome(0, 0)
-                remoteListItems[list.id] = try { traktClient.getPersonalListItems(creds, token, list.id) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
-            }
+            payload.skipped?.let { return it }
+            val fp = payload.fp; val traktWatchlist = payload.wl; val remoteLists = payload.lists; val remoteListItems = payload.items
 
             data class SyncCommit(val itemCount: Int, val listsCount: Int, val stremio: StremioSessionState, val removals: List<Triple<String, Long, String>>)
             val committed = runActor {
@@ -2023,9 +2056,11 @@ class DefaultVelvetDataClient private constructor(
                 }
                 if (abortReason != null) return ScrobbleExecutionResult.Skipped(abortReason)
                 return try {
-                    ScrobbleExecutionResult.Sent(traktClient.scrobble(valid!!.credentials, valid.token.accessToken, request))
+                    withTraktSession(valid!!) { ScrobbleExecutionResult.Sent(traktClient.scrobble(valid.credentials, valid.token.accessToken, request)) }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (_: TraktSessionInvalidatedException) {
+                    ScrobbleExecutionResult.Skipped("trakt_session_changed")
                 } catch (e: Exception) {
                     ScrobbleExecutionResult.Skipped((e as? TraktApiException)?.errorCode ?: "trakt_scrobble_network_error")
                 }
@@ -2188,38 +2223,38 @@ class DefaultVelvetDataClient private constructor(
                 checkDispatch()?.let { return it }
                 if (valid == null) return ScrobbleExecutionResult.QueuedOffline(playId)
                 val creds = valid.credentials; val accessToken = valid.token.accessToken
-
+                return withTraktSession(valid) {
                 // Step 1: Prior-attempt reconciliation before re-POSTing.
                 if (plan.priorExists) {
                     if (plan.attempt.unresolvedConflict) {
-                        if (plan.attempt.conflictParked) return ScrobbleExecutionResult.Skipped("scrobble_conflict_parked")
+                        if (plan.attempt.conflictParked) return@withTraktSession ScrobbleExecutionResult.Skipped("scrobble_conflict_parked")
                         val cAt = plan.attempt.conflictWatchedAtEpochMs
                         val expired = clockMs() >= (plan.attempt.conflictExpiresAtEpochMs ?: (plan.attempt.originalAttemptEpochMs + DEFAULT_CONFLICT_PARK_DURATION_MS))
                         if (cAt == null) {
-                            if (expired) { parkConflictInActor(plan.session.key, plan.rowId, plan.attempt); return ScrobbleExecutionResult.Skipped("scrobble_conflict_parked") }
-                            return ScrobbleExecutionResult.QueuedOffline(playId)
+                            if (expired) { parkConflictInActor(plan.session.key, plan.rowId, plan.attempt); return@withTraktSession ScrobbleExecutionResult.Skipped("scrobble_conflict_parked") }
+                            return@withTraktSession ScrobbleExecutionResult.QueuedOffline(playId)
                         }
                         val exact = findExactConflictMatches(creds, accessToken, request, cAt)
                         if (exact.size == 1) {
                             val (claimed, abort) = claimHistory(exact)
-                            if (abort != null) return abort
-                            if (claimed != null) return ScrobbleExecutionResult.Sent(TraktScrobbleResult("scrobble", request.progressPercent, true, true, claimed.historyId))
-                            if (!expired) return ScrobbleExecutionResult.QueuedOffline(playId)
+                            if (abort != null) return@withTraktSession abort
+                            if (claimed != null) return@withTraktSession ScrobbleExecutionResult.Sent(TraktScrobbleResult("scrobble", request.progressPercent, true, true, claimed.historyId))
+                            if (!expired) return@withTraktSession ScrobbleExecutionResult.QueuedOffline(playId)
                         } else {
-                            checkDispatch()?.let { return it }
-                            if (expired) { parkConflictInActor(plan.session.key, plan.rowId, plan.attempt); return ScrobbleExecutionResult.Skipped("scrobble_conflict_parked") }
-                            return ScrobbleExecutionResult.QueuedOffline(playId)
+                            checkDispatch()?.let { return@withTraktSession it }
+                            if (expired) { parkConflictInActor(plan.session.key, plan.rowId, plan.attempt); return@withTraktSession ScrobbleExecutionResult.Skipped("scrobble_conflict_parked") }
+                            return@withTraktSession ScrobbleExecutionResult.QueuedOffline(playId)
                         }
                     } else {
                         val lower = plan.attempt.historyLowerBoundMs()
                         val candidates = if (lower == null) emptyList() else {
                             val off = plan.attempt.serverClockOffsetMs()
-                            findMatchingHistoryCandidates(plan.session.key, creds, accessToken, request, plan.attempt.allAttemptTimestamps().map { it + off }, lower)
+                            findMatchingHistoryCandidates(creds, accessToken, request, plan.attempt.allAttemptTimestamps().map { it + off }, lower)
                         }
                         if (candidates.isNotEmpty()) {
                             val (claimed, abort) = claimHistory(candidates)
-                            if (abort != null) return abort
-                            if (claimed != null) return ScrobbleExecutionResult.Sent(TraktScrobbleResult("scrobble", request.progressPercent, true, true, claimed.historyId))
+                            if (abort != null) return@withTraktSession abort
+                            if (claimed != null) return@withTraktSession ScrobbleExecutionResult.Sent(TraktScrobbleResult("scrobble", request.progressPercent, true, true, claimed.historyId))
                         }
                     }
                 }
@@ -2231,7 +2266,7 @@ class DefaultVelvetDataClient private constructor(
                     firstSendDeviceMs = plan.attempt.firstSendDeviceMs ?: sendTimeMs,
                     unresolvedConflict = false, conflictWatchedAtEpochMs = null, conflictExpiresAtEpochMs = null, conflictParked = false,
                 )
-                checkDispatch(persist = updatedAttempt)?.let { return it }
+                checkDispatch(persist = updatedAttempt)?.let { return@withTraktSession it }
 
                 // Step 3: POST /scrobble/stop using bound session credentials.
                 postSentAtMs = sendTimeMs
@@ -2258,16 +2293,16 @@ class DefaultVelvetDataClient private constructor(
                             }
                         }
                     }
-                    if (postConflictAbort != null) return postConflictAbort
+                    if (postConflictAbort != null) return@withTraktSession postConflictAbort
                     if (cAt != null) {
                         val exact = findExactConflictMatches(creds, accessToken, request, cAt)
                         if (exact.size == 1) {
                             val (claimed, abort) = claimHistory(exact)
-                            if (abort != null) return abort
-                            if (claimed != null) return ScrobbleExecutionResult.Sent(result.copy(historyId = claimed.historyId))
+                            if (abort != null) return@withTraktSession abort
+                            if (claimed != null) return@withTraktSession ScrobbleExecutionResult.Sent(result.copy(historyId = claimed.historyId))
                         }
                     }
-                    return ScrobbleExecutionResult.QueuedOffline(playId)
+                    return@withTraktSession ScrobbleExecutionResult.QueuedOffline(playId)
                 }
 
                 // Step 5: Normal 2xx completion (verify live session before applying).
@@ -2282,9 +2317,12 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                 }
-                return ScrobbleExecutionResult.Sent(result)
+                ScrobbleExecutionResult.Sent(result)
+                }
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: TraktSessionInvalidatedException) {
+                return ScrobbleExecutionResult.Skipped("account_scope_mismatch")
             } catch (e: Exception) {
                 val errorCode = (e as? TraktApiException)?.errorCode ?: "trakt_scrobble_network_error"
                 runActorNonCancellable {
@@ -2323,7 +2361,6 @@ class DefaultVelvetDataClient private constructor(
                 .distinctBy { it.historyId }.filter { matchesHistoryEntry(request, it) && it.watchedAtEpochMs == conflictWatchedAt }
 
         private suspend fun findMatchingHistoryCandidates(
-            expectedKey: TraktSessionKey,
             creds: TraktClientCredentials,
             accessToken: String,
             request: TraktScrobbleRequest,
@@ -2342,7 +2379,6 @@ class DefaultVelvetDataClient private constructor(
             windows.add(curStart to curEnd)
             val all = mutableListOf<TraktHistoryEntry>()
             for ((ws, we) in windows) {
-                if (!isTraktSessionActive(expectedKey)) return emptyList()
                 if (we >= lowerBoundMs) all.addAll(traktClient.getHistory(creds, accessToken, request.mediaType, request.ids, maxOf(ws, lowerBoundMs), we, 100))
             }
             return all.distinctBy { it.historyId }
