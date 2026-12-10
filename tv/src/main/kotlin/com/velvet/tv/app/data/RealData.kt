@@ -803,7 +803,15 @@ class RealData(
                     if (pending != null || updateOwner != current) return@synchronized
                     val existing = metas[titleId]
                     if (existing != null) {
-                        val merged = existing.mergeLanguageMetadata(updated)
+                        val merged = if (update.authoritativeRefresh) {
+                            updated.copy(
+                                traktRating = updated.traktRating ?: existing.traktRating,
+                                traktVotes = updated.traktVotes ?: existing.traktVotes,
+                                mdbListRatings = updated.mdbListRatings ?: existing.mdbListRatings,
+                            )
+                        } else {
+                            existing.mergeLanguageMetadata(updated)
+                        }
                         if (merged != existing) {
                             metas[titleId] = merged
                             changed = true

@@ -893,13 +893,13 @@ class RatingsCacheTest {
             installMetaAddon()
             creds.saveStremioSession("auth_ep_refresh", com.velvet.core.model.StremioUser(id = "user-ep"))
 
-            // Cached series meta has no episode list and no language (playback started in English).
+            // Cached series meta has no episode list and stale explicit "en" (playback started in English).
             val cachedSeries = MetaItem(
                 id = "tt9999060",
                 type = "series",
                 name = "Episode Refresh Fixture",
                 videos = emptyList(),
-                originalLanguage = null,
+                originalLanguage = "en",
                 countryLanguage = null,
                 countryMetadataPresent = false,
             )
@@ -912,7 +912,7 @@ class RatingsCacheTest {
                     fetchedAtMs = clock.get(),
                 ),
             )
-            // Primary addon refresh returns episode list AND explicit Japanese original language.
+            // Primary addon refresh returns episode list AND corrected explicit Japanese original language.
             addonServer.enqueue(
                 MockResponse().setBody(
                     """{"meta":{"id":"tt9999060","type":"series","name":"Episode Refresh Fixture","language":"Japanese","videos":[{"id":"tt9999060:1:1","season":1,"episode":1},{"id":"tt9999060:1:2","season":1,"episode":2}]}}""",
@@ -940,7 +940,8 @@ class RatingsCacheTest {
 
                 val update = withTimeout(5_000L) { emittedUpdate.await() }
                 assertEquals("user-ep", update.accountUserId)
-                assertEquals("Episode-list primary refresh must emit explicit ja to observers", "ja", update.item.originalLanguage)
+                assertEquals("Episode-list primary refresh must emit corrected explicit ja to observers", "ja", update.item.originalLanguage)
+                assertEquals("Episode-list primary refresh must be marked authoritativeRefresh", true, update.authoritativeRefresh)
             } finally {
                 collector.cancel()
                 client.closeActor()

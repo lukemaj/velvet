@@ -1363,6 +1363,7 @@ class DefaultVelvetDataClient private constructor(
             val normalizedKey = "${WatchlistKey.normalizeType(type)}|${id.trim()}"
             var stored: MetaItem = fresh
             var languageEvidenceChanged = false
+            var authoritativeRefresh = forceRefresh
             val ok = try {
                 runActor {
                     val current = readStremioSessionInActor()
@@ -1377,6 +1378,7 @@ class DefaultVelvetDataClient private constructor(
                     if (overlappedWithFreshMeta) {
                         stored = latestParsed!!.mergeLanguageMetadata(stored)
                     }
+                    authoritativeRefresh = forceRefresh || (!overlappedWithFreshMeta && latestRow != null)
                     val thisPending = hasPendingLowerPriority && stored.originalLanguage == null
                     val anyPending = stored.originalLanguage == null && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
                     if (stored.languageLookupPending != anyPending) {
@@ -1421,7 +1423,9 @@ class DefaultVelvetDataClient private constructor(
                 throw t
             }
             primaryCommitted.complete(ok)
-            if (ok && languageEvidenceChanged) metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, stored))
+            if (ok && languageEvidenceChanged) {
+                metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, stored, authoritativeRefresh = authoritativeRefresh))
+            }
             reportFresh(ok)
             return@withContext if (ok) stored else null
         }

@@ -841,5 +841,80 @@ class RatingsFreshnessTest {
             fixture.real.data.titles.cachedOriginalLanguageState(seriesTitleId),
         )
         playerState.release()
+
+        // Case 2: Title is ALREADY cached in RealData.metas with explicit "en"; playback starts in English,
+        // and an authoritative refresh corrects explicit language from "en" -> "ja" -> PlayerState switches live.
+        val cachedTitleId = "movie:tt9000001"
+        val fixtureCached = adapter(backgroundScope, dispatcher)
+        fixtureCached.metaTransform = { it.copy(originalLanguage = "en", countryLanguage = null, countryMetadataPresent = false) }
+        fixtureCached.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+        assertEquals("en", fixtureCached.real.data.titles.details(cachedTitleId)?.title?.originalLanguage)
+
+        val cachedItem = coldItem.copy(
+            title = com.velvet.feature.api.Title(cachedTitleId, "Orbital Horizon", com.velvet.feature.api.TitleKind.Movie, originalLanguage = "en"),
+        )
+        val cachedBaseData = fixtureCached.real.data
+        val cachedWrappedData = com.velvet.feature.api.VelvetData(
+            home = cachedBaseData.home,
+            watchState = cachedBaseData.watchState,
+            titles = object : com.velvet.feature.api.TitleRepository by cachedBaseData.titles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): com.velvet.feature.api.PlaybackItem = cachedItem
+            },
+            search = cachedBaseData.search,
+            playback = cachedBaseData.playback,
+            sourcePicks = cachedBaseData.sourcePicks,
+            trackPreferences = cachedBaseData.trackPreferences,
+            trackMemory = cachedBaseData.trackMemory,
+            subtitleOffsets = cachedBaseData.subtitleOffsets,
+            skipSegments = cachedBaseData.skipSegments,
+        )
+        val cachedPlayer = com.velvet.feature.player.PlayerState(
+            titleId = cachedTitleId,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = cachedWrappedData,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = cachedWrappedData.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("en", cachedPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+
+        fixtureCached.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = "ja",
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            "Authoritative refresh correcting cached en -> ja must switch audio live to Japanese",
+            "ja",
+            cachedPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("ja"),
+            fixtureCached.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+        cachedPlayer.release()
     }
 }

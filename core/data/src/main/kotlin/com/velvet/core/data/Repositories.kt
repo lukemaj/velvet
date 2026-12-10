@@ -159,6 +159,7 @@ interface CatalogRepository {
 data class MetaUpdate(
     val accountUserId: String?,
     val item: MetaItem,
+    val authoritativeRefresh: Boolean = false,
 )
 
 interface MetaRepository {
