@@ -54,11 +54,10 @@ dumpsys_incomplete() {
   grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:' <<<"$1"
 }
 
-# For com.velvet.tv, confirm BenchmarkActivity still owns the foreground before touching display, memory, or process state.
+# Confirm the selected benchmark harness activity still owns the foreground before touching display, memory, or process state.
 # Fail closed if adb fails or dumpsys reports a timeout/missing service even when partial mCurrentFocus output was printed.
 bench_owns_foreground() {
-  [[ "$PKG" != "com.velvet.tv" ]] && return 0
-  local raw focus
+  local raw focus expected_re
   if ! raw="$(adb -s "$TV_ADB" shell dumpsys window 2>&1)"; then
     return 1
   fi
@@ -66,7 +65,19 @@ bench_owns_foreground() {
     return 1
   fi
   focus="$(printf '%s\n' "$raw" | tr -d '\r' | LC_ALL=C awk '/mCurrentFocus=/ { if (!found) { print; found=1 } }')"
-  echo "$focus" | grep -qE 'com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
+  if [[ "$ACTIVITY" == "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity" ]]; then
+    expected_re='com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
+  elif [[ "$ACTIVITY" == "${PKG}/com.velvet.tv.MainActivity" ]]; then
+    expected_re="${PKG_REGEX}/(${PKG_REGEX}|com\\.velvet\\.tv)?\\.MainActivity([^[:alnum:]_.\$]|$)"
+  else
+    local esc_act="${ACTIVITY//./\\.}"
+    expected_re="${esc_act}([^[:alnum:]_.\$]|$)"
+  fi
+  echo "$focus" | grep -qE "$expected_re"
+}
+
+is_blank() {
+  [[ -z "${1//[[:space:]]/}" ]]
 }
 
 # Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable, timed out, or adb fails).
@@ -142,13 +153,13 @@ fi
 
 case "$SOURCE_TYPE" in
   direct_http)
-    if [[ -z "${STREAM_URL:-}" ]]; then
+    if is_blank "${STREAM_URL:-}"; then
       echo "ERROR: STREAM_URL is required when SOURCE_TYPE=direct_http." >&2
       exit 2
     fi
     ;;
   remote_torrent)
-    if [[ -z "${INFO_HASH:-}" || -z "${SERVER_URL:-}" ]]; then
+    if is_blank "${INFO_HASH:-}" || is_blank "${SERVER_URL:-}"; then
       echo "ERROR: INFO_HASH and SERVER_URL are required when SOURCE_TYPE=remote_torrent." >&2
       exit 2
     fi
@@ -402,15 +413,11 @@ echo "$SF_SUMMARY"
 echo "MEDIA_METRICS_TAIL:"
 echo "${MEDIA_METRICS_SUMMARY:-}"
 
-if [[ "$PKG" == "com.velvet.tv" ]]; then
-  if [[ "$OWNERSHIP_LOST" -eq 0 ]] && bench_owns_foreground; then
-    adb -s "$TV_ADB" shell am force-stop "$PKG" || true
-  else
-    OWNERSHIP_LOST=1
-    echo "SKIP_FORCE_STOP pkg=${PKG}: BenchmarkActivity is no longer focused; preserving viewer session." >&2
-  fi
-else
+if [[ "$OWNERSHIP_LOST" -eq 0 ]] && bench_owns_foreground; then
   adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+else
+  OWNERSHIP_LOST=1
+  echo "SKIP_FORCE_STOP pkg=${PKG}: benchmark harness is no longer focused; preserving viewer session." >&2
 fi
 
 if [[ -n "${OUT_DIR:-}" ]]; then

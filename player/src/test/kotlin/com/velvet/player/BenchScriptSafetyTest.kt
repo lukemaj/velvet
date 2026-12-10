@@ -962,5 +962,43 @@ class BenchScriptSafetyTest {
         )
         assertEquals(mismatchSrcOut, 2, mismatchSrcCode)
         assertFalse("mismatched SOURCE_TYPE inputs must not invoke adb", File(mismatchSrcTmp, "adb_called.txt").exists())
+
+        // Whitespace-only required source values must be rejected before ADB for both direct_http and remote_torrent.
+        val blankSourceCases = listOf(
+            mapOf("SOURCE_TYPE" to "direct_http", "STREAM_URL" to "   \t  "),
+            mapOf("SOURCE_TYPE" to "remote_torrent", "INFO_HASH" to "   ", "SERVER_URL" to "http://192.0.2.10:11470"),
+            mapOf("SOURCE_TYPE" to "remote_torrent", "INFO_HASH" to "0123456789abcdef0123456789abcdef01234567", "SERVER_URL" to "   "),
+        )
+        for (caseEnv in blankSourceCases) {
+            val (blankCode, blankOut, blankTmp) = runWithFakeAdb(
+                scriptName = "run-bench.sh",
+                fakeAdbScript = recordAdb,
+                env = mapOf("PKG" to "com.velvet.tv", "FIXTURE_ID" to "sample_f") + caseEnv,
+            )
+            assertEquals("blank source value must exit 2: $blankOut", 2, blankCode)
+            assertFalse("blank source value must not invoke adb", File(blankTmp, "adb_called.txt").exists())
+        }
+
+        // Default com.velvet.tv.debug target must also enforce foreground ownership before screencap or force-stop.
+        val outDirDebugTakeover = Files.createTempDirectory("velvet-out-debug-takeover").toFile().also(tempDirs::add)
+        val (debugTakeoverCode, debugTakeoverOut, debugTakeoverTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocus = "com.velvet.tv/com.velvet.tv.app.MainActivity"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv.debug",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirDebugTakeover.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertEquals(debugTakeoverOut, 4, debugTakeoverCode)
+        assertFalse("debug takeover must not invoke screencap", File(debugTakeoverTmp, "screencap_called.txt").exists())
+        assertFalse("debug takeover must not save PNG", File(outDirDebugTakeover, "sample_f_post_window.png").exists())
+        assertFalse("debug takeover must not save telemetry JSON", File(outDirDebugTakeover, "sample_f_telemetry.json").exists())
+        assertFalse("debug takeover must not force-stop", File(debugTakeoverTmp, "post_launch_force_stops.txt").exists())
     }
 }
