@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.15] - 2026-12-10
+
+### Changed
+
+- Prioritize original language in source ranking
+
 ## [0.4.14] - 2026-12-10
 
 ### Changed

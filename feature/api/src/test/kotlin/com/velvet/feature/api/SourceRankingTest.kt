@@ -312,13 +312,25 @@ class SourceRankingTest {
             listOf(4, 3, 2, 1, 0),
             rankedSourceIndices(listOf(rus4k, unmarked4k, bareMulti4k, jpn1080, dualWithJpn1080), runtimeMs = 0L, originalLanguage = "ja"),
         )
-        // Playability gates (min seeders, bitrate cap) still outrank language.
+        // Confirmed original language also outranks the seeder threshold.
         val unsharedJpn = jpn1080.copy(seeders = 2)
         assertEquals(
-            "unshared Japanese torrent still ranks below playable unmarked/other sources",
-            listOf(1, 0, 2),
+            "unshared Japanese torrent ranks above unmarked and dubbed sources",
+            listOf(2, 1, 0),
             rankedSourceIndices(listOf(rus4k, unmarked4k, unsharedJpn), runtimeMs = 0L, originalLanguage = "ja"),
         )
+    }
+
+    @Test
+    fun originalLanguageOutranksBitrateAndPictureWhilePictureOrdersItsTier() {
+        val dub = torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "10 GB").copy(languages = setOf("ru"), seeders = 20)
+        val original1080 = torrent("1080p", "", "AAC 2.0", "70 GB").copy(languages = setOf("ja"), seeders = 20)
+        val original4k = torrent("4K", "", "AAC 2.0", "70 GB").copy(languages = setOf("ja"), seeders = 20)
+        val original4kDv = original4k.copy(dynamicRange = "Dolby Vision")
+        val runtime = 2 * 60 * 60_000L
+
+        assertEquals(listOf(1, 0), rankedSourceIndices(listOf(dub, original1080), runtime, "ja"))
+        assertEquals(listOf(3, 2, 1, 0), rankedSourceIndices(listOf(dub, original1080, original4k, original4kDv), runtime, "ja"))
     }
 
     @Test
