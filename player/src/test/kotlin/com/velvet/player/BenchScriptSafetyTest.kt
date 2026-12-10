@@ -258,6 +258,16 @@ class BenchScriptSafetyTest {
                   adb_error)
                     exit 1
                     ;;
+                  partial_true_then_error)
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: true"
+                    exit 1
+                    ;;
+                  partial_false_then_error)
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: false"
+                    exit 1
+                    ;;
                   unmuted_then_muted)
                     echo "- STREAM_MUSIC:"
                     if [[ -f "${'$'}TEST_TMP/mute_toggled" ]]; then
@@ -602,6 +612,9 @@ class BenchScriptSafetyTest {
             "0123456789abcdef0123456789abcdef01234567",
             "prefix_0123456789abcdef0123456789abcdef01234567",
             "192.0.2.1",
+            "example.local",
+            "nas.home",
+            "localhost",
         )
         for (badId in privateInputs) {
             val (badIdCode, badIdOut, badIdTmp) = runWithFakeAdb(
@@ -689,20 +702,32 @@ class BenchScriptSafetyTest {
         assertTrue("large dumpsys audio with Muted: true must launch playback", File(largeAudioTmp, "launched").isFile)
         assertFalse("already-muted TV must not toggle mute", File(largeAudioTmp, "mute_toggled").exists())
 
-        // Failing adb during dumpsys audio must reach the explicit unreadable error without launching or toggling mute.
-        val (adbAudioErrCode, adbAudioErrOut, adbAudioErrTmp) = runWithFakeAdb(
-            scriptName = "run-bench.sh",
-            fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "adb_error"),
-            env = mapOf(
-                "PKG" to "com.velvet.tv",
-                "FIXTURE_ID" to "sample_f",
-                "SOURCE_TYPE" to "direct_http",
-                "STREAM_URL" to trickyUrl,
-            ),
-        )
-        assertNotEquals("failed adb dumpsys audio must refuse playback", 0, adbAudioErrCode)
-        assertTrue(adbAudioErrOut, adbAudioErrOut.contains("mute state unreadable"))
-        assertFalse("failed adb dumpsys audio must not toggle mute", File(adbAudioErrTmp, "mute_toggled").exists())
-        assertFalse("failed adb dumpsys audio must not launch playback", File(adbAudioErrTmp, "launched").exists())
+        // Failing adb during dumpsys audio must reach the explicit unreadable error without launching or toggling mute,
+        // even when adb printed partial Muted: true or Muted: false before exiting non-zero, and must clear prior OUT_DIR artifacts.
+        for (partialBehavior in listOf("adb_error", "partial_true_then_error", "partial_false_then_error")) {
+            val outDirPreflightFail = Files.createTempDirectory("velvet-out-preflight-$partialBehavior").toFile().apply { deleteOnExit() }
+            File(outDirPreflightFail, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
+            File(outDirPreflightFail, "sample_f_post_window.png").writeText("OLD_PNG")
+            File(outDirPreflightFail, "sample_f_velvet.log").writeText("OLD_LOG")
+
+            val (adbAudioErrCode, adbAudioErrOut, adbAudioErrTmp) = runWithFakeAdb(
+                scriptName = "run-bench.sh",
+                fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = partialBehavior),
+                env = mapOf(
+                    "PKG" to "com.velvet.tv",
+                    "FIXTURE_ID" to "sample_f",
+                    "SOURCE_TYPE" to "direct_http",
+                    "STREAM_URL" to trickyUrl,
+                    "OUT_DIR" to outDirPreflightFail.path,
+                ),
+            )
+            assertNotEquals("failed adb dumpsys audio ($partialBehavior) must refuse playback", 0, adbAudioErrCode)
+            assertTrue(adbAudioErrOut, adbAudioErrOut.contains("mute state unreadable"))
+            assertFalse("failed adb ($partialBehavior) must not toggle mute", File(adbAudioErrTmp, "mute_toggled").exists())
+            assertFalse("failed adb ($partialBehavior) must not launch playback", File(adbAudioErrTmp, "launched").exists())
+            assertFalse("preflight failure ($partialBehavior) must clear stale JSON", File(outDirPreflightFail, "sample_f_telemetry.json").exists())
+            assertFalse("preflight failure ($partialBehavior) must clear stale PNG", File(outDirPreflightFail, "sample_f_post_window.png").exists())
+            assertFalse("preflight failure ($partialBehavior) must clear stale log", File(outDirPreflightFail, "sample_f_velvet.log").exists())
+        }
     }
 }

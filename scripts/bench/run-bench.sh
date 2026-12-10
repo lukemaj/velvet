@@ -58,21 +58,28 @@ bench_owns_foreground() {
   echo "$focus" | grep -qE 'com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
 }
 
-# Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable).
-# Consume the full dump in awk (no early exit) so adb/tr never hit SIGPIPE under pipefail on large dumps.
+# Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable or adb fails).
+# Consume the full dump in awk (no early exit) so adb/tr never hit SIGPIPE under pipefail on large dumps,
+# and discard any partial output if the pipeline returns non-zero.
 music_muted_state() {
-  adb -s "$TV_ADB" shell 'dumpsys audio' 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
-    /^- STREAM_MUSIC:/ { if (!found) in_music=1; next }
-    in_music && /^- / { in_music=0; next }
-    in_music && /^[[:space:]]*Muted:[[:space:]]*(true|false)[[:space:]]*$/ {
-      sub(/^[[:space:]]*Muted:[[:space:]]*/, "")
-      sub(/[[:space:]]*$/, "")
-      val=$0
-      found=1
-      in_music=0
-    }
-    END { if (found) print val }
-  ' || true
+  local out
+  if ! out="$(
+    adb -s "$TV_ADB" shell 'dumpsys audio' 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
+      /^- STREAM_MUSIC:/ { if (!found) in_music=1; next }
+      in_music && /^- / { in_music=0; next }
+      in_music && /^[[:space:]]*Muted:[[:space:]]*(true|false)[[:space:]]*$/ {
+        sub(/^[[:space:]]*Muted:[[:space:]]*/, "")
+        sub(/[[:space:]]*$/, "")
+        val=$0
+        found=1
+        in_music=0
+      }
+      END { if (found) print val }
+    '
+  )"; then
+    return 0
+  fi
+  printf '%s' "$out"
 }
 
 # Enforce AGENTS.md TV protocol: confirm STREAM_MUSIC is muted before playback, toggle only on confirmed false,
@@ -105,8 +112,9 @@ ensure_tv_muted() {
 if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
   || [[ "$FIXTURE_ID" == *".."* ]] \
   || printf '%s\n' "$FIXTURE_ID" | LC_ALL=C grep -qiE '(^|[^0-9a-f])[0-9a-f]{40}([^0-9a-f]|$)' \
-  || printf '%s\n' "$FIXTURE_ID" | LC_ALL=C grep -qE '(^|[^0-9])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9]|$)'; then
-  echo "ERROR: invalid FIXTURE_ID (must be 1-64 chars of [A-Za-z0-9._-], starting alphanumeric, with no '..', IPv4, or 40-hex hash)." >&2
+  || printf '%s\n' "$FIXTURE_ID" | LC_ALL=C grep -qE '(^|[^0-9])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9]|$)' \
+  || printf '%s\n' "$FIXTURE_ID" | LC_ALL=C grep -qiE '(^|[^a-z0-9-])(localhost|[a-z0-9-]+(\.[a-z0-9-]+)*\.(local|lan|home|arpa|internal|localdomain))([^a-z0-9-]|$)'; then
+  echo "ERROR: invalid FIXTURE_ID (must be 1-64 chars of [A-Za-z0-9._-], starting alphanumeric, with no '..', IPv4, local hostname, or 40-hex hash)." >&2
   exit 2
 fi
 
@@ -119,16 +127,16 @@ TARGET_BUFFER_MB="${TARGET_BUFFER_MB:-0}"
 SHOW_HUD="${SHOW_HUD:-false}"
 TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
 
-"$SCRIPT_DIR/check-tv-idle.sh"
-
-ensure_tv_muted
-
-# Invalidate any prior attempt's artifacts for this fixture before starting the retry
-# so an early ADB failure (logcat -c, am start, etc.) can never leave stale passing evidence behind.
+# Invalidate any prior attempt's artifacts for this fixture before preflight checks so an idle refusal,
+# unreadable mute check, or early ADB failure can never leave stale passing evidence behind.
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
   rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png" "${OUT_DIR}/${FIXTURE_ID}_velvet.log"
 fi
+
+"$SCRIPT_DIR/check-tv-idle.sh"
+
+ensure_tv_muted
 
 TMP_LOG="$(mktemp)"
 TMP_INT_LOG="$(mktemp)"
