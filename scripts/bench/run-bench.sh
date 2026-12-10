@@ -36,12 +36,15 @@ seen() { [[ -n "$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" "$1" "$FIXTURE_ID")"
 PKG="${PKG:-com.velvet.tv.debug}"
 if [[ -z "${ACTIVITY:-}" ]]; then
   if [[ "$PKG" == "com.velvet.tv" ]]; then
-    ACTIVITY="com.velvet.tv/com.velvet.tv.app.MainActivity"
+    ACTIVITY="com.velvet.tv/com.velvet.tv.app.BenchmarkActivity"
   else
     ACTIVITY="${PKG}/com.velvet.tv.MainActivity"
   fi
 fi
 PKG_REGEX="${PKG//./\\.}"
+
+# Quote one argument safely for adb's remote /bin/sh command line (preserves &, ?, ;, spaces).
+shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 
 : "${TV_ADB:?TV_ADB is required}"
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
@@ -80,7 +83,7 @@ LOG_PID=$!
 adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|velvet\.tv(\.debug)?.*GC|system_server.*GC' > "$TMP_INT_LOG" 2>/dev/null &
 INT_PID=$!
 
-CMD=(adb -s "$TV_ADB" shell am start -W -n "$ACTIVITY"
+AM_ARGS=(am start -W -n "$ACTIVITY"
   --es fixture_id "$FIXTURE_ID"
   --es content_key "$FIXTURE_ID"
   --es source_type "$SOURCE_TYPE"
@@ -94,22 +97,27 @@ CMD=(adb -s "$TV_ADB" shell am start -W -n "$ACTIVITY"
   --ez resume_from_saved false
   --ez telemetry_enabled true
 )
-[[ "$PKG" == "com.velvet.tv" ]] && CMD+=(--ez velvet.bench true)
+[[ "$PKG" == "com.velvet.tv" ]] && AM_ARGS+=(--ez velvet.bench true)
 
-[[ -n "${SERVER_URL:-}" ]] && CMD+=(--es server_url "$SERVER_URL")
-[[ -n "${INFO_HASH:-}" ]] && CMD+=(--es info_hash "$INFO_HASH")
-[[ -n "${FILE_IDX:-}" ]] && CMD+=(--ei file_idx "$FILE_IDX")
-[[ -n "${SOURCES:-}" ]] && CMD+=(--es sources "$SOURCES")
-[[ -n "${SEASON:-}" ]] && CMD+=(--ei season "$SEASON")
-[[ -n "${EPISODE:-}" ]] && CMD+=(--ei episode "$EPISODE")
-[[ -n "${STREAM_URL:-}" ]] && CMD+=(--es stream_url "$STREAM_URL")
-[[ -n "${SUBTITLE_LANG:-}" ]] && CMD+=(--es subtitle_lang "$SUBTITLE_LANG")
-[[ -n "${PREFERRED_AUDIO_MIME:-}" ]] && CMD+=(--es preferred_audio_mime "$PREFERRED_AUDIO_MIME")
-[[ -n "${SEEK_SCHEDULE_SEC:-}" ]] && CMD+=(--es seek_schedule_sec "$SEEK_SCHEDULE_SEC")
-[[ -n "${SEEK_TARGETS_SEC:-}" ]] && CMD+=(--es seek_targets_sec "$SEEK_TARGETS_SEC")
+[[ -n "${SERVER_URL:-}" ]] && AM_ARGS+=(--es server_url "$SERVER_URL")
+[[ -n "${INFO_HASH:-}" ]] && AM_ARGS+=(--es info_hash "$INFO_HASH")
+[[ -n "${FILE_IDX:-}" ]] && AM_ARGS+=(--ei file_idx "$FILE_IDX")
+[[ -n "${SOURCES:-}" ]] && AM_ARGS+=(--es sources "$SOURCES")
+[[ -n "${SEASON:-}" ]] && AM_ARGS+=(--ei season "$SEASON")
+[[ -n "${EPISODE:-}" ]] && AM_ARGS+=(--ei episode "$EPISODE")
+[[ -n "${STREAM_URL:-}" ]] && AM_ARGS+=(--es stream_url "$STREAM_URL")
+[[ -n "${SUBTITLE_LANG:-}" ]] && AM_ARGS+=(--es subtitle_lang "$SUBTITLE_LANG")
+[[ -n "${PREFERRED_AUDIO_MIME:-}" ]] && AM_ARGS+=(--es preferred_audio_mime "$PREFERRED_AUDIO_MIME")
+[[ -n "${SEEK_SCHEDULE_SEC:-}" ]] && AM_ARGS+=(--es seek_schedule_sec "$SEEK_SCHEDULE_SEC")
+[[ -n "${SEEK_TARGETS_SEC:-}" ]] && AM_ARGS+=(--es seek_targets_sec "$SEEK_TARGETS_SEC")
 
-echo "LAUNCHING fixture=${FIXTURE_ID} window=${WINDOW_SEC}s tail=${TAIL_SEC}s subs=${SUBTITLES_ENABLED}"
-"${CMD[@]}" >/dev/null
+REMOTE_AM_CMD=""
+for arg in "${AM_ARGS[@]}"; do
+  REMOTE_AM_CMD+="$(shq "$arg") "
+done
+
+echo "LAUNCHING fixture=${FIXTURE_ID} pkg=${PKG} window=${WINDOW_SEC}s tail=${TAIL_SEC}s subs=${SUBTITLES_ENABLED}"
+adb -s "$TV_ADB" shell "$REMOTE_AM_CMD" >/dev/null
 
 START_TS="$(date +%s)"
 WINDOW_CLOSED_SEEN=0
@@ -166,11 +174,27 @@ while true; do
 done
 
 # Single end-of-run dumpsys meminfo call only (never mid-run).
-MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo ${PKG}" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
+MEMINFO_LINE="$(adb -s "$TV_ADB" shell "dumpsys meminfo $(shq "$PKG")" 2>/dev/null | grep -E 'TOTAL PSS:|TOTAL:' | head -n 1 || true)"
 CPU_LINE="$(adb -s "$TV_ADB" shell "top -n 1 -b" 2>/dev/null | grep -E "(^|[[:space:]])${PKG_REGEX}(\$|[[:space:]])" | head -n 1 || true)"
-TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
+if [[ "$PKG" == "com.velvet.tv" ]]; then
+  TELEMETRY_JSON="$(adb -s "$TV_ADB" shell "dumpsys activity $(shq "$ACTIVITY") --velvet-telemetry" 2>/dev/null | tr -d '\r' | LC_ALL=C awk '/^[[:space:]]*VELVET_TELEMETRY_JSON_BEGIN$/{p=1;next} /^[[:space:]]*VELVET_TELEMETRY_JSON_END$/{p=0} p' || true)"
+else
+  TELEMETRY_JSON="$(adb -s "$TV_ADB" exec-out run-as "$PKG" cat "files/telemetry/${FIXTURE_ID}.json" 2>/dev/null || true)"
+fi
 TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
+
+TELEMETRY_OK=1
+if [[ "$BENCH_DONE_SEEN" -eq 1 ]]; then
+  if [[ -z "$TELEMETRY_SUMMARY_LINE" ]]; then
+    echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: SUMMARY log line missing" >&2
+    TELEMETRY_OK=0
+  fi
+  if [[ -z "$TELEMETRY_JSON" ]] || ! (printf '%s\n' "$TELEMETRY_JSON" | grep -Fq "\"fixtureId\": \"${FIXTURE_ID}\"" || printf '%s\n' "$TELEMETRY_JSON" | grep -Fq "\"fixtureId\":\"${FIXTURE_ID}\""); then
+    echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: redacted telemetry JSON missing or fixtureId mismatch" >&2
+    TELEMETRY_OK=0
+  fi
+fi
 
 echo "=== LOCAL RESULT (not sanitized; aggregate before publishing): ${FIXTURE_ID} ==="
 echo "MEMINFO: ${MEMINFO_LINE}"
@@ -192,7 +216,9 @@ echo "${MEDIA_METRICS_SUMMARY:-}"
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
-  printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
+  if [[ -n "$TELEMETRY_JSON" ]]; then
+    printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
+  fi
   # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
   grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
 fi
@@ -202,4 +228,4 @@ if [[ "$CONTAMINATED" -eq 1 ]]; then
   echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
   exit 3
 fi
-[[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 ]]
+[[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 && "$TELEMETRY_OK" -eq 1 ]]

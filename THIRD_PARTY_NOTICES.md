@@ -9,15 +9,18 @@ Velvet bundles the following native libraries inside `com.velvet.tv` (`armeabi-v
 | Library | Artifact / Version | License | Corresponding source |
 | --- | --- | --- | --- |
 | `libffmpegJNI.so` | `org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1` | GNU General Public License v3.0 (wrapper) and FFmpeg LGPL v2.1 or later | Wrapper and build scripts: https://github.com/jellyfin/jellyfin-androidx-media/tree/v1.9.0+1 (commit `af9ee4e26b2045e3ea6f2ebf4a18ac8ebfeae396`). Bundled FFmpeg (`release/6.0`): https://git.ffmpeg.org/ffmpeg.git (commit `37c90f55d8b6c3948c79449b04755527b4ae1351`). Bundled Media3 (`1.9.0`): https://github.com/androidx/media/tree/7cc1056f840ce226598d3b990d4a6f7cd17e2831. |
-| `libandroidx.graphics.path.so` | `androidx.graphics:graphics-path` (via Jetpack Compose BOM `2024.12.01`) | Apache License 2.0 | https://android.googlesource.com/platform/frameworks/support |
+| `libandroidx.graphics.path.so` | `androidx.graphics:graphics-path:1.0.1` | Apache License 2.0 | https://android.googlesource.com/platform/frameworks/support |
 
-## Runtime libraries
+## Runtime libraries (resolved release APK versions)
 
 | Component | Version | License | Source |
 | --- | --- | --- | --- |
 | AndroidX Media3 (`media3-common`, `media3-exoplayer`, `media3-datasource-okhttp`, `media3-ui`) | `1.9.0` | Apache License 2.0 | https://github.com/androidx/media |
-| Jetpack Compose (`compose-bom`, `ui`, `foundation`, `animation`, `runtime`), AndroidX Activity, Core, Lifecycle, Room, TV Provider, ProfileInstaller | BOM `2024.12.01`, Room `2.6.1`, Activity `1.9.3`, Core `1.15.0`, Lifecycle `2.8.7`, TV Provider `1.0.0`, ProfileInstaller `1.4.1` | Apache License 2.0 | https://android.googlesource.com/platform/frameworks/support |
-| Kotlin standard library, `kotlinx-coroutines`, `kotlinx-serialization` | Kotlin `2.1.0`, Coroutines `1.9.0`, Serialization `1.7.3` | Apache License 2.0 | https://github.com/JetBrains/kotlin |
+| Jetpack Compose (`ui`, `foundation`, `animation`, `runtime`, BOM `2024.12.01`) | `1.7.6` | Apache License 2.0 | https://android.googlesource.com/platform/frameworks/support |
+| AndroidX Activity, Core, Lifecycle, Room, TV Provider, ProfileInstaller | Activity `1.9.3`, Core `1.13.1`, Lifecycle `2.8.7`, Room `2.6.1`, TV Provider `1.0.0`, ProfileInstaller `1.4.1` | Apache License 2.0 | https://android.googlesource.com/platform/frameworks/support |
+| Kotlin standard library | `2.1.0` | Apache License 2.0 | https://github.com/JetBrains/kotlin |
+| `kotlinx-coroutines` (`core`, `android`) | `1.9.0` | Apache License 2.0 | https://github.com/Kotlin/kotlinx.coroutines |
+| `kotlinx-serialization-json` | `1.7.3` | Apache License 2.0 | https://github.com/Kotlin/kotlinx.serialization |
 | Coil (`coil-compose`, `coil-network-okhttp`) | `3.0.4` | Apache License 2.0 | https://github.com/coil-kt/coil |
 | OkHttp | `4.12.0` | Apache License 2.0 | https://github.com/square/okhttp |
 
@@ -34,4 +37,4 @@ Fonts bundled in `ui/src/main/res/font` (`inter.ttf`, `fraunces.ttf`, `bebas_neu
 ## Service attributions and non-affiliation
 
 - Velvet is not affiliated with, endorsed by, or sponsored by Stremio, Trakt, MDBList, TMDB, IntroDB, TheIntroDB, or AniSkip. Velvet bundles no media content and ships no third-party API keys in public APKs.
-- TMDB: Velvet does not ship a TMDB API key and does not call the TMDB API unless a user explicitly configures TMDB integration; when TMDB metadata is enabled, TMDB attribution is displayed as required by TMDB terms of use.
+- TMDB: Velvet does not ship a TMDB API key and does not call the TMDB API.

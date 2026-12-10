@@ -1,30 +1,26 @@
 package com.velvet.tv.app
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.view.SurfaceView
 import androidx.media3.ui.SubtitleView
 import androidx.test.core.app.ApplicationProvider
-import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
-import com.velvet.core.storage.PlaybackResumeDao
-import com.velvet.core.storage.PlaybackResumeEntity
-import com.velvet.fake.fakeVelvetData
-import com.velvet.feature.api.PlaybackReport
 import com.velvet.feature.player.ControllerEngine
 import com.velvet.feature.player.PlaybackDeps
-import com.velvet.feature.player.PlayerState
 import com.velvet.feature.player.StreamController
 import com.velvet.player.PlaybackRequest
 import com.velvet.player.PlayerUiState
 import com.velvet.tv.app.data.TemporaryResumeRows
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -38,6 +34,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
@@ -52,26 +49,28 @@ class BenchmarkLaunchTest {
         override val uiState = MutableStateFlow(PlayerUiState())
         override val hasPlayer: Boolean = false
         val requests = mutableListOf<PlaybackRequest>()
+        var releasedCount = 0
         override fun start(request: PlaybackRequest) { requests += request }
         override fun togglePlayPause() = Unit
         override fun seekTo(positionMs: Long) = Unit
         override fun setSubtitlesEnabled(enabled: Boolean) = Unit
         override fun attachViews(surface: SurfaceView, subtitles: SubtitleView) = Unit
         override fun detachViews() = Unit
-        override fun release() = Unit
+        override fun release() { releasedCount++ }
     }
 
-    private class SpyResumeDao : PlaybackResumeDao {
-        var writes = 0
-        var reads = 0
-        override suspend fun upsert(entity: PlaybackResumeEntity) { writes++ }
-        override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? { reads++; return null }
-        override suspend fun getMostRecent(): PlaybackResumeEntity? { reads++; return null }
-        override suspend fun deleteByContentKey(contentKey: String) { writes++ }
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(mainDispatcher)
+        BenchmarkActivity.testControllerFactory = null
     }
 
-    @Before fun setUp() { Dispatchers.setMain(mainDispatcher) }
-    @After fun tearDown() { Dispatchers.resetMain() }
+    @After
+    fun tearDown() {
+        BenchmarkActivity.testControllerFactory = null
+        File(context.filesDir, "telemetry").deleteRecursively()
+        Dispatchers.resetMain()
+    }
 
     @Test
     fun parseRequiresExplicitDeveloperBenchFlag() {
@@ -81,6 +80,17 @@ class BenchmarkLaunchTest {
             putExtra(BenchmarkLaunch.EXTRA_TELEMETRY_ENABLED, true)
         }
         assertNull(BenchmarkLaunch.parse(withoutFlag))
+    }
+
+    @Test
+    fun parseIgnoresHistoryRelaunch() {
+        val fromHistory = Intent().apply {
+            addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+            putExtra(BenchmarkLaunch.EXTRA_BENCH, true)
+            putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "direct_http")
+            putExtra(BenchmarkLaunch.EXTRA_STREAM_URL, "https://example.invalid/video.mp4")
+        }
+        assertNull(BenchmarkLaunch.parse(fromHistory))
     }
 
     @Test
@@ -128,7 +138,7 @@ class BenchmarkLaunchTest {
     }
 
     @Test
-    fun parseRejectsRemoteTorrentWithoutServerConfig() {
+    fun parseRejectsRemoteTorrentWithoutExplicitServerUrl() {
         val intent = Intent().apply {
             putExtra(BenchmarkLaunch.EXTRA_BENCH, true)
             putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "remote_torrent")
@@ -138,60 +148,118 @@ class BenchmarkLaunchTest {
     }
 
     @Test
-    fun openBenchmarkStartsIsolatedPlayerWithTelemetryAndZeroAccountOrRoomWrites() = runTest(mainDispatcher) {
-        val reports = mutableListOf<PlaybackReport>()
-        val realData = fakeVelvetData { reports += it }
-        val spyDao = SpyResumeDao()
-        val stubController = RecordingController()
-        val parentJob = SupervisorJob()
-        val deps = PlaybackDeps(context, resumeRows = { spyDao }, serverConfig = { null }, background = backgroundScope)
-        val navigator = AppNavigator(
-            data = realData,
-            playbackDeps = deps,
-            parentJob = parentJob,
-            benchmarkControllers = { stubController },
+    fun benchmarkActivityManifestRequiresDumpPermissionAndExcludesRecents() {
+        val info: ActivityInfo = context.packageManager.getActivityInfo(
+            ComponentName(context, BenchmarkActivity::class.java),
+            0,
         )
+        assertTrue(info.exported)
+        assertEquals("android.permission.DUMP", info.permission)
+        assertTrue(info.flags and ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS != 0)
+    }
 
-        val bench = BenchmarkLaunch(
-            fixtureId = "m4_self_check",
-            source = StreamSource.DirectHttp(url = "https://example.invalid/sample.mp4"),
-            serverConfig = RemoteServerConfig.parse("http://server.invalid:11470").getOrThrow(),
-            subtitlesEnabled = true,
-            preferredSubtitleLanguage = "eng",
-            preferredAudioMime = null,
-            windowSec = 60,
-            tailSec = 10,
-            seekScheduleSec = listOf(30L),
-            seekTargetsSec = listOf(600L),
-            windowStartsAfterLastSeek = false,
-            selfCheckInjectGapMs = 250,
-            telemetryEnabled = true,
-            targetBufferMb = 0,
-        )
+    @Test
+    fun benchmarkActivityStartsReplacesDumpsAndDisposesWithoutTouchingRealAccount() = runTest(mainDispatcher) {
+        val controllers = mutableListOf<RecordingController>()
+        BenchmarkActivity.testControllerFactory = { RecordingController().also(controllers::add) }
 
-        navigator.openBenchmark(bench)
+        val firstIntent = Intent(context, BenchmarkActivity::class.java).apply {
+            putExtra(BenchmarkLaunch.EXTRA_BENCH, true)
+            putExtra(BenchmarkLaunch.EXTRA_FIXTURE_ID, "m4_self_check")
+            putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "direct_http")
+            putExtra(BenchmarkLaunch.EXTRA_STREAM_URL, "https://example.invalid/sample.mp4?token=a&sig=b")
+            putExtra(BenchmarkLaunch.EXTRA_SUBTITLES_ENABLED, true)
+            putExtra(BenchmarkLaunch.EXTRA_SUBTITLE_LANG, "eng")
+            putExtra(BenchmarkLaunch.EXTRA_WINDOW_SEC, 60)
+            putExtra(BenchmarkLaunch.EXTRA_TAIL_SEC, 10)
+            putExtra(BenchmarkLaunch.EXTRA_SEEK_SCHEDULE_SEC, "30")
+            putExtra(BenchmarkLaunch.EXTRA_SEEK_TARGETS_SEC, "600")
+            putExtra(BenchmarkLaunch.EXTRA_SELF_CHECK_INJECT_GAP_MS, 250)
+            putExtra(BenchmarkLaunch.EXTRA_TELEMETRY_ENABLED, true)
+        }
+
+        val activityController = Robolectric.buildActivity(BenchmarkActivity::class.java, firstIntent).create().start().resume()
         runCurrent()
 
-        assertTrue(navigator.top?.state is PlayerState)
-        assertEquals(1, stubController.requests.size)
-        val req = stubController.requests.single()
-        assertEquals("m4_self_check", req.fixtureId)
-        assertTrue(req.telemetryEnabled)
-        assertTrue(req.subtitlesEnabled)
-        assertEquals("eng", req.preferredSubtitleLanguage)
-        assertEquals(60, req.windowSec)
-        assertEquals(10, req.tailSec)
-        assertEquals(listOf(30L), req.seekScheduleSec)
-        assertEquals(listOf(600L), req.seekTargetsSec)
-        assertEquals(250, req.selfCheckInjectGapMs)
-        assertFalse(req.resumeFromSaved)
-        assertNull(req.trackPreferences)
-        assertEquals(0, reports.size)
-        assertEquals(0, spyDao.writes)
-        assertEquals(0, spyDao.reads)
+        val activity = activityController.get()
+        assertFalse(activity.isFinishing)
+        assertNotNull(activity.playerState)
+        assertEquals(1, controllers.size)
+        val firstReq = controllers[0].requests.single()
+        assertEquals("m4_self_check", firstReq.fixtureId)
+        assertEquals("https://example.invalid/sample.mp4?token=a&sig=b", (firstReq.source as StreamSource.DirectHttp).url)
+        assertTrue(firstReq.telemetryEnabled)
+        assertTrue(firstReq.subtitlesEnabled)
+        assertEquals("eng", firstReq.preferredSubtitleLanguage)
+        assertEquals(60, firstReq.windowSec)
+        assertEquals(10, firstReq.tailSec)
+        assertEquals(listOf(30L), firstReq.seekScheduleSec)
+        assertEquals(listOf(600L), firstReq.seekTargetsSec)
+        assertEquals(250, firstReq.selfCheckInjectGapMs)
+        assertFalse(firstReq.resumeFromSaved)
+        assertNull(firstReq.trackPreferences)
 
-        navigator.dispose()
-        parentJob.cancel()
+        // Verify release-compatible dump emits redacted telemetry JSON between markers.
+        val telemetryDir = File(context.filesDir, "telemetry").apply { mkdirs() }
+        File(telemetryDir, "m4_self_check.json").writeText("""{"fixtureId":"m4_self_check","freezeCount":1}""")
+        val dumpOut = StringWriter()
+        activity.dump("", null, PrintWriter(dumpOut), arrayOf(BenchmarkActivity.DUMP_TELEMETRY_ARG))
+        val dumped = dumpOut.toString()
+        assertTrue(dumped.contains(BenchmarkActivity.DUMP_BEGIN))
+        assertTrue(dumped.contains(""""fixtureId":"m4_self_check""""))
+        assertTrue(dumped.contains(BenchmarkActivity.DUMP_END))
+
+        // Verify onNewIntent disposes the first controller and starts the replacement fixture cleanly.
+        val secondIntent = Intent(context, BenchmarkActivity::class.java).apply {
+            putExtra(BenchmarkLaunch.EXTRA_BENCH, true)
+            putExtra(BenchmarkLaunch.EXTRA_FIXTURE_ID, "m4_pass_a3_r1")
+            putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "direct_http")
+            putExtra(BenchmarkLaunch.EXTRA_STREAM_URL, "https://example.invalid/a3.mkv")
+            putExtra(BenchmarkLaunch.EXTRA_TELEMETRY_ENABLED, true)
+        }
+        activityController.newIntent(secondIntent)
+        runCurrent()
+
+        assertEquals(1, controllers[0].releasedCount)
+        assertEquals(2, controllers.size)
+        assertEquals("m4_pass_a3_r1", controllers[1].requests.single().fixtureId)
+
+        // Verify stop + destroy disposes the active controller cleanly and never creates Room DB.
+        activityController.pause().stop().destroy()
+        runCurrent()
+        assertTrue(controllers[1].releasedCount >= 1)
+        assertFalse(context.getDatabasePath("velvet.db").exists())
+    }
+
+    @Test
+    fun benchmarkActivityDumpIsSilentWhenTelemetryDisabled() = runTest(mainDispatcher) {
+        BenchmarkActivity.testControllerFactory = { RecordingController() }
+        val intent = Intent(context, BenchmarkActivity::class.java).apply {
+            putExtra(BenchmarkLaunch.EXTRA_BENCH, true)
+            putExtra(BenchmarkLaunch.EXTRA_FIXTURE_ID, "m4_quiet")
+            putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "direct_http")
+            putExtra(BenchmarkLaunch.EXTRA_STREAM_URL, "https://example.invalid/sample.mp4")
+            putExtra(BenchmarkLaunch.EXTRA_TELEMETRY_ENABLED, false)
+        }
+        val telemetryDir = File(context.filesDir, "telemetry").apply { mkdirs() }
+        File(telemetryDir, "m4_quiet.json").writeText("""{"fixtureId":"m4_quiet"}""")
+        val activityController = Robolectric.buildActivity(BenchmarkActivity::class.java, intent).create().start().resume()
+        runCurrent()
+        val dumpOut = StringWriter()
+        activityController.get().dump("", null, PrintWriter(dumpOut), arrayOf(BenchmarkActivity.DUMP_TELEMETRY_ARG))
+        assertEquals("", dumpOut.toString())
+        activityController.pause().stop().destroy()
+    }
+
+    @Test
+    fun benchmarkActivityFinishesImmediatelyWithoutBenchFlag() {
+        val badIntent = Intent(context, BenchmarkActivity::class.java).apply {
+            putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "direct_http")
+            putExtra(BenchmarkLaunch.EXTRA_STREAM_URL, "https://example.invalid/sample.mp4")
+        }
+        val activity = Robolectric.buildActivity(BenchmarkActivity::class.java, badIntent).create().get()
+        assertTrue(activity.isFinishing)
+        assertNull(activity.playerState)
     }
 
     @Test

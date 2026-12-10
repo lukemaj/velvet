@@ -5,6 +5,7 @@ import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.SeriesInfo
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.TelemetryRedactor
+import com.velvet.core.storage.PlaybackResumeStore
 import com.velvet.feature.api.*
 import com.velvet.feature.player.ControllerEngine
 import com.velvet.feature.player.EngineFactory
@@ -20,8 +21,10 @@ import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * Developer-flagged full-app benchmark launch parsed from explicit ADB intent extras.
- * Stays inactive unless [EXTRA_BENCH] is true, and runs inside an isolated [VelvetData] and
- * in-memory resume table so no Stremio account, Trakt, Watch Next, or Room data is modified.
+ * Stays inactive unless [EXTRA_BENCH] is true, requires an explicit [EXTRA_SERVER_URL] for
+ * remote torrent fixtures (never reading saved user settings), and runs inside an isolated
+ * [VelvetData] and in-memory resume table so no Stremio account, Trakt, Watch Next, or Room
+ * data is modified.
  */
 data class BenchmarkLaunch(
     val fixtureId: String,
@@ -114,7 +117,7 @@ data class BenchmarkLaunch(
 
     fun engineFactory(
         baseDeps: PlaybackDeps,
-        controllers: ((com.velvet.core.storage.PlaybackResumeStore) -> StreamController)? = null,
+        controllers: ((PlaybackResumeStore) -> StreamController)? = null,
     ): EngineFactory {
         val isolatedDeps = PlaybackDeps(
             context = baseDeps.context,
@@ -174,15 +177,17 @@ data class BenchmarkLaunch(
         const val EXTRA_TELEMETRY_ENABLED = "telemetry_enabled"
         const val EXTRA_TARGET_BUFFER_MB = "target_buffer_mb"
 
-        fun parse(intent: Intent?, fallbackServer: () -> RemoteServerConfig? = { null }): BenchmarkLaunch? {
-            val extras = intent?.extras ?: return null
+        fun parse(intent: Intent?): BenchmarkLaunch? {
+            if (intent == null) return null
+            if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+            val extras = intent.extras ?: return null
             if (!extras.getBoolean(EXTRA_BENCH, false)) return null
 
             val rawServer = extras.getString(EXTRA_SERVER_URL)?.trim()
             val serverConfig = if (!rawServer.isNullOrEmpty()) {
                 RemoteServerConfig.parse(rawServer).getOrNull() ?: return null
             } else {
-                fallbackServer()
+                null
             }
 
             val sourceType = extras.getString(EXTRA_SOURCE_TYPE)?.lowercase()

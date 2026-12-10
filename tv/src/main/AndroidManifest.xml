@@ -44,5 +44,15 @@
                     android:scheme="velvet" />
             </intent-filter>
         </activity>
+
+        <!-- Developer-only full-app playback gate host; requires DUMP (adb shell), isolated from user account data. -->
+        <activity
+            android:name=".BenchmarkActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:permission="android.permission.DUMP"
+            android:screenOrientation="landscape" />
     </application>
 </manifest>
