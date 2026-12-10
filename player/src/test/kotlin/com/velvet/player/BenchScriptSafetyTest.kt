@@ -199,6 +199,7 @@ class BenchScriptSafetyTest {
         takeoverOn: String = "",
         interferenceLogcatExitsEarly: Boolean = false,
         amStartFails: Boolean = false,
+        audioMuteBehavior: String = "muted",
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -241,6 +242,32 @@ class BenchScriptSafetyTest {
               *"dumpsys power"*) echo "  mWakefulness=Asleep" ;;
               *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
               *"dumpsys media_session"*) echo "" ;;
+              *"dumpsys audio"*)
+                case "$audioMuteBehavior" in
+                  muted)
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: true"
+                    ;;
+                  unmuted_then_muted)
+                    echo "- STREAM_MUSIC:"
+                    if [[ -f "${'$'}TEST_TMP/mute_toggled" ]]; then
+                      echo "   Muted: true"
+                    else
+                      echo "   Muted: false"
+                    fi
+                    ;;
+                  stuck_unmuted)
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: false"
+                    ;;
+                  unreadable)
+                    echo "AudioService unavailable"
+                    ;;
+                esac
+                ;;
+              *"input keyevent KEYCODE_VOLUME_MUTE"*)
+                touch "${'$'}TEST_TMP/mute_toggled"
+                ;;
               *"'am' 'start'"*|*"am start"*)
                 if [[ "$amStartFails" == "true" ]]; then
                   echo "Error: am start failed" >&2
@@ -557,5 +584,80 @@ class BenchScriptSafetyTest {
         assertEquals(travOut, 2, travCode)
         assertTrue("sentinel outside OUT_DIR must survive rejected FIXTURE_ID", sentinel.isFile)
         assertFalse("rejected FIXTURE_ID must not invoke adb", File(travTmp, "adb_called.txt").exists())
+
+        // Private URL, 65-char ID, 40-hex hash, and IPv4 must be rejected without echoing input or invoking ADB.
+        val privateInputs = listOf(
+            "https://secret.example.invalid/private-title",
+            "a".repeat(65),
+            "0123456789abcdef0123456789abcdef01234567",
+            "prefix_0123456789abcdef0123456789abcdef01234567",
+            "192.0.2.1",
+        )
+        for (badId in privateInputs) {
+            val (badIdCode, badIdOut, badIdTmp) = runWithFakeAdb(
+                scriptName = "run-bench.sh",
+                fakeAdbScript = recordAdb,
+                env = mapOf(
+                    "PKG" to "com.velvet.tv",
+                    "FIXTURE_ID" to badId,
+                    "SOURCE_TYPE" to "direct_http",
+                    "STREAM_URL" to trickyUrl,
+                ),
+            )
+            assertEquals("invalid FIXTURE_ID must exit 2: $badIdOut", 2, badIdCode)
+            assertFalse("rejected FIXTURE_ID must never be echoed to stderr", badIdOut.contains(badId))
+            assertFalse("rejected FIXTURE_ID must not invoke adb", File(badIdTmp, "adb_called.txt").exists())
+        }
+
+        // Unmuted TV: toggles KEYCODE_VOLUME_MUTE once, re-verifies Muted: true, and runs normally.
+        val outDirMuteToggle = Files.createTempDirectory("velvet-out-mute-ok").toFile().apply { deleteOnExit() }
+        val (muteOkCode, muteOkOut, muteOkTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "unmuted_then_muted"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirMuteToggle.path,
+            ),
+        )
+        assertEquals(muteOkOut, 0, muteOkCode)
+        assertTrue("confirmed unmuted TV must toggle mute before launch", File(muteOkTmp, "mute_toggled").isFile)
+        assertTrue("confirmed muted TV should launch playback", File(muteOkTmp, "launched").isFile)
+
+        // Stuck unmuted TV: toggles once, sees Muted: false again, and aborts before launching playback.
+        val (muteFailCode, muteFailOut, muteFailTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "stuck_unmuted"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+            ),
+        )
+        assertNotEquals("stuck unmuted TV must refuse playback", 0, muteFailCode)
+        assertTrue(muteFailOut, muteFailOut.contains("could not be confirmed muted"))
+        assertTrue("confirmed false should attempt mute once", File(muteFailTmp, "mute_toggled").isFile)
+        assertFalse("unconfirmed mute must not launch playback", File(muteFailTmp, "launched").exists())
+
+        // Unreadable mute state: never toggles mute blindly and refuses to launch playback.
+        val (muteUnreadableCode, muteUnreadableOut, muteUnreadableTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "unreadable"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+            ),
+        )
+        assertNotEquals("unreadable mute state must refuse playback", 0, muteUnreadableCode)
+        assertTrue(muteUnreadableOut, muteUnreadableOut.contains("mute state unreadable"))
+        assertFalse("unreadable mute state must not toggle KEYCODE_VOLUME_MUTE", File(muteUnreadableTmp, "mute_toggled").exists())
+        assertFalse("unreadable mute state must not launch playback", File(muteUnreadableTmp, "launched").exists())
     }
 }

@@ -58,12 +58,52 @@ bench_owns_foreground() {
   echo "$focus" | grep -qE 'com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
 }
 
+# Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable).
+music_muted_state() {
+  adb -s "$TV_ADB" shell 'dumpsys audio' 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
+    /^- STREAM_MUSIC:/ { in_music=1; next }
+    in_music && /^- / { exit }
+    in_music && /^[[:space:]]*Muted:[[:space:]]*(true|false)[[:space:]]*$/ {
+      sub(/^[[:space:]]*Muted:[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      print
+      exit
+    }
+  '
+}
+
+# Enforce AGENTS.md TV protocol: confirm STREAM_MUSIC is muted before playback, toggle only on confirmed false,
+# and abort if mute cannot be confirmed.
+ensure_tv_muted() {
+  local state
+  state="$(music_muted_state)"
+  if [[ "$state" == "true" ]]; then
+    return 0
+  fi
+  if [[ "$state" == "false" ]]; then
+    adb -s "$TV_ADB" shell input keyevent KEYCODE_VOLUME_MUTE >/dev/null 2>&1 || true
+    sleep 1
+    state="$(music_muted_state)"
+    if [[ "$state" == "true" ]]; then
+      return 0
+    fi
+    echo "ERROR: STREAM_MUSIC could not be confirmed muted after toggle (state=${state:-unreadable}); refusing to start playback." >&2
+    return 1
+  fi
+  echo "ERROR: STREAM_MUSIC mute state unreadable; refusing to toggle blindly or start playback." >&2
+  return 1
+}
+
 : "${TV_ADB:?TV_ADB is required}"
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
 : "${SOURCE_TYPE:?SOURCE_TYPE is required}"
 
-if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$FIXTURE_ID" == *".."* ]]; then
-  echo "ERROR: invalid FIXTURE_ID '${FIXTURE_ID}'; use only [A-Za-z0-9._-] without path traversal." >&2
+# Validate FIXTURE_ID against TelemetryRedactor.sanitizeFixtureId without printing rejected input (may be private).
+if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
+  || [[ "$FIXTURE_ID" == *".."* ]] \
+  || printf '%s\n' "$FIXTURE_ID" | LC_ALL=C grep -qiE '(^|[^0-9a-f])[0-9a-f]{40}([^0-9a-f]|$)' \
+  || printf '%s\n' "$FIXTURE_ID" | LC_ALL=C grep -qE '(^|[^0-9])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9]|$)'; then
+  echo "ERROR: invalid FIXTURE_ID (must be 1-64 chars of [A-Za-z0-9._-], starting alphanumeric, with no '..', IPv4, or 40-hex hash)." >&2
   exit 2
 fi
 
@@ -77,6 +117,8 @@ SHOW_HUD="${SHOW_HUD:-false}"
 TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
 
 "$SCRIPT_DIR/check-tv-idle.sh"
+
+ensure_tv_muted
 
 # Invalidate any prior attempt's artifacts for this fixture before starting the retry
 # so an early ADB failure (logcat -c, am start, etc.) can never leave stale passing evidence behind.
