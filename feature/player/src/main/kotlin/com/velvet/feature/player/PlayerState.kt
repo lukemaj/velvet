@@ -175,12 +175,9 @@ class PlayerState(
     private fun report(moment: PlaybackMoment, seeked: Boolean = false) {
         engine ?: return
         if (moment != PlaybackMoment.Started && !sessionOpen) return
-        when (moment) {
-            PlaybackMoment.Started -> { sessionOpen = true; shownInThisPlay = false }
-            PlaybackMoment.Stopped, PlaybackMoment.Finished -> sessionOpen = false
-            else -> Unit
-        }
+        if (moment == PlaybackMoment.Started) { sessionOpen = true; shownInThisPlay = false }
         notePicture()
+        if (moment == PlaybackMoment.Stopped || moment == PlaybackMoment.Finished) sessionOpen = false
         lastProgressReportMs = positionMs
         data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, durationMs, seeked, played = shownInThisPlay))
     }
@@ -425,16 +422,26 @@ class PlayerState(
         }
     }
 
-    /** Tightens already-loaded segments against incoming chapters while refresh is pending; never widens or adds new ones. */
+    /** Tightens already-loaded segments against incoming chapters while refresh is pending; drops stale ranges contradicted by same-type chapters. */
     private fun tightenPendingSegments(existing: List<SkipSegment>, knownDur: Long?) {
         val protected = allKnownProtectedIntervals()
+        val usableChapters = cachedChapterSegments.mapNotNull { ch ->
+            val s = (ch.startMs ?: 0L).coerceAtLeast(0L)
+            val e = ch.endMs?.let { if (knownDur != null) minOf(it, knownDur) else it } ?: knownDur
+            if ((knownDur != null && s >= knownDur) || (e != null && e <= s)) return@mapNotNull null
+            SkipSegmentMerger.guardSkipRange(s, e, protected)?.let { (gs, ge) -> Triple(ch.type, gs, ge) }
+        }
         skipSegments = existing.flatMap { seg ->
             val clampedEnd = knownDur?.let { minOf(seg.endMs, it) } ?: seg.endMs
-            val overlapping = cachedChapterSegments.filter { ch ->
-                seg.label.equals("Skip ${ch.type.name}", ignoreCase = true) && (ch.startMs ?: 0L) < clampedEnd && (ch.endMs ?: Long.MAX_VALUE) > seg.startMs
+            val sameType = usableChapters.filter { (type, _, _) -> seg.label.equals("Skip ${type.name}", ignoreCase = true) }
+            val ranges = if (sameType.isEmpty()) {
+                listOf(seg.startMs to clampedEnd)
+            } else {
+                sameType.mapNotNull { (_, cs, ce) ->
+                    val end = ce?.let { minOf(clampedEnd, it) } ?: clampedEnd
+                    if (cs < end && end > seg.startMs) maxOf(seg.startMs, cs) to end else null
+                }
             }
-            val ranges = if (overlapping.isEmpty()) listOf(seg.startMs to clampedEnd)
-            else overlapping.map { ch -> maxOf(seg.startMs, ch.startMs ?: 0L) to minOf(clampedEnd, ch.endMs ?: clampedEnd) }
             ranges.mapNotNull { (s, e) -> SkipSegmentMerger.guardSkipRange(s, e, protected)?.let { (gs, ge) -> seg.copy(startMs = gs, endMs = ge) } }
         }.distinct().sortedBy { it.startMs }
     }

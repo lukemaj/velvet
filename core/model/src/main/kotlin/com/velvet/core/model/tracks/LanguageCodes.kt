@@ -92,48 +92,54 @@ object LanguageCodes {
         }
     }
 
-    private fun asciiLower(s: String, start: Int, end: Int): String {
+    private fun isWs(c: Char): Boolean = Character.isWhitespace(c) || Character.isSpaceChar(c)
+
+    private fun lowerSlice(s: String, start: Int, end: Int): String {
         val out = CharArray(end - start)
         for (i in out.indices) {
             val c = s[start + i]
+            if (c.code >= 128) return s.substring(start, end).lowercase(Locale.ENGLISH)
             out[i] = if (c in 'A'..'Z') (c.code + 32).toChar() else c
         }
         return String(out)
     }
 
-    private fun isAsciiLetters(s: String): Boolean {
-        for (i in 0 until s.length) if (s[i] !in 'a'..'z') return false
+    private fun isLetters(s: String): Boolean {
+        for (i in 0 until s.length) if (!Character.isLetter(s[i])) return false
         return s.isNotEmpty()
     }
 
-    private fun isAsciiDigits(s: String): Boolean {
-        for (i in 0 until s.length) if (s[i] !in '0'..'9') return false
+    private fun isDigits(s: String): Boolean {
+        for (i in 0 until s.length) if (!Character.isDigit(s[i])) return false
         return s.isNotEmpty()
     }
 
     private fun parse(tag: String?): Tag? {
         if (tag == null) return null
+        var start = 0; var end = tag.length
+        while (start < end && isWs(tag[start])) start++
+        while (end > start && isWs(tag[end - 1])) end--
+        if (start >= end) return null
         val subtags = ArrayList<String>(4)
-        var s = 0
-        val n = tag.length
-        while (s < n) {
-            while (s < n && (tag[s] <= ' ' || tag[s] == '-' || tag[s] == '_')) s++
-            if (s >= n) break
+        var s = start
+        while (s < end) {
+            while (s < end && (tag[s] == '-' || tag[s] == '_')) s++
+            if (s >= end) break
             var e = s
-            while (e < n && tag[e] > ' ' && tag[e] != '-' && tag[e] != '_') e++
-            subtags.add(asciiLower(tag, s, e))
+            while (e < end && tag[e] != '-' && tag[e] != '_') e++
+            subtags.add(lowerSlice(tag, s, e))
             s = e
         }
         if (subtags.isEmpty() || isUndetermined(subtags[0])) return null
         var i = 1
-        val individual = if (i < subtags.size && subtags[i].length == 3 && isAsciiLetters(subtags[i])) subtags[i++] else subtags[0]
+        val individual = if (i < subtags.size && subtags[i].length == 3 && isLetters(subtags[i])) subtags[i++] else subtags[0]
         val language = canonicalLegacy(if (individual.length == 3) staticIso3ToIso1(individual) ?: Fallback.iso3ToIso1[individual] ?: individual else individual)
-        val scriptRaw = if (i < subtags.size && subtags[i].length == 4 && isAsciiLetters(subtags[i])) subtags[i++] else null
-        val region = if (i < subtags.size && (subtags[i].length == 2 && isAsciiLetters(subtags[i]) || subtags[i].length == 3 && isAsciiDigits(subtags[i]))) subtags[i++] else null
+        val scriptRaw = if (i < subtags.size && subtags[i].length == 4 && isLetters(subtags[i])) subtags[i++] else null
+        val region = if (i < subtags.size && (subtags[i].length == 2 && isLetters(subtags[i]) || subtags[i].length == 3 && isDigits(subtags[i]))) subtags[i++] else null
         var variants: MutableList<String>? = null
         while (i < subtags.size) {
             val v = subtags[i++]
-            if (v.length in 5..8 || (v.length == 4 && v[0] in '0'..'9')) (variants ?: ArrayList<String>(2).also { variants = it }).add(v) else break
+            if (v.length in 5..8 || (v.length == 4 && Character.isDigit(v[0]))) (variants ?: ArrayList<String>(2).also { variants = it }).add(v) else break
         }
         val script = scriptRaw ?: if (language == "zh") when (region) { "tw", "hk", "mo" -> "hant"; "cn", "sg", "my" -> "hans"; else -> null } else null
         return Tag(language, script, region, variants)
@@ -148,12 +154,12 @@ object LanguageCodes {
             var end = pos
             while (end < n && raw[end] != ',' && raw[end] != '/' && raw[end] != ';') end++
             var a = pos; var b = end
-            while (a < b && raw[a] <= ' ') a++
-            while (b > a && raw[b - 1] <= ' ') b--
+            while (a < b && isWs(raw[a])) a++
+            while (b > a && isWs(raw[b - 1])) b--
             pos = end + 1
             if (a >= b) continue
             val trimmed = raw.substring(a, b)
-            val lower = trimmed.lowercase(Locale.ENGLISH)
+            val lower = lowerSlice(raw, a, b)
             if (isUndetermined(lower) || lower == "n/a" || lower == "unknown") continue
             staticEnglishName(lower)?.let { return it }
             val parsed = parse(trimmed)

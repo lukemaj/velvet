@@ -832,4 +832,84 @@ class TrackSelectionEngineTest {
         assertEquals("am", LanguageCodes.normalize("amh"))
         assertEquals("am", LanguageCodes.normalizeMetadata("Amharic"))
     }
+
+    @Test
+    fun languageCodesUnicodeWhitespaceAndMultiWordMetadataMatchLocaleExhaustively() {
+        // Unicode whitespace padding (NBSP, ideographic space) is trimmed cleanly.
+        assertEquals("ja", LanguageCodes.normalizeMetadata("\u00A0Japanese\u00A0"))
+        assertEquals("ja", LanguageCodes.normalize("\u00A0jpn\u00A0"))
+        assertEquals("de", LanguageCodes.normalizeMetadata(" \u3000German\u00A0, French "))
+
+        // Multi-word non-language phrases must NEVER split on internal space and match a 2-letter code.
+        listOf("No Language", "No Audio", "En Route", "De Facto", "It Works", "In Progress", "As Is").forEach { raw ->
+            assertEquals("normalizeMetadata($raw) must be null", null, LanguageCodes.normalizeMetadata(raw))
+        }
+
+        // Track selection with NBSP-padded Japanese metadata picks Japanese audio + English subs,
+        // and "No Language" metadata does NOT override English preference with Norwegian.
+        val enAudio = audio(0, "en", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val jaAudio = audio(1, "ja", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val noAudio = audio(2, "no", output = PASSTHROUGH, channels = 6, codec = EAC3)
+        val enSub = sub(3, "en", label = "English")
+        val prefs = TrackPreferences(audioLanguages = listOf("en"), subtitleLanguage = "en")
+        assertEquals(
+            TrackSelection(pick(1), subPick(3)),
+            TrackSelectionEngine.select(
+                listOf(enAudio, jaAudio),
+                listOf(enSub),
+                prefs,
+                originalLanguage = LanguageCodes.normalizeMetadata("\u00A0Japanese\u00A0"),
+            ),
+        )
+        assertEquals(
+            TrackSelection(pick(0), TextChoice.Off),
+            TrackSelectionEngine.select(
+                listOf(enAudio, noAudio),
+                listOf(enSub),
+                prefs,
+                originalLanguage = LanguageCodes.normalizeMetadata("No Language"),
+            ),
+        )
+
+        // Exhaustive parity check against Locale.getISOLanguages() for every ISO-1, ISO-3, and English display name.
+        val legacy = mapOf("iw" to "he", "in" to "id", "ji" to "yi", "nb" to "no", "nn" to "no")
+        val bibliographic = mapOf(
+            "alb" to "sq", "arm" to "hy", "baq" to "eu", "bur" to "my", "chi" to "zh", "cze" to "cs",
+            "dut" to "nl", "fre" to "fr", "geo" to "ka", "ger" to "de", "gre" to "el", "ice" to "is",
+            "mac" to "mk", "mao" to "mi", "may" to "ms", "per" to "fa", "rum" to "ro", "slo" to "sk",
+            "tib" to "bo", "wel" to "cy",
+        )
+        val expectedByName = buildMap {
+            for (code in java.util.Locale.getISOLanguages()) {
+                val canonical = legacy[code] ?: code
+                val display = java.util.Locale(code).getDisplayLanguage(java.util.Locale.ENGLISH).trim().lowercase(java.util.Locale.ENGLISH)
+                if (display.isNotEmpty() && display != code) put(display, canonical)
+            }
+            put("mandarin", "zh"); put("cantonese", "yue"); put("norwegian", "no")
+            put("norwegian bokmål", "no"); put("norwegian bokmal", "no"); put("norwegian nynorsk", "no")
+            put("bokmål", "no"); put("bokmal", "no"); put("nynorsk", "no")
+            put("castilian", "es"); put("farsi", "fa"); put("flemish", "nl"); put("filipino", "fil"); put("tagalog", "tl")
+        }
+        val expectedByIso3 = buildMap {
+            for (code in java.util.Locale.getISOLanguages()) {
+                val iso3 = runCatching { java.util.Locale(code).isO3Language }.getOrNull()
+                if (!iso3.isNullOrEmpty()) put(iso3, legacy[code] ?: code)
+            }
+            putAll(bibliographic)
+            put("nob", "no"); put("nno", "no"); put("nor", "no"); put("cmn", "zh"); put("arb", "ar")
+        }
+        for (code in java.util.Locale.getISOLanguages()) {
+            val expected = legacy[code] ?: code
+            assertEquals("normalize($code)", expected, LanguageCodes.normalize(code))
+            assertEquals("normalizeMetadata($code)", expected, LanguageCodes.normalizeMetadata(code))
+        }
+        for ((iso3, expected) in expectedByIso3) {
+            assertEquals("normalize($iso3)", expected, LanguageCodes.normalize(iso3))
+            assertEquals("normalizeMetadata($iso3)", expected, LanguageCodes.normalizeMetadata(iso3))
+        }
+        for ((name, expected) in expectedByName) {
+            assertEquals("normalizeMetadata($name)", expected, LanguageCodes.normalizeMetadata(name))
+            assertEquals("normalizeMetadata(NBSP $name NBSP)", expected, LanguageCodes.normalizeMetadata("\u00A0$name\u00A0"))
+        }
+    }
 }

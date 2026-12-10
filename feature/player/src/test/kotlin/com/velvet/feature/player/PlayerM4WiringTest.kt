@@ -25,6 +25,9 @@ import com.velvet.feature.api.InMemorySubtitleOffsetRepository
 import com.velvet.feature.api.InMemoryTrackMemoryRepository
 import com.velvet.feature.api.InMemoryTrackPreferencesRepository
 import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.PlaybackMoment
+import com.velvet.feature.api.PlaybackReport
+import com.velvet.feature.api.PlaybackReporter
 import com.velvet.feature.api.SearchRepository
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.Section
@@ -189,6 +192,7 @@ class PlayerM4WiringTest {
         trackMemory: com.velvet.feature.api.TrackMemoryRepository = InMemoryTrackMemoryRepository(),
         offsets: com.velvet.feature.api.SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
         skipLoader: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
+        onReport: (PlaybackReport) -> Unit = {},
     ): PlayerState {
         var count = 0
         val data = VelvetData(
@@ -213,6 +217,7 @@ class PlayerM4WiringTest {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
                 override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
             },
+            playback = PlaybackReporter(onReport),
             trackPreferences = trackPrefs,
             trackMemory = trackMemory,
             subtitleOffsets = offsets,
@@ -2338,5 +2343,92 @@ class PlayerM4WiringTest {
         state.syncPlaybackMetadata()
         runCurrent()
         assertEquals(parsesAfterStart + 1, state.chapterEvidenceParseCount)
+    }
+
+    @Test
+    fun pendingRefreshDropsStaleIntroWhenFileChaptersPlaceIntroElsewhere() = runTest {
+        val refreshGate = kotlinx.coroutines.CompletableDeferred<List<SkipSegment>>()
+        val engine = FakeEngine(measuredDurationMs = 1_440_000L).apply { posMs = 15_000L } // 0:15
+        val state = makePlayer(
+            engineFactory = { _, _ -> engine },
+            skipLoader = SkipSegmentLoader { query ->
+                if (query.chapters.isEmpty()) {
+                    listOf(SkipSegment(0L, 90_000L, "Skip intro")) // remote intro 0:00..1:30
+                } else {
+                    refreshGate.await()
+                }
+            },
+        )
+        runCurrent()
+        assertEquals(SkipSegment(0L, 90_000L, "Skip intro"), state.segment)
+
+        advanceTimeBy(HUD_HIDE_MS + 100L)
+        runCurrent()
+        state.hiddenPoll()
+        assertTrue(state.skipPromptVisible)
+
+        // File chapters place Opening at 2:00..3:30 (contradicting remote 0:00..1:30).
+        engine.chapters = listOf(
+            ContainerChapter.fromMs("Cold Open", startMs = 0L),
+            ContainerChapter.fromMs("Opening", startMs = 120_000L),
+            ContainerChapter.fromMs("Episode", startMs = 210_000L),
+        )
+        state.syncPlaybackMetadata()
+        runCurrent()
+
+        assertNull("contradicted stale remote intro must be dropped while refresh is pending", state.segment)
+        assertFalse(state.skipPromptVisible)
+        state.onRemoteKey(RemoteKey.Up)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("Skip at 0:15 must NOT jump 75s over story to 1:30", 15_000L, engine.posMs)
+        refreshGate.cancel()
+    }
+
+    @Test
+    fun terminalStoppedAndFinishedReportsLatchFirstPictureBeforeClosingSession() = runTest {
+        val finishedReports = mutableListOf<PlaybackReport>()
+        val finishEngine = FakeEngine(measuredDurationMs = 1_440_000L).apply {
+            hasPlayed = false
+            posMs = 1_435_000L
+        }
+        val finishState = makePlayer(
+            engineFactory = { _, _ -> finishEngine },
+            onReport = { finishedReports += it },
+        )
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started), finishedReports.map { it.moment })
+        assertFalse(finishedReports.single().played)
+
+        // First picture appears right before playback finishes with no intermediate Progress report.
+        finishEngine.hasPlayed = true
+        finishEngine.ended = true
+        finishState.refresh()
+        runCurrent()
+
+        val finished = finishedReports.last()
+        assertEquals(PlaybackMoment.Finished, finished.moment)
+        assertTrue("Finished report must latch played=true when first picture appeared just before end", finished.played)
+
+        // Same when first picture appears right before onStop() closes the session.
+        val stoppedReports = mutableListOf<PlaybackReport>()
+        val stopEngine = FakeEngine(measuredDurationMs = 1_440_000L).apply {
+            hasPlayed = false
+            posMs = 600_000L
+        }
+        val stopState = makePlayer(
+            engineFactory = { _, _ -> stopEngine },
+            onReport = { stoppedReports += it },
+        )
+        runCurrent()
+        assertEquals(listOf(PlaybackMoment.Started), stoppedReports.map { it.moment })
+        assertFalse(stoppedReports.single().played)
+
+        stopEngine.hasPlayed = true
+        stopState.onStop()
+        runCurrent()
+
+        val stopped = stoppedReports.last()
+        assertEquals(PlaybackMoment.Stopped, stopped.moment)
+        assertTrue("Stopped report must latch played=true when first picture appeared just before stop", stopped.played)
     }
 }
