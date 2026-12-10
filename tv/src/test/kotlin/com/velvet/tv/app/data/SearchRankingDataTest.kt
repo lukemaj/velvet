@@ -91,4 +91,18 @@ class SearchRankingDataTest {
         assertEquals("Name From Before", again.name)
         assertEquals("Name From Before", f.real.data.titles.details(first.id)?.title?.name)
     }
+
+    @Test
+    fun rankingAndSuggestionsUseTheMatchedNameWhicheverCatalogAnsweredFirst() = runTest {
+        val exact = MetaPreview("tt7500001", "movie", "Moon Harbor")
+        val sequel = MetaPreview("tt7500002", "movie", "Moon Harbor Returns")
+        val otherName = MetaPreview("tt7500001", "movie", "Port of Dreams") // the second catalog's name for the same title
+        for (secondAnswersFirst in listOf(false, true)) {
+            val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+            f.searchSnapshots = if (secondAnswersFirst) listOf(listOf(otherName), listOf(exact, sequel)) else listOf(listOf(exact, sequel), listOf(exact, sequel))
+            val found = f.real.data.search.search("moon harbor").last()
+            assertEquals("second answers first: $secondAnswersFirst", listOf("Moon Harbor", "Moon Harbor Returns"), found.matchedNames)
+            assertEquals(listOf(ContentKey("movie", "tt7500001").titleId, ContentKey("movie", "tt7500002").titleId), found.top.map { it.id })
+        }
+    }
 }

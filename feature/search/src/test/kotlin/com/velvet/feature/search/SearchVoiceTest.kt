@@ -41,6 +41,8 @@ class SearchVoiceTest {
     private var answers: (String) -> List<Pair<Long, List<Title>>> = { emptyList() }
     private val asked = mutableListOf<String>()
     private var libraryTitles = listOf(title("Mine"))
+    /** Names a card shows instead of the matched one, as when the app already knew the title under another name. */
+    private var cardNames = emptyMap<String, String>()
     private val homeRows = MutableStateFlow<List<HomeRow>>((1..3).map { row -> HomeRow.Posters("row$row", "Row $row", (1..50).map { title("Home $row $it") }) })
     private val cancelled = mutableListOf<String>()
 
@@ -74,7 +76,8 @@ class SearchVoiceTest {
                         delay(after - at); at = after
                         found += batch
                         val ranked = rankSearch(query, found)
-                        emit(SearchResults(query, ranked.take(4), ranked.drop(4)))
+                        val cards = ranked.map { t -> cardNames[t.name]?.let { t.copy(name = it) } ?: t }
+                        emit(SearchResults(query, cards.take(4), cards.drop(4), ranked.map { it.name }))
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     cancelled += query; throw e
@@ -390,5 +393,25 @@ class SearchVoiceTest {
         advanceTimeBy(5_000L); runCurrent()
         assertEquals("ab", state.results!!.query)
         assertEquals(QUERY, state.focus.zoneId)
+    }
+
+    @Test
+    fun suggestionsAndTheVoicePickUseMatchedNamesNotWhatTheCardsShow() = runTest {
+        cardNames = mapOf("The Witcher" to "Wiedzmin")
+        answers = { q ->
+            when (q) {
+                "the wit share" -> listOf(0L to listOf(title("Share the Wit Club")))
+                "the witcher" -> listOf(0L to listOf(title("The Witcher")))
+                else -> emptyList()
+            }
+        }
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.pressMic(); rec.events!!.ready()
+        rec.events!!.results(listOf("the wit share", "the witcher"))
+        advanceTimeBy(10_000L); runCurrent()
+        assertEquals("the witcher", state.query)
+        assertEquals(listOf("Wiedzmin"), state.results!!.top.map { it.name })
+        assertEquals(listOf("The Witcher"), state.suggestions)
     }
 }

@@ -543,9 +543,12 @@ class RealData(
             val snapshots = client.search.observeSearch(query).catch { }.map<List<MetaPreview>, List<MetaPreview>?> { it }.onStart { emit(null) }
             var answered = false
             combine(snapshots, priors) { snapshot, known -> snapshot?.let { it to known } }.filterNotNull().collect { (snapshot, known) ->
-                val ranked = rankSearch(query, snapshot.map { shown(it, startedIn) }.uniqueTitles(), known)
+                // Rank by the names the addons matched; show each card as the app already knows that title.
+                val onCards = snapshot.map { shown(it, startedIn) }.uniqueTitles().associateBy { it.id }
+                val ranked = rankSearch(query, snapshot.map { it.toTitle() }.uniqueTitles(), known).take(28)
+                val cards = ranked.map { onCards[it.id] ?: it }
                 answered = true
-                emit(SearchResults(query, ranked.take(4), ranked.drop(4).take(24)))
+                emit(SearchResults(query, cards.take(4), cards.drop(4), ranked.map { it.name }))
             }
             if (!answered) emit(SearchResults(query, emptyList(), emptyList()))
         }.distinctUntilChanged().flowOn(io)

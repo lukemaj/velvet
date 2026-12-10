@@ -4,7 +4,6 @@ import androidx.compose.runtime.*
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.Section
-import com.velvet.feature.api.Title
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.searchMatch
 import com.velvet.ui.*
@@ -50,10 +49,10 @@ interface VoiceEvents {
  * Picks the hypothesis whose top search result best matches it as a title, so "the witcher" wins over
  * "the wit share" when only the former names a real title. Ties keep the recognizer's order.
  */
-suspend fun pickHypothesis(hypotheses: List<String>, topResult: suspend (String) -> Title?): String = coroutineScope {
-    val tops = hypotheses.map { h -> async { topResult(h) } }.awaitAll()
+suspend fun pickHypothesis(hypotheses: List<String>, topMatch: suspend (String) -> String?): String = coroutineScope {
+    val tops = hypotheses.map { h -> async { topMatch(h) } }.awaitAll()
     val worst = com.velvet.feature.api.SearchMatch.entries.size
-    hypotheses[hypotheses.indices.minBy { i -> tops[i]?.let { searchMatch(hypotheses[i], it.name).ordinal } ?: worst }]
+    hypotheses[hypotheses.indices.minBy { i -> tops[i]?.let { searchMatch(hypotheses[i], it).ordinal } ?: worst }]
 }
 
 class SearchState(
@@ -77,7 +76,7 @@ class SearchState(
     /** Titles offered to the TV keyboard as completions: the current results for what was typed. */
     val suggestions: List<String>
         get() = results?.takeIf { query.isNotBlank() && it.query == query }
-            ?.let { r -> (r.top + r.more).map { it.name }.distinct().take(SUGGESTION_COUNT) }.orEmpty()
+            ?.let { r -> r.matchedNames.distinct().take(SUGGESTION_COUNT) }.orEmpty()
 
     var startVoice: ((bias: List<String>, events: VoiceEvents) -> Unit)? = null
     /** The next voice route after the recognizer broke; null when there is none. */
@@ -261,11 +260,11 @@ class SearchState(
         })
     }
 
-    /** The best-ranked result once every addon answered, or whatever had arrived when the wait ran out. */
-    private suspend fun topResultFor(hypothesis: String): Title? {
+    /** The name of the best-ranked match once every addon answered, or of whatever had arrived when the wait ran out. */
+    private suspend fun topResultFor(hypothesis: String): String? {
         var latest: SearchResults? = null
         withTimeoutOrNull(VOICE_PICK_WAIT_MS) { data.search.search(hypothesis).collect { latest = it } }
-        return latest?.let { (it.top + it.more).firstOrNull() }
+        return latest?.matchedNames?.firstOrNull()
     }
 
     private fun stopVoice() { voiceSession++; voice = VoicePhase.Idle; heardSomething = false }
