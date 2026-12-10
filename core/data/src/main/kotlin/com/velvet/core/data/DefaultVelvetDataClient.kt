@@ -129,14 +129,17 @@ class DefaultVelvetDataClient private constructor(
                     WatchlistKey.normalizeType(it.type) == WatchlistKey.normalizeType(expectedType)
             }
 
-    private suspend fun findMatchingMetaRow(type: String, id: String): Pair<MetaCacheEntity, MetaItem>? {
+    private suspend fun findMatchingMetaRows(type: String, id: String): List<Pair<MetaCacheEntity, MetaItem>> {
         val normType = WatchlistKey.normalizeType(type)
-        val direct = database.metaCacheDao().get("$type|$id")
-            ?.let { row -> decodeMatchingMeta(row.metaJson, type, id)?.let { row to it } }
-        if (direct != null) return direct
-        if (normType == type) return null
-        return database.metaCacheDao().get("$normType|$id")
-            ?.let { row -> decodeMatchingMeta(row.metaJson, type, id)?.let { row to it } }
+        val keys = buildList {
+            add("$type|$id")
+            if (normType != type) add("$normType|$id")
+            if (normType == "series" && type != "show") add("show|$id")
+        }.distinct()
+        return keys.mapNotNull { key ->
+            database.metaCacheDao().get(key)
+                ?.let { row -> decodeMatchingMeta(row.metaJson, type, id)?.let { row to it } }
+        }
     }
 
     val titleTrackMemoryStore: TitleTrackMemoryStore by lazy { TitleTrackMemoryStore(database.titleTrackMemoryDao(), clockMs) }
@@ -1271,14 +1274,12 @@ class DefaultVelvetDataClient private constructor(
         val now = clockMs()
         val snap = readStremioCoherentParallel<R?>(null) {
             memCache[memKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { return@readStremioCoherentParallel stampTime(it.second, it.first) }
-            val matched = findMatchingMetaRow(type, cleanId)
-            if (matched != null) {
-                val (row, parsed) = matched
-                extractCached(parsed, row.fetchedAtMs)?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { (_, value) ->
-                    return@readStremioCoherentParallel value
+            findMatchingMetaRows(type, cleanId)
+                .mapNotNull { (row, parsed) ->
+                    extractCached(parsed, row.fetchedAtMs)?.takeIf { (now - it.first) <= ratingsCacheTtlMs }
                 }
-            }
-            null
+                .maxByOrNull { it.first }
+                ?.second
         }
         val startSession = snap.session
         if (snap.sessionChanged || startSession.isUnreadable) return@withContext null
@@ -1290,9 +1291,7 @@ class DefaultVelvetDataClient private constructor(
             val current = readStremioSessionInActor()
             if (current.isUnreadable || current.key != startSession.key) return@runActor false
             memCache[memKey] = now to stamped
-            val matched = findMatchingMetaRow(type, cleanId)
-            if (matched != null) {
-                val (existing, existingMeta) = matched
+            for ((existing, existingMeta) in findMatchingMetaRows(type, cleanId)) {
                 val mergedRating = mergeIntoMeta(existingMeta, stamped, now).let { updated ->
                     if (hasCountryMetadataSchema(existing.metaJson)) updated else updated.copy(languageLookupPending = true)
                 }

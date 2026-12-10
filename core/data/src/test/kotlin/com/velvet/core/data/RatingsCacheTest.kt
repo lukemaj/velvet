@@ -1807,5 +1807,93 @@ class RatingsCacheTest {
         } finally {
             onlineRatingsClient.closeActor()
         }
+
+        // (f) Valid show|id with missing or expired MDBList ratings must not shadow fresh MDBList ratings on series|id.
+        val nowMs = clock.get()
+        val expiredMs = nowMs - (8L * 24L * 60L * 60L * 1000L) // > 7 day ratings TTL
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "show|tt9999077",
+                type = "show",
+                id = "tt9999077",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(id = "tt9999077", type = "show", name = "Valid Show Missing Ratings", countryMetadataPresent = true),
+                ),
+                fetchedAtMs = nowMs,
+            ),
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "series|tt9999077",
+                type = "series",
+                id = "tt9999077",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999077",
+                        type = "series",
+                        name = "Valid Series Fresh Ratings",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
+                        mdbListFetchedAtMs = nowMs,
+                    ),
+                ),
+                fetchedAtMs = nowMs,
+            ),
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "show|tt9999078",
+                type = "show",
+                id = "tt9999078",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999078",
+                        type = "show",
+                        name = "Valid Show Expired Ratings",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "en"),
+                        mdbListFetchedAtMs = expiredMs,
+                    ),
+                ),
+                fetchedAtMs = expiredMs,
+            ),
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "series|tt9999078",
+                type = "series",
+                id = "tt9999078",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999078",
+                        type = "series",
+                        name = "Valid Series Fresh Ja",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
+                        mdbListFetchedAtMs = nowMs,
+                    ),
+                ),
+                fetchedAtMs = nowMs,
+            ),
+        )
+        val offlineAliasClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        try {
+            assertEquals(
+                "Valid show|id without ratings must fall through to fresh series|id ratings when offline",
+                "ja",
+                offlineAliasClient.meta.getMdbListRatings("show", "tt9999077")?.originalLanguage,
+            )
+            assertEquals(
+                "Valid show|id with expired ratings must fall through to fresh series|id ratings when offline",
+                "ja",
+                offlineAliasClient.meta.getMdbListRatings("show", "tt9999078")?.originalLanguage,
+            )
+        } finally {
+            offlineAliasClient.closeActor()
+        }
     }
 }
