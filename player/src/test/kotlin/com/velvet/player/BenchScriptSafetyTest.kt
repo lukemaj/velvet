@@ -163,6 +163,7 @@ class BenchScriptSafetyTest {
         """.trimIndent(),
         postLaunchFocus: String = "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity",
         takeoverOn: String = "",
+        interferenceLogcatExitsEarly: Boolean = false,
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -172,6 +173,8 @@ class BenchScriptSafetyTest {
             if [[ "${'$'}2" == "-c" ]]; then exit 0; fi
             if [[ "$*" == *"VelvetTelemetry:I"* ]]; then
               $telemetryLog
+            elif [[ "$interferenceLogcatExitsEarly" == "true" ]]; then
+              exit 1
             fi
             sleep 30
             ;;
@@ -413,5 +416,24 @@ class BenchScriptSafetyTest {
         assertNotEquals("missing WINDOW_CLOSED must fail because interference check never ran", 0, noWcCode)
         assertTrue(noWcOut, noWcOut.contains("INTERFERENCE_UNCHECKED"))
         assertFalse("missing WINDOW_CLOSED must not save telemetry JSON", File(outDirNoWindowClose, "sample_f_telemetry.json").exists())
+
+        // Early exit of the interference logcat recorder must fail instead of passing an empty capture as zero interference.
+        val outDirEarlyIntExit = Files.createTempDirectory("velvet-out-early-int").toFile().apply { deleteOnExit() }
+        val (earlyIntCode, earlyIntOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, interferenceLogcatExitsEarly = true),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirEarlyIntExit.path,
+            ),
+        )
+        assertNotEquals("early interference recorder exit must fail", 0, earlyIntCode)
+        assertTrue(earlyIntOut, earlyIntOut.contains("INTERFERENCE_UNCHECKED"))
+        assertFalse("early interference recorder exit must not save telemetry JSON", File(outDirEarlyIntExit, "sample_f_telemetry.json").exists())
     }
 }

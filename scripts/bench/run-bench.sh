@@ -156,12 +156,20 @@ while true; do
     echo "WINDOW_CLOSED observed at +${ELAPSED}s; checking interference and running post-window tail checks."
 
     # Stop interference stream BEFORE our own post-window dumps/captures so we never self-contaminate.
-    kill "$INT_PID" 2>/dev/null || true
-    wait "$INT_PID" 2>/dev/null || true
-    INT_PID=""
-    CONTAMINATED=0
-    INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
-    INTERFERENCE_CHECKED=1
+    # Require the recorder to still be alive at WINDOW_CLOSED so an early logcat exit cannot pass as zero interference.
+    if [[ -n "$INT_PID" ]] && kill -0 "$INT_PID" 2>/dev/null; then
+      kill "$INT_PID" 2>/dev/null || true
+      wait "$INT_PID" 2>/dev/null || true
+      INT_PID=""
+      CONTAMINATED=0
+      INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
+      INTERFERENCE_CHECKED=1
+    else
+      [[ -n "$INT_PID" ]] && wait "$INT_PID" 2>/dev/null || true
+      INT_PID=""
+      INTERFERENCE_CHECKED=0
+      echo "INTERFERENCE_UNCHECKED fixture=${FIXTURE_ID}: interference logcat stream exited before WINDOW_CLOSED." >&2
+    fi
 
     if ! bench_owns_foreground; then
       OWNERSHIP_LOST=1
@@ -196,6 +204,9 @@ while true; do
   fi
 
   if seen BENCH_COMPLETE; then
+    if [[ "$WINDOW_CLOSED_SEEN" -eq 0 ]] && seen WINDOW_CLOSED; then
+      continue
+    fi
     BENCH_DONE_SEEN=1
     break
   fi
@@ -316,7 +327,7 @@ if [[ "$CONTAMINATED" -eq 1 ]]; then
   exit 3
 fi
 if [[ "$WINDOW_CLOSED_SEEN" -ne 1 || "$INTERFERENCE_CHECKED" -ne 1 ]]; then
-  echo "INTERFERENCE_UNCHECKED fixture=${FIXTURE_ID}: WINDOW_CLOSED marker missing; interference check did not run." >&2
+  echo "INTERFERENCE_UNCHECKED fixture=${FIXTURE_ID}: scored window interference check did not complete (windowClosed=${WINDOW_CLOSED_SEEN} checked=${INTERFERENCE_CHECKED})." >&2
   exit 1
 fi
 [[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 && "$TELEMETRY_OK" -eq 1 ]]
