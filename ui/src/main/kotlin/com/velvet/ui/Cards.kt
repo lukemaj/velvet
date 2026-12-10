@@ -152,24 +152,27 @@ fun <T> CardRow(
                 }
                 state.initialized = true
             } else {
-                // Ensure items across both current and destination viewports are mounted before
-                // sliding; snap window on long jumps (e.g. resuming episode 500 of 510) instead of
-                // mounting every intermediate card.
+                // Keep only the current slide path plus bounded margins mounted so sustained key
+                // repeat slides the window and disposes off-screen cards instead of growing it;
+                // snap on long jumps (e.g. resuming episode 500 of 510).
                 val visTarget = visibleRowRange(target, pitch, items.size)
                 val visCurrent = visibleRowRange(state.scrollX.value, pitch, items.size)
+                val needStart = minOf(visCurrent.first, visTarget.first)
+                val needEnd = maxOf(visCurrent.last, visTarget.last)
                 val longJump = state.windowEnd < state.windowStart ||
                     visTarget.first > state.windowEnd + ROW_BUFFER_AHEAD ||
-                    visTarget.last < state.windowStart - ROW_BUFFER_BEHIND
+                    visTarget.last < state.windowStart - ROW_BUFFER_BEHIND ||
+                    (needEnd - needStart) > (visTarget.last - visTarget.first) + ROW_BUFFER_AHEAD
                 if (longJump) {
                     state.windowStart = visTarget.first
                     state.windowEnd = visTarget.last
                     state.scrollX.snapTo(target)
                     state.slideStartScrollX = target
                 } else {
-                    val needStart = minOf(visCurrent.first, visTarget.first)
-                    val needEnd = maxOf(visCurrent.last, visTarget.last)
-                    if (needStart < state.windowStart) state.windowStart = needStart
-                    if (needEnd > state.windowEnd) state.windowEnd = needEnd
+                    val minStart = (needStart - ROW_BUFFER_BEHIND).coerceAtLeast(0)
+                    val maxEnd = (needEnd + maxOf(ROW_BUFFER_AHEAD, prewarmAhead)).coerceAtMost(items.lastIndex)
+                    state.windowStart = minOf(state.windowStart, needStart).coerceAtLeast(minStart)
+                    state.windowEnd = maxOf(state.windowEnd, needEnd).coerceAtMost(maxEnd)
                     state.slideStartScrollX = state.scrollX.value
                 }
                 state.targetScrollX = target

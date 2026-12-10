@@ -375,6 +375,7 @@ class HomeAccessibilityTest {
         val heroTitle = Title(id = "movie:hero", name = "Hollow Sun", kind = TitleKind.Movie, year = "2026")
         val catalogItems = List(40) { i -> Title(id = "movie:cat-$i", name = "Catalog Film $i", kind = TitleKind.Movie) }
         val catalogRow = HomeRow.Posters("catalog", "Popular", catalogItems)
+        val trailingRow = HomeRow.Posters("trailing", "More Films", listOf(Title(id = "movie:trail-0", name = "Trailing Film 0", kind = TitleKind.Movie)))
         val cwRow = HomeRow.ContinueWatching(
             "cw",
             "Continue Watching",
@@ -385,7 +386,9 @@ class HomeAccessibilityTest {
                 ),
             ),
         )
-        val rowsFlow = MutableStateFlow<List<HomeRow>>(listOf(catalogRow))
+        // Start with two initial rows so inserting Continue Watching above catalogRow (0 -> 1)
+        // reuses catalogRow's A11yHiddenNode instead of recreating it.
+        val rowsFlow = MutableStateFlow<List<HomeRow>>(listOf(catalogRow, trailingRow))
         val watchState = object : WatchStateRepository {
             override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
             override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
@@ -435,7 +438,7 @@ class HomeAccessibilityTest {
             composeRule.waitForIdle()
             val view = requireNotNull(composeView)
 
-            // Move DOWN into the catalog row and settle on card 35.
+            // Move DOWN into catalogRow (index 0) and settle on card 35.
             composeRule.runOnIdle {
                 state.onRemoteKey(RemoteKey.Down)
                 repeat(35) { state.onRemoteKey(RemoteKey.Right) }
@@ -447,8 +450,8 @@ class HomeAccessibilityTest {
             val beforeInsert = dumpAccessibilityNodes(view).single { it.contentDesc == "Catalog Film 35" }
             assertTrue("card 35 must be focused before insertion", beforeInsert.focused)
 
-            // Insert Continue Watching above the selected catalog row.
-            composeRule.runOnIdle { rowsFlow.value = listOf(cwRow, catalogRow) }
+            // Insert Continue Watching above the selected catalog row (shifting catalogRow 0 -> 1).
+            composeRule.runOnIdle { rowsFlow.value = listOf(cwRow, catalogRow, trailingRow) }
             composeRule.mainClock.advanceTimeBy(1_500L)
             composeRule.waitForIdle()
 

@@ -447,6 +447,7 @@ class ScreenRegressionTest {
                 // Press Right 6 times at 96 ms intervals (interrupted slides, never settling).
                 repeat(6) {
                     focus.handle(RemoteKey.Right)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                     compose.mainClock.advanceTimeBy(96L)
                 }
                 // Reverse with Left 6 times at 96 ms intervals, sampling 32 ms into every Left step.
@@ -454,6 +455,7 @@ class ScreenRegressionTest {
                 val canvas = android.graphics.Canvas(bmp)
                 repeat(6) { step ->
                     focus.handle(RemoteKey.Left)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                     compose.mainClock.advanceTimeBy(32L)
                     bmp.eraseColor(android.graphics.Color.BLACK)
                     view.draw(canvas)
@@ -503,10 +505,122 @@ class ScreenRegressionTest {
     }
 
     @Test
+    @OptIn(coil3.annotation.DelicateCoilApi::class)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun cardRowHoldingRightThroughFiveHundredEpisodesKeepsComposedCardsAndBitmapsBounded() {
+        val allocatedBitmaps = java.util.Collections.synchronizedList(mutableListOf<java.lang.ref.WeakReference<android.graphics.Bitmap>>())
+        val appContext = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val loader = coil3.ImageLoader.Builder(appContext)
+            .memoryCache(null)
+            .coroutineContext(Dispatchers.Main.immediate)
+            .components {
+                add(
+                    coil3.intercept.Interceptor { chain ->
+                        val bmp = android.graphics.Bitmap.createBitmap(316, 178, android.graphics.Bitmap.Config.RGB_565)
+                        bmp.eraseColor(android.graphics.Color.DKGRAY)
+                        allocatedBitmaps += java.lang.ref.WeakReference(bmp)
+                        coil3.request.SuccessResult(
+                            image = bmp.asImage(),
+                            request = chain.request,
+                            dataSource = coil3.decode.DataSource.MEMORY,
+                        )
+                    },
+                )
+            }
+            .build()
+        coil3.SingletonImageLoader.setUnsafe(loader)
+
+        val episodes = List(510) { i ->
+            Episode(
+                season = 1,
+                number = i + 1,
+                name = "Episode ${i + 1}",
+                still = "https://example.invalid/still-${i + 1}.jpg",
+            )
+        }
+        val focus = ZoneFocus(listOf(Zone("episodes", count = { episodes.size })), start = "episodes")
+        val rowState = CardRowState()
+        val activeComposed = mutableSetOf<Int>()
+        var maxComposed = 0
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent {
+                Box(Modifier.fillMaxSize()) {
+                    CardRow(
+                        episodes, focus, "episodes", rowState,
+                        itemWidth = 316, key = { "${it.season}:${it.number}" },
+                        label = { "Episode ${it.number}, ${it.name}" },
+                    ) { ep, idx, focused, _ ->
+                        androidx.compose.runtime.DisposableEffect(idx) {
+                            activeComposed += idx
+                            if (activeComposed.size > maxComposed) maxComposed = activeComposed.size
+                            onDispose { activeComposed -= idx }
+                        }
+                        com.velvet.ui.WideCard(ep.still, 316, 16, focused) {}
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            compose.mainClock.autoAdvance = false
+            try {
+                // Hold Right every 96 ms across all 510 episodes (interrupting the 220 ms slide
+                // before idle cleanup can run).
+                repeat(509) {
+                    focus.handle(RemoteKey.Right)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(96L)
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                }
+
+                // Check BEFORE idle cleanup can run: window and retained bitmaps must stay bounded.
+                assertEquals("focus reached last episode", 509, focus.index)
+                assertTrue(
+                    "episodes must actually load stills during hold (loaded=${allocatedBitmaps.size}, active=${activeComposed.size}, max=$maxComposed, scrollX=${rowState.currentScrollX})",
+                    allocatedBitmaps.size >= 400,
+                )
+                assertTrue(
+                    "active composed cards during hold must stay bounded (active=${activeComposed.size}, max=$maxComposed)",
+                    activeComposed.size <= 25 && maxComposed <= 25,
+                )
+
+                var retained = Int.MAX_VALUE
+                repeat(8) {
+                    System.gc()
+                    System.runFinalization()
+                    Thread.sleep(15L)
+                    retained = allocatedBitmaps.count { it.get() != null }
+                    if (retained <= 25) return@repeat
+                }
+                assertTrue(
+                    "retained still bitmaps after GC during hold must stay bounded (retained=$retained, allocated=${allocatedBitmaps.size})",
+                    retained <= 25,
+                )
+
+                // Reversing immediately mid-hold keeps the destination card mounted without losing focus.
+                repeat(3) {
+                    focus.handle(RemoteKey.Left)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                    compose.mainClock.advanceTimeBy(96L)
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                }
+                assertEquals(506, focus.index)
+                assertTrue("focused card after reversal stays composed", 506 in activeComposed)
+                assertTrue("window stays bounded after reversal (active=${activeComposed.size})", activeComposed.size <= 25)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            coil3.SingletonImageLoader.reset()
+        }
+    }
+
+    @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun homeReversingVerticalScrollKeepsVisibleRowsDrawnAcrossAnimationPath() {
         val heroTitle = Title("movie:hero", "Hollow Sun", TitleKind.Movie, year = "2026")
-        val rows = List(6) { r ->
+        val rows = List(8) { r ->
             HomeRow.Posters("r$r", "Row $r", List(6) { c -> Title("m:$r:$c", "Row $r Film $c", TitleKind.Movie) })
         }
         val watchState = object : WatchStateRepository {
@@ -553,29 +667,39 @@ class ScreenRegressionTest {
 
             compose.mainClock.autoAdvance = false
             try {
-                // Press Down 4 times at 96 ms intervals (mid-slide, never settling), then reverse Up 3 times.
-                repeat(4) {
+                // Press Down 5 times at 96 ms intervals (Hero -> Row 4, never settling so
+                // settledPageY remains 0f while pageY advances to ~1715), then reverse Up 3 times.
+                repeat(5) {
                     state.onRemoteKey(RemoteKey.Down)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                     compose.mainClock.advanceTimeBy(96L)
                 }
                 val bmp = android.graphics.Bitmap.createBitmap(view.width.coerceAtLeast(1920), view.height.coerceAtLeast(1080), android.graphics.Bitmap.Config.ARGB_8888)
                 val canvas = android.graphics.Canvas(bmp)
                 repeat(3) { step ->
                     state.onRemoteKey(RemoteKey.Up)
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                     compose.mainClock.advanceTimeBy(32L)
                     bmp.eraseColor(android.graphics.Color.BLACK)
                     view.draw(canvas)
-                    // Verify the lower half of the 1080p viewport still renders non-black row content during reversal.
-                    var litPixels = 0
-                    for (y in 400 until bmp.height step 4) {
-                        for (x in 80 until 1840 step 8) {
-                            val px = bmp.getPixel(x, y)
-                            if (android.graphics.Color.red(px) > 10 || android.graphics.Color.green(px) > 10 || android.graphics.Color.blue(px) > 10) {
-                                litPixels++
+                    // On Up step 2 (Row 4 -> 3 -> 2 -> 1), Row 4 (rowTop=2064) sits exclusively in
+                    // the bottom band y=[960..1075] while targetPageY=738 (2064 - 738 = 1326 >= 1080).
+                    // Without slideStartPageY, Row 4 is culled and this band renders pure black.
+                    if (step == 2) {
+                        var bottomBandLit = 0
+                        for (y in 960 until 1076 step 4) {
+                            for (x in 80 until 1360 step 8) {
+                                val px = bmp.getPixel(x, y)
+                                if (android.graphics.Color.red(px) > 10 || android.graphics.Color.green(px) > 10 || android.graphics.Color.blue(px) > 10) {
+                                    bottomBandLit++
+                                }
                             }
                         }
+                        assertTrue(
+                            "vertical reversal step $step must keep affected lower Row 4 drawn in y=[960..1075] (litPixels=$bottomBandLit)",
+                            bottomBandLit > 200,
+                        )
                     }
-                    assertTrue("vertical reversal step $step at 32ms must keep visible rows drawn (litPixels=$litPixels)", litPixels > 200)
                     compose.mainClock.advanceTimeBy(64L)
                 }
             } finally {

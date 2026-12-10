@@ -92,12 +92,23 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
         val lastIdx = (rows.size - 1).coerceAtLeast(0)
         val anchor = focusedRow.coerceAtLeast(0)
         if (rows.isNotEmpty()) {
-            // Only expand before animating if a visible destination row is not yet mounted;
-            // never dispose rows mid-slide.
-            val visStart = anchor.coerceAtMost(lastIdx)
-            val visEnd = (anchor + 2).coerceAtMost(lastIdx)
-            if (visStart < mountedStart) mountedStart = visStart
-            if (visEnd > mountedEnd) mountedEnd = visEnd
+            // Keep the vertical window covering the current slide path plus bounded margins so
+            // sustained Up/Down repeat slides the window instead of mounting every row.
+            val minY = minOf(pageY.value, targetPageY)
+            val maxY = maxOf(pageY.value, targetPageY)
+            var visStart = anchor.coerceAtMost(lastIdx)
+            var visEnd = (anchor + 2).coerceAtMost(lastIdx)
+            for (idx in rows.indices) {
+                val top = tops[idx]
+                if (top + 440f > minY && top < maxY + 1080f) {
+                    if (idx < visStart) visStart = idx
+                    if (idx > visEnd) visEnd = idx
+                }
+            }
+            val minStart = (visStart - 4).coerceAtLeast(0)
+            val maxEnd = maxOf((visEnd + 3).coerceAtMost(lastIdx), minOf(5, lastIdx))
+            mountedStart = minOf(mountedStart, visStart).coerceAtLeast(minStart)
+            mountedEnd = maxOf(mountedEnd, visEnd).coerceAtMost(maxEnd)
         }
         slideStartPageY = pageY.value
         if (pageY.value != targetPageY) pageY.animateTo(targetPageY, Motion.page())
