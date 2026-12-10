@@ -65,7 +65,7 @@ if [[ -z "$CURRENT_FOCUS" ]]; then
   exit 1
 fi
 
-IDLE_APPS_RE='com\.velvet\.tv\.debug|com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|FallbackHome'
+IDLE_APPS_RE='com\.velvet\.tv\.debug|com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)|com\.spocky\.projengmenu|com\.google\.android\.apps\.tv\.launcherx|FallbackHome'
 
 if echo "$CURRENT_FOCUS" | grep -qE "$IDLE_APPS_RE"; then
   if [[ -n "$FOCUSED_APP" ]] && ! echo "$FOCUSED_APP" | grep -qE "$IDLE_APPS_RE"; then

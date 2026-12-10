@@ -55,7 +55,7 @@ bench_owns_foreground() {
   [[ "$PKG" != "com.velvet.tv" ]] && return 0
   local focus
   focus="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus"' 2>/dev/null || true)"
-  echo "$focus" | grep -qE 'com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity'
+  echo "$focus" | grep -qE 'com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
 }
 
 : "${TV_ADB:?TV_ADB is required}"
@@ -139,6 +139,7 @@ SF_SUMMARY=""
 AUDIO_HAL_SUMMARY=""
 MEDIA_METRICS_SUMMARY=""
 INTERFERENCE_REPORT=""
+INTERFERENCE_CHECKED=0
 CONTAMINATED=0
 OWNERSHIP_LOST=0
 
@@ -160,6 +161,7 @@ while true; do
     INT_PID=""
     CONTAMINATED=0
     INTERFERENCE_REPORT="$("$SCRIPT_DIR/check-interference.sh" "$TMP_INT_LOG" 2>&1)" || CONTAMINATED=1
+    INTERFERENCE_CHECKED=1
 
     if ! bench_owns_foreground; then
       OWNERSHIP_LOST=1
@@ -294,7 +296,7 @@ fi
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
-  if [[ "$OWNERSHIP_LOST" -eq 0 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
+  if [[ "$OWNERSHIP_LOST" -eq 0 && "$WINDOW_CLOSED_SEEN" -eq 1 && "$INTERFERENCE_CHECKED" -eq 1 && "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
     printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
   fi
   if [[ "$OWNERSHIP_LOST" -eq 0 && -n "$TMP_PNG" && -f "$TMP_PNG" ]]; then
@@ -312,5 +314,9 @@ fi
 if [[ "$CONTAMINATED" -eq 1 ]]; then
   echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
   exit 3
+fi
+if [[ "$WINDOW_CLOSED_SEEN" -ne 1 || "$INTERFERENCE_CHECKED" -ne 1 ]]; then
+  echo "INTERFERENCE_UNCHECKED fixture=${FIXTURE_ID}: WINDOW_CLOSED marker missing; interference check did not run." >&2
+  exit 1
 fi
 [[ "$BENCH_DONE_SEEN" -eq 1 && "$CUE_OK" -eq 1 && "$TELEMETRY_OK" -eq 1 ]]

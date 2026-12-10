@@ -79,7 +79,10 @@ class BenchScriptSafetyTest {
 
         val benchIdle = """
             case "$*" in
-              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.velvet.tv/com.velvet.tv.app.BenchmarkActivity}" ;;
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 com.velvet.tv/com.velvet.tv.app.BenchmarkActivity}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/.app.BenchmarkActivity t7}"
+                ;;
               *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
               *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
               *"dumpsys media_session"*) echo "" ;;
@@ -87,6 +90,20 @@ class BenchScriptSafetyTest {
         """.trimIndent()
         val (idleBenchCode, idleBenchOut, _) = runWithFakeAdb("check-tv-idle.sh", benchIdle)
         assertEquals(idleBenchOut, 0, idleBenchCode)
+
+        val shadeOverBench = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 NotificationShade}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/.app.BenchmarkActivity t7}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) echo "" ;;
+            esac
+        """.trimIndent()
+        val (shadeBenchCode, shadeBenchOut, _) = runWithFakeAdb("check-tv-idle.sh", shadeOverBench)
+        assertEquals(shadeBenchOut, 0, shadeBenchCode)
 
         val shadeOverViewer = """
             if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -97,7 +114,7 @@ class BenchScriptSafetyTest {
                 case "$*" in
                   *"dumpsys window"*)
                     echo "  mCurrentFocus=Window{1 u0 NotificationShade}"
-                    echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/com.velvet.tv.app.MainActivity t9}"
+                    echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/.app.MainActivity t9}"
                     ;;
                   *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
                   *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
@@ -126,7 +143,7 @@ class BenchScriptSafetyTest {
             case "$*" in
               *"dumpsys window"*)
                 echo "  mCurrentFocus=Window{1 u0 NotificationShade}"
-                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity t1}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
                 ;;
               *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
               *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
@@ -373,5 +390,28 @@ class BenchScriptSafetyTest {
         assertFalse("meminfo takeover must discard provisional PNG", File(outDirMemRace, "sample_f_post_window.png").exists())
         assertFalse("meminfo takeover must not write telemetry JSON", File(outDirMemRace, "sample_f_telemetry.json").exists())
         assertFalse("meminfo takeover must not force-stop viewer", File(memRaceTmp, "post_launch_force_stops.txt").exists())
+
+        // Missing WINDOW_CLOSED skips interference checking and must fail even when SUMMARY + BENCH_COMPLETE + valid JSON appear.
+        val missingWindowClosedLog = """
+            echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): SUMMARY fixture=sample_f cues=0 cuesWindow=0 cuesAfterSeek=0"
+            echo "12-10 12:00:03.000 I/VelvetTelemetry( 1): BENCH_COMPLETE fixture=sample_f"
+        """.trimIndent()
+        val outDirNoWindowClose = Files.createTempDirectory("velvet-out-no-wc").toFile().apply { deleteOnExit() }
+        val (noWcCode, noWcOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, telemetryLog = missingWindowClosedLog),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirNoWindowClose.path,
+            ),
+        )
+        assertNotEquals("missing WINDOW_CLOSED must fail because interference check never ran", 0, noWcCode)
+        assertTrue(noWcOut, noWcOut.contains("INTERFERENCE_UNCHECKED"))
+        assertFalse("missing WINDOW_CLOSED must not save telemetry JSON", File(outDirNoWindowClose, "sample_f_telemetry.json").exists())
     }
 }
