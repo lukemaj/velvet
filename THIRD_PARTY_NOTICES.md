@@ -1,6 +1,6 @@
 # Third-Party Notices and Corresponding Source
 
-Velvet is free software licensed under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE) for the full license text.
+Velvet is free software licensed under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE) for the full license text. Standalone APKs bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LGPL-2.1.txt`, `APACHE-2.0.txt`, and `FONTS-OFL.txt` under `assets/licenses/`.
 
 ## Bundled native libraries and GPL-3.0 / LGPL corresponding source
 
@@ -8,8 +8,8 @@ Velvet bundles the following native libraries inside `com.velvet.tv` (`armeabi-v
 
 | Library | Artifact / Version | License | Corresponding source |
 | --- | --- | --- | --- |
-| `libffmpegJNI.so` | `org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1` | GNU General Public License v3.0 (wrapper) and FFmpeg LGPL v2.1 or later | Wrapper and build scripts: https://github.com/jellyfin/jellyfin-androidx-media/tree/v1.9.0+1 (commit `af9ee4e26b2045e3ea6f2ebf4a18ac8ebfeae396`). Bundled FFmpeg (`release/6.0`): https://git.ffmpeg.org/ffmpeg.git (commit `37c90f55d8b6c3948c79449b04755527b4ae1351`). Bundled Media3 (`1.9.0`): https://github.com/androidx/media/tree/7cc1056f840ce226598d3b990d4a6f7cd17e2831. |
-| `libandroidx.graphics.path.so` | `androidx.graphics:graphics-path:1.0.1` | Apache License 2.0 | https://android.googlesource.com/platform/frameworks/support |
+| `libffmpegJNI.so` | `org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1` | GNU General Public License v3.0 (wrapper, [LICENSE](LICENSE)) and FFmpeg LGPL v2.1 or later ([licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt)) | Wrapper and build scripts: https://github.com/jellyfin/jellyfin-androidx-media/tree/v1.9.0+1 (commit `af9ee4e26b2045e3ea6f2ebf4a18ac8ebfeae396`). Bundled FFmpeg (`release/6.0`): https://git.ffmpeg.org/ffmpeg.git (commit `37c90f55d8b6c3948c79449b04755527b4ae1351`). Bundled Media3 (`1.9.0`): https://github.com/androidx/media/tree/7cc1056f840ce226598d3b990d4a6f7cd17e2831. |
+| `libandroidx.graphics.path.so` | `androidx.graphics:graphics-path:1.0.1` | Apache License 2.0 ([licenses/APACHE-2.0.txt](licenses/APACHE-2.0.txt)) | https://android.googlesource.com/platform/frameworks/support |
 
 ## Runtime libraries (resolved release APK versions)
 

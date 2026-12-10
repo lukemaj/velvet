@@ -62,6 +62,11 @@ bench_owns_foreground() {
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
 : "${SOURCE_TYPE:?SOURCE_TYPE is required}"
 
+if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$FIXTURE_ID" == *".."* ]]; then
+  echo "ERROR: invalid FIXTURE_ID '${FIXTURE_ID}'; use only [A-Za-z0-9._-] without path traversal." >&2
+  exit 2
+fi
+
 WINDOW_SEC="${WINDOW_SEC:-90}"
 TAIL_SEC="${TAIL_SEC:-10}"
 SUBTITLES_ENABLED="${SUBTITLES_ENABLED:-false}"
@@ -72,6 +77,13 @@ SHOW_HUD="${SHOW_HUD:-false}"
 TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
 
 "$SCRIPT_DIR/check-tv-idle.sh"
+
+# Invalidate any prior attempt's artifacts for this fixture before starting the retry
+# so an early ADB failure (logcat -c, am start, etc.) can never leave stale passing evidence behind.
+if [[ -n "${OUT_DIR:-}" ]]; then
+  mkdir -p "$OUT_DIR"
+  rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png" "${OUT_DIR}/${FIXTURE_ID}_velvet.log"
+fi
 
 TMP_LOG="$(mktemp)"
 TMP_INT_LOG="$(mktemp)"

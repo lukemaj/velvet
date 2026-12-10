@@ -198,6 +198,7 @@ class BenchScriptSafetyTest {
         postLaunchFocus: String = "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity",
         takeoverOn: String = "",
         interferenceLogcatExitsEarly: Boolean = false,
+        amStartFails: Boolean = false,
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -241,6 +242,10 @@ class BenchScriptSafetyTest {
               *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
               *"dumpsys media_session"*) echo "" ;;
               *"'am' 'start'"*|*"am start"*)
+                if [[ "$amStartFails" == "true" ]]; then
+                  echo "Error: am start failed" >&2
+                  exit 1
+                fi
                 touch "${'$'}TEST_TMP/launched"
                 # Execute through POSIX sh like adbd does, capturing the stream_url value verbatim.
                 sh -c '
@@ -489,5 +494,68 @@ class BenchScriptSafetyTest {
         assertTrue(retryFailOut, retryFailOut.contains("INTERFERENCE_UNCHECKED"))
         assertFalse("failed retry must remove stale telemetry JSON from prior run", File(outDirGood, "sample_f_telemetry.json").exists())
         assertFalse("failed retry must remove stale post-window PNG from prior run", File(outDirGood, "sample_f_post_window.png").exists())
+
+        // Reusing OUT_DIR + FIXTURE_ID when ADB am start fails under set -e must still clear stale artifacts from a prior pass.
+        val outDirLaunchFail = Files.createTempDirectory("velvet-out-launch-fail").toFile().apply { deleteOnExit() }
+        val (passBeforeFailCode, passBeforeFailOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirLaunchFail.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertEquals(passBeforeFailOut, 0, passBeforeFailCode)
+        assertTrue(File(outDirLaunchFail, "sample_f_telemetry.json").isFile)
+        assertTrue(File(outDirLaunchFail, "sample_f_post_window.png").isFile)
+        assertTrue(File(outDirLaunchFail, "sample_f_velvet.log").isFile)
+
+        val (launchFailCode, _, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, amStartFails = true),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirLaunchFail.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertNotEquals("am start failure must exit non-zero", 0, launchFailCode)
+        assertFalse("am start failure must clear stale telemetry JSON", File(outDirLaunchFail, "sample_f_telemetry.json").exists())
+        assertFalse("am start failure must clear stale post-window PNG", File(outDirLaunchFail, "sample_f_post_window.png").exists())
+        assertFalse("am start failure must clear stale velvet log", File(outDirLaunchFail, "sample_f_velvet.log").exists())
+
+        // FIXTURE_ID with path traversal must be rejected before any cleanup or ADB call.
+        val parentDir = Files.createTempDirectory("velvet-traversal-parent").toFile().apply { deleteOnExit() }
+        val sentinel = File(parentDir, "escape_telemetry.json").apply { writeText("keep") }
+        val nestedOut = File(parentDir, "child").apply { mkdirs() }
+        val recordAdb = """
+            echo "$*" >> "${'$'}TEST_TMP/adb_called.txt"
+            exit 0
+        """.trimIndent()
+        val (travCode, travOut, travTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = recordAdb,
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "../escape",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "OUT_DIR" to nestedOut.path,
+            ),
+        )
+        assertEquals(travOut, 2, travCode)
+        assertTrue("sentinel outside OUT_DIR must survive rejected FIXTURE_ID", sentinel.isFile)
+        assertFalse("rejected FIXTURE_ID must not invoke adb", File(travTmp, "adb_called.txt").exists())
     }
 }
