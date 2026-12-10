@@ -514,6 +514,30 @@ class RatingsCacheTest {
             } finally {
                 afterUpgrade.closeActor()
             }
+
+            // 1b. Legacy pre-0.6.2 row containing stale originalLanguage="en" must be replaced by fresh addon
+            // explicit "ja" on upgrade instead of preserving the legacy "en".
+            val legacyWrongLangJson = """{"id":"tt9999057","type":"movie","name":"Legacy Wrong Lang","originalLanguage":"en"}"""
+            db.metaCacheDao().upsert(
+                com.velvet.core.storage.data.MetaCacheEntity(
+                    cacheKey = "movie|tt9999057",
+                    type = "movie",
+                    id = "tt9999057",
+                    metaJson = legacyWrongLangJson,
+                    fetchedAtMs = clock.get(),
+                ),
+            )
+            addonServer.enqueue(
+                MockResponse().setBody("""{"meta":{"id":"tt9999057","type":"movie","name":"Legacy Wrong Lang","language":"Japanese"}}"""),
+            )
+            val corrected = upgradeClient.meta.getMeta("movie", "tt9999057")
+            assertEquals("Upgrade refetch must adopt corrected addon language ja over legacy en", "ja", corrected?.originalLanguage)
+            val verifyCorrected = buildClient(defaultTraktClientId = "trakt-test-key", mdbListApiKey = "")
+            try {
+                assertEquals("ja", verifyCorrected.meta.getMeta("movie", "tt9999057")?.originalLanguage)
+            } finally {
+                verifyCorrected.closeActor()
+            }
         } finally {
             upgradeClient.closeActor()
         }
@@ -671,33 +695,64 @@ class RatingsCacheTest {
                 cachedClient.closeActor()
             }
 
-            // 4. If persisting a late explicit language to Room fails, onLateComplete must NOT clear
-            // languageLookupPending so restarting retries and recovers the explicit language.
+            // 4. Overlapping lookups where lookup 1 receives explicit "fr" whose Room write fails, and lookup 2's
+            // secondary finishes with 404 -> lookup 2's onLateComplete(true) must NOT clear languageLookupPending,
+            // so restarting recovers explicit "fr".
             val failTriggerSql =
                 "CREATE TRIGGER fail_late_fr_write BEFORE INSERT ON meta_cache " +
                     "WHEN NEW.id = 'tt9999058' AND NEW.metaJson LIKE '%\"originalLanguage\":\"fr\"%' " +
                     "BEGIN SELECT RAISE(ABORT, 'simulated Room write failure'); END;"
             db.openHelper.writableDatabase.execSQL(failTriggerSql)
+            val bothFailPrimary = java.util.concurrent.CountDownLatch(2)
             addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
-                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
-                    MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Fixture","country":"Japan"}}""")
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (bothFailPrimary.count > 0) {
+                        bothFailPrimary.countDown()
+                        bothFailPrimary.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Fixture","country":"Japan"}}""")
+                }
             }
-            val allowFailSecondary = java.util.concurrent.CountDownLatch(1)
-            val failSecondaryHit = java.util.concurrent.CountDownLatch(1)
+            val bothFailSecondaryHit = java.util.concurrent.CountDownLatch(2)
+            val allowFirstFailSecondary = java.util.concurrent.CountDownLatch(1)
+            val allowSecond404Secondary = java.util.concurrent.CountDownLatch(1)
+            val failSecondaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
             secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
                 override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
-                    failSecondaryHit.countDown()
-                    allowFailSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                    return MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Secondary","language":"French"}}""")
+                    return when (failSecondaryCalls.incrementAndGet()) {
+                        1 -> {
+                            bothFailSecondaryHit.countDown()
+                            allowFirstFailSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Secondary","language":"French"}}""")
+                        }
+                        2 -> {
+                            bothFailSecondaryHit.countDown()
+                            allowSecond404Secondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            MockResponse().setResponseCode(404)
+                        }
+                        else -> MockResponse().setBody("""{"meta":{"id":"tt9999058","type":"movie","name":"Write Fail Secondary","language":"French"}}""")
+                    }
                 }
             }
             val writeFailClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
             try {
-                val initial = writeFailClient.meta.getMeta("movie", "tt9999058")
-                assertEquals("ja", initial?.countryLanguage)
-                assertEquals(true, failSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
-                allowFailSecondary.countDown()
-                // Wait until onLateComplete(allPersisted = false) decrements the refcount back to 0.
+                val f1 = async(Dispatchers.IO) { writeFailClient.meta.getMeta("movie", "tt9999058") }
+                val f2 = async(Dispatchers.IO) { writeFailClient.meta.getMeta("movie", "tt9999058") }
+                assertEquals("ja", f1.await()?.countryLanguage)
+                assertEquals("ja", f2.await()?.countryLanguage)
+                assertEquals(true, bothFailSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(2, writeFailClient.pendingLateMetaCountForTesting("movie|tt9999058"))
+
+                // Lookup 1 gets "fr" (Room write aborted by trigger) -> refcount drops 2 -> 1.
+                allowFirstFailSecondary.countDown()
+                withTimeout(3_000L) {
+                    while (writeFailClient.pendingLateMetaCountForTesting("movie|tt9999058") > 1) {
+                        kotlinx.coroutines.delay(15L)
+                    }
+                }
+                // Lookup 2 gets 404 (allPersisted = true) -> refcount drops 1 -> 0, but prior persist failure
+                // must keep languageLookupPending = true in Room!
+                allowSecond404Secondary.countDown()
                 withTimeout(3_000L) {
                     while (writeFailClient.pendingLateMetaCountForTesting("movie|tt9999058") > 0) {
                         kotlinx.coroutines.delay(15L)
@@ -707,12 +762,13 @@ class RatingsCacheTest {
                 val parsedAfterWriteFail = json.decodeFromString(MetaItem.serializer(), rowAfterWriteFail!!.metaJson)
                 assertNull(parsedAfterWriteFail.originalLanguage)
                 assertEquals(
-                    "languageLookupPending must remain true when persisting late explicit language failed",
+                    "languageLookupPending must remain true when an earlier overlapping persist failed",
                     true,
                     parsedAfterWriteFail.languageLookupPending,
                 )
             } finally {
-                allowFailSecondary.countDown()
+                allowFirstFailSecondary.countDown()
+                allowSecond404Secondary.countDown()
                 writeFailClient.closeActor()
                 db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS fail_late_fr_write")
             }

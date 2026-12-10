@@ -106,6 +106,9 @@ class DefaultVelvetDataClient private constructor(
     private val mdbListRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, MdbListRatings>>()
     private val tmdbCastMemoryCache = ConcurrentHashMap<String, List<TmdbCastMember>>()
     private val pendingLateMetaCounts = mutableMapOf<Pair<StremioSessionKey?, String>, Int>()
+    private val failedLateMetaPersist = mutableSetOf<Pair<StremioSessionKey?, String>>()
+    private val metaWriteSeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val lastMetaWriteSeq = ConcurrentHashMap<String, Long>()
 
     internal suspend fun pendingLateMetaCountForTesting(cacheKey: String): Int = runActor {
         val current = readStremioSessionInActor()
@@ -1267,6 +1270,7 @@ class DefaultVelvetDataClient private constructor(
         val parsed = snap.value.parsed
         if (snap.value.freshHit) { reportFresh(true); return@withContext parsed }
 
+        val startMetaSeq = lastMetaWriteSeq[cacheKey] ?: 0L
         var hasPendingLowerPriority = false
         var countedPending = false
         val pendingKey = startSession.key to cacheKey
@@ -1297,7 +1301,10 @@ class DefaultVelvetDataClient private constructor(
                         database.metaCacheDao().upsert(
                             latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), resolvedLate)),
                         )
-                        if (resolvedLate.originalLanguage != null) pendingLateMetaCounts.remove(pendingKey)
+                        if (resolvedLate.originalLanguage != null) {
+                            pendingLateMetaCounts.remove(pendingKey)
+                            failedLateMetaPersist.remove(pendingKey)
+                        }
                         resolvedLate
                     }
                     if (updatedMeta != null) metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, updatedMeta))
@@ -1306,12 +1313,27 @@ class DefaultVelvetDataClient private constructor(
                     val committed = primaryCommitted.await()
                     runActor {
                         val current = readStremioSessionInActor()
-                        if (current.isUnreadable || current.key != startSession.key) return@runActor
+                        if (current.isUnreadable || current.key != startSession.key) {
+                            if (countedPending) {
+                                countedPending = false
+                                val remaining = ((pendingLateMetaCounts[pendingKey] ?: 0) - 1).coerceAtLeast(0)
+                                if (remaining == 0) {
+                                    pendingLateMetaCounts.remove(pendingKey)
+                                    failedLateMetaPersist.remove(pendingKey)
+                                } else {
+                                    pendingLateMetaCounts[pendingKey] = remaining
+                                }
+                            }
+                            return@runActor
+                        }
                         if (!countedPending) return@runActor
                         countedPending = false
+                        if (!allPersisted) failedLateMetaPersist.add(pendingKey)
                         val remaining = ((pendingLateMetaCounts[pendingKey] ?: 0) - 1).coerceAtLeast(0)
                         if (remaining == 0) pendingLateMetaCounts.remove(pendingKey) else pendingLateMetaCounts[pendingKey] = remaining
-                        if (!committed || !allPersisted || remaining > 0) return@runActor
+                        if (remaining > 0) return@runActor
+                        val hadFailure = failedLateMetaPersist.remove(pendingKey) || !allPersisted
+                        if (!committed || hadFailure) return@runActor
                         val latestRow = database.metaCacheDao().get(cacheKey)
                         val latestParsed = latestRow?.let {
                             runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
@@ -1338,8 +1360,12 @@ class DefaultVelvetDataClient private constructor(
                     if (current.isUnreadable || current.key != startSession.key) return@runActor false
                     val latestRow = database.metaCacheDao().get(cacheKey)
                     val latestParsed = latestRow?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
-                    val mergeWithLatest = !forceRefresh && latestRow != null && latestParsed != null && (now - latestRow.fetchedAtMs) <= metaCacheTtlMs
-                    if (mergeWithLatest) {
+                    val overlappedWithFreshMeta = !forceRefresh &&
+                        (lastMetaWriteSeq[cacheKey] ?: 0L) > startMetaSeq &&
+                        latestRow != null &&
+                        latestParsed != null &&
+                        (now - latestRow.fetchedAtMs) <= metaCacheTtlMs
+                    if (overlappedWithFreshMeta) {
                         stored = latestParsed!!.mergeLanguageMetadata(stored)
                     }
                     val thisPending = hasPendingLowerPriority && stored.originalLanguage == null
@@ -1362,13 +1388,15 @@ class DefaultVelvetDataClient private constructor(
                     } else if (stored.mdbListRatings == null && prevMdbAt != null && (now - prevMdbAt) <= ratingsCacheTtlMs && basePrev.mdbListRatings != null) {
                         stored = stored.copy(mdbListRatings = basePrev.mdbListRatings, mdbListFetchedAtMs = prevMdbAt)
                     }
-                    val persistedAt = if (mergeWithLatest) maxOf(now, latestRow!!.fetchedAtMs) else now
+                    val persistedAt = if (overlappedWithFreshMeta) maxOf(now, latestRow!!.fetchedAtMs) else now
                     database.metaCacheDao().upsert(MetaCacheEntity(cacheKey, type, id, json.encodeToString(MetaItem.serializer(), stored), persistedAt))
+                    lastMetaWriteSeq[cacheKey] = metaWriteSeqCounter.incrementAndGet()
                     if (thisPending) {
                         pendingLateMetaCounts[pendingKey] = (pendingLateMetaCounts[pendingKey] ?: 0) + 1
                         countedPending = true
                     } else if (stored.originalLanguage != null) {
                         pendingLateMetaCounts.remove(pendingKey)
+                        failedLateMetaPersist.remove(pendingKey)
                     }
                     true
                 }
