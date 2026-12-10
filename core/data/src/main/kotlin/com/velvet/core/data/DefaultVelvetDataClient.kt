@@ -1377,6 +1377,8 @@ class DefaultVelvetDataClient private constructor(
                         (now - latestRow.fetchedAtMs) <= metaCacheTtlMs
                     if (overlappedWithFreshMeta) {
                         stored = latestParsed!!.mergeLanguageMetadata(stored)
+                    } else if (stored.originalLanguage == null && latestParsed?.originalLanguage != null) {
+                        stored = stored.copy(originalLanguage = latestParsed.originalLanguage)
                     }
                     authoritativeRefresh = (forceRefresh || (!overlappedWithFreshMeta && latestRow != null)) && stored.originalLanguage != null
                     val thisPending = hasPendingLowerPriority && stored.originalLanguage == null

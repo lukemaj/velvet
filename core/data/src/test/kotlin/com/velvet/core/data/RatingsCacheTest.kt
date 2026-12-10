@@ -942,6 +942,55 @@ class RatingsCacheTest {
                 assertEquals("user-ep", update.accountUserId)
                 assertEquals("Episode-list primary refresh must emit corrected explicit ja to observers", "ja", update.item.originalLanguage)
                 assertEquals("Episode-list primary refresh must be marked authoritativeRefresh", true, update.authoritativeRefresh)
+
+                // Case 2: Series row already has explicit "ja" in Room; an episode-list refresh omits
+                // language/originalLanguage (and even reports country="USA") -> Room must preserve explicit "ja"
+                // across restart while adopting the refreshed episode list.
+                val cachedSeriesWithJa = MetaItem(
+                    id = "tt9999061",
+                    type = "series",
+                    name = "Preserve Lang Refresh Fixture",
+                    videos = emptyList(),
+                    originalLanguage = "ja",
+                    countryLanguage = null,
+                    countryMetadataPresent = false,
+                )
+                db.metaCacheDao().upsert(
+                    com.velvet.core.storage.data.MetaCacheEntity(
+                        cacheKey = "series|tt9999061",
+                        type = "series",
+                        id = "tt9999061",
+                        metaJson = json.encodeToString(MetaItem.serializer(), cachedSeriesWithJa),
+                        fetchedAtMs = clock.get(),
+                    ),
+                )
+                addonServer.enqueue(
+                    MockResponse().setBody(
+                        """{"meta":{"id":"tt9999061","type":"series","name":"Preserve Lang Refresh Fixture","country":"USA","videos":[{"id":"tt9999061:1:1","season":1,"episode":1},{"id":"tt9999061:1:2","season":1,"episode":2}]}}""",
+                    ),
+                )
+                val requestsBeforePreserve = addonServer.requestCount
+                val handle2 = client.library.openPlaySession(cachedSeriesWithJa.toPreview(), "tt9999061:1:1", isNewPlay = true)
+                client.library.recordPlaybackProgress(handle2, positionMs = 0L, durationMs = 1_000_000L, isSeek = false)
+                client.library.recordPlaybackProgress(handle2, positionMs = 900_000L, durationMs = 1_000_000L, isSeek = false)
+                assertEquals("Episode-list refresh must have fetched from addon", requestsBeforePreserve + 1, addonServer.requestCount)
+
+                // Fresh client reading the same Room DB after restart must keep explicit "ja" and refreshed videos
+                // with zero extra HTTP requests.
+                val restarted = buildClient(
+                    accountClient = StremioAccountClient(
+                        apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
+                        linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
+                    ),
+                )
+                try {
+                    val afterRestart = restarted.meta.getMeta("series", "tt9999061")
+                    assertEquals("Language-less refresh must preserve stored explicit ja in Room across restart", "ja", afterRestart?.originalLanguage)
+                    assertEquals("Refreshed episode list must be persisted in Room", 2, afterRestart?.videos?.size)
+                    assertEquals(requestsBeforePreserve + 1, addonServer.requestCount)
+                } finally {
+                    restarted.closeActor()
+                }
             } finally {
                 collector.cancel()
                 client.closeActor()
