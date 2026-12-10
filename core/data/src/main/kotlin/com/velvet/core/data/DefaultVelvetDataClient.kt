@@ -80,6 +80,7 @@ class DefaultVelvetDataClient private constructor(
     @Volatile private var stremioStartupValidated: Boolean = false
     @Volatile private var traktStartupValidated: Boolean = false
     @Volatile private var stremioSessionGen: Long = 0L
+    @Volatile private var stremioDataEpoch: Long = 0L // even = coherent, odd = Stremio transition in progress
     @Volatile private var traktSessionGen: Long = 0L
     private var watchlistMutationEpoch: Long = 0L
     private val recentWatchlistIntents = mutableMapOf<WatchlistKey, WatchlistIntent>()
@@ -264,26 +265,37 @@ class DefaultVelvetDataClient private constructor(
 
     // --- Startup validation & session reads ---
 
+    private suspend inline fun <T> withStremioTransitionInActor(block: suspend () -> T): T {
+        stremioDataEpoch += 1L
+        return try {
+            block()
+        } finally {
+            stremioDataEpoch += 1L
+        }
+    }
+
     private suspend fun ensureStartupValidatedInActor() {
         if (!stremioStartupValidated) {
             val keyRes = credentialsStore.readStremioAuthKeyResult()
             val userRes = credentialsStore.readStremioUserResult()
             if (keyRes !is SecretReadResult.Unreadable && userRes !is SecretReadResult.Unreadable) {
-                val stremioKey = (keyRes as? SecretReadResult.Present)?.value
-                val stremioUser = (userRes as? SecretReadResult.Present)?.value
-                val roomOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
-                if ((stremioKey == null) != (stremioUser == null)) {
-                    stampUnknownOwnerIntentsInActor(roomOwner ?: "")
-                    stremioSessionGen++; credentialsStore.clearStremioSession(); clearStremioLocalDataInActor()
-                } else if (stremioUser != null) {
-                    if (roomOwner != null && roomOwner != stremioUser.id) {
-                        stampUnknownOwnerIntentsInActor(roomOwner); stremioSessionGen++; clearStremioLocalDataInActor()
+                withStremioTransitionInActor {
+                    val stremioKey = (keyRes as? SecretReadResult.Present)?.value
+                    val stremioUser = (userRes as? SecretReadResult.Present)?.value
+                    val roomOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
+                    if ((stremioKey == null) != (stremioUser == null)) {
+                        stampUnknownOwnerIntentsInActor(roomOwner ?: "")
+                        credentialsStore.clearStremioSession(); clearStremioLocalDataInActor(); stremioSessionGen++
+                    } else if (stremioUser != null) {
+                        if (roomOwner != null && roomOwner != stremioUser.id) {
+                            stampUnknownOwnerIntentsInActor(roomOwner); clearStremioLocalDataInActor(); stremioSessionGen++
+                        }
+                        database.syncMetadataDao().upsert(SyncMetadataEntity(KEY_STREMIO_DATA_OWNER, stremioUser.id, clockMs()))
+                    } else if (roomOwner != null) {
+                        stampUnknownOwnerIntentsInActor(roomOwner); clearStremioLocalDataInActor(); stremioSessionGen++
                     }
-                    database.syncMetadataDao().upsert(SyncMetadataEntity(KEY_STREMIO_DATA_OWNER, stremioUser.id, clockMs()))
-                } else if (roomOwner != null) {
-                    stampUnknownOwnerIntentsInActor(roomOwner); stremioSessionGen++; clearStremioLocalDataInActor()
+                    stremioStartupValidated = true
                 }
-                stremioStartupValidated = true
             }
         }
         if (!traktStartupValidated) {
@@ -356,12 +368,31 @@ class DefaultVelvetDataClient private constructor(
         return state
     }
 
-    /** Lock-free read-only session snapshot on caller's IO coroutine after startup validation. */
-    private suspend fun readStremioSessionParallel(): StremioSessionState {
-        if (!stremioStartupValidated) return runActor { readStremioSessionInActor() }
-        val genBefore = stremioSessionGen
-        val state = readStremioSessionFromStore(genBefore)
-        return if (stremioSessionGen == genBefore) state else runActor { readStremioSessionInActor() }
+    private data class CoherentStremioRead<T>(val session: StremioSessionState, val epoch: Long, val value: T, val sessionChanged: Boolean = false)
+
+    /**
+     * Lock-free coherent read of Stremio session + Room data off the write actor via an even/odd
+     * transition epoch (seqlock). If the Stremio session generation changes mid-read, returns
+     * [CoherentStremioRead.sessionChanged] = true so in-flight calls never dispatch to the next
+     * viewer's addons; if only the same session's data changed, falls back to the actor.
+     */
+    private suspend fun <T> readStremioCoherentParallel(empty: T, read: suspend (StremioSessionState) -> T): CoherentStremioRead<T> {
+        if (stremioStartupValidated) {
+            val e1 = stremioDataEpoch
+            if ((e1 and 1L) == 0L) {
+                val gen = stremioSessionGen
+                val state = readStremioSessionFromStore(gen)
+                if (state.isUnreadable) return CoherentStremioRead(state, e1, empty)
+                val value = read(state)
+                val e2 = stremioDataEpoch
+                if (e2 == e1 && stremioSessionGen == gen) {
+                    val verify = readStremioSessionFromStore(gen)
+                    if (!verify.isUnreadable && verify.key == state.key) return CoherentStremioRead(state, e1, value)
+                }
+                if (stremioSessionGen != gen) return CoherentStremioRead(state, e2, empty, sessionChanged = true)
+            }
+        }
+        return runActor { val s = readStremioSessionInActor(); CoherentStremioRead(s, stremioDataEpoch, if (s.isUnreadable) empty else read(s)) }
     }
 
     private fun readTraktSessionInActor(): TraktSessionState {
@@ -467,7 +498,9 @@ class DefaultVelvetDataClient private constructor(
     ): LibraryWriteResult {
         val origin = runActor { captureSessionInActor() }
         if (expectedSessionGeneration != null && origin.stremioGen != expectedSessionGeneration) return LibraryWriteResult.SessionChanged
-        val pinnedKey = expectedSessionKey ?: origin.stremio.key
+        if (origin.stremio.isUnreadable) return LibraryWriteResult.NotSaved("credentials_unreadable")
+        if (expectedSessionKey != null && origin.stremio.key != expectedSessionKey) return LibraryWriteResult.SessionChanged
+        val pinnedKey = expectedSessionKey ?: origin.stremio.key!!
         return libraryMutex(itemId).withLock {
             executeOnlineStremioLibraryWriteLocked(
                 itemId, pinnedKey, expectedSessionGeneration, expectedType,
@@ -479,7 +512,7 @@ class DefaultVelvetDataClient private constructor(
     /** Executes Stremio GET -> transform -> PUT -> atomic Room commit while caller holds [libraryMutex]. */
     private suspend fun executeOnlineStremioLibraryWriteLocked(
         itemId: String,
-        pinnedKey: StremioSessionKey?,
+        pinnedKey: StremioSessionKey,
         expectedSessionGeneration: Long? = null,
         expectedType: String? = null,
         beforeRemoteCheckInActor: (suspend (StremioSessionState, LibraryItemEntity?) -> LibraryWriteResult?)? = null,
@@ -491,7 +524,7 @@ class DefaultVelvetDataClient private constructor(
             val live = readStremioSessionInActor()
             when {
                 live.isUnreadable -> null to LibraryWriteResult.NotSaved("credentials_unreadable")
-                pinnedKey != null && live.key != pinnedKey -> null to LibraryWriteResult.SessionChanged
+                live.key != pinnedKey -> null to LibraryWriteResult.SessionChanged
                 else -> live to null
             }
         }
@@ -845,12 +878,28 @@ class DefaultVelvetDataClient private constructor(
         val key = WatchlistKey.of(ready.deferred.item.type, ready.deferred.item.id)
         var promotedRowId: Long? = null
         var traktCommitFailure: WatchlistToggleResult? = null
+        var alreadyPromotedRow: Pair<Long, String>? = null
+        var staleDeferred = false
         val stremioRes = libraryMutex(ready.deferred.item.id).withLock {
+            val revalidated = runActorNonCancellable {
+                val liveRow = database.offlineMutationDao().findById(rowId)
+                when {
+                    liveRow == null -> { staleDeferred = true; null }
+                    liveRow.mutationType in OfflineMutationTypes.TRAKT_WATCHLIST_TYPES -> { alreadyPromotedRow = liveRow.id to liveRow.dedupeKey; null }
+                    liveRow.mutationType != OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE -> { staleDeferred = true; null }
+                    else -> liveRow.decodeDeferredWatchlistToggle() ?: run {
+                        database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                        staleDeferred = true; null
+                    }
+                }
+            } ?: return@withLock LibraryWriteResult.Saved
             (watchlist as DefaultWatchlistRepository).executeStremioWatchlistPartLocked(
-                ready.deferred.item, ready.deferred.add, ready.deferred.explicitIds, key,
+                revalidated.item, revalidated.add, revalidated.explicitIds, key,
                 ready.stremioKey, ready.trakt, rowId, { id, _ -> promotedRowId = id }, { traktCommitFailure = it },
             )
         }
+        if (staleDeferred || stremioRes == LibraryWriteResult.NotSaved(STALE_DEFERRED_ROW)) return TraktMutationSendResult.ALREADY_HANDLED
+        alreadyPromotedRow?.let { (id, dk) -> return flushWatchlistRowLocked(expectedTraktKey, id, dk) }
         if (stremioRes == LibraryWriteResult.NotSaved(UNMAPPED_FOR_TRAKT)) {
             runActorNonCancellable { database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) }
             return TraktMutationSendResult.UNMATCHED
@@ -921,8 +970,10 @@ class DefaultVelvetDataClient private constructor(
     }
 
     private fun <T, R> observeStremioFlow(source: Flow<T>, empty: R, read: suspend (T) -> R): Flow<R> =
-        combine(accountRevision, source) { _, v -> if (readStremioSessionParallel().isUnreadable) empty else read(v) }
-            .onStart { runActor { } }.flowOn(Dispatchers.IO)
+        combine(accountRevision, source) { _, v ->
+            val snap = readStremioCoherentParallel(empty) { read(v) }
+            if (snap.sessionChanged) runActor { if (readStremioSessionInActor().isUnreadable) empty else read(v) } else snap.value
+        }.onStart { runActor { } }.flowOn(Dispatchers.IO)
 
     private fun <T, R> observeTraktConnectedFlow(source: Flow<T>, empty: R, read: suspend (T) -> R): Flow<R> =
         combine(accountRevision, source) { _, v ->
@@ -947,24 +998,25 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage = withContext(Dispatchers.IO) {
             val now = clockMs()
-            val startSession = readStremioSessionParallel()
-            if (startSession.isUnreadable) return@withContext CatalogPage(ref, emptyList(), false, false, now)
-            val ownedAddon = getInstalledAddonsDirect().firstOrNull { it.transportUrl.trim() == ref.transportUrl.trim() }
-                ?: return@withContext CatalogPage(ref, emptyList(), false, false, now)
-
             val extraKey = extra.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
             val cacheKey = "${sha256Hex(ref.transportUrl.trim())}|${ref.addonId}|${ref.type}|${ref.catalogId}|$extraKey"
-            val cached = database.catalogCacheDao().get(cacheKey)
-            if (!forceRefresh && cached != null && (now - cached.fetchedAtMs) <= catalogCacheTtlMs) {
-                val decoded = runCatching { json.decodeFromString(ListSerializer(MetaPreview.serializer()), cached.itemsJson) }.getOrNull()
-                if (decoded != null) {
-                    val live = readStremioSessionParallel()
-                    return@withContext if (!live.isUnreadable && live.key == startSession.key) {
-                        CatalogPage(ref, decoded, decoded.size >= 20, true, cached.fetchedAtMs)
-                    } else {
-                        CatalogPage(ref, emptyList(), false, false, now)
-                    }
-                }
+            data class CatalogSnap(val addon: AddonDescriptor?, val cached: CatalogCacheEntity?, val decoded: List<MetaPreview>?)
+            val emptySnap = CatalogSnap(null, null, null)
+            val snap = readStremioCoherentParallel(emptySnap) {
+                val addon = getInstalledAddonsDirect().firstOrNull { it.transportUrl.trim() == ref.transportUrl.trim() }
+                    ?: return@readStremioCoherentParallel emptySnap
+                val cached = database.catalogCacheDao().get(cacheKey)
+                val decoded = if (!forceRefresh && cached != null && (now - cached.fetchedAtMs) <= catalogCacheTtlMs) {
+                    runCatching { json.decodeFromString(ListSerializer(MetaPreview.serializer()), cached.itemsJson) }.getOrNull()
+                } else null
+                CatalogSnap(addon, cached, decoded)
+            }
+            if (snap.sessionChanged || snap.session.isUnreadable) return@withContext CatalogPage(ref, emptyList(), false, false, now)
+            val startSession = snap.session
+            val ownedAddon = snap.value.addon ?: return@withContext CatalogPage(ref, emptyList(), false, false, now)
+            val cached = snap.value.cached
+            snap.value.decoded?.let { decoded ->
+                return@withContext CatalogPage(ref, decoded, decoded.size >= 20, true, cached!!.fetchedAtMs)
             }
 
             try {
@@ -1037,18 +1089,20 @@ class DefaultVelvetDataClient private constructor(
         val cacheKey = "$type|$cleanId"
         val memKey = "$normType|$cleanId"
         val now = clockMs()
-        val startSession = readStremioSessionParallel()
-        if (startSession.isUnreadable) return@withContext null
-
-        memCache[memKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { return@withContext stampTime(it.second, it.first) }
-        val row = database.metaCacheDao().get(cacheKey) ?: if (normType != type) database.metaCacheDao().get("$normType|$cleanId") else null
-        val parsed = row?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
-        if (row != null && parsed != null) {
-            extractCached(parsed, row.fetchedAtMs)?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { (at, value) ->
-                memCache[memKey] = at to value
-                return@withContext value
+        val snap = readStremioCoherentParallel<R?>(null) {
+            memCache[memKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { return@readStremioCoherentParallel stampTime(it.second, it.first) }
+            val row = database.metaCacheDao().get(cacheKey) ?: if (normType != type) database.metaCacheDao().get("$normType|$cleanId") else null
+            val parsed = row?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
+            if (row != null && parsed != null) {
+                extractCached(parsed, row.fetchedAtMs)?.takeIf { (now - it.first) <= ratingsCacheTtlMs }?.let { (_, value) ->
+                    return@readStremioCoherentParallel value
+                }
             }
+            null
         }
+        val startSession = snap.session
+        if (snap.sessionChanged || startSession.isUnreadable) return@withContext null
+        snap.value?.let { return@withContext it }
         val apiKey = resolveKey() ?: return@withContext null
         val fetched = try { fetchRemote(apiKey, normType, cleanId) } catch (e: CancellationException) { throw e } catch (_: Exception) { null } ?: return@withContext null
         val stamped = stampTime(fetched, now)
@@ -1075,19 +1129,21 @@ class DefaultVelvetDataClient private constructor(
     ): MetaItem? = withContext(Dispatchers.IO) {
         val now = clockMs()
         val cacheKey = "$type|$id"
-        val startSession = if (expectedKey != null) runActor { readStremioSessionInActor() } else readStremioSessionParallel()
-        if (startSession.isUnreadable || (expectedKey != null && startSession.key != expectedKey)) return@withContext null
-
-        val cached = database.metaCacheDao().get(cacheKey)
-        val parsed = cached?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
-        if (!forceRefresh && cached != null && parsed != null && (now - cached.fetchedAtMs) <= metaCacheTtlMs) {
-            val live = readStremioSessionParallel()
-            return@withContext if (!live.isUnreadable && live.key == startSession.key) { reportFresh(true); parsed } else null
+        data class MetaSnap(val cached: MetaCacheEntity?, val parsed: MetaItem?, val freshHit: Boolean, val addons: List<AddonDescriptor>)
+        val emptyMeta = MetaSnap(null, null, false, emptyList())
+        val snap = readStremioCoherentParallel(emptyMeta) { session ->
+            if (expectedKey != null && session.key != expectedKey) return@readStremioCoherentParallel emptyMeta
+            val cached = database.metaCacheDao().get(cacheKey)
+            val parsed = cached?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
+            val freshHit = !forceRefresh && cached != null && parsed != null && (now - cached.fetchedAtMs) <= metaCacheTtlMs
+            MetaSnap(cached, parsed, freshHit, if (freshHit) emptyList() else getInstalledAddonsDirect())
         }
+        val startSession = snap.session
+        if (snap.sessionChanged || startSession.isUnreadable || (expectedKey != null && startSession.key != expectedKey)) return@withContext null
+        val parsed = snap.value.parsed
+        if (snap.value.freshHit) { reportFresh(true); return@withContext parsed }
 
-        val addons = getInstalledAddonsDirect()
-        if (expectedKey != null && readStremioSessionParallel().key != expectedKey) return@withContext null
-        val fresh = addonClient.fetchMetaParallel(addons, type, id)
+        val fresh = addonClient.fetchMetaParallel(snap.value.addons, type, id)
         if (fresh != null) {
             val normalizedKey = "${WatchlistKey.normalizeType(type)}|${id.trim()}"
             var stored: MetaItem = fresh
@@ -1120,11 +1176,12 @@ class DefaultVelvetDataClient private constructor(
     // --- StreamRepository, SearchRepository, SubtitleRepository ---
 
     private suspend fun <T> runAddonFanOut(fetch: suspend (List<AddonDescriptor>) -> AddonFanOutResult<T>): AddonFanOutResult<T> {
-        val start = readStremioSessionParallel()
-        if (start.isUnreadable) return AddonFanOutResult(emptyList())
-        val result = fetch(getInstalledAddonsDirect())
+        val snap = readStremioCoherentParallel<List<AddonDescriptor>?>(null) { getInstalledAddonsDirect() }
+        if (snap.sessionChanged || snap.session.isUnreadable) return AddonFanOutResult(emptyList())
+        val addons = snap.value ?: return AddonFanOutResult(emptyList())
+        val result = fetch(addons)
         val live = runActor { readStremioSessionInActor() }
-        return if (!live.isUnreadable && live.key == start.key) result else AddonFanOutResult(emptyList())
+        return if (!live.isUnreadable && live.key == snap.session.key) result else AddonFanOutResult(emptyList())
     }
 
     private inner class DefaultStreamRepository : StreamRepository {
@@ -1147,14 +1204,14 @@ class DefaultVelvetDataClient private constructor(
             runAddonFanOut { addonClient.fetchSubtitlesParallel(it, type, id, extra) }
 
         override fun observeSubtitles(type: String, id: String, extra: Map<String, String>, perAddonTimeoutMs: Long?): Flow<List<ExternalSubtitle>> = flow {
-            val start = readStremioSessionParallel()
-            if (start.isUnreadable) return@flow
-            val addons = getInstalledAddonsDirect()
+            val snap = readStremioCoherentParallel<List<AddonDescriptor>?>(null) { getInstalledAddonsDirect() }
+            if (snap.sessionChanged || snap.session.isUnreadable) return@flow
+            val addons = snap.value ?: return@flow
             val upstream = if (perAddonTimeoutMs != null) addonClient.fetchSubtitlesIncremental(addons, type, id, extra, perAddonTimeoutMs)
             else addonClient.fetchSubtitlesIncremental(addons, type, id, extra)
             upstream.collect { batch ->
                 val live = runActor { readStremioSessionInActor() }
-                if (!live.isUnreadable && live.key == start.key && batch.isNotEmpty()) emit(batch)
+                if (!live.isUnreadable && live.key == snap.session.key && batch.isNotEmpty()) emit(batch)
             }
         }
 
@@ -1582,6 +1639,7 @@ class DefaultVelvetDataClient private constructor(
             var trackedWaiter: Pair<Long, RowWaiter>? = null
             var traktCommitFailure: WatchlistToggleResult? = null
             var startTrakt: TraktSessionState.Connected? = null
+            var activeStremioKey: StremioSessionKey? = null
 
             try {
                 // Step 1: Under item's library lock, validate/defer/write Stremio + enqueue Trakt intent atomically.
@@ -1609,15 +1667,19 @@ class DefaultVelvetDataClient private constructor(
                             return@runActor WatchlistToggleResult.NotSaved("credentials_unreadable")
                         }
                         startTrakt = live.trakt as? TraktSessionState.Connected
+                        activeStremioKey = live.stremio.key!!
                         null
                     }
                     if (step != null) return@withLock step
 
                     val stremioRes = executeStremioWatchlistPartLocked(
-                        item, add, explicitIds, key, origin.stremio.key, startTrakt, deferredRowId = null,
+                        item, add, explicitIds, key, activeStremioKey!!, startTrakt, deferredRowId = null,
                         onRowReady = { rowId, isExistingPendingRemove ->
                             if (isExistingPendingRemove) pendingRemoveRowId = rowId else enqueuedRowId = rowId
-                            trackedWaiter = rowId to retainRowWaiterInActor(rowId)
+                            if (trackedWaiter?.first != rowId) {
+                                trackedWaiter?.let { (oldId, _) -> releaseRowWaiterInActor(oldId) }
+                                trackedWaiter = rowId to retainRowWaiterInActor(rowId)
+                            }
                         },
                         onTraktCommitFailure = { traktCommitFailure = it },
                     )
@@ -1662,16 +1724,31 @@ class DefaultVelvetDataClient private constructor(
             add: Boolean,
             explicitIds: TraktMediaIds?,
             key: WatchlistKey,
-            expectedStremioKey: StremioSessionKey?,
+            expectedStremioKey: StremioSessionKey,
             startTrakt: TraktSessionState.Connected?,
             deferredRowId: Long?,
             onRowReady: (Long, Boolean) -> Unit,
             onTraktCommitFailure: (WatchlistToggleResult) -> Unit,
         ): LibraryWriteResult = executeOnlineStremioLibraryWriteLocked(
             itemId = item.id, pinnedKey = expectedStremioKey, expectedType = item.type,
+            beforeRemoteCheckInActor = if (deferredRowId != null) {
+                { _, _ ->
+                    if (database.offlineMutationDao().findById(deferredRowId)?.mutationType != OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) {
+                        LibraryWriteResult.NotSaved(STALE_DEFERRED_ROW)
+                    } else null
+                }
+            } else null,
         ) { _, liveExisting, baseItem, now ->
+            if (deferredRowId != null && database.offlineMutationDao().findById(deferredRowId)?.mutationType != OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) {
+                return@executeOnlineStremioLibraryWriteLocked OnlineLibraryTransformResult.Abort(LibraryWriteResult.NotSaved(STALE_DEFERRED_ROW))
+            }
             val storedRow = if (startTrakt != null) database.watchlistDao().getById(key.storageKey)?.toDomain() else null
             if (!add && startTrakt != null && storedRow == null) {
+                // Retain any pending remove's waiter BEFORE Stremio PUT so a concurrent HTTP 423 cannot slip past.
+                val liveTraktPre = readTraktSessionInActor()
+                if (liveTraktPre is TraktSessionState.Connected && liveTraktPre.key == startTrakt.key) {
+                    database.offlineMutationDao().findByDedupeKey(liveTraktPre.accountScope, OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE, key.storageKey)?.id?.let { onRowReady(it, true) }
+                }
                 val cancelDeferred: suspend () -> Unit = {
                     val liveTrakt = readTraktSessionInActor()
                     when {
@@ -1878,34 +1955,53 @@ class DefaultVelvetDataClient private constructor(
                 }
             }
 
-            // Durable STOP: validate & enqueue if owner unknown, else run through single queue flusher.
+            // Durable STOP: validate and persist account-stamped intent BEFORE waiting on queueMutex
+            // so cancelling a caller while another request holds the queue lock never loses the STOP.
             val playId = request.idempotencyKey
             val scopedCompletion = "${trakt.accountScope}:$playId"
-            val early = runActorNonCancellable {
+            val persisted = runActorNonCancellable {
                 val live = captureSessionInActor()
-                if (live.trakt.isUnreadable) return@runActorNonCancellable ScrobbleExecutionResult.Skipped("credentials_unreadable")
-                if (live.trakt !is TraktSessionState.Connected || live.trakt.key != trakt.key) return@runActorNonCancellable ScrobbleExecutionResult.Skipped("account_scope_mismatch")
+                if (live.trakt.isUnreadable) return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped("credentials_unreadable")
+                if (live.trakt !is TraktSessionState.Connected || live.trakt.key != trakt.key) return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped("account_scope_mismatch")
                 if (live.stremioGen != origin.stremioGen || (origin.stremioOwnerKnown && live.stremioOwnerKnown && live.stremioOwner != origin.stremioOwner)) {
-                    return@runActorNonCancellable ScrobbleExecutionResult.Skipped(DROPPED_OTHER_ACCOUNT_REASON)
+                    return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped(DROPPED_OTHER_ACCOUNT_REASON)
                 }
                 val alreadyDone = database.completedScrobbleDao().exists(scopedCompletion)
                 val decision = TraktScrobblePolicy.evaluate(true, request, if (alreadyDone) setOf(playId) else emptySet())
-                if (decision is ScrobbleDecision.Skip) return@runActorNonCancellable ScrobbleExecutionResult.Skipped(decision.reason)
-                if (!live.stremioOwnerKnown) {
-                    if (database.offlineMutationDao().findByDedupeKey(trakt.accountScope, OfflineMutationTypes.TRAKT_SCROBBLE, playId) == null) {
-                        val att = DurableScrobbleAttempt(playId, request, request.occurredAtEpochMs, listOf(request.occurredAtEpochMs), stremioUserId = null, stremioOwnerKnown = false)
-                        database.offlineMutationDao().enqueueReplacingDedupe(
-                            OfflineMutationEntity(accountScope = trakt.accountScope, mutationType = OfflineMutationTypes.TRAKT_SCROBBLE, dedupeKey = playId, payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), att), createdAtMs = clockMs(), attemptCount = 1),
-                        )
+                if (decision is ScrobbleDecision.Skip) return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped(decision.reason)
+
+                val existing = database.offlineMutationDao().findByDedupeKey(trakt.accountScope, OfflineMutationTypes.TRAKT_SCROBBLE, playId)
+                var reusableId: Long? = null
+                if (existing != null) {
+                    val decoded = decodeDurableScrobbleAttempt(existing.payloadJson)
+                    if (!live.stremioOwnerKnown) {
+                        return@runActorNonCancellable null to ScrobbleExecutionResult.QueuedOffline(playId)
                     }
-                    return@runActorNonCancellable ScrobbleExecutionResult.QueuedOffline(playId)
+                    val resolved = if (decoded != null && !decoded.stremioOwnerKnown) {
+                        decoded.copy(stremioUserId = live.stremioOwner, stremioOwnerKnown = true).also {
+                            database.offlineMutationDao().updatePayloadAndAttempt(existing.id, json.encodeToString(DurableScrobbleAttempt.serializer(), it), existing.attemptCount)
+                        }
+                    } else decoded
+                    if (resolved?.stremioUserId != live.stremioOwner) {
+                        database.offlineMutationDao().deleteById(existing.id)
+                    } else {
+                        reusableId = existing.id
+                    }
                 }
-                null
+                val rowId = reusableId ?: run {
+                    val att = DurableScrobbleAttempt(playId, request, request.occurredAtEpochMs, listOf(request.occurredAtEpochMs), stremioUserId = live.stremioOwner, stremioOwnerKnown = live.stremioOwnerKnown)
+                    database.offlineMutationDao().enqueueReplacingDedupe(
+                        OfflineMutationEntity(accountScope = trakt.accountScope, mutationType = OfflineMutationTypes.TRAKT_SCROBBLE, dedupeKey = playId, payloadJson = json.encodeToString(DurableScrobbleAttempt.serializer(), att), createdAtMs = clockMs(), attemptCount = 1),
+                    )
+                }
+                if (!live.stremioOwnerKnown) return@runActorNonCancellable null to ScrobbleExecutionResult.QueuedOffline(playId)
+                rowId to null
             }
-            if (early != null) return early
+            persisted.second?.let { return it }
+            val persistedRowId = persisted.first!!
 
             return queueMutex.withLock {
-                executeDurableStopLocked(request, trakt.key, trakt.accountScope, existingRowId = null, origin.stremioGen, origin.stremioOwner, origin.stremioOwnerKnown)
+                executeDurableStopLocked(request, trakt.key, trakt.accountScope, existingRowId = persistedRowId, origin.stremioGen, origin.stremioOwner, origin.stremioOwnerKnown)
             }
         }
 
@@ -1932,9 +2028,10 @@ class DefaultVelvetDataClient private constructor(
                     existingRowId?.let { database.offlineMutationDao().deleteById(it) }
                     return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped("account_scope_mismatch")
                 }
-                if (existingRowId == null && originStremioGen != null &&
+                if (originStremioGen != null &&
                     (live.stremioGen != originStremioGen || (originStremioOwnerKnown && live.stremioOwnerKnown && live.stremioOwner != originStremioOwner))
                 ) {
+                    existingRowId?.let { database.offlineMutationDao().deleteById(it) }
                     return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped(DROPPED_OTHER_ACCOUNT_REASON)
                 }
                 val decision = TraktScrobblePolicy.evaluate(true, request, if (database.completedScrobbleDao().exists(scopedCompletion)) setOf(playId) else emptySet())
@@ -2221,27 +2318,32 @@ class DefaultVelvetDataClient private constructor(
 
         private suspend fun completeStremioSignIn(authKey: String, user: StremioUser, expectedStartGen: Long): Boolean = runActor {
             if (stremioSessionGen != expectedStartGen) return@runActor false
-            val currentOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
-            val prevUserId = credentialsStore.getStremioUser()?.id
-            if (currentOwner != user.id || (prevUserId != null && prevUserId != user.id)) {
-                stampUnknownOwnerIntentsInActor(currentOwner ?: prevUserId ?: ""); clearStremioLocalDataInActor()
+            withStremioTransitionInActor {
+                val currentOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
+                val prevUserId = credentialsStore.getStremioUser()?.id
+                if (currentOwner != user.id || (prevUserId != null && prevUserId != user.id)) {
+                    stampUnknownOwnerIntentsInActor(currentOwner ?: prevUserId ?: ""); clearStremioLocalDataInActor()
+                }
+                credentialsStore.saveStremioSession(authKey, user)
+                database.syncMetadataDao().upsert(SyncMetadataEntity(KEY_STREMIO_DATA_OWNER, user.id, clockMs()))
+                stremioSessionGen++; stremioStartupValidated = true; stremioOwnerInMemory = user.id; stremioOwnerKnown = true
+                notifyAccountChangedInActor()
             }
-            stremioSessionGen++; credentialsStore.saveStremioSession(authKey, user)
-            stremioStartupValidated = true; stremioOwnerInMemory = user.id; stremioOwnerKnown = true
-            database.syncMetadataDao().upsert(SyncMetadataEntity(KEY_STREMIO_DATA_OWNER, user.id, clockMs()))
-            notifyAccountChangedInActor()
             true
         }
 
         override suspend fun signOutStremio() {
             val (persisted, keyToRevoke) = runActorNonCancellable {
-                val key = credentialsStore.getStremioAuthKey()
-                val currentOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
-                if (!credentialsStore.clearStremioSession()) return@runActorNonCancellable false to null
-                stampUnknownOwnerIntentsInActor(currentOwner ?: "", invalidateDeferredWatchlist = true)
-                stremioSessionGen++; stremioStartupValidated = true; stremioOwnerInMemory = null; stremioOwnerKnown = true
-                clearStremioLocalDataInActor(); notifyAccountChangedInActor()
-                true to key
+                withStremioTransitionInActor {
+                    val key = credentialsStore.getStremioAuthKey()
+                    val currentOwner = database.syncMetadataDao().get(KEY_STREMIO_DATA_OWNER)?.value
+                    if (!credentialsStore.clearStremioSession()) return@withStremioTransitionInActor false to null
+                    stampUnknownOwnerIntentsInActor(currentOwner ?: "", invalidateDeferredWatchlist = true)
+                    clearStremioLocalDataInActor()
+                    stremioSessionGen++; stremioStartupValidated = true; stremioOwnerInMemory = null; stremioOwnerKnown = true
+                    notifyAccountChangedInActor()
+                    true to key
+                }
             }
             if (!persisted) throw CredentialsNotPersistedException("stremio_sign_out")
             if (!keyToRevoke.isNullOrBlank()) bestEffort { accountClient.logout(keyToRevoke) }
@@ -2250,13 +2352,17 @@ class DefaultVelvetDataClient private constructor(
         override suspend fun refreshAddons(): List<AddonDescriptor> {
             val start = runActor { readStremioSessionInActor() }
             if (start.isUnreadable) return emptyList()
-            if (start !is StremioSessionState.SignedIn) return if (readStremioSessionParallel().isUnreadable) emptyList() else getInstalledAddonsDirect()
+            if (start !is StremioSessionState.SignedIn) {
+                val snap = readStremioCoherentParallel(emptyList<AddonDescriptor>()) { getInstalledAddonsDirect() }
+                return if (snap.sessionChanged || snap.session.isUnreadable) emptyList() else snap.value
+            }
             val addons = accountClient.getAddonCollection(start.authKey)
             val now = clockMs()
             val entities = addons.mapIndexed { idx, addon -> InstalledAddonEntity(addon.transportUrl, addon.manifest.id, idx, json.encodeToString(AddonDescriptor.serializer(), addon), now) }
             val committed = runActor {
                 if (readStremioSessionInActor().key != start.key) return@runActor false
-                database.installedAddonDao().replaceAll(entities); notifyAccountChangedInActor(); true
+                withStremioTransitionInActor { database.installedAddonDao().replaceAll(entities); notifyAccountChangedInActor() }
+                true
             }
             return if (committed) addons else emptyList()
         }
@@ -2377,6 +2483,7 @@ class DefaultVelvetDataClient private constructor(
         private const val DEFAULT_CONFLICT_PARK_DURATION_MS = 24L * 60L * 60L * 1000L
         private const val TYPE_CONFLICT = "type_conflict"
         private const val UNMAPPED_FOR_TRAKT = "unmapped_for_trakt"
+        private const val STALE_DEFERRED_ROW = "stale_deferred_row"
         private const val EPISODE_ORDER_RETRY_SPACING_MS = 60_000L
         private const val DROPPED_OTHER_ACCOUNT_REASON = "stremio_account_changed"
         private const val KEY_LAST_SYNC_MS = "stremio_last_sync_ms"
