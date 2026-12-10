@@ -1250,10 +1250,17 @@ class DefaultVelvetDataClient private constructor(
     ): MetaItem? = withContext(Dispatchers.IO) {
         val now = clockMs()
         val cacheKey = "$type|$id"
-        data class MetaSnap(val cached: MetaCacheEntity?, val parsed: MetaItem?, val freshHit: Boolean, val addons: List<AddonDescriptor>)
-        val emptyMeta = MetaSnap(null, null, false, emptyList())
+        data class MetaSnap(
+            val cached: MetaCacheEntity?,
+            val parsed: MetaItem?,
+            val freshHit: Boolean,
+            val addons: List<AddonDescriptor>,
+            val startMetaSeq: Long,
+        )
+        val emptyMeta = MetaSnap(null, null, false, emptyList(), 0L)
         val snap = readStremioCoherentParallel(emptyMeta) { session ->
             if (expectedKey != null && session.key != expectedKey) return@readStremioCoherentParallel emptyMeta
+            val seqBeforeRead = lastMetaWriteSeq[cacheKey] ?: 0L
             val cached = database.metaCacheDao().get(cacheKey)
             val parsed = cached?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
             val hasCountrySchema = cached?.metaJson?.let(::hasCountryMetadataSchema) == true
@@ -1263,14 +1270,14 @@ class DefaultVelvetDataClient private constructor(
                 hasCountrySchema &&
                 !parsed.languageLookupPending &&
                 (now - cached.fetchedAtMs) <= metaCacheTtlMs
-            MetaSnap(cached, parsed, freshHit, if (freshHit) emptyList() else getInstalledAddonsDirect())
+            MetaSnap(cached, parsed, freshHit, if (freshHit) emptyList() else getInstalledAddonsDirect(), seqBeforeRead)
         }
         val startSession = snap.session
         if (snap.sessionChanged || startSession.isUnreadable || (expectedKey != null && startSession.key != expectedKey)) return@withContext null
         val parsed = snap.value.parsed
         if (snap.value.freshHit) { reportFresh(true); return@withContext parsed }
 
-        val startMetaSeq = lastMetaWriteSeq[cacheKey] ?: 0L
+        val startMetaSeq = snap.value.startMetaSeq
         var hasPendingLowerPriority = false
         var countedPending = false
         val pendingKey = startSession.key to cacheKey
@@ -1301,6 +1308,7 @@ class DefaultVelvetDataClient private constructor(
                         database.metaCacheDao().upsert(
                             latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), resolvedLate)),
                         )
+                        lastMetaWriteSeq[cacheKey] = metaWriteSeqCounter.incrementAndGet()
                         if (resolvedLate.originalLanguage != null) {
                             pendingLateMetaCounts.remove(pendingKey)
                             failedLateMetaPersist.remove(pendingKey)

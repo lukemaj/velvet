@@ -788,6 +788,81 @@ class RatingsCacheTest {
                 failRecoveryCollector.cancel()
                 recoveredClient.closeActor()
             }
+
+            // 5. Lookup B reads A's pending Room row while A's late addon is in flight; A's late addon saves
+            // explicit "fr", then B's primary returns only country="Japan" and B's secondary returns 404.
+            // B must merge A's late-written "fr" instead of overwriting Room with null/ja.
+            val bPrimaryHit = java.util.concurrent.CountDownLatch(1)
+            val allowBPrimary = java.util.concurrent.CountDownLatch(1)
+            val primaryCall5 = java.util.concurrent.atomic.AtomicInteger(0)
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val call = primaryCall5.incrementAndGet()
+                    if (call == 2) {
+                        bPrimaryHit.countDown()
+                        allowBPrimary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return MockResponse().setBody("""{"meta":{"id":"tt9999059","type":"movie","name":"Late Write Overlap","country":"Japan"}}""")
+                }
+            }
+            val aSecondaryHit = java.util.concurrent.CountDownLatch(1)
+            val allowASecondary = java.util.concurrent.CountDownLatch(1)
+            val secondaryCall5 = java.util.concurrent.atomic.AtomicInteger(0)
+            secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    return if (secondaryCall5.incrementAndGet() == 1) {
+                        aSecondaryHit.countDown()
+                        allowASecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        MockResponse().setBody("""{"meta":{"id":"tt9999059","type":"movie","name":"Late Write Secondary","language":"French"}}""")
+                    } else {
+                        MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val lateOverlapClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val aLateWritten = CompletableDeferred<MetaUpdate>()
+            val aLateCollector = launch(Dispatchers.IO) {
+                lateOverlapClient.meta.observeMetaUpdates().collect {
+                    if (it.item.id == "tt9999059") aLateWritten.complete(it)
+                }
+            }
+            try {
+                // Lookup A returns primary Japan immediately with languageLookupPending=true while A's secondary is blocked.
+                val resA = lateOverlapClient.meta.getMeta("movie", "tt9999059")
+                assertEquals("ja", resA?.countryLanguage)
+                assertEquals(true, aSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+                // Lookup B starts, sees A's pending Room row (cache miss), and reaches primary addon.
+                val jobB = async(Dispatchers.IO) { lateOverlapClient.meta.getMeta("movie", "tt9999059") }
+                assertEquals(true, bPrimaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+                // A's late secondary finishes and persists explicit "fr" to Room BEFORE B commits.
+                allowASecondary.countDown()
+                assertEquals("fr", withTimeout(3_000L) { aLateWritten.await() }.item.originalLanguage)
+
+                // Now B's primary returns country="Japan" and B's secondary returns 404.
+                allowBPrimary.countDown()
+                val resB = jobB.await()
+                assertEquals("Overlapping lookup B must merge A's late-written explicit fr", "fr", resB?.originalLanguage)
+
+                // Fresh client after restart reads explicit "fr" from Room with zero extra HTTP calls.
+                val primaryBeforeRestart5 = addonServer.requestCount
+                val secondaryBeforeRestart5 = secondaryServer.requestCount
+                val restarted5 = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+                try {
+                    val afterRestart5 = restarted5.meta.getMeta("movie", "tt9999059")
+                    assertEquals("Room must retain explicit fr after restart", "fr", afterRestart5?.originalLanguage)
+                    assertEquals(primaryBeforeRestart5, addonServer.requestCount)
+                    assertEquals(secondaryBeforeRestart5, secondaryServer.requestCount)
+                } finally {
+                    restarted5.closeActor()
+                }
+            } finally {
+                allowASecondary.countDown()
+                allowBPrimary.countDown()
+                aLateCollector.cancel()
+                lateOverlapClient.closeActor()
+            }
         } finally {
             allowFirstSecondary.countDown()
             blockSecondSecondary.countDown()
