@@ -1130,15 +1130,16 @@ class DefaultVelvetDataClient private constructor(
             }
 
             try {
-                val items = addonClient.fetchCatalog(ownedAddon, ref.type, ref.catalogId, extra)
-                    .map { it.withCatalogFreshness(now, fromCache = false, fallbackSourceKey = sourceKey) }
+                val fetched = addonClient.fetchCatalog(ownedAddon, ref.type, ref.catalogId, extra, clockMs = clockMs)
+                val fetchedAt = clockMs()
+                val items = fetched.map { it.withCatalogFreshness(fetchedAt, fromCache = false, fallbackSourceKey = sourceKey) }
                 val encoded = json.encodeToString(ListSerializer(MetaPreview.serializer()), items)
                 val ok = runActor {
                     if (readStremioSessionInActor().key != startSession.key) return@runActor false
-                    database.catalogCacheDao().upsert(CatalogCacheEntity(cacheKey, ref.addonId, ref.type, ref.catalogId, encoded, now))
+                    database.catalogCacheDao().upsert(CatalogCacheEntity(cacheKey, ref.addonId, ref.type, ref.catalogId, encoded, fetchedAt))
                     true
                 }
-                if (ok) CatalogPage(ref, items, items.size >= 20, false, now) else CatalogPage(ref, emptyList(), false, false, now)
+                if (ok) CatalogPage(ref, items, items.size >= 20, false, fetchedAt) else CatalogPage(ref, emptyList(), false, false, fetchedAt)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1476,21 +1477,16 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultSearchRepository : SearchRepository {
         override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> = runAddonFanOut {
-            val result = addonClient.searchCatalogsParallel(it, query, typeFilter)
-            val fetchedAtMs = clockMs()
-            result.copy(items = result.items.map { item -> item.withCatalogFreshness(fetchedAtMs, fromCache = false) })
+            addonClient.searchCatalogsParallel(it, query, typeFilter, clockMs = clockMs)
         }
 
         override fun observeSearch(query: String, typeFilter: String?): Flow<List<MetaPreview>> = flow {
             val snap = readStremioCoherentParallel<List<AddonDescriptor>?>(null) { getInstalledAddonsDirect() }
             if (snap.sessionChanged || snap.session.isUnreadable) return@flow
             val addons = snap.value ?: return@flow
-            addonClient.searchCatalogsIncremental(addons, query, typeFilter).collect { batch ->
+            addonClient.searchCatalogsIncremental(addons, query, typeFilter, clockMs = clockMs).collect { batch ->
                 val live = runActor { readStremioSessionInActor() }
-                if (!live.isUnreadable && live.key == snap.session.key) {
-                    val fetchedAtMs = clockMs()
-                    emit(batch.map { item -> item.withCatalogFreshness(fetchedAtMs, fromCache = false) })
-                }
+                if (!live.isUnreadable && live.key == snap.session.key) emit(batch)
             }
         }
     }

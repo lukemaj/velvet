@@ -5,8 +5,12 @@ import android.util.Base64
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.AddonDescriptor
 import com.velvet.core.model.AddonManifest
+import com.velvet.core.model.CatalogRef
+import com.velvet.core.model.ManifestCatalog
+import com.velvet.core.model.ManifestCatalogExtra
 import com.velvet.core.model.ManifestResource
 import com.velvet.core.model.MetaItem
+import com.velvet.core.model.MetaPreview
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.storage.data.InstalledAddonEntity
 import com.velvet.core.storage.data.SecretCipher
@@ -1230,6 +1234,143 @@ class RatingsCacheTest {
         } finally {
             collector.cancel()
             client.closeActor()
+        }
+    }
+
+    @Test
+    fun incrementalSearchPreservesPerSourceTimestampsAcrossBatchEmissions() = runBlocking {
+        val betaServer = MockWebServer().apply { start() }
+        val betaRequested = java.util.concurrent.CountDownLatch(1)
+        val releaseBeta = java.util.concurrent.CountDownLatch(1)
+        val alphaCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            val alphaDescriptor = AddonDescriptor(
+                transportUrl = addonServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "catalog.alpha",
+                    version = "1.0.0",
+                    name = "Alpha",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("catalog")),
+                    catalogs = listOf(
+                        ManifestCatalog(
+                            type = "movie",
+                            id = "search",
+                            name = "Alpha Search",
+                            extra = listOf(ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+            val betaDescriptor = AddonDescriptor(
+                transportUrl = betaServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "catalog.beta",
+                    version = "1.0.0",
+                    name = "Beta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("catalog")),
+                    catalogs = listOf(
+                        ManifestCatalog(
+                            type = "movie",
+                            id = "other",
+                            name = "Beta Search",
+                            extra = listOf(ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+            db.installedAddonDao().replaceAll(
+                listOf(
+                    InstalledAddonEntity(
+                        transportUrl = alphaDescriptor.transportUrl,
+                        addonId = alphaDescriptor.manifest.id,
+                        orderIndex = 0,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), alphaDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                    InstalledAddonEntity(
+                        transportUrl = betaDescriptor.transportUrl,
+                        addonId = betaDescriptor.manifest.id,
+                        orderIndex = 1,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), betaDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                ),
+            )
+
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val n = alphaCalls.incrementAndGet()
+                    return if (n == 1) {
+                        MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Two Catalog Fixture","country":"Japan, USA"}]}""")
+                    } else {
+                        MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Two Catalog Fixture","country":"Japan"}]}""")
+                    }
+                }
+            }
+            betaServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    betaRequested.countDown()
+                    releaseBeta.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    return MockResponse().setBody("""{"metas":[{"id":"tt9999068","type":"movie","name":"Unrelated Beta Title","country":"France"}]}""")
+                }
+            }
+
+            clock.set(1_000L)
+            val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val batch1 = CompletableDeferred<List<MetaPreview>>()
+            val batch2 = CompletableDeferred<List<MetaPreview>>()
+            val searchJob = launch(Dispatchers.IO) {
+                var count = 0
+                client.search.observeSearch("Two").collect { snapshot ->
+                    count += 1
+                    if (count == 1) batch1.complete(snapshot)
+                    else if (count == 2) batch2.complete(snapshot)
+                }
+            }
+            try {
+                // 1. Alpha answers first at t=1000 with "Japan, USA" while Beta is still blocked.
+                val firstSnapshot = withTimeout(5_000L) { batch1.await() }
+                val firstAlpha = firstSnapshot.single { it.id == "tt9999067" }
+                val alphaKey = MetaPreview.catalogSourceKey("catalog.alpha", alphaDescriptor.transportUrl, "movie", "search")
+                assertNull(firstAlpha.countryLanguage)
+                assertEquals(1_000L, firstAlpha.languageSources[alphaKey]?.fetchedAtMs)
+                assertEquals(true, betaRequested.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+                // 2. At t=2000, a newer fresh fetch of Alpha corrects the title to "Japan".
+                clock.set(2_000L)
+                val alphaRef = CatalogRef("catalog.alpha", "Alpha", alphaDescriptor.transportUrl, "movie", "search", "Alpha Search")
+                val correctedAlpha = client.catalogs.loadCatalogPage(alphaRef, forceRefresh = true).items.single { it.id == "tt9999067" }
+                assertEquals("ja", correctedAlpha.countryLanguage)
+                assertEquals(2_000L, correctedAlpha.languageSources[alphaKey]?.fetchedAtMs)
+                val stateAfterCorrection = firstAlpha.mergeLanguageMetadata(correctedAlpha)
+                assertEquals("ja", stateAfterCorrection.countryLanguage)
+
+                // 3. At t=3000, unrelated catalog Beta finishes Search 1 -> Batch 2 re-emits Alpha's older t=1000 entry.
+                clock.set(3_000L)
+                releaseBeta.countDown()
+                val secondSnapshot = withTimeout(5_000L) { batch2.await() }
+                val reemittedAlpha = secondSnapshot.single { it.id == "tt9999067" }
+                val emittedBeta = secondSnapshot.single { it.id == "tt9999068" }
+                val betaKey = MetaPreview.catalogSourceKey("catalog.beta", betaDescriptor.transportUrl, "movie", "other")
+                assertEquals(
+                    "Re-emitted Alpha entry in Batch 2 must retain its original t=1000 fetch timestamp",
+                    1_000L,
+                    reemittedAlpha.languageSources[alphaKey]?.fetchedAtMs,
+                )
+                assertEquals(3_000L, emittedBeta.languageSources[betaKey]?.fetchedAtMs)
+
+                // Merging Batch 2's re-emitted Alpha entry into the t=2000 correction must keep "ja".
+                val afterBatch2 = stateAfterCorrection.mergeLanguageMetadata(reemittedAlpha)
+                assertEquals("Older re-emitted incremental search entry must not erase newer ja correction", "ja", afterBatch2.countryLanguage)
+            } finally {
+                searchJob.cancel()
+                client.closeActor()
+            }
+        } finally {
+            releaseBeta.countDown()
+            betaServer.shutdown()
         }
     }
 }

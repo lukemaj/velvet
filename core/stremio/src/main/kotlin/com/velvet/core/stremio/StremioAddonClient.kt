@@ -39,11 +39,12 @@ class StremioAddonClient(
         catalogId: String,
         extra: Map<String, String> = emptyMap(),
         timeoutMs: Long = defaultTimeoutMs,
+        clockMs: () -> Long = System::currentTimeMillis,
     ): List<MetaPreview> {
         val sourceKey = MetaPreview.catalogSourceKey(addon.manifest.id, addon.transportUrl, type, catalogId)
-        val fetchedAtMs = System.currentTimeMillis()
-        return getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
-            .arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs) } }.orEmpty()
+        val obj = getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
+        val fetchedAtMs = clockMs()
+        return obj.arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs) } }.orEmpty()
     }
 
     suspend fun fetchMeta(
@@ -279,6 +280,7 @@ class StremioAddonClient(
         query: String,
         typeFilter: String? = null,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
+        clockMs: () -> Long = System::currentTimeMillis,
     ): Flow<List<MetaPreview>> = channelFlow {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@channelFlow
@@ -290,7 +292,7 @@ class StremioAddonClient(
         targets.forEachIndexed { position, (addon, catalog) ->
             launch(Dispatchers.IO) {
                 val items = try {
-                    fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
+                    fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs, clockMs = clockMs)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -321,6 +323,7 @@ class StremioAddonClient(
         query: String,
         typeFilter: String? = null,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
+        clockMs: () -> Long = System::currentTimeMillis,
     ): AddonFanOutResult<MetaPreview> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return AddonFanOutResult(emptyList())
@@ -330,7 +333,7 @@ class StremioAddonClient(
                 .map { addon to it }
         }
         val raw = fanOut(targets) { (addon, catalog) ->
-            addon.manifest.id to fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
+            addon.manifest.id to fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs, clockMs = clockMs)
         }
         val seen = LinkedHashMap<String, MetaPreview>(raw.items.size)
         for (meta in raw.items) {
