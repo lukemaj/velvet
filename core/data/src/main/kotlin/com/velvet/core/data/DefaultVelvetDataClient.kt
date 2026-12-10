@@ -1286,6 +1286,16 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultSearchRepository : SearchRepository {
         override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> = runAddonFanOut { addonClient.searchCatalogsParallel(it, query, typeFilter) }
+
+        override fun observeSearch(query: String, typeFilter: String?): Flow<List<MetaPreview>> = flow {
+            val snap = readStremioCoherentParallel<List<AddonDescriptor>?>(null) { getInstalledAddonsDirect() }
+            if (snap.sessionChanged || snap.session.isUnreadable) return@flow
+            val addons = snap.value ?: return@flow
+            addonClient.searchCatalogsIncremental(addons, query, typeFilter).collect { batch ->
+                val live = runActor { readStremioSessionInActor() }
+                if (!live.isUnreadable && live.key == snap.session.key) emit(batch)
+            }
+        }
     }
 
     private inner class DefaultSubtitleRepository : SubtitleRepository {

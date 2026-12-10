@@ -64,7 +64,7 @@ class FakeTitles(private val demoStreamUrl: String? = null, private val watchSta
 
 class FakeSearch : SearchRepository {
     override suspend fun trending(): SearchResults = FakeCatalog.trending()
-    override suspend fun search(query: String): SearchResults = FakeCatalog.search(query)
+    override fun search(query: String): Flow<SearchResults> = flowOf(FakeCatalog.search(query))
 }
 
 fun fakeVelvetData(demoStreamUrl: String? = null, playback: PlaybackReporter = PlaybackReporter { }): VelvetData {
