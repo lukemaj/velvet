@@ -120,8 +120,18 @@ class StremioAddonClient(
             for (i in jobs.indices) {
                 val hit = jobs[i].await()
                 if (hit != null) {
-                    for (j in i + 1 until jobs.size) jobs[j].cancel()
-                    return@supervisorScope hit
+                    var merged: MetaItem = hit
+                    for (j in i + 1 until jobs.size) {
+                        val other = if (jobs[j].isCompleted && !jobs[j].isCancelled) {
+                            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                            runCatching { jobs[j].getCompleted() }.getOrNull()
+                        } else {
+                            null
+                        }
+                        if (other != null) merged = merged.mergeLanguageMetadata(other)
+                        jobs[j].cancel()
+                    }
+                    return@supervisorScope merged
                 }
             }
             null

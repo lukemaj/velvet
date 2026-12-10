@@ -168,6 +168,29 @@ data class MetaItem(
     val countryMetadataPresent: Boolean = false,
 ) {
     val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
+
+    /**
+     * Merges language, country fallback, and MDBList evidence from [incoming] without changing display fields.
+     * Country evidence combines commutatively via [com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence].
+     */
+    fun mergeLanguageMetadata(incoming: MetaItem): MetaItem {
+        val lang = originalLanguage ?: incoming.originalLanguage
+        val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+            countryMetadataPresent, countryLanguage, incoming.countryMetadataPresent, incoming.countryLanguage,
+        )
+        val mdb = mdbListRatings ?: incoming.mdbListRatings
+        return if (
+            lang == originalLanguage &&
+            country == countryLanguage &&
+            countryPresent == countryMetadataPresent &&
+            mdb == mdbListRatings
+        ) {
+            this
+        } else {
+            copy(originalLanguage = lang, countryLanguage = country, countryMetadataPresent = countryPresent, mdbListRatings = mdb)
+        }
+    }
+
     fun toPreview(): MetaPreview = MetaPreview(
         id, type, name, poster, posterShape, background, logo, description, releaseInfo,
         imdbRating, traktRating, traktVotes, mdbListRatings, originalLanguage, genres, countryLanguage,

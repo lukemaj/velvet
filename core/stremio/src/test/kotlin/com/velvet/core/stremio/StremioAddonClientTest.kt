@@ -368,6 +368,58 @@ class StremioAddonClientTest {
     }
 
     @Test
+    fun fetchMetaParallelMergesAlreadyCompletedLowerPriorityLanguageEvidence() = kotlinx.coroutines.runBlocking {
+        // Higher-priority addon (slower) returns only country="Japan"; lower-priority addon (faster, already
+        // completed) returns explicit language="French". Preferred display fields stay from addon 1 while
+        // explicit French outranks the country fallback.
+        val primary = MockWebServer().apply { start() }
+        val secondary = MockWebServer().apply { start() }
+        try {
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Primary Display","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Secondary Display","language":"French"}}"""),
+            )
+            val primaryAddon = AddonDescriptor(
+                transportUrl = primary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.primary", version = "1.0.0", name = "Primary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            val secondaryAddon = AddonDescriptor(
+                transportUrl = secondary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.secondary", version = "1.0.0", name = "Secondary", types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            val merged = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "tt9999051")
+            assertNotNull(merged)
+            assertEquals("Primary Display", merged!!.name)
+            assertEquals("fr", merged.originalLanguage)
+            assertEquals("fr", merged.effectiveOriginalLanguage)
+
+            // Same sequence when secondary already returned an ambiguous co-production ("Japan, USA") -> clears ja.
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Primary CoProd","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"tt9999052","type":"movie","name":"Secondary CoProd","country":"Japan, USA"}}"""),
+            )
+            val mergedCoProd = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "tt9999052")
+            assertNotNull(mergedCoProd)
+            assertEquals("Primary CoProd", mergedCoProd!!.name)
+            assertNull(mergedCoProd.originalLanguage)
+            assertTrue(mergedCoProd.countryMetadataPresent)
+            assertNull(mergedCoProd.countryLanguage)
+        } finally {
+            primary.shutdown(); secondary.shutdown()
+        }
+    }
+
+    @Test
     fun parseSubtitleUsesDeclaredFormatAndMimeTypeForExtensionlessUrls() = kotlinx.coroutines.runBlocking {
         fastServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
