@@ -10195,4 +10195,201 @@ class VelvetDataIntegrationTest {
             client.watchlist.toggleWatchlist(MetaPreview("tt_cap_fill_1", "movie", "Filler 1"), add = true),
         )
     }
+
+    @Test
+    fun wave2_productionTraktNetworkInterceptorAbortsInternalRetryAfterSessionClear(): Unit = runBlocking {
+        // Exercises the real production TraktClient.withSessionGuard factory: OkHttp retries 503 + Retry-After: 0
+        // internally without re-running application interceptors, so ONLY the production network interceptor
+        // can abort the follow-up exchange after the session is cleared mid-call.
+        val firstExchangeHit = CountDownLatch(1)
+        val releaseFirstExchange = CountDownLatch(1)
+        val exchangeCount = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/last_activities" -> {
+                    if (exchangeCount.incrementAndGet() == 1) {
+                        firstExchangeHit.countDown()
+                        releaseFirstExchange.await(5, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(503).setHeader("Retry-After", "0")
+                    } else {
+                        MockResponse().setBody("""{}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_live")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val callJob = async(Dispatchers.IO) {
+            runCatching {
+                kotlinx.coroutines.withContext(TraktSessionContext(TraktRequestSession("1:alice"))) {
+                    guarded.getLastActivities(creds, "tok_live")
+                }
+            }
+        }
+        assertTrue(firstExchangeHit.await(5, TimeUnit.SECONDS))
+        activeSession.set(null)
+        activeToken.set(null)
+        releaseFirstExchange.countDown()
+
+        val res = callJob.await()
+        assertTrue(
+            "Production TraktClient.withSessionGuard network interceptor must abort internal 503 retry after session clear, got $res",
+            res.exceptionOrNull() is TraktSessionInvalidatedException,
+        )
+        assertEquals(
+            "Internal 503 retry must NEVER hit server with cleared bearer token",
+            1,
+            exchangeCount.get(),
+        )
+    }
+
+    @Test
+    fun wave2_lateWaiterCleanupAfterReconnectDoesNotDecrementNewerWaiterPin(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a1", "ref_a1", 7_776_000L, clock.get() / 1000L))
+
+        val blocker1Paused = CountDownLatch(1)
+        val releaseBlocker1 = CountDownLatch(1)
+        val blocker2Paused = CountDownLatch(1)
+        val releaseBlocker2 = CountDownLatch(1)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/oauth/device/token" -> MockResponse().setBody(
+                        """{"access_token":"tok_a2","refresh_token":"ref_a2","expires_in":7776000,"created_at":${clock.get() / 1000L}}""",
+                    )
+                    "/users/settings" -> MockResponse().setBody("""{"user":{"ids":{"slug":"alice"}}}""")
+                    "/sync/watchlist" -> when {
+                        body.contains("tt_pin_blk1") -> {
+                            blocker1Paused.countDown()
+                            releaseBlocker1.await(30, TimeUnit.SECONDS)
+                            MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        }
+                        body.contains("tt_pin_blk2") -> {
+                            blocker2Paused.countDown()
+                            releaseBlocker2.await(30, TimeUnit.SECONDS)
+                            MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        }
+                        body.contains("tt_pin_target") -> MockResponse().setResponseCode(423)
+                        else -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // Session 1: hold queueMutex with blocker1, then enqueue callerA1 and callerA2 on tt_pin_target
+        // so both retain waiter pins and wait on queueMutex.
+        val blocker1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(MetaPreview("tt_pin_blk1", "movie", "Blocker 1"), add = true) }
+        assertTrue(blocker1Paused.await(5, TimeUnit.SECONDS))
+
+        val targetMovie = MetaPreview("tt_pin_target", "movie", "Pin Target")
+        val targetKey = WatchlistKey.of("movie", targetMovie.id).storageKey
+        val callerA1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        val rowA1Id = withTimeout(5_000L) {
+            while (true) {
+                db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, targetKey)?.let { return@withTimeout it.id }
+                kotlinx.coroutines.delay(5)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0L
+        }
+        Thread.sleep(40)
+        val callerA2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findById(rowA1Id) != null) kotlinx.coroutines.delay(5)
+        }
+        Thread.sleep(40)
+
+        // Disconnect and reconnect to the SAME Trakt account (alice) while callerA1/callerA2 are still blocked on queueMutex.
+        client.account.disconnectTrakt()
+        assertTrue(client.account.pollTraktDeviceAuth("dev_alice_reconnect") is TraktDevicePollResult.Authorized)
+
+        // Session 2: queue blocker2 -> competingFlush -> callerB1 -> callerB2 on queueMutex behind callerA1/callerA2.
+        // callerB2 supersedes callerB1's row so callerB1 relies on lastWatchlistOutcomes remaining pinned.
+        val blocker2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(MetaPreview("tt_pin_blk2", "movie", "Blocker 2"), add = true) }
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, WatchlistKey.of("movie", "tt_pin_blk2").storageKey) == null) {
+                kotlinx.coroutines.delay(5)
+            }
+        }
+        Thread.sleep(40)
+
+        val competingFlush = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        Thread.sleep(40)
+
+        val callerB1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        val rowB1Id = withTimeout(5_000L) {
+            while (true) {
+                db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, targetKey)?.let { return@withTimeout it.id }
+                kotlinx.coroutines.delay(5)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0L
+        }
+        Thread.sleep(40)
+        val callerB2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findById(rowB1Id) != null) kotlinx.coroutines.delay(5)
+        }
+        Thread.sleep(40)
+
+        // Release blocker1: callerA1 and callerA2 exit and run their finally cleanups AFTER callerB1/callerB2 retained pins.
+        // Awaiting both proves their cleanups finished while blocker2 still holds queueMutex.
+        releaseBlocker1.countDown()
+        assertEquals(WatchlistToggleResult.SessionChanged, blocker1.await())
+        assertEquals(WatchlistToggleResult.SessionChanged, callerA1.await())
+        assertEquals(WatchlistToggleResult.SessionChanged, callerA2.await())
+        assertTrue(blocker2Paused.await(5, TimeUnit.SECONDS))
+
+        // Seed 1,100 distinct filler keys (> 1,024 cap) so competingFlush triggers outcome eviction pressure.
+        // Without identity-token pins, callerA1+callerA2's late cleanups decremented callerB1+callerB2's pins
+        // from 2 -> 0, evicting tt_pin_target's http_423 outcome and turning callerB1's result into intent_dropped.
+        for (i in 1..1100) {
+            val payload = json.encodeToString(
+                TraktWatchlistMutation.serializer(),
+                TraktWatchlistMutation(true, "tt_pin_fill_$i", "movie", TraktMediaIds(imdb = "tt_pin_fill_$i"), clock.get() + i, "Pin Filler $i", stremioUserId = "u1", stremioOwnerKnown = true),
+            )
+            db.offlineMutationDao().insert(
+                OfflineMutationEntity(
+                    accountScope = "trakt:alice",
+                    mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
+                    dedupeKey = WatchlistKey.of("movie", "tt_pin_fill_$i").storageKey,
+                    payloadJson = payload,
+                    createdAtMs = clock.get() + i,
+                ),
+            )
+        }
+
+        releaseBlocker2.countDown()
+        assertEquals(WatchlistToggleResult.Synced, blocker2.await())
+        val flushRes = competingFlush.await()
+        assertEquals(1100, flushRes.succeeded)
+        assertEquals(1, flushRes.rejected)
+
+        val expected423 = WatchlistToggleResult.RejectedByTrakt(targetMovie.id, "http_423")
+        assertEquals(
+            "Late cleanup from session 1 must NOT decrement session 2 superseded waiter's pin",
+            expected423,
+            callerB1.await(),
+        )
+        assertEquals(expected423, callerB2.await())
+    }
 }

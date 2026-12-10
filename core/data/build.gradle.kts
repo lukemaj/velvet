@@ -26,6 +26,10 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
+
+    testFixtures {
+        enable = true
+    }
 }
 
 dependencies {
@@ -37,6 +41,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
+
+    testFixturesImplementation(libs.kotlinx.coroutines.core)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

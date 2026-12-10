@@ -422,9 +422,16 @@ internal class TrackFlagsMatroskaExtractor(
                     clearBulkCuesBuffer()
                     ByteArray(contentSize).also { bulkCuesBuffer = it; bulkCuesStartPos = input.position; bulkCuesFilled = 0 }
                 }
+                if (input.length != C.LENGTH_UNSET.toLong() && bulkCuesStartPos + contentSize > input.length) {
+                    clearBulkCuesBuffer()
+                    throw ParserException.createForMalformedContainer("Truncated MKV Cues", java.io.EOFException())
+                }
                 while (bulkCuesFilled < contentSize) {
                     val read = input.read(bytes, bulkCuesFilled, contentSize - bulkCuesFilled)
-                    if (read == C.RESULT_END_OF_INPUT) throw java.io.EOFException()
+                    if (read == C.RESULT_END_OF_INPUT) {
+                        clearBulkCuesBuffer()
+                        throw ParserException.createForMalformedContainer("Truncated MKV Cues", java.io.EOFException())
+                    }
                     bulkCuesFilled += read
                 }
                 val contentPos = bulkCuesStartPos

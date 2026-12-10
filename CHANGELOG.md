@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.12] - 2026-12-10
+
+### Changed
+
+- Wave 2 (#21, closes #17): move FakeVelvetDataClient to Gradle testFixtures, make PlaybackResumeRecord.durationMs nullable with Room v1->v2 migration, fix Lane A subtitle toggle & shrunken-Cues EOF GETs, and fix Lane B waiter-pin cleanup & Trakt network interceptor test
+
 ## [0.4.11] - 2026-12-10
 
 ### Changed

@@ -1,12 +1,17 @@
 package com.velvet.core.storage
 
+import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.PlaybackResumeRecord
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.SeriesInfo
 import com.velvet.core.model.StreamSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -110,5 +115,87 @@ class PlaybackResumeStoreTest {
         val cfg = RemoteServerConfig.requireValid("http://192.0.2.10:11470/")
         configStore.saveServerConfig(cfg)
         assertEquals("http://192.0.2.10:11470", configStore.getServerConfig()?.baseUrl)
+    }
+
+    @Test
+    fun savesAndRestoresNullDurationAndNormalizesZeroToNull() = runTest {
+        val unknown = PlaybackResumeRecord(
+            contentKey = "first_play_unknown_duration",
+            source = StreamSource.DirectHttp("https://example.invalid/stream.mp4"),
+            positionMs = 42_000L,
+            durationMs = null,
+            updatedAtMs = 10_000L,
+        )
+        store.save(unknown)
+        assertEquals(unknown, store.get("first_play_unknown_duration"))
+
+        store.save(unknown.copy(contentKey = "zero_duration", durationMs = 0L))
+        assertNull(store.get("zero_duration")?.durationMs)
+        assertEquals(42_000L, store.get("zero_duration")?.positionMs)
+    }
+
+    @Test
+    fun version1DatabaseMigratesToVersion2KeepingExistingRowsAndAllowingNullDuration() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbName = "velvet_resume_migration_1_2_test.db"
+        context.deleteDatabase(dbName)
+
+        val src = StreamSource.DirectHttp("https://example.invalid/v1.mp4")
+        val srcJson = Json.encodeToString(StreamSource.serializer(), src)
+        // Create a real v1 SQLite database matching VelvetDatabase version 1 (durationMs INTEGER NOT NULL).
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(dbFile, null).apply {
+            execSQL(
+                "CREATE TABLE `playback_resume` (" +
+                    "`contentKey` TEXT NOT NULL, `streamSourceJson` TEXT NOT NULL, " +
+                    "`positionMs` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, " +
+                    "`updatedAtMs` INTEGER NOT NULL, `lastResolvedUrl` TEXT, " +
+                    "PRIMARY KEY(`contentKey`))",
+            )
+            execSQL(
+                "INSERT INTO `playback_resume` VALUES (?, ?, ?, ?, ?, ?)",
+                arrayOf<Any?>("v1_known", srcJson, 123_000L, 5_400_000L, 1_000L, "http://192.0.2.10:11470/legacy"),
+            )
+            execSQL(
+                "INSERT INTO `playback_resume` VALUES (?, ?, ?, ?, ?, ?)",
+                arrayOf<Any?>("v1_zero", srcJson, 15_000L, 0L, 2_000L, null),
+            )
+            version = 1
+            close()
+        }
+
+        // Open without destructive fallback so Room validates MIGRATION_1_2 against PlaybackResumeEntity.
+        val migrated = Room.databaseBuilder(context, VelvetDatabase::class.java, dbName)
+            .addMigrations(*VelvetDatabase.MIGRATIONS)
+            .build()
+        try {
+            withContext(Dispatchers.IO) {
+                val migratedStore = PlaybackResumeStore(migrated.playbackResumeDao())
+                assertEquals(
+                    PlaybackResumeRecord(
+                        contentKey = "v1_known",
+                        source = src,
+                        positionMs = 123_000L,
+                        durationMs = 5_400_000L,
+                        updatedAtMs = 1_000L,
+                        lastResolvedUrl = "http://192.0.2.10:11470/legacy",
+                    ),
+                    migratedStore.get("v1_known"),
+                )
+                val zeroRow = migratedStore.get("v1_zero")
+                assertNotNull(zeroRow)
+                assertEquals(15_000L, zeroRow?.positionMs)
+                assertNull("legacy durationMs=0 normalizes to null on migration", zeroRow?.durationMs)
+
+                val nullRow = PlaybackResumeRecord("v2_null", src, positionMs = 7_500L, durationMs = null, updatedAtMs = 3_000L)
+                migratedStore.save(nullRow)
+                assertEquals(nullRow, migratedStore.get("v2_null"))
+            }
+            assertEquals(2, migrated.openHelper.readableDatabase.version)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(dbName)
+        }
     }
 }

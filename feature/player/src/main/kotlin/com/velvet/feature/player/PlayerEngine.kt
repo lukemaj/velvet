@@ -259,8 +259,8 @@ class ControllerEngine(
     private val job: Job
     private val startTimeout: Job
 
-    private fun resumeRecord(posMs: Long, durMs: Long, updatedAtMs: Long) =
-        PlaybackResumeRecord(contentKey, withoutCredentials(stream), posMs, durMs, updatedAtMs, lastResolvedUrl = null)
+    private fun resumeRecord(posMs: Long, durMs: Long?, updatedAtMs: Long) =
+        PlaybackResumeRecord(contentKey, withoutCredentials(stream), posMs, durMs?.takeIf { it > 0L }, updatedAtMs, lastResolvedUrl = null)
 
     init {
         job = scope.launch {
@@ -268,7 +268,7 @@ class ControllerEngine(
                 is EngineStart.Continuing -> start.positionMs
                 is EngineStart.Opening -> {
                     val local = try { store.get(contentKey) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                    val mine = local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs) }
+                    val mine = local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs ?: 0L) }
                     val chosen = newerRecord(mine, start.saved)
                     startMeasuredMs = chosen?.measuredMs ?: 0L
                     startRecordAtMs = chosen?.updatedAtMs ?: 0L
@@ -278,7 +278,7 @@ class ControllerEngine(
             val jumpedTo = pendingSeekMs
             if (jumpedTo == null) anchorPositionMs = startAt
             val stamp = if (jumpedTo == null && start is EngineStart.Opening) startRecordAtMs else System.currentTimeMillis()
-            try { store.save(resumeRecord(jumpedTo ?: startAt, startMeasuredMs, stamp)) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+            try { store.save(resumeRecord(jumpedTo ?: startAt, startMeasuredMs.takeIf { it > 0L }, stamp)) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
             ensureActive()
             if (stopped) return@launch
             chosenStart.complete(startAt)

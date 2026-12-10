@@ -30,6 +30,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -315,7 +316,7 @@ class ControllerEngineTest {
         val key = resumeKey("movie:fixture", stream, null)
         val engine = engine(player, startMs = 0L, catalogMs = 52 * minute)
         runCurrent()
-        assertEquals("nothing has been read from the stream yet", 0L, PlaybackResumeStore(rows).get(key)!!.durationMs)
+        assertNull("nothing has been read from the stream yet", PlaybackResumeStore(rows).get(key)!!.durationMs)
 
         // The stream is 65 minutes; it plays to the 44th, and the viewer leaves.
         player.built = true
@@ -344,7 +345,7 @@ class ControllerEngineTest {
         runCurrent()
         unmeasured.release()
         runCurrent()
-        assertEquals(0L, PlaybackResumeStore(rows).get(key)!!.durationMs)
+        assertNull(PlaybackResumeStore(rows).get(key)!!.durationMs)
     }
 
     @Test

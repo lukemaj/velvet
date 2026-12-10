@@ -30,6 +30,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -271,6 +272,27 @@ class ResumeAndRecoveryTest {
         controller.onStop()
         Thread.sleep(200); idle()
         assertEquals("no record with durationMs=0", seeded, record())
+    }
+
+    @Test
+    fun firstEverPlaySeekOrRewindBeforeDurationIsKnownSavesPositionWithNullDuration() {
+        // Issue #17 item 6: no stored row yet; viewer seeks/rewinds before duration is known and hits Home.
+        assertNull(record())
+        controller.start(direct("b").copy(source = StreamSource.DirectHttp("http://127.0.0.1:9/b.mp4")))
+        idle()
+        assertEquals(C.TIME_UNSET, controller.playerForTest!!.duration)
+        controller.seekTo(12_000L)
+        controller.seekTo(4_000L)
+        controller.onStop()
+
+        val saved = waitForRecord("first-ever play seek saved with null duration") { it != null }!!
+        assertEquals(4_000L, saved.positionMs)
+        assertNull("unknown duration must be stored as null, never 0", saved.durationMs)
+
+        // Subsequent playback with resumeFromSaved=true resumes at that saved position.
+        controller.start(direct("b").copy(resumeFromSaved = true))
+        waitUntil("player built") { controller.playerForTest?.currentMediaItem != null }
+        assertEquals(4_000L, controller.playerForTest!!.currentPosition)
     }
 
     @Test

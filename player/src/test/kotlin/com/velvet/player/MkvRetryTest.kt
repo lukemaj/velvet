@@ -620,4 +620,86 @@ class MkvRetryTest {
             loadErrors.count { it is HttpDataSource.HttpDataSourceException && it.type == HttpDataSource.HttpDataSourceException.TYPE_READ } >= 2,
         )
     }
+
+    @Test
+    fun aShrunkenFileMidCuesReadFailsWithoutExtraGetsAtEof() {
+        val base = javaClass.getResourceAsStream("/media/av-16x16-120s.mkv")!!.readBytes()
+        val cuesOffset = 131_544
+        val origCuesPayload = base.copyOfRange(cuesOffset + 6, base.size)
+        val largeCuesBody = java.io.ByteArrayOutputStream(500_000).apply {
+            repeat(410) { write(origCuesPayload) }
+        }.toByteArray()
+        val cuesSize = largeCuesBody.size
+        val cuesHeader = byteArrayOf(
+            0x1C, 0x53, 0xBB.toByte(), 0x6B,
+            ((cuesSize ushr 16) or 0x20).toByte(),
+            ((cuesSize ushr 8) and 0xFF).toByte(),
+            (cuesSize and 0xFF).toByte(),
+        )
+        val original = ByteArray(cuesOffset + cuesHeader.size + cuesSize).apply {
+            System.arraycopy(base, 0, this, 0, cuesOffset)
+            System.arraycopy(cuesHeader, 0, this, cuesOffset, cuesHeader.size)
+            System.arraycopy(largeCuesBody, 0, this, cuesOffset + cuesHeader.size, cuesSize)
+            val segContentSize = (size - 52L) or (1L shl 56)
+            for (i in 0 until 8) this[44 + i] = ((segContentSize ushr (56 - i * 8)) and 0xFFL).toByte()
+        }
+
+        // Case 1: file shrinks below the resume offset (416 on retry GET).
+        // Case 2: file shrinks between resume offset and original Cues end (short 206 -> EOF).
+        val firstChunk = 180_000
+        for (shrunkSize in listOf(base.size, cuesOffset + firstChunk + 20_000)) {
+            requests.clear()
+            val shrunk = original.copyOf(shrunkSize)
+            val swapped = AtomicBoolean(false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
+                    val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
+                    requests += from
+                    if (!swapped.get()) {
+                        val to = range?.getOrNull(1)?.toLongOrNull() ?: (original.size - 1L)
+                        val fullLen = (to - from + 1).toInt()
+                        if (from >= cuesOffset.toLong()) {
+                            swapped.set(true)
+                            return MockResponse()
+                                .setResponseCode(206)
+                                .setHeader("ETag", "\"v1\"")
+                                .setHeader("Content-Range", "bytes $from-$to/${original.size}")
+                                .setBody(Buffer().write(original, from.toInt(), firstChunk))
+                                .setHeader("Content-Length", fullLen.toString())
+                                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                        }
+                        return MockResponse()
+                            .setResponseCode(if (range != null) 206 else 200)
+                            .setHeader("ETag", "\"v1\"")
+                            .apply { if (range != null) setHeader("Content-Range", "bytes $from-$to/${original.size}") }
+                            .setBody(Buffer().write(original, from.toInt(), fullLen))
+                    }
+                    if (from >= shrunk.size.toLong()) {
+                        return MockResponse()
+                            .setResponseCode(416)
+                            .setHeader("ETag", "\"v2\"")
+                            .setHeader("Content-Range", "bytes */${shrunk.size}")
+                    }
+                    val to = (range?.getOrNull(1)?.toLongOrNull() ?: (shrunk.size - 1L)).coerceAtMost(shrunk.size - 1L)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader("ETag", "\"v2\"")
+                        .setHeader("Content-Range", "bytes $from-$to/${shrunk.size}")
+                        .setBody(Buffer().write(shrunk, from.toInt(), (to - from + 1).toInt()))
+                }
+            }
+
+            val error = startAndWaitUntil(deadlineMs = 15_000L) { false }
+            val exo = controller.playerForTest!!
+            assertTrue("shrunken file ($shrunkSize B) must fail playback", error != null)
+            assertEquals("0 ms buffered on shrunken file ($shrunkSize B)", 0L, exo.bufferedPosition)
+            assertEquals(
+                "must make zero extra GETs at EOF after the retry hits the shortened file (shrunkSize=$shrunkSize, requests=$requests)",
+                3,
+                requests.size,
+            )
+            controller.onStop()
+        }
+    }
 }

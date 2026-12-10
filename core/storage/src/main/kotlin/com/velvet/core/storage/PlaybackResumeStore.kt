@@ -15,7 +15,7 @@ class PlaybackResumeStore(
             contentKey = record.contentKey,
             streamSourceJson = json.encodeToString(StreamSource.serializer(), record.source),
             positionMs = record.positionMs.coerceAtLeast(0L),
-            durationMs = record.durationMs.coerceAtLeast(0L),
+            durationMs = record.durationMs?.takeIf { it > 0L },
             updatedAtMs = record.updatedAtMs,
             lastResolvedUrl = record.lastResolvedUrl,
         )

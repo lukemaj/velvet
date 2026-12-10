@@ -709,10 +709,11 @@ class VelvetPlayerController(
         if (!session.resumeSaveArmed && !session.viewerSought) return null
         val req = currentRequest ?: return null
         if (positionMs < 0L || (durationMs <= 0L && !session.viewerSought)) return null
-        val record = PlaybackResumeRecord(req.contentKey, req.source, positionMs, durationMs, System.currentTimeMillis())
+        val knownDuration = durationMs.takeIf { it > 0L }
+        val record = PlaybackResumeRecord(req.contentKey, req.source, positionMs, knownDuration, System.currentTimeMillis())
         ResumeSaveQueue.enqueue {
-            val dur = if (durationMs > 0L) durationMs else resumeStore.get(record.contentKey)?.durationMs?.takeIf { it > 0L }
-            if (dur != null) resumeStore.save(record.copy(durationMs = dur))
+            val dur = knownDuration ?: resumeStore.get(record.contentKey)?.durationMs?.takeIf { it > 0L }
+            resumeStore.save(record.copy(durationMs = dur))
         }
         return positionMs
     }
@@ -1280,7 +1281,7 @@ internal class SubtitleToggle(
             return supported.firstOrNull { wanted != null && primaryLanguage(it.language) == wanted } ?: supported.firstOrNull()
         }
 
-        internal fun primaryLanguage(code: String?): String? = LanguageCodes.normalize(code)
+        internal fun primaryLanguage(code: String?): String? = LanguageCodes.normalize(code)?.substringBefore('-')
     }
 }
 

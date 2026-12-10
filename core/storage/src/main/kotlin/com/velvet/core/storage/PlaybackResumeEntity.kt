@@ -9,8 +9,8 @@ data class PlaybackResumeEntity(
     val contentKey: String,
     val streamSourceJson: String,
     val positionMs: Long,
-    val durationMs: Long,
+    val durationMs: Long?,
     val updatedAtMs: Long,
-    /** Legacy column kept to avoid a migration; the player no longer writes it (null for new rows). */
+    /** Legacy column kept; the player no longer writes it (null for new rows). */
     val lastResolvedUrl: String?,
 )

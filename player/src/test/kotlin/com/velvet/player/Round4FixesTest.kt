@@ -106,6 +106,17 @@ class Round4FixesTest {
         assertEquals("de", SubtitleToggle.primaryLanguage("ger"))
         assertEquals("de", SubtitleToggle.primaryLanguage("deu"))
         assertEquals("en", SubtitleToggle.primaryLanguage("en-US"))
+        assertEquals("zh", SubtitleToggle.primaryLanguage("zh-Hant"))
+        assertEquals("zh", SubtitleToggle.primaryLanguage("zh-TW"))
+    }
+
+    @Test
+    fun subtitlesOnMatchesScriptTaggedTrackAgainstBareLanguagePreference() {
+        val options = listOf(
+            TextTrackOption(2, 0, "en", supported = true),
+            TextTrackOption(3, 0, "zh-Hant", supported = true),
+        )
+        assertEquals(options[1], SubtitleToggle.choose(options, "zh"))
     }
 
     @Test
