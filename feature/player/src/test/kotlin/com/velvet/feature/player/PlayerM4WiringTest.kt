@@ -18,12 +18,14 @@ import com.velvet.core.model.tracks.TextTrackCandidate
 import com.velvet.core.model.tracks.TitleTrackMemory
 import com.velvet.core.model.tracks.TrackPreferences
 import com.velvet.core.model.tracks.TrackRef
+import com.velvet.core.model.tracks.TrackSelectionEngine
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.HomeRepository
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.InMemorySubtitleOffsetRepository
 import com.velvet.feature.api.InMemoryTrackMemoryRepository
 import com.velvet.feature.api.InMemoryTrackPreferencesRepository
+import com.velvet.feature.api.OriginalLanguage
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.PlaybackMoment
 import com.velvet.feature.api.PlaybackReport
@@ -37,8 +39,10 @@ import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleRatings
 import com.velvet.feature.api.TitleRepository
 import com.velvet.feature.api.TitleWatch
+import com.velvet.feature.api.TrackMemoryRepository
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.WriteOutcome
@@ -2430,5 +2434,460 @@ class PlayerM4WiringTest {
         val stopped = stoppedReports.last()
         assertEquals(PlaybackMoment.Stopped, stopped.moment)
         assertTrue("Stopped report must latch played=true when first picture appeared just before stop", stopped.played)
+    }
+
+    @Test
+    fun lateOriginalLanguageSwitchesAudioUnlessUserAlreadyPickedTrack() = runTest {
+        val enAudio = LiveAudioTrack(
+            ref = TrackRef(0, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(0, 0),
+                language = "en",
+                label = "English",
+                isDefault = true,
+                output = AudioOutput.DECODED,
+                channelCount = 2,
+                codec = MimeTypes.AUDIO_AAC,
+            ),
+            selected = false,
+        )
+        val jaAudio = LiveAudioTrack(
+            ref = TrackRef(1, 0),
+            candidate = AudioTrackCandidate(
+                ref = TrackRef(1, 0),
+                language = "ja",
+                label = "Japanese",
+                output = AudioOutput.DECODED,
+                channelCount = 2,
+                codec = MimeTypes.AUDIO_AAC,
+            ),
+            selected = false,
+        )
+        val enSub = LiveTextTrack(
+            ref = TrackRef(2, 0),
+            candidate = TextTrackCandidate(ref = TrackRef(2, 0), language = "en", label = "English"),
+            selected = false,
+            offsetAdjustable = true,
+            offsetTrackKey = "embedded:2",
+        )
+        val dualTracks = PlayerTracks(audio = listOf(enAudio, jaAudio), text = listOf(enSub))
+        val coldItem = PlaybackItem(
+            title = Title("series:tt9999051", "Fixture Anime", TitleKind.Series, originalLanguage = null),
+            episode = Episode(1, 1, "Episode 1"),
+            durationMs = 1_440_000L,
+            startPositionMs = 0L,
+            sources = listOf(SourceOption("s0", "1080p", "", "AAC 2.0", 500_000_000L, "FixtureAddon")),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999051:1:1",
+            imdbId = "tt9999051",
+            previewTracks = dualTracks,
+        )
+        val nav = object : PlayerNavigator {
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+
+        val baseTitles = object : TitleRepository {
+            override suspend fun details(titleId: String): TitleDetails? = null
+            override suspend fun episodes(titleId: String, season: Int): List<Episode> = emptyList()
+            override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> = coldItem.sources
+            override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = coldItem
+            override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+        }
+
+        // Case 1: Playback starts with originalLanguage == null (English chosen); then late ratings() delivers "ja".
+        val lateRatings = kotlinx.coroutines.CompletableDeferred<TitleRatings?>()
+        var cachedLang: String? = null
+        val data1 = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = emptyFlow()
+                override fun rows(section: Section): Flow<List<HomeRow>> = emptyFlow()
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun ratings(titleId: String): TitleRatings? = lateRatings.await()
+                override fun cachedOriginalLanguage(titleId: String): String? = cachedLang
+                override fun cachedOriginalLanguageState(titleId: String): OriginalLanguage? = cachedLang?.let(OriginalLanguage::Explicit)
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override fun search(query: String) = flowOf(SearchResults(query, emptyList(), emptyList()))
+            },
+        )
+        val player1 = PlayerState(
+            titleId = coldItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data1,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data1.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertNotNull("playback must start immediately without waiting on ratings", player1.engine)
+        assertEquals("en", player1.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        cachedLang = "ja"
+        lateRatings.complete(TitleRatings(originalLanguage = "ja"))
+        runCurrent()
+
+        assertEquals("ja", player1.item?.title?.originalLanguage)
+        assertEquals("late original language must switch audio to Japanese", "ja", player1.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("switching to non-spoken Japanese audio enables English subtitles", "en", player1.engine!!.tracks.selectedTextTrack?.candidate?.language)
+
+        // Case 2: Remembered user audio pick before playback -> late "ja" must NOT override user's pick.
+        val lateRatings2 = kotlinx.coroutines.CompletableDeferred<TitleRatings?>()
+        val memoryRepo = InMemoryTrackMemoryRepository()
+        val rememberedEn = TrackSelectionEngine.rememberAudio(listOf(enAudio.candidate, jaAudio.candidate), enAudio.candidate)
+        memoryRepo.rememberAudio(coldItem.title.id, rememberedEn)
+        val data2 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun ratings(titleId: String): TitleRatings? = lateRatings2.await()
+            },
+            search = data1.search,
+            trackMemory = memoryRepo,
+        )
+        val player2 = PlayerState(
+            titleId = coldItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data2,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data2.trackPreferences.preferences.value,
+                    titleTrackMemory = TitleTrackMemory(audio = rememberedEn),
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("en", player2.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        lateRatings2.complete(TitleRatings(originalLanguage = "ja"))
+        runCurrent()
+
+        assertEquals("remembered user audio pick must NOT be overridden by late original language", "en", player2.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // Case 3: Viewer manually picks English during playback before late "ja" arrives -> must NOT override.
+        val lateLangFlow = kotlinx.coroutines.flow.MutableStateFlow<OriginalLanguage>(OriginalLanguage.Unknown)
+        val data3 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun ratings(titleId: String): TitleRatings? = null
+                override fun cachedOriginalLanguage(titleId: String): String? = lateLangFlow.value.code
+                override fun cachedOriginalLanguageState(titleId: String): OriginalLanguage = lateLangFlow.value
+                override fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> = lateLangFlow
+            },
+            search = data1.search,
+        )
+        val player3 = PlayerState(
+            titleId = coldItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data3,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data3.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        // Open Audio menu (Up -> Options[0] -> Enter -> Enter to pick English track 0).
+        player3.onRemoteKey(RemoteKey.Up)
+        player3.onRemoteKey(RemoteKey.Enter)
+        player3.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        lateLangFlow.value = OriginalLanguage.Explicit("ja")
+        runCurrent()
+
+        assertEquals("in-session user audio pick must NOT be overridden by late original language", "en", player3.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // Case 4: Direct play with country fallback (originalLanguage="ja", originalLanguageInferred=true)
+        // still triggers background ratings() so a conflicting explicit MDBList language ("en") corrects it.
+        val inferredItem = coldItem.copy(title = coldItem.title.copy(originalLanguage = "ja", originalLanguageInferred = true))
+        val mdbCorrectionGate = kotlinx.coroutines.CompletableDeferred<TitleRatings?>()
+        var inferredRatingsCalls = 0
+        val data4 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = inferredItem
+                override suspend fun ratings(titleId: String): TitleRatings? {
+                    inferredRatingsCalls++
+                    return mdbCorrectionGate.await()
+                }
+            },
+            search = data1.search,
+        )
+        val player4 = PlayerState(
+            titleId = inferredItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data4,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data4.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("direct play starts immediately on country fallback ja", "ja", player4.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("inferred country fallback triggers background ratings lookup", 1, inferredRatingsCalls)
+
+        mdbCorrectionGate.complete(TitleRatings(originalLanguage = "en"))
+        runCurrent()
+        assertEquals("conflicting explicit MDBList language corrects country fallback to en", "en", player4.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull("switching to spoken en turns subtitles off", player4.engine!!.tracks.selectedTextTrack)
+
+        // Case 5: Direct play with EXPLICIT original language (originalLanguageInferred=false) makes zero ratings() calls.
+        val explicitItem = coldItem.copy(title = coldItem.title.copy(originalLanguage = "ja", originalLanguageInferred = false))
+        var explicitRatingsCalls = 0
+        val data5 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = explicitItem
+                override suspend fun ratings(titleId: String): TitleRatings? {
+                    explicitRatingsCalls++
+                    return TitleRatings(originalLanguage = "en")
+                }
+            },
+            search = data1.search,
+        )
+        val player5 = PlayerState(
+            titleId = explicitItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data5,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data5.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("explicit original language must not trigger extra ratings() call", 0, explicitRatingsCalls)
+        assertEquals("ja", player5.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // Case 6: Late failed/stale ratings() result ("ja") must NOT revert an explicit correction ("en")
+        // already observed from the live cache.
+        val staleRatingsGate = kotlinx.coroutines.CompletableDeferred<TitleRatings?>()
+        val liveCacheFlow = kotlinx.coroutines.flow.MutableStateFlow<OriginalLanguage>(OriginalLanguage.Inferred("ja"))
+        val data6 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = inferredItem
+                override suspend fun ratings(titleId: String): TitleRatings? = staleRatingsGate.await()
+                override fun cachedOriginalLanguage(titleId: String): String? = liveCacheFlow.value.code
+                override fun cachedOriginalLanguageState(titleId: String): OriginalLanguage = liveCacheFlow.value
+                override fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> = liveCacheFlow
+            },
+            search = data1.search,
+        )
+        val player6 = PlayerState(
+            titleId = inferredItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data6,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data6.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("ja", player6.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // Details receives explicit "en" and updates the cache; player switches to "en".
+        liveCacheFlow.value = OriginalLanguage.Explicit("en")
+        runCurrent()
+        assertEquals("en", player6.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // Player's own ratings() subsequently finishes with stale "ja" snapshot -> must stay "en".
+        staleRatingsGate.complete(TitleRatings(originalLanguage = "ja"))
+        runCurrent()
+        assertEquals("stale ratings response must not undo explicit English correction", "en", player6.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+
+        // Case 7: Playback starts on a country guess ("ja", inferred=true) and late full metadata invalidates it
+        // (emits OriginalLanguage.Unknown, e.g. co-production "Japan, USA") -> switches back to preferred "en" + subs off.
+        val invalidationFlow = kotlinx.coroutines.flow.MutableStateFlow<OriginalLanguage>(OriginalLanguage.Inferred("ja"))
+        val data7 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = inferredItem
+                override suspend fun ratings(titleId: String): TitleRatings? = null
+                override fun cachedOriginalLanguage(titleId: String): String? = invalidationFlow.value.code
+                override fun cachedOriginalLanguageState(titleId: String): OriginalLanguage = invalidationFlow.value
+                override fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> = invalidationFlow
+            },
+            search = data1.search,
+        )
+        val player7 = PlayerState(
+            titleId = inferredItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data7,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data7.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("ja", player7.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("en", player7.engine!!.tracks.selectedTextTrack?.candidate?.language)
+
+        invalidationFlow.value = OriginalLanguage.Unknown
+        runCurrent()
+        assertEquals("invalidated country fallback must switch audio to preferred en", "en", player7.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull("switching to preferred en must turn subtitles off", player7.engine!!.tracks.selectedTextTrack)
+
+        // Case 8: Country guess ("ja", inferred=true) arrives while trackMemory.get() is suspended during startup.
+        // withLatestOriginalLanguage must preserve inferred=true so direct play still runs ratings() and applies explicit "en".
+        val trackMemoryGate = kotlinx.coroutines.CompletableDeferred<TitleTrackMemory?>()
+        val startupCacheFlow = kotlinx.coroutines.flow.MutableStateFlow<OriginalLanguage>(OriginalLanguage.Unknown)
+        val startupRatingsGate = kotlinx.coroutines.CompletableDeferred<TitleRatings?>()
+        var startupRatingsCalls = 0
+        val data8 = VelvetData(
+            home = data1.home,
+            watchState = data1.watchState,
+            titles = object : TitleRepository by baseTitles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem = coldItem
+                override suspend fun ratings(titleId: String): TitleRatings? {
+                    startupRatingsCalls++
+                    return startupRatingsGate.await()
+                }
+                override fun cachedOriginalLanguage(titleId: String): String? = startupCacheFlow.value.code
+                override fun cachedOriginalLanguageState(titleId: String): OriginalLanguage = startupCacheFlow.value
+                override fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> = startupCacheFlow
+            },
+            search = data1.search,
+            trackMemory = object : TrackMemoryRepository {
+                override suspend fun get(titleId: String): TitleTrackMemory? = trackMemoryGate.await()
+                override suspend fun rememberAudio(titleId: String, memory: AudioMemory) = Unit
+                override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) = Unit
+            },
+        )
+        val player8 = PlayerState(
+            titleId = coldItem.title.id,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = data8,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = data8.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertNull("player startup should be suspended on trackMemory.get()", player8.engine)
+
+        // A catalog preview supplies country fallback "ja" while trackMemory.get() is suspended.
+        startupCacheFlow.value = OriginalLanguage.Inferred("ja")
+        trackMemoryGate.complete(null)
+        runCurrent()
+        assertEquals("ja", player8.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertEquals("inferred language copied during startup must still trigger ratings() lookup", 1, startupRatingsCalls)
+
+        // MDBList reports explicit "en" -> corrects the country guess.
+        startupCacheFlow.value = OriginalLanguage.Explicit("en")
+        startupRatingsGate.complete(TitleRatings(originalLanguage = "en"))
+        runCurrent()
+        assertEquals("en", player8.engine!!.tracks.audio.firstOrNull { it.selected }?.candidate?.language)
+        assertNull(player8.engine!!.tracks.selectedTextTrack)
     }
 }

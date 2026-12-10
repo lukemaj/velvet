@@ -95,6 +95,15 @@ internal fun buildTitleRatings(
 
 internal fun MetaPreview.toTitle(): Title {
     val wide = background ?: artFallback("background", id)
+    val mdb = mdbListRatings
+    val (lang, inferred) = resolveOriginalLanguageWithSource(
+        mdb?.originalLanguage,
+        originalLanguage,
+        countryLanguage,
+        mdb?.countryLanguage,
+        metaCountryPresent = countryMetadataPresent || countryLanguage != null,
+        mdbListCountryPresent = mdb != null && (mdb.countryMetadataPresent || mdb.countryLanguage != null),
+    )
     return Title(
         id = ContentKey.of(type, id).titleId,
         name = name,
@@ -103,12 +112,13 @@ internal fun MetaPreview.toTitle(): Title {
         genres = genres.take(2),
         synopsis = description.orEmpty(),
         ratings = buildTitleRatings(traktRating, traktVotes, mdbListRatings, formatImdbRating(imdbRating)),
-        originalLanguage = resolveOriginalLanguage(mdbListRatings?.originalLanguage, originalLanguage),
+        originalLanguage = lang,
         poster = poster ?: artFallback("poster", id),
         posterShowsName = true,
         landscape = wide,
         backdrop = wide,
         logoUrl = logo ?: artFallback("logo", id),
+        originalLanguageInferred = inferred,
     )
 }
 
@@ -319,8 +329,32 @@ internal fun AddonStream.toSourceOption(
     )
 }
 
-internal fun resolveOriginalLanguage(mdbListLanguage: String?, metaLanguage: String?): String? =
-    LanguageCodes.normalizeMetadata(mdbListLanguage) ?: LanguageCodes.normalizeMetadata(metaLanguage)
+internal fun resolveOriginalLanguage(
+    mdbListLanguage: String?,
+    metaLanguage: String?,
+    metaCountryLanguage: String? = null,
+    mdbListCountryLanguage: String? = null,
+    metaCountryPresent: Boolean = metaCountryLanguage != null,
+    mdbListCountryPresent: Boolean = mdbListCountryLanguage != null,
+): String? = resolveOriginalLanguageWithSource(
+    mdbListLanguage, metaLanguage, metaCountryLanguage, mdbListCountryLanguage, metaCountryPresent, mdbListCountryPresent,
+).first
+
+internal fun resolveOriginalLanguageWithSource(
+    mdbListLanguage: String?,
+    metaLanguage: String?,
+    metaCountryLanguage: String? = null,
+    mdbListCountryLanguage: String? = null,
+    metaCountryPresent: Boolean = metaCountryLanguage != null,
+    mdbListCountryPresent: Boolean = mdbListCountryLanguage != null,
+): Pair<String?, Boolean> {
+    val explicit = LanguageCodes.normalizeMetadata(mdbListLanguage) ?: LanguageCodes.normalizeMetadata(metaLanguage)
+    if (explicit != null) return explicit to false
+    val (_, inferred) = LanguageCodes.mergeCountryEvidence(
+        metaCountryPresent, metaCountryLanguage, mdbListCountryPresent, mdbListCountryLanguage,
+    )
+    return inferred to (inferred != null)
+}
 
 private val SEEDERS = Regex("(?:\\uD83D\\uDC64|\\bseed(?:er)?s?\\b:?)\\s*(\\d+)", I)
 fun seedersIn(text: String): Int? = SEEDERS.find(text)?.groupValues?.get(1)?.toIntOrNull()

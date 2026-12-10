@@ -122,6 +122,7 @@ class PlayerState(
     private var pictureJob: Job? = null
     private var refreshJob: Job? = null
     private var castJob: Job? = null
+    private var originalLanguageJob: Job? = null
 
     private var lastPromptedSegment: SkipSegment? = null
     private var loadedSkipEngine: PlayerEngine? = null
@@ -242,6 +243,7 @@ class PlayerState(
             if (continuesBinge) bingeGroup = resolved.sources.getOrNull(sourceIndex)?.bingeGroup
             val from = SavedPosition(resolved.startPositionMs, resolved.startPositionAtMs, measuredMs = resolved.startMeasuredMs)
             handedIn = from
+            watchOriginalLanguage()
             if (!started) { startWhenVisible = from; return@launch }
             begin(resolved, from)
         }
@@ -287,7 +289,7 @@ class PlayerState(
     }
 
     private fun untried(loaded: PlaybackItem, withinGroup: Boolean): List<Int> =
-        rankedSourceIndices(loaded.sources, catalogRuntimeMs(loaded.title, loaded.episode), data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage)
+        rankedSourceIndices(loaded.sources, catalogRuntimeMs(loaded.title, loaded.episode), currentOriginalLanguage(loaded.title))
             .filter { it !in triedByItself && (!withinGroup || bingeGroup == null || loaded.sources[it].bingeGroup == bingeGroup) }
 
     private fun recordFailedDirectUrl(url: String?) {
@@ -313,9 +315,70 @@ class PlayerState(
         activateEngine(loaded, carried(), watch = true, paused = viewerPaused, hideAfter = true)
     }
 
+    private fun currentOriginalLanguage(fallback: Title): String? =
+        when (val cached = data.titles.cachedOriginalLanguageState(titleId)) {
+            null -> fallback.originalLanguage
+            else -> cached.code
+        }
+
     private fun withLatestOriginalLanguage(loaded: PlaybackItem): PlaybackItem {
-        val latest = data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage
-        return if (latest != loaded.title.originalLanguage) loaded.copy(title = loaded.title.copy(originalLanguage = latest)) else loaded
+        val cached = data.titles.cachedOriginalLanguageState(titleId)
+        val (latestLang, latestInferred) = when (cached) {
+            null -> {
+                val prev = item?.title
+                if (prev != null && (prev.originalLanguage != null || prev.originalLanguageInferred)) {
+                    prev.originalLanguage to prev.originalLanguageInferred
+                } else {
+                    loaded.title.originalLanguage to loaded.title.originalLanguageInferred
+                }
+            }
+            else -> cached.code to cached.inferred
+        }
+        return if (latestLang != loaded.title.originalLanguage || latestInferred != loaded.title.originalLanguageInferred) {
+            loaded.copy(title = loaded.title.copy(originalLanguage = latestLang, originalLanguageInferred = latestInferred))
+        } else loaded
+    }
+
+    private fun watchOriginalLanguage() {
+        originalLanguageJob?.cancel()
+        originalLanguageJob = scope.launch {
+            val title = item?.title
+            if (title != null && (title.originalLanguage == null || title.originalLanguageInferred)) {
+                launch {
+                    val fetched = try { data.titles.ratings(titleId) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+                    if (released || !isActive) return@launch
+                    val live = data.titles.cachedOriginalLanguageState(titleId)
+                    val fetchedLang = fetched?.originalLanguage
+                    when {
+                        live != null -> applyOriginalLanguageState(live)
+                        fetchedLang != null -> applyOriginalLanguageState(OriginalLanguage.Explicit(fetchedLang))
+                    }
+                }
+            }
+            data.titles.observeOriginalLanguage(titleId).collect { state ->
+                if (released || !isActive) return@collect
+                applyOriginalLanguageState(state)
+            }
+        }
+    }
+
+    private fun applyOriginalLanguageState(state: OriginalLanguage) {
+        val cur = item ?: return
+        val normalized = when (state) {
+            OriginalLanguage.Unknown -> null
+            is OriginalLanguage.Explicit -> LanguageCodes.normalizeMetadata(state.code) ?: return
+            is OriginalLanguage.Inferred -> LanguageCodes.normalizeMetadata(state.code) ?: return
+        }
+        if (normalized == null && !cur.title.originalLanguageInferred) return
+        val nextInferred = state is OriginalLanguage.Inferred
+        val curNormalized = LanguageCodes.normalizeMetadata(cur.title.originalLanguage)
+        if (curNormalized != normalized || cur.title.originalLanguageInferred != nextInferred) {
+            item = cur.copy(title = cur.title.copy(originalLanguage = normalized, originalLanguageInferred = nextInferred))
+        }
+        if (curNormalized == normalized) return
+        if (currentTrackMemory?.audio != null) return
+        engine?.updateOriginalLanguage(normalized)
+        syncSubtitleOffsetIfNeeded()
     }
 
     private fun giveUpOnSources(loaded: PlaybackItem) {
@@ -588,7 +651,7 @@ class PlayerState(
                 first to nEps.firstOrNull { it.number == first?.episode }
             }
             val candidates = if (next != null) data.titles.sources(titleId, next.season, next.episode) else emptyList()
-            val pick = next?.let { autoplaySource(played, candidates, catalogRuntimeMs(loaded.title, nextEp), data.titles.cachedOriginalLanguage(titleId) ?: loaded.title.originalLanguage) }
+            val pick = next?.let { autoplaySource(played, candidates, catalogRuntimeMs(loaded.title, nextEp), currentOriginalLanguage(loaded.title)) }
             if (next != null && pick != null && started) nav.playNext(titleId, next.season, next.episode, candidates.indexOf(pick)) else nav.close(this@PlayerState)
         }
     }
@@ -844,7 +907,7 @@ class PlayerState(
     fun release() {
         released = true
         loadJob?.cancel(); loadJob = null
-        hideJob?.cancel(); skipHideJob?.cancel(); skipLoadJob?.cancel(); offsetLoadJob?.cancel(); castJob?.cancel()
+        hideJob?.cancel(); skipHideJob?.cancel(); skipLoadJob?.cancel(); offsetLoadJob?.cancel(); castJob?.cancel(); originalLanguageJob?.cancel()
         announceJob?.cancel(); pictureJob?.cancel(); refreshJob?.cancel(); pendingRefresh = null
         if (engine?.error != null) recordFailedDirectUrl((source?.stream as? StreamSource.DirectHttp)?.url)
         if (sessionOpen) report(PlaybackMoment.Stopped)

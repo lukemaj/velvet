@@ -293,5 +293,30 @@ class MdbListClientTest {
             "TMDB xx with no valid fallback returns null",
             client.parseRatingsResponse("""{"spoken_language":"xx","language":"unknown"}"""),
         )
+        assertEquals(
+            "missing spoken_language and language falls back to unambiguous countryLanguage",
+            "ja",
+            client.parseRatingsResponse("""{"spoken_language":"xx","language":null,"country":"JP"}""")?.countryLanguage,
+        )
+        assertNull(
+            "explicit spoken_language leaves countryLanguage null",
+            client.parseRatingsResponse("""{"spoken_language":"en","country":"JP"}""")?.countryLanguage,
+        )
+        val ambiguousCa = client.parseRatingsResponse("""{"spoken_language":null,"language":null,"country":"CA"}""")
+        assertNotNull("ambiguous country preserves countryMetadataPresent=true", ambiguousCa)
+        assertNull("ambiguous country leaves countryLanguage null", ambiguousCa?.countryLanguage)
+        assertTrue(ambiguousCa?.countryMetadataPresent == true)
+        val ambiguousCoProd = client.parseRatingsResponse("""{"spoken_language":null,"language":null,"country":"Japan, USA"}""")
+        assertNotNull(ambiguousCoProd)
+        assertNull(ambiguousCoProd?.countryLanguage)
+        assertTrue(ambiguousCoProd?.countryMetadataPresent == true)
+        assertNull(
+            "placeholder country N/A with no ratings returns null (countryMetadataPresent=false)",
+            client.parseRatingsResponse("""{"spoken_language":null,"language":null,"country":"N/A"}"""),
+        )
+        val placeholderWithImdb = client.parseRatingsResponse("""{"spoken_language":null,"language":null,"country":"N/A","ratings":[{"source":"imdb","value":8.0,"votes":100}]}""")
+        assertNotNull(placeholderWithImdb)
+        assertNull(placeholderWithImdb?.countryLanguage)
+        assertEquals(false, placeholderWithImdb?.countryMetadataPresent)
     }
 }

@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -132,5 +133,425 @@ class RatingsFreshnessTest {
         val loaded = playbackJob.await()
         assertNotNull(loaded)
         assertEquals("ja", loaded!!.title.originalLanguage)
+    }
+
+    @Test
+    fun observeOriginalLanguageEmitsLateLanguageWhenRatingsFinish() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fixture = adapter(backgroundScope, dispatcher)
+        val titleId = "movie:tt9000001"
+        fixture.mdbListRatingsProvider = { _, _ -> MdbListRatings(originalLanguage = "ja") }
+        runCurrent()
+
+        val observed = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+        val job = async {
+            fixture.real.data.titles.observeOriginalLanguage(titleId).collect { observed += it }
+        }
+        runCurrent()
+        assertEquals(listOf<com.velvet.feature.api.OriginalLanguage>(com.velvet.feature.api.OriginalLanguage.Unknown), observed)
+
+        fixture.real.data.titles.ratings(titleId)
+        runCurrent()
+        assertEquals(
+            listOf(com.velvet.feature.api.OriginalLanguage.Unknown, com.velvet.feature.api.OriginalLanguage.Explicit("ja")),
+            observed,
+        )
+        job.cancel()
+    }
+
+    @Test
+    fun metaFetchPreservesOriginalLanguageAlreadyCachedFromCatalogPreview() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fixture = adapter(backgroundScope, dispatcher)
+        val titleId = "movie:tt9000001"
+        fixture.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture Preview", countryLanguage = "ja"),
+        )
+        runCurrent()
+
+        // Search caches the preview with countryLanguage="ja".
+        val searchJob = async { fixture.real.data.search.search("Fixture").collect { } }
+        runCurrent()
+        assertEquals("ja", fixture.real.data.titles.cachedOriginalLanguage(titleId))
+
+        // Full meta response omits language/country -> details() and playback() must keep "ja" (marked inferred).
+        val details = fixture.real.data.titles.details(titleId)
+        assertEquals("ja", details?.title?.originalLanguage)
+        assertEquals(true, details?.title?.originalLanguageInferred)
+        assertEquals("ja", fixture.real.data.titles.cachedOriginalLanguage(titleId))
+        val playback = fixture.real.data.titles.playback(titleId, null, null)
+        assertEquals("ja", playback?.title?.originalLanguage)
+        assertEquals(true, playback?.title?.originalLanguageInferred)
+        searchJob.cancel()
+
+        // Explicit catalog language ("en") must NOT be overwritten by a country fallback ("ja") from full meta.
+        val fixture2 = adapter(backgroundScope, dispatcher)
+        fixture2.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture Explicit", originalLanguage = "en"),
+        )
+        fixture2.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja") }
+        runCurrent()
+
+        val searchJob2 = async { fixture2.real.data.search.search("Fixture").collect { } }
+        runCurrent()
+        assertEquals("en", fixture2.real.data.titles.cachedOriginalLanguage(titleId))
+
+        val details2 = fixture2.real.data.titles.details(titleId)
+        assertEquals("en", details2?.title?.originalLanguage)
+        assertFalse("explicit catalog language must not be marked inferred", details2?.title?.originalLanguageInferred == true)
+        val playback2 = fixture2.real.data.titles.playback(titleId, null, null)
+        assertEquals("en", playback2?.title?.originalLanguage)
+        assertFalse(playback2?.title?.originalLanguageInferred == true)
+        searchJob2.cancel()
+
+        // Full meta establishing an ambiguous co-production (countryMetadataPresent=true, countryLanguage=null)
+        // must DISCARD an earlier single-country preview guess ("ja").
+        val fixture3 = adapter(backgroundScope, dispatcher)
+        fixture3.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture CoProd", countryLanguage = "ja"),
+        )
+        fixture3.metaTransform = { it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true) }
+        runCurrent()
+
+        val searchJob3 = async { fixture3.real.data.search.search("Fixture").collect { } }
+        runCurrent()
+        assertEquals("ja", fixture3.real.data.titles.cachedOriginalLanguage(titleId))
+
+        val details3 = fixture3.real.data.titles.details(titleId)
+        assertNull("ambiguous full meta must discard single-country preview guess", details3?.title?.originalLanguage)
+        assertNull(fixture3.real.data.titles.cachedOriginalLanguage(titleId))
+        assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fixture3.real.data.titles.cachedOriginalLanguageState(titleId))
+        val playback3 = fixture3.real.data.titles.playback(titleId, null, null)
+        assertNull(playback3?.title?.originalLanguage)
+        searchJob3.cancel()
+
+        // Full meta with placeholder country ("N/A" -> countryMetadataPresent=false) must PRESERVE preview "ja".
+        val fixturePlaceholder = adapter(backgroundScope, dispatcher)
+        fixturePlaceholder.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture Placeholder", countryLanguage = "ja", countryMetadataPresent = true),
+        )
+        val placeholderHasMeta = com.velvet.core.model.tracks.LanguageCodes.hasCountryMetadata(listOf("N/A"))
+        assertFalse("N/A must not count as country metadata", placeholderHasMeta)
+        var placeholderMetaRan = false
+        fixturePlaceholder.metaTransform = {
+            placeholderMetaRan = true
+            it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = placeholderHasMeta)
+        }
+        runCurrent()
+
+        val placeholderSearch = async { fixturePlaceholder.real.data.search.search("Placeholder").collect { } }
+        runCurrent()
+        assertEquals("ja", fixturePlaceholder.real.data.titles.cachedOriginalLanguage(titleId))
+        val detailsPlaceholder = fixturePlaceholder.real.data.titles.details(titleId)
+        assertTrue("seeded full meta response must be fetched and transformed", placeholderMetaRan)
+        assertEquals("ja", detailsPlaceholder?.title?.originalLanguage)
+        assertEquals(true, detailsPlaceholder?.title?.originalLanguageInferred)
+        val playbackPlaceholder = fixturePlaceholder.real.data.titles.playback(titleId, null, null)
+        assertEquals("ja", playbackPlaceholder?.title?.originalLanguage)
+        placeholderSearch.cancel()
+
+        // Two catalog/search previews disagreeing or establishing a co-production ("Japan" vs "Japan, USA",
+        // in either arrival order, or "Japan" vs "USA") must converge to OriginalLanguage.Unknown even when
+        // full metadata omits country.
+        val pairs = listOf(
+            "Japan then Japan, USA" to (
+                com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "ja", countryMetadataPresent = true) to
+                    com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = null, countryMetadataPresent = true)
+                ),
+            "Japan, USA then Japan" to (
+                com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = null, countryMetadataPresent = true) to
+                    com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "ja", countryMetadataPresent = true)
+                ),
+            "Japan then USA" to (
+                com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "ja", countryMetadataPresent = true) to
+                    com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "en", countryMetadataPresent = true)
+                ),
+            "USA then Japan" to (
+                com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "en", countryMetadataPresent = true) to
+                    com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "ja", countryMetadataPresent = true)
+                ),
+        )
+        for ((label, pair) in pairs) {
+            for (interleaveDetails in listOf(false, true)) {
+                val tag = if (interleaveDetails) "$label (interleaved details)" else label
+                val f = adapter(backgroundScope, dispatcher)
+                f.metaTransform = { it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = false) }
+                runCurrent()
+
+                val observed = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+                val obs = async { f.real.data.titles.observeOriginalLanguage(titleId).collect { observed += it } }
+                runCurrent()
+
+                f.searchAnswer = listOf(pair.first)
+                val s1 = async { f.real.data.search.search("One").collect { } }
+                runCurrent()
+                s1.cancel()
+
+                if (interleaveDetails) {
+                    f.real.data.titles.details(titleId)
+                    runCurrent()
+                }
+
+                f.searchAnswer = listOf(pair.second)
+                val s2 = async { f.real.data.search.search("Two").collect { } }
+                runCurrent()
+                s2.cancel()
+
+                assertEquals("$tag: cached state must be Unknown", com.velvet.feature.api.OriginalLanguage.Unknown, f.real.data.titles.cachedOriginalLanguageState(titleId))
+                assertEquals("$tag: observer last emission must be Unknown", com.velvet.feature.api.OriginalLanguage.Unknown, observed.last())
+                assertNull("$tag: Details must be null", f.real.data.titles.details(titleId)?.title?.originalLanguage)
+                assertNull("$tag: Playback must be null", f.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+                assertNull("$tag: ratings() must be null", f.real.data.titles.ratings(titleId)?.originalLanguage)
+                obs.cancel()
+            }
+        }
+
+        // Single incremental search returning the same title from two addons (Japan vs Japan, USA) in both
+        // response orders: StremioAddonClient merges duplicate cards' country evidence, and RealData resolves
+        // to OriginalLanguage.Unknown (both Details and Playback stay null when full meta omits country).
+        val japanPreview = com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = "ja", countryMetadataPresent = true)
+        val coProdPreview = com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture", countryLanguage = null, countryMetadataPresent = true)
+        val incrementalOrders = listOf(
+            "Japan first then merged co-prod" to listOf(listOf(japanPreview), listOf(japanPreview.mergeLanguageMetadata(coProdPreview))),
+            "Co-prod first then merged Japan" to listOf(listOf(coProdPreview), listOf(coProdPreview.mergeLanguageMetadata(japanPreview))),
+        )
+        for ((label, snapshots) in incrementalOrders) {
+            val f = adapter(backgroundScope, dispatcher)
+            f.metaTransform = { it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = false) }
+            f.searchSnapshots = snapshots
+            runCurrent()
+
+            val observed = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+            val obs = async { f.real.data.titles.observeOriginalLanguage(titleId).collect { observed += it } }
+            val results = mutableListOf<com.velvet.feature.api.SearchResults>()
+            val searchJob = async { f.real.data.search.search("Fixture").collect { results += it } }
+            runCurrent()
+            searchJob.cancel()
+
+            assertTrue("$label: search must emit at least one result", results.isNotEmpty())
+            val finalCards = results.last().top + results.last().more
+            assertEquals("$label: one card per title", 1, finalCards.size)
+            assertNull("$label: final search card must not keep invalidated ja", finalCards.single().originalLanguage)
+            assertEquals("$label: cached state must be Unknown", com.velvet.feature.api.OriginalLanguage.Unknown, f.real.data.titles.cachedOriginalLanguageState(titleId))
+            assertEquals("$label: observer must end at Unknown", com.velvet.feature.api.OriginalLanguage.Unknown, observed.last())
+            assertNull("$label: Details must be null", f.real.data.titles.details(titleId)?.title?.originalLanguage)
+            assertNull("$label: Playback must be null", f.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+            obs.cancel()
+        }
+
+        // Full metadata reporting Japan paired with an ambiguous catalog preview (Japan, USA) must resolve
+        // to Unknown in BOTH arrival orders (preview before full meta, and full meta before preview).
+        for (previewFirst in listOf(true, false)) {
+            val f = adapter(backgroundScope, dispatcher)
+            f.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+            f.searchAnswer = listOf(coProdPreview)
+            runCurrent()
+
+            val observed = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+            val obs = async { f.real.data.titles.observeOriginalLanguage(titleId).collect { observed += it } }
+            runCurrent()
+
+            if (previewFirst) {
+                val s = async { f.real.data.search.search("Fixture").collect { } }
+                runCurrent()
+                s.cancel()
+                val pb = f.real.data.titles.playback(titleId, null, null)
+                assertNull("previewFirst=true: playback must stay Unknown", pb?.title?.originalLanguage)
+            } else {
+                val pbBefore = f.real.data.titles.playback(titleId, null, null)
+                assertEquals("previewFirst=false: starts at ja before co-prod preview arrives", "ja", pbBefore?.title?.originalLanguage)
+                val s = async { f.real.data.search.search("Fixture").collect { } }
+                runCurrent()
+                s.cancel()
+                val pbAfter = f.real.data.titles.playback(titleId, null, null)
+                assertNull("previewFirst=false: playback must clear to Unknown after co-prod preview", pbAfter?.title?.originalLanguage)
+            }
+
+            assertEquals("previewFirst=$previewFirst: cached state must be Unknown", com.velvet.feature.api.OriginalLanguage.Unknown, f.real.data.titles.cachedOriginalLanguageState(titleId))
+            assertEquals("previewFirst=$previewFirst: observer must end at Unknown", com.velvet.feature.api.OriginalLanguage.Unknown, observed.last())
+            assertNull("previewFirst=$previewFirst: Details must be null", f.real.data.titles.details(titleId)?.title?.originalLanguage)
+            obs.cancel()
+        }
+
+        // Late MDBList country payloads parsed through real MdbListClient over MockWebServer:
+        // - conflicting ("US") or ambiguous ("CA", "Japan, USA") invalidates addon "ja" fallback to Unknown
+        // - placeholder ("N/A", even alongside rating chips) preserves addon "ja" fallback.
+        val mdbServer = okhttp3.mockwebserver.MockWebServer().apply { start() }
+        try {
+            val mdbClient = com.velvet.core.stremio.MdbListClient(
+                apiBaseUrl = mdbServer.url("/").toString().trimEnd('/'),
+                minRequestIntervalMs = 0L,
+            )
+            for ((label, payload) in listOf(
+                "conflicting US" to """{"spoken_language":null,"language":null,"country":"US"}""",
+                "ambiguous CA" to """{"spoken_language":null,"language":null,"country":"CA"}""",
+                "ambiguous Japan, USA" to """{"spoken_language":null,"language":null,"country":"Japan, USA"}""",
+            )) {
+                mdbServer.enqueue(okhttp3.mockwebserver.MockResponse().setBody(payload))
+                val fixtureConflict = adapter(backgroundScope, dispatcher)
+                fixtureConflict.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+                fixtureConflict.mdbListRatingsProvider = { type, id -> mdbClient.fetchRatings("fixture-key", type, id) }
+                runCurrent()
+
+                assertEquals("$label: starts on addon ja", "ja", fixtureConflict.real.data.titles.details(titleId)?.title?.originalLanguage)
+                val observedConflict = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+                val conflictObs = async { fixtureConflict.real.data.titles.observeOriginalLanguage(titleId).collect { observedConflict += it } }
+                runCurrent()
+                assertEquals(listOf(com.velvet.feature.api.OriginalLanguage.Inferred("ja")), observedConflict)
+
+                val conflictRatings = fixtureConflict.real.data.titles.ratings(titleId)
+                runCurrent()
+                assertNull("$label: ratings() must yield null", conflictRatings?.originalLanguage)
+                assertEquals(
+                    "$label: observer must transition Inferred(ja) -> Unknown",
+                    listOf(com.velvet.feature.api.OriginalLanguage.Inferred("ja"), com.velvet.feature.api.OriginalLanguage.Unknown),
+                    observedConflict,
+                )
+                assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fixtureConflict.real.data.titles.cachedOriginalLanguageState(titleId))
+                assertNull(fixtureConflict.real.data.titles.details(titleId)?.title?.originalLanguage)
+                assertNull(fixtureConflict.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+                conflictObs.cancel()
+            }
+
+            mdbServer.enqueue(
+                okhttp3.mockwebserver.MockResponse().setBody(
+                    """{"spoken_language":null,"language":null,"country":"N/A","ratings":[{"source":"imdb","value":8.0,"votes":100}]}""",
+                ),
+            )
+            val fixtureMdbPlaceholder = adapter(backgroundScope, dispatcher)
+            fixtureMdbPlaceholder.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+            fixtureMdbPlaceholder.mdbListRatingsProvider = { type, id -> mdbClient.fetchRatings("fixture-key", type, id) }
+            runCurrent()
+            assertEquals("ja", fixtureMdbPlaceholder.real.data.titles.details(titleId)?.title?.originalLanguage)
+            val observedPlaceholder = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+            val placeholderObs = async { fixtureMdbPlaceholder.real.data.titles.observeOriginalLanguage(titleId).collect { observedPlaceholder += it } }
+            runCurrent()
+            val placeholderRatings = fixtureMdbPlaceholder.real.data.titles.ratings(titleId)
+            runCurrent()
+            assertEquals("MDBList N/A placeholder must preserve addon ja fallback", "ja", placeholderRatings?.originalLanguage)
+            assertEquals(listOf(com.velvet.feature.api.OriginalLanguage.Inferred("ja")), observedPlaceholder)
+            assertEquals(com.velvet.feature.api.OriginalLanguage.Inferred("ja"), fixtureMdbPlaceholder.real.data.titles.cachedOriginalLanguageState(titleId))
+            placeholderObs.cancel()
+        } finally {
+            mdbServer.shutdown()
+        }
+
+        // Ambiguous full-meta country list (countryMetadataPresent=true, countryLanguage=null) paired with
+        // an MDBList country-only guess ("ja") must stay unknown in BOTH Details and Playback.
+        val fixtureAmbiguousWithMdbCountry = adapter(backgroundScope, dispatcher)
+        fixtureAmbiguousWithMdbCountry.metaTransform = {
+            it.copy(
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = true,
+                mdbListRatings = MdbListRatings(originalLanguage = null, countryLanguage = "ja"),
+            )
+        }
+        runCurrent()
+        val detailsAmbiguous = fixtureAmbiguousWithMdbCountry.real.data.titles.details(titleId)
+        assertNull("Details must treat ambiguous full meta + MDBList country guess as unknown", detailsAmbiguous?.title?.originalLanguage)
+        assertNull(fixtureAmbiguousWithMdbCountry.real.data.titles.cachedOriginalLanguage(titleId))
+        val playbackAmbiguous = fixtureAmbiguousWithMdbCountry.real.data.titles.playback(titleId, null, null)
+        assertNull("Playback must treat ambiguous full meta + MDBList country guess as unknown", playbackAmbiguous?.title?.originalLanguage)
+
+        // Late full meta (e.g., from cast() after an earlier meta failure) identifying an ambiguous co-production
+        // emits OriginalLanguage.Unknown so an active player drops the preview's country guess.
+        val fixtureLateInvalidation = adapter(backgroundScope, dispatcher)
+        fixtureLateInvalidation.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture Late CoProd", countryLanguage = "ja"),
+        )
+        var failFirstMeta = true
+        fixtureLateInvalidation.metaTransform = {
+            if (failFirstMeta) {
+                failFirstMeta = false
+                throw java.io.IOException("transient meta failure")
+            }
+            it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true)
+        }
+        runCurrent()
+
+        val lateSearch = async { fixtureLateInvalidation.real.data.search.search("Late").collect { } }
+        runCurrent()
+        val observedInvalidation = mutableListOf<com.velvet.feature.api.OriginalLanguage>()
+        val obsJob = async {
+            fixtureLateInvalidation.real.data.titles.observeOriginalLanguage(titleId).collect { observedInvalidation += it }
+        }
+        runCurrent()
+        val initialPlayback = fixtureLateInvalidation.real.data.titles.playback(titleId, null, null)
+        assertEquals("ja", initialPlayback?.title?.originalLanguage)
+        assertEquals(true, initialPlayback?.title?.originalLanguageInferred)
+
+        // cast() retries meta(key), receives Japan, USA (countryMetadataPresent=true, countryLanguage=null) -> emits Unknown.
+        fixtureLateInvalidation.real.data.titles.cast(titleId, null, null)
+        runCurrent()
+        assertEquals(
+            listOf(com.velvet.feature.api.OriginalLanguage.Inferred("ja"), com.velvet.feature.api.OriginalLanguage.Unknown),
+            observedInvalidation,
+        )
+        assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fixtureLateInvalidation.real.data.titles.cachedOriginalLanguageState(titleId))
+        obsJob.cancel()
+        lateSearch.cancel()
+
+        // A bare library/Continue Watching preview (null language) must NOT hide a later catalog preview's explicit "en".
+        val fixture4 = adapter(backgroundScope, dispatcher)
+        fixture4.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture Bare"),
+        )
+        fixture4.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+        runCurrent()
+
+        // First cache a bare preview (just as Continue Watching / library rows do).
+        val bareSearch = async { fixture4.real.data.search.search("Bare").collect { } }
+        runCurrent()
+        assertNull(fixture4.real.data.titles.cachedOriginalLanguage(titleId))
+        bareSearch.cancel()
+
+        // Later a catalog/search result supplies explicit "en" for the same title.
+        fixture4.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(id = "tt9000001", type = "movie", name = "Fixture Catalog", originalLanguage = "en"),
+        )
+        val catalogSearch = async { fixture4.real.data.search.search("Catalog").collect { } }
+        runCurrent()
+        assertEquals("en", fixture4.real.data.titles.cachedOriginalLanguage(titleId))
+
+        // Full meta supplies only country="Japan" -> explicit "en" must win.
+        val details4 = fixture4.real.data.titles.details(titleId)
+        assertEquals("en", details4?.title?.originalLanguage)
+        val playback4 = fixture4.real.data.titles.playback(titleId, null, null)
+        assertEquals("en", playback4?.title?.originalLanguage)
+        catalogSearch.cancel()
+    }
+
+    @Test
+    fun concurrentFailedRatingsCallDoesNotRevertExplicitCachedOriginalLanguage() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fixture = adapter(backgroundScope, dispatcher)
+        val titleId = "movie:tt9000001"
+        fixture.metaTransform = { it.copy(originalLanguage = null, countryLanguage = "ja", countryMetadataPresent = true) }
+        val detailsGate = CompletableDeferred<MdbListRatings?>()
+        val playerGate = CompletableDeferred<MdbListRatings?>()
+        var call = 0
+        fixture.mdbListRatingsProvider = { _, _ -> if (++call == 1) detailsGate.await() else playerGate.await() }
+        runCurrent()
+
+        // Prime meta with Japan-only country fallback.
+        val details = fixture.real.data.titles.details(titleId)
+        assertEquals("ja", details?.title?.originalLanguage)
+
+        // Both Details and Player have ratings() in flight.
+        val detailsRatings = async { fixture.real.data.titles.ratings(titleId) }
+        val playerRatings = async { fixture.real.data.titles.ratings(titleId) }
+        runCurrent()
+
+        // Details succeeds with explicit English; Player's MDBList call then fails (returns null).
+        detailsGate.complete(MdbListRatings(originalLanguage = "en"))
+        runCurrent()
+        assertEquals("en", detailsRatings.await()?.originalLanguage)
+        assertEquals("en", fixture.real.data.titles.cachedOriginalLanguage(titleId))
+
+        playerGate.complete(null)
+        runCurrent()
+        assertEquals("failed concurrent ratings() must still report live explicit en, not stale ja", "en", playerRatings.await()?.originalLanguage)
+        assertEquals("en", fixture.real.data.titles.cachedOriginalLanguage(titleId))
     }
 }

@@ -131,6 +131,22 @@ class DetailsState(
         loadSources()
     }
 
+    private fun applyOriginalLanguageState(state: OriginalLanguage) {
+        val curDetails = details ?: return
+        val nextLanguage = state.code
+        if (nextLanguage == null && !curDetails.title.originalLanguageInferred) return
+        val nextInferred = state.inferred
+        val langChanged = nextLanguage != curDetails.title.originalLanguage
+        if (langChanged || curDetails.title.originalLanguageInferred != nextInferred) {
+            details = curDetails.copy(
+                title = curDetails.title.copy(originalLanguage = nextLanguage, originalLanguageInferred = nextInferred),
+            )
+        }
+        if (langChanged && sourcesLoaded && !pickedHere && sources.isNotEmpty()) {
+            sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = nextLanguage)
+        }
+    }
+
     init {
         scope.launch {
             val initialEpisode = data.titles.cachedResumeEpisode(titleId)
@@ -164,17 +180,23 @@ class DetailsState(
             val reusable = if (prefetched != null && prefetchedTarget == targetNow) prefetched else { prefetched?.cancel(); null }
             loadSources(reusable)
             scope.launch {
-                val enriched = try { data.titles.ratings(titleId) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null } ?: return@launch
+                val enriched = try { data.titles.ratings(titleId) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
                 val curDetails = details ?: return@launch
-                val merged = curDetails.title.ratings.mergeWith(enriched)
-                val nextLanguage = enriched.originalLanguage ?: curDetails.title.originalLanguage
-                val langChanged = nextLanguage != curDetails.title.originalLanguage
-                if (merged != curDetails.title.ratings || langChanged) {
-                    details = curDetails.copy(title = curDetails.title.copy(ratings = merged, originalLanguage = nextLanguage))
+                if (enriched != null) {
+                    val merged = curDetails.title.ratings.mergeWith(enriched)
+                    if (merged != curDetails.title.ratings) {
+                        details = curDetails.copy(title = curDetails.title.copy(ratings = merged))
+                    }
                 }
-                if (langChanged && sourcesLoaded && !pickedHere && sources.isNotEmpty()) {
-                    sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = nextLanguage)
+                val live = data.titles.cachedOriginalLanguageState(titleId)
+                val fetchedLang = enriched?.originalLanguage
+                when {
+                    live != null -> applyOriginalLanguageState(live)
+                    fetchedLang != null -> applyOriginalLanguageState(OriginalLanguage.Explicit(fetchedLang))
                 }
+            }
+            scope.launch {
+                data.titles.observeOriginalLanguage(titleId).collect(::applyOriginalLanguageState)
             }
             data.titles.watch(titleId).collect(::follow)
         }

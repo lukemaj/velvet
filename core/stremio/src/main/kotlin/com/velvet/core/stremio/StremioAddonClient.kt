@@ -201,7 +201,12 @@ class StremioAddonClient(
                 try {
                     answered[position] = items
                     val seen = LinkedHashMap<String, MetaPreview>()
-                    for (batch in answered) batch?.forEach { seen.putIfAbsent("${it.type}:${it.id}", it) }
+                    for (batch in answered) {
+                        batch?.forEach { item ->
+                            val key = "${item.type}:${item.id}"
+                            seen[key] = seen[key]?.mergeLanguageMetadata(item) ?: item
+                        }
+                    }
                     send(seen.values.toList())
                 } finally {
                     lock.unlock()
@@ -227,7 +232,10 @@ class StremioAddonClient(
             addon.manifest.id to fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
         }
         val seen = LinkedHashMap<String, MetaPreview>(raw.items.size)
-        for (meta in raw.items) seen.putIfAbsent("${meta.type}:${meta.id}", meta)
+        for (meta in raw.items) {
+            val key = "${meta.type}:${meta.id}"
+            seen[key] = seen[key]?.mergeLanguageMetadata(meta) ?: meta
+        }
         return AddonFanOutResult(items = seen.values.toList(), failures = raw.failures)
     }
 
@@ -368,8 +376,10 @@ class StremioAddonClient(
             posterShape = obj.str("posterShape") ?: "poster", background = obj.str("background"),
             logo = obj.str("logo"), description = obj.str("description"),
             releaseInfo = obj.strOrNum("releaseInfo"), imdbRating = obj.strOrNum("imdbRating"),
-            originalLanguage = LanguageCodes.normalizeMetadata(obj.str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(obj.str("language")),
+            originalLanguage = obj.explicitOriginalLanguage(),
             genres = obj.stringList("genres"),
+            countryLanguage = LanguageCodes.languageFromCountries(countryValues(obj["country"]) + countryValues(obj["countries"])),
+            countryMetadataPresent = LanguageCodes.hasCountryMetadata(countryValues(obj["country"]) + countryValues(obj["countries"])),
         )
     }
 
@@ -384,17 +394,29 @@ class StremioAddonClient(
             }
         }.orEmpty()
         val hints = obj.obj("behaviorHints")
+        val countries = countryValues(obj["country"]) + countryValues(obj["countries"])
         return MetaItem(
             id = id, type = type, name = obj.str("name") ?: id, poster = obj.str("poster"),
             posterShape = obj.str("posterShape") ?: "poster", background = obj.str("background"),
             logo = obj.str("logo"), description = obj.str("description"),
             releaseInfo = obj.strOrNum("releaseInfo"), runtime = obj.strOrNum("runtime"),
             releasedIso = obj.str("released"), imdbRating = obj.strOrNum("imdbRating"),
-            originalLanguage = LanguageCodes.normalizeMetadata(obj.str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(obj.str("language")),
+            originalLanguage = obj.explicitOriginalLanguage(),
             genres = obj.stringList("genres"), cast = obj.stringList("cast").ifEmpty { linkNames(obj, "Cast") },
             directors = obj.stringList("director"), writers = obj.stringList("writer"), videos = videos,
             behaviorHints = MetaBehaviorHints(hints?.str("defaultVideoId"), hints?.bool("hasScheduledVideos") ?: false),
+            countryLanguage = LanguageCodes.languageFromCountries(countries),
+            countryMetadataPresent = LanguageCodes.hasCountryMetadata(countries),
         )
+    }
+
+    private fun JsonObject.explicitOriginalLanguage(): String? =
+        LanguageCodes.normalizeMetadata(str("originalLanguage")) ?: LanguageCodes.normalizeMetadata(str("language"))
+
+    private fun countryValues(el: JsonElement?): List<String> = when (el) {
+        is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let(::listOf).orEmpty()
+        is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+        else -> emptyList()
     }
 
     /** Names from the meta's `links` of [category] (Stremio's newer form of the `cast` list). */

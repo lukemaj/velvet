@@ -89,6 +89,7 @@ class RealData(
 
     private val boundary = Mutex()
     private val watchNextDue = MutableSharedFlow<Int>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val originalLanguageVersion = MutableStateFlow(0)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val caches = Any()
 
@@ -98,6 +99,7 @@ class RealData(
         resumeEpisodes.clear(); resumeVideoIds.clear(); sessions.clear()
         current = NO_ACCOUNT
         session.value = AccountSession(next, signedIn = false)
+        originalLanguageVersion.update { it + 1 }
     }
 
     private fun ensureSignedOut() {
@@ -167,8 +169,28 @@ class RealData(
     private fun <T> owned(nothing: T, ofAccount: (Int) -> Flow<T>): Flow<T> =
         session.filterNotNull().flatMapLatest { now -> if (!now.signedIn) flowOf(nothing) else ofAccount(now.number) }
 
-    private fun seen(preview: MetaPreview, startedIn: Int): Title =
-        preview.toTitle().also { commit(startedIn) { previews.putIfAbsent(it.id, preview) } }
+    private fun mergePreviewLanguages(existing: MetaPreview, incoming: MetaPreview): MetaPreview =
+        existing.mergeLanguageMetadata(incoming)
+
+    private fun seen(preview: MetaPreview, startedIn: Int): Title {
+        val base = preview.toTitle()
+        var changed = false
+        commit(startedIn) {
+            val existing = previews[base.id]
+            if (existing == null) {
+                previews[base.id] = preview
+                changed = preview.originalLanguage != null || preview.countryLanguage != null || preview.countryMetadataPresent || preview.mdbListRatings != null
+            } else {
+                val merged = mergePreviewLanguages(existing, preview)
+                if (merged !== existing) {
+                    previews[base.id] = merged
+                    changed = true
+                }
+            }
+        }
+        if (changed) originalLanguageVersion.update { v -> v + 1 }
+        return base.withResolvedLanguage()
+    }
 
     /**
      * A search result as the screens already know it: a preview cached earlier (from a row, an earlier search
@@ -177,9 +199,25 @@ class RealData(
      */
     private fun shown(preview: MetaPreview, startedIn: Int): Title {
         val title = preview.toTitle()
-        return synchronized(caches) {
-            if (startedIn != epoch) title else previews.putIfAbsent(title.id, preview)?.toTitle() ?: title
+        var changed = false
+        val result = synchronized(caches) {
+            if (startedIn != epoch) return title
+            val existing = previews[title.id]
+            if (existing == null) {
+                previews[title.id] = preview
+                changed = preview.originalLanguage != null || preview.countryLanguage != null || preview.countryMetadataPresent || preview.mdbListRatings != null
+                title
+            } else {
+                val merged = mergePreviewLanguages(existing, preview)
+                if (merged !== existing) {
+                    previews[title.id] = merged
+                    changed = true
+                }
+                merged.toTitle()
+            }
         }
+        if (changed) originalLanguageVersion.update { v -> v + 1 }
+        return result.withResolvedLanguage()
     }
 
     private fun previewFor(titleId: String): MetaPreview? =
@@ -382,12 +420,68 @@ class RealData(
             scope.async(io) { runCatching { change() }.getOrDefault(WriteOutcome.Refused) }.await()
     }
 
+    private fun resolveLanguageFrom(m: MetaItem?, p: MetaPreview?, mdbOverride: MdbListRatings? = null): OriginalLanguage {
+        val mdb = mdbOverride ?: m?.mdbListRatings ?: p?.mdbListRatings
+        val explicitMeta = m?.originalLanguage ?: p?.originalLanguage
+        val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+            m?.countryMetadataPresent == true,
+            m?.countryLanguage,
+            p?.countryMetadataPresent == true,
+            p?.countryLanguage,
+        )
+        val mdbCountryPresent = mdb != null && (mdb.countryMetadataPresent || mdb.countryLanguage != null)
+        val (lang, inferred) = resolveOriginalLanguageWithSource(
+            mdb?.originalLanguage,
+            explicitMeta,
+            country,
+            mdb?.countryLanguage,
+            metaCountryPresent = countryPresent,
+            mdbListCountryPresent = mdbCountryPresent,
+        )
+        return when {
+            lang == null -> OriginalLanguage.Unknown
+            inferred -> OriginalLanguage.Inferred(lang)
+            else -> OriginalLanguage.Explicit(lang)
+        }
+    }
+
+    private fun resolvedLanguage(titleId: String): OriginalLanguage? {
+        val key = ContentKey.parse(titleId) ?: return null
+        val (m, p) = synchronized(caches) { metas[key.titleId] to previews[key.titleId] }
+        if (m == null && p == null) return null
+        return resolveLanguageFrom(m, p)
+    }
+
+    private fun Title.withResolvedLanguage(): Title {
+        val state = resolvedLanguage(id) ?: return this
+        return if (state.code != originalLanguage || state.inferred != originalLanguageInferred) {
+            copy(originalLanguage = state.code, originalLanguageInferred = state.inferred)
+        } else this
+    }
+
     private suspend fun meta(key: ContentKey): MetaItem? {
         metas[key.titleId]?.let { return it }
         val startedIn = epoch
         return withContext(io) {
-            inItsWord<MetaItem?>(key, startedIn, nothing = { it == null }) { word -> runCatching { client.meta.getMeta(word, key.id) }.getOrNull() }?.also {
-                commit(startedIn) { metas[key.titleId] = it; previews[key.titleId] = it.toPreview() }
+            inItsWord<MetaItem?>(key, startedIn, nothing = { it == null }) { word -> runCatching { client.meta.getMeta(word, key.id) }.getOrNull() }?.let { fetched ->
+                var result = fetched
+                commit(startedIn) {
+                    val prev = previews[key.titleId]
+                    val storedMeta = fetched.copy(
+                        traktRating = fetched.traktRating ?: prev?.traktRating,
+                        traktVotes = fetched.traktVotes ?: prev?.traktVotes,
+                        mdbListRatings = fetched.mdbListRatings ?: prev?.mdbListRatings,
+                    )
+                    metas[key.titleId] = storedMeta
+                    previews[key.titleId] = storedMeta.toPreview().copy(
+                        originalLanguage = prev?.originalLanguage,
+                        countryLanguage = prev?.countryLanguage,
+                        countryMetadataPresent = prev?.countryMetadataPresent ?: false,
+                    )
+                    result = storedMeta
+                }
+                originalLanguageVersion.update { v -> v + 1 }
+                result
             }
         }
     }
@@ -415,7 +509,7 @@ class RealData(
             val metaJob = async { meta(key) }
             val libJob = async { libraryItem(key) }
             val meta = metaJob.await()
-            val title = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return@coroutineScope null
+            val title = (meta?.toTitle() ?: previews[key.titleId]?.toTitle())?.withResolvedLanguage() ?: return@coroutineScope null
             val progress = libJob.await()?.takeIf { it.isInContinueWatching }?.toProgress(meta?.videos)
             TitleDetails(title, seasonsOf(meta?.videos.orEmpty()), progress, emptyList())
         }
@@ -437,22 +531,33 @@ class RealData(
                 val m = async(io) { safeCall { client.meta.getMdbListRatings(addonType(key), key.id) } }
                 t.await() to m.await()
             }
-            if (traktRating != null || mdbRatings != null) commit(startedIn) {
-                metas[key.titleId]?.let { m -> metas[key.titleId] = m.copy(traktRating = traktRating?.rating ?: m.traktRating, traktVotes = traktRating?.votes ?: m.traktVotes, mdbListRatings = mdbRatings ?: m.mdbListRatings) }
-                previews[key.titleId]?.let { p -> previews[key.titleId] = p.copy(traktRating = traktRating?.rating ?: p.traktRating, traktVotes = traktRating?.votes ?: p.traktVotes, mdbListRatings = mdbRatings ?: p.mdbListRatings) }
+            if (traktRating != null || mdbRatings != null) {
+                commit(startedIn) {
+                    metas[key.titleId]?.let { m -> metas[key.titleId] = m.copy(traktRating = traktRating?.rating ?: m.traktRating, traktVotes = traktRating?.votes ?: m.traktVotes, mdbListRatings = mdbRatings ?: m.mdbListRatings) }
+                    previews[key.titleId]?.let { p -> previews[key.titleId] = p.copy(traktRating = traktRating?.rating ?: p.traktRating, traktVotes = traktRating?.votes ?: p.traktVotes, mdbListRatings = mdbRatings ?: p.mdbListRatings) }
+                }
+                if (mdbRatings != null) originalLanguageVersion.update { it + 1 }
             }
+            val liveState = if (startedIn == epoch) resolvedLanguage(titleId) else null
             val result = buildTitleRatings(
                 traktRating?.rating, traktRating?.votes, mdbRatings, cinemetaImdb,
                 listOfNotNull(traktRating?.fetchedAtMs, mdbRatings?.fetchedAtMs).minOrNull(),
-                resolveOriginalLanguage(mdbRatings?.originalLanguage, resolvedMeta?.originalLanguage ?: cachedPreview?.originalLanguage),
+                (liveState ?: resolveLanguageFrom(resolvedMeta, cachedPreview, mdbRatings)).code,
             )
             return result.takeIf { it.chips().isNotEmpty() || it.originalLanguage != null }
         }
 
-        override fun cachedOriginalLanguage(titleId: String): String? {
-            val key = ContentKey.parse(titleId) ?: return null
-            val m = metas[key.titleId]; val p = previews[key.titleId]
-            return resolveOriginalLanguage(m?.mdbListRatings?.originalLanguage ?: p?.mdbListRatings?.originalLanguage, m?.originalLanguage ?: p?.originalLanguage)
+        override fun cachedOriginalLanguage(titleId: String): String? = resolvedLanguage(titleId)?.code
+
+        override fun cachedOriginalLanguageState(titleId: String): OriginalLanguage? = resolvedLanguage(titleId)
+
+        override fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> {
+            ContentKey.parse(titleId) ?: return emptyFlow()
+            val startedIn = epoch
+            return originalLanguageVersion
+                .takeWhile { startedIn == epoch }
+                .map { resolvedLanguage(titleId) ?: OriginalLanguage.Unknown }
+                .distinctUntilChanged()
         }
 
         override fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = ContentKey.parse(titleId)?.let { resumeEpisodes[it.titleId] }
@@ -513,8 +618,7 @@ class RealData(
                 }
                 streamsJob.await() to subsJob.await()
             }
-            val latestLang = cachedOriginalLanguage(titleId) ?: baseTitle.originalLanguage
-            val title = if (latestLang != baseTitle.originalLanguage) baseTitle.copy(originalLanguage = latestLang) else baseTitle
+            val title = baseTitle.withResolvedLanguage()
             val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }
             val ep = if (season != null && episode != null) episodesOf(meta?.videos.orEmpty(), season).firstOrNull { it.number == episode } else null
@@ -550,7 +654,7 @@ class RealData(
             var answered = false
             combine(snapshots, priors) { snapshot, known -> snapshot?.let { it to known } }.filterNotNull().collect { (snapshot, known) ->
                 // Rank by the names the addons matched; show each card as the app already knows that title.
-                val onCards = snapshot.map { shown(it, startedIn) }.uniqueTitles().associateBy { it.id }
+                val onCards = snapshot.map { shown(it, startedIn) }.associateBy { it.id }
                 val ranked = rankSearch(query, snapshot.map { it.toTitle() }.uniqueTitles(), known).take(28)
                 val cards = ranked.map { onCards[it.id] ?: it }
                 answered = true

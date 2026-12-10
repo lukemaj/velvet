@@ -912,4 +912,78 @@ class TrackSelectionEngineTest {
             assertEquals("normalizeMetadata(NBSP $name NBSP)", expected, LanguageCodes.normalizeMetadata("\u00A0$name\u00A0"))
         }
     }
+
+    @Test
+    fun languageFromCountryMapsOnlyUnambiguousCountries() {
+        assertEquals("ja", LanguageCodes.languageFromCountry("Japan"))
+        assertEquals("ja", LanguageCodes.languageFromCountry("JP"))
+        assertEquals("ja", LanguageCodes.languageFromCountry("\u00A0Japan\u00A0"))
+        assertEquals("ko", LanguageCodes.languageFromCountry("South Korea"))
+        assertEquals("ko", LanguageCodes.languageFromCountry("KR"))
+        assertEquals("fr", LanguageCodes.languageFromCountry("France"))
+        assertEquals("de", LanguageCodes.languageFromCountry("Germany"))
+        assertEquals("de", LanguageCodes.languageFromCountry("Germany, Austria"))
+        assertEquals("en", LanguageCodes.languageFromCountry("USA"))
+        assertEquals("en", LanguageCodes.languageFromCountry("U.S.A."))
+        assertEquals("en", LanguageCodes.languageFromCountry("USA, UK"))
+        assertEquals("pl", LanguageCodes.languageFromCountry("Poland"))
+        assertEquals("no", LanguageCodes.languageFromCountry("Norway"))
+        assertEquals("ja", LanguageCodes.languageFromCountries(listOf("Japan")))
+
+        // Multilingual countries and mixed co-productions must return null rather than guess.
+        listOf(
+            null, "", "   ", "N/A", "Unknown",
+            "Japan, USA", "United States, Japan", "France, United Kingdom", "Japan / South Korea",
+            "Canada", "CA", "Switzerland", "CH", "Belgium", "BE", "India", "IN", "Hong Kong", "HK",
+            "Singapore", "SG", "South Africa", "ZA",
+            "Finland", "FI", "Paraguay", "PY", "Spain", "ES", "China", "CN", "Taiwan", "TW",
+            "Israel", "IL", "Ireland", "IE", "New Zealand", "NZ", "USSR", "Czechoslovakia",
+            "Japan, Canada", "USA, UnknownLand",
+        ).forEach { raw ->
+            assertEquals("languageFromCountry($raw) must be null", null, LanguageCodes.languageFromCountry(raw))
+        }
+        assertEquals(null, LanguageCodes.languageFromCountries(listOf("Japan", "USA")))
+        assertEquals("placeholder alongside unambiguous country resolves cleanly", "ja", LanguageCodes.languageFromCountries(listOf("N/A", "Japan")))
+        assertEquals("ja", LanguageCodes.languageFromCountry("N/A, Japan"))
+        assertEquals("placeholder alongside co-production still returns null", null, LanguageCodes.languageFromCountries(listOf("N/A", "Japan", "USA")))
+        assertEquals("Namibia ISO NA alongside Japan is ambiguous, not placeholder", null, LanguageCodes.languageFromCountries(listOf("NA", "Japan")))
+
+        // Placeholder country values must NOT count as real country metadata (including slash-separated "N/A").
+        listOf(
+            emptyList(),
+            listOf(""),
+            listOf("   "),
+            listOf("N/A"),
+            listOf(" n/a "),
+            listOf("N / A"),
+            listOf("N.A."),
+            listOf("Unknown"),
+            listOf("None"),
+            listOf("-"),
+            listOf("N/A, Unknown"),
+        ).forEach { raw ->
+            assertEquals("hasCountryMetadata($raw) must be false", false, LanguageCodes.hasCountryMetadata(raw))
+        }
+        listOf(
+            listOf("Japan"),
+            listOf("Japan, USA"),
+            listOf("Japan/USA"),
+            listOf("NA"), // Namibia ISO code is a real country, not "N/A"
+            listOf("N/A", "Japan"),
+        ).forEach { raw ->
+            assertEquals("hasCountryMetadata($raw) must be true", true, LanguageCodes.hasCountryMetadata(raw))
+        }
+
+        // Table-driven check for commutative country-evidence join.
+        assertEquals(false to null, LanguageCodes.mergeCountryEvidence(false, null, false, null))
+        assertEquals(true to "ja", LanguageCodes.mergeCountryEvidence(false, null, true, "ja"))
+        assertEquals(true to "ja", LanguageCodes.mergeCountryEvidence(true, "ja", false, null))
+        assertEquals(true to "ja", LanguageCodes.mergeCountryEvidence(true, "ja", true, "ja"))
+        assertEquals(true to null, LanguageCodes.mergeCountryEvidence(true, "ja", true, "en"))
+        assertEquals(true to null, LanguageCodes.mergeCountryEvidence(true, "en", true, "ja"))
+        assertEquals(true to null, LanguageCodes.mergeCountryEvidence(true, "ja", true, null))
+        assertEquals(true to null, LanguageCodes.mergeCountryEvidence(true, null, true, "ja"))
+        assertEquals(true to null, LanguageCodes.mergeCountryEvidence(true, null, false, null))
+        assertEquals(true to null, LanguageCodes.mergeCountryEvidence(false, null, true, null))
+    }
 }

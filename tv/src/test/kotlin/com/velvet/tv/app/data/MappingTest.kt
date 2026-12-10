@@ -558,7 +558,103 @@ class MappingTest {
         assertEquals("no", MetaItem(id = "tt2", type = "movie", name = "Nordic", originalLanguage = "nb").toTitle().originalLanguage)
         assertEquals("no", MetaItem(id = "tt3", type = "movie", name = "Nordic 2", originalLanguage = "Norwegian").toTitle().originalLanguage)
 
-        // 3. Unknown/placeholder metadata stays null (never guessed from country).
+        // 3. Explicit meta language beats country fallbacks; country fallback sets originalLanguageInferred=true.
+        val explicitOverCountry = MetaItem(
+            id = "tt3a",
+            type = "movie",
+            name = "Explicit Meta Over Country",
+            originalLanguage = "en",
+            countryLanguage = "ja",
+            mdbListRatings = com.velvet.core.model.MdbListRatings(countryLanguage = "ja"),
+        ).toTitle()
+        assertEquals("en", explicitOverCountry.originalLanguage)
+        assertFalse(explicitOverCountry.originalLanguageInferred)
+
+        val metaCountryFallback = MetaItem(
+            id = "tt3b",
+            type = "series",
+            name = "Meta Country Fallback",
+            originalLanguage = null,
+            countryLanguage = "ja",
+        ).toTitle()
+        assertEquals("ja", metaCountryFallback.originalLanguage)
+        assertTrue(metaCountryFallback.originalLanguageInferred)
+
+        val mdbCountryFallback = MetaItem(
+            id = "tt3c",
+            type = "series",
+            name = "MDBList Country Fallback",
+            originalLanguage = null,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(countryLanguage = "ja"),
+        ).toTitle()
+        assertEquals("ja", mdbCountryFallback.originalLanguage)
+        assertTrue(mdbCountryFallback.originalLanguageInferred)
+
+        // Ambiguous full-meta country list suppresses MDBList single-country fallback on Details too,
+        // while an explicit MDBList spoken language still wins.
+        val ambiguousMetaSuppressesMdbCountry = MetaItem(
+            id = "tt3d",
+            type = "movie",
+            name = "Ambiguous CoProd With MDBList Country",
+            originalLanguage = null,
+            countryLanguage = null,
+            countryMetadataPresent = true,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(countryLanguage = "ja"),
+        ).toTitle()
+        assertNull(ambiguousMetaSuppressesMdbCountry.originalLanguage)
+        assertFalse(ambiguousMetaSuppressesMdbCountry.originalLanguageInferred)
+
+        val ambiguousMetaWithExplicitMdb = MetaItem(
+            id = "tt3e",
+            type = "movie",
+            name = "Ambiguous CoProd With Explicit MDBList",
+            originalLanguage = null,
+            countryLanguage = null,
+            countryMetadataPresent = true,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja", countryLanguage = "ja"),
+        ).toTitle()
+        assertEquals("ja", ambiguousMetaWithExplicitMdb.originalLanguage)
+        assertFalse(ambiguousMetaWithExplicitMdb.originalLanguageInferred)
+
+        // Conflicting addon country ("ja") and MDBList country ("en") with no explicit language stays unknown;
+        // agreeing countries keep inferred "ja".
+        val conflictingCountries = MetaItem(
+            id = "tt3f",
+            type = "movie",
+            name = "Conflicting Addon And MDBList Country",
+            originalLanguage = null,
+            countryLanguage = "ja",
+            countryMetadataPresent = true,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(countryLanguage = "en"),
+        ).toTitle()
+        assertNull(conflictingCountries.originalLanguage)
+        assertFalse(conflictingCountries.originalLanguageInferred)
+
+        val agreeingCountries = MetaItem(
+            id = "tt3g",
+            type = "movie",
+            name = "Agreeing Addon And MDBList Country",
+            originalLanguage = null,
+            countryLanguage = "ja",
+            countryMetadataPresent = true,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(countryLanguage = "ja"),
+        ).toTitle()
+        assertEquals("ja", agreeingCountries.originalLanguage)
+        assertTrue(agreeingCountries.originalLanguageInferred)
+
+        val ambiguousMdbCountryClearsAddonCountry = MetaItem(
+            id = "tt3h",
+            type = "movie",
+            name = "Ambiguous MDBList Country Clears Addon Fallback",
+            originalLanguage = null,
+            countryLanguage = "ja",
+            countryMetadataPresent = true,
+            mdbListRatings = com.velvet.core.model.MdbListRatings(countryLanguage = null, countryMetadataPresent = true),
+        ).toTitle()
+        assertNull(ambiguousMdbCountryClearsAddonCountry.originalLanguage)
+        assertFalse(ambiguousMdbCountryClearsAddonCountry.originalLanguageInferred)
+
+        // 4. Unknown/placeholder metadata stays null.
         assertNull(MetaItem(id = "tt4", type = "movie", name = "Unknown").toTitle().originalLanguage)
         assertNull(MetaItem(id = "tt5", type = "movie", name = "TMDB xx", originalLanguage = "xx").toTitle().originalLanguage)
         assertNull(MetaItem(id = "tt6", type = "movie", name = "Und", originalLanguage = "und").toTitle().originalLanguage)

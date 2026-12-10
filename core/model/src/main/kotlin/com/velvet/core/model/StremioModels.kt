@@ -69,8 +69,10 @@ data class MdbListRatings(
     val metacritic: Int? = null,
     val fetchedAtMs: Long? = null,
     val originalLanguage: String? = null,
+    val countryLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
 ) {
-    val isEmpty: Boolean get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null
+    val isEmpty: Boolean get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null && countryLanguage == null && !countryMetadataPresent
 }
 
 @Serializable
@@ -90,7 +92,34 @@ data class MetaPreview(
     val mdbListRatings: MdbListRatings? = null,
     val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
+    val countryLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
 ) {
+    val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
+
+    /**
+     * Merges language, country fallback, and MDBList evidence from [incoming] without changing display fields.
+     * Country evidence combines commutatively: absent is identity, ambiguous absorbs, and disagreeing
+     * countries become ambiguous.
+     */
+    fun mergeLanguageMetadata(incoming: MetaPreview): MetaPreview {
+        val lang = originalLanguage ?: incoming.originalLanguage
+        val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+            countryMetadataPresent, countryLanguage, incoming.countryMetadataPresent, incoming.countryLanguage,
+        )
+        val mdb = mdbListRatings ?: incoming.mdbListRatings
+        return if (
+            lang == originalLanguage &&
+            country == countryLanguage &&
+            countryPresent == countryMetadataPresent &&
+            mdb == mdbListRatings
+        ) {
+            this
+        } else {
+            copy(originalLanguage = lang, countryLanguage = country, countryMetadataPresent = countryPresent, mdbListRatings = mdb)
+        }
+    }
+
     override fun toString(): String = "MetaPreview(id=${TelemetryRedactor.hashToken(id)}, type=$type, posterShape=$posterShape)"
 }
 
@@ -135,10 +164,14 @@ data class MetaItem(
     val writers: List<String> = emptyList(),
     val videos: List<VideoEpisode> = emptyList(),
     val behaviorHints: MetaBehaviorHints = MetaBehaviorHints(),
+    val countryLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
 ) {
+    val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
     fun toPreview(): MetaPreview = MetaPreview(
         id, type, name, poster, posterShape, background, logo, description, releaseInfo,
-        imdbRating, traktRating, traktVotes, mdbListRatings, originalLanguage, genres,
+        imdbRating, traktRating, traktVotes, mdbListRatings, originalLanguage, genres, countryLanguage,
+        countryMetadataPresent,
     )
     override fun toString(): String = "MetaItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, videoCount=${videos.size})"
 }

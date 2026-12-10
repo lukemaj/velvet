@@ -195,6 +195,7 @@ internal class Fixture(
 
     /** Added to every title name the addons answer with, as another account's addons may describe a title differently. */
     var metaVariant = ""
+    var metaTransform: ((MetaItem) -> MetaItem)? = null
 
     /** When set, the account also has this catalog, from an addon that calls a series a "show". */
     var showCatalog: CatalogRef? = null
@@ -253,7 +254,10 @@ internal class Fixture(
                 if (noDetails || (addonsWord != null && type != addonsWord)) return null
                 val variant = metaVariant
                 metaGate?.await()
-                return fake.meta.getMeta(type, id, forceRefresh)?.let { it.copy(name = it.name + variant) }
+                return fake.meta.getMeta(type, id, forceRefresh)?.let {
+                    val base = it.copy(name = it.name + variant)
+                    metaTransform?.invoke(base) ?: base
+                }
             }
 
             override suspend fun getTraktRating(type: String, id: String): com.velvet.core.model.TraktRating? =

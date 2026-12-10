@@ -297,6 +297,77 @@ class StremioAddonClientTest {
     }
 
     @Test
+    fun metaAndCatalogFallBackToUnambiguousSingleCountryWhenLanguageMissing() = kotlinx.coroutines.runBlocking {
+        fastServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/meta/series/tt9999051.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999051","type":"series","name":"Fixture Anime","country":"Japan"}}""",
+                )
+                "/meta/movie/tt9999052.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999052","type":"movie","name":"Fixture CoProd","country":"Japan, USA"}}""",
+                )
+                "/meta/movie/tt9999053.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999053","type":"movie","name":"Fixture Explicit","language":"English","country":"Japan"}}""",
+                )
+                "/meta/series/tt9999054.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999054","type":"series","name":"Fixture Bilingual","country":"Canada"}}""",
+                )
+                "/meta/movie/tt9999055.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999055","type":"movie","name":"Fixture Split Fields","country":"Japan","countries":["Japan","USA"]}}""",
+                )
+                "/meta/movie/tt9999056.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999056","type":"movie","name":"Fixture Agreeing Fields","country":"Japan","countries":["Japan"]}}""",
+                )
+                "/meta/series/tt9999057.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999057","type":"series","name":"Fixture Placeholder","country":"N/A"}}""",
+                )
+                "/meta/series/tt9999058.json" -> MockResponse().setBody(
+                    """{"meta":{"id":"tt9999058","type":"series","name":"Fixture Placeholder Plus Country","country":"N/A","countries":["Japan"]}}""",
+                )
+                "/catalog/series/top.json" -> MockResponse().setBody(
+                    """{"metas":[{"id":"tt9999051","type":"series","name":"Fixture Anime","country":"Japan"}]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val addon = AddonDescriptor(
+            transportUrl = fastServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(
+                id = "meta.country",
+                version = "1.0.0",
+                name = "Meta",
+                types = listOf("movie", "series"),
+                resources = listOf(ManifestResource("meta"), ManifestResource("catalog")),
+            ),
+        )
+        val animeMeta = client.fetchMeta(addon, "series", "tt9999051")
+        assertNull("country-only meta leaves explicit originalLanguage null", animeMeta?.originalLanguage)
+        assertEquals("ja", animeMeta?.countryLanguage)
+        assertTrue(animeMeta?.countryMetadataPresent == true)
+        assertEquals("ja", animeMeta?.effectiveOriginalLanguage)
+        val coProdMeta = client.fetchMeta(addon, "movie", "tt9999052")
+        assertNull("multi-country co-production stays null", coProdMeta?.effectiveOriginalLanguage)
+        assertTrue("co-production meta records countryMetadataPresent=true", coProdMeta?.countryMetadataPresent == true)
+        val explicitMeta = client.fetchMeta(addon, "movie", "tt9999053")
+        assertEquals("explicit language beats country fallback", "en", explicitMeta?.originalLanguage)
+        assertEquals("ja", explicitMeta?.countryLanguage)
+        assertEquals("en", explicitMeta?.effectiveOriginalLanguage)
+        assertNull("multilingual country stays null", client.fetchMeta(addon, "series", "tt9999054")?.effectiveOriginalLanguage)
+        assertNull("country plus disagreeing countries list stays null", client.fetchMeta(addon, "movie", "tt9999055")?.effectiveOriginalLanguage)
+        assertEquals("country plus agreeing countries list resolves", "ja", client.fetchMeta(addon, "movie", "tt9999056")?.countryLanguage)
+        val placeholderMeta = client.fetchMeta(addon, "series", "tt9999057")
+        assertNull("N/A placeholder has no countryLanguage", placeholderMeta?.countryLanguage)
+        assertTrue("N/A placeholder must record countryMetadataPresent=false", placeholderMeta?.countryMetadataPresent == false)
+        val placeholderPlusCountry = client.fetchMeta(addon, "series", "tt9999058")
+        assertEquals("N/A in country plus Japan in countries must resolve to ja", "ja", placeholderPlusCountry?.countryLanguage)
+        assertTrue(placeholderPlusCountry?.countryMetadataPresent == true)
+        val catalogPreview = client.fetchCatalog(addon, "series", "top").single()
+        assertNull(catalogPreview.originalLanguage)
+        assertEquals("ja", catalogPreview.countryLanguage)
+        assertEquals("ja", catalogPreview.effectiveOriginalLanguage)
+    }
+
+    @Test
     fun parseSubtitleUsesDeclaredFormatAndMimeTypeForExtensionlessUrls() = kotlinx.coroutines.runBlocking {
         fastServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
@@ -382,6 +453,48 @@ class StremioAddonClientTest {
                 ).toList()
                 assertEquals(2, snapshots.size)
                 assertEquals(listOf("Heat A", "Shared A", "Heat B"), snapshots.last().map { it.name })
+            } finally {
+                a.shutdown(); b.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun searchCatalogsMergesDuplicateTitleLanguageAndCountryEvidenceInBothOrders() = kotlinx.coroutines.runBlocking {
+        for (firstIsSlow in listOf(true, false)) {
+            val a = MockWebServer().apply { start() }
+            val b = MockWebServer().apply { start() }
+            try {
+                // Addon A returns single-country Japan; Addon B returns co-production Japan, USA.
+                // Also test tt9999052 where Addon A omits language and Addon B supplies explicit English.
+                val bodyA = """{"metas":[{"id":"tt9999051","type":"movie","name":"Shared A","country":"Japan"},{"id":"tt9999052","type":"movie","name":"Bare A"}]}"""
+                val bodyB = """{"metas":[{"id":"tt9999051","type":"movie","name":"Shared B","country":"Japan, USA"},{"id":"tt9999052","type":"movie","name":"Explicit B","language":"English"}]}"""
+                a.enqueue(MockResponse().setBodyDelay(if (firstIsSlow) 200L else 0L, TimeUnit.MILLISECONDS).setBody(bodyA))
+                b.enqueue(MockResponse().setBodyDelay(if (firstIsSlow) 0L else 200L, TimeUnit.MILLISECONDS).setBody(bodyB))
+                val addons = listOf(
+                    searchAddon("a.search", a.url("/manifest.json").toString()),
+                    searchAddon("b.search", b.url("/manifest.json").toString()),
+                )
+
+                val snapshots = client.searchCatalogsIncremental(addons, "Shared").toList()
+                assertEquals(2, snapshots.size)
+                val finalById = snapshots.last().associateBy { it.id }
+                assertEquals(setOf("tt9999051", "tt9999052"), finalById.keys)
+                val shared = finalById.getValue("tt9999051")
+                assertEquals("installed-order card name preserved", "Shared A", shared.name)
+                assertTrue("merged card preserves countryMetadataPresent=true", shared.countryMetadataPresent)
+                assertNull("co-production from second addon clears single-country ja guess (firstIsSlow=$firstIsSlow)", shared.countryLanguage)
+                val explicit = finalById.getValue("tt9999052")
+                assertEquals("Bare A", explicit.name)
+                assertEquals("explicit language from second addon preserved", "en", explicit.originalLanguage)
+
+                // Same guarantee for searchCatalogsParallel.
+                a.enqueue(MockResponse().setBody(bodyA))
+                b.enqueue(MockResponse().setBody(bodyB))
+                val parallel = client.searchCatalogsParallel(addons, "Shared").items.associateBy { it.id }
+                assertTrue(parallel.getValue("tt9999051").countryMetadataPresent)
+                assertNull(parallel.getValue("tt9999051").countryLanguage)
+                assertEquals("en", parallel.getValue("tt9999052").originalLanguage)
             } finally {
                 a.shutdown(); b.shutdown()
             }

@@ -774,4 +774,53 @@ class ControllerEngineTest {
         pendingScope.runCurrent()
         assertNull("leaving before playback without seeking writes no resume row", PlaybackResumeStore(rows).get(key))
     }
+
+    @Test
+    fun updateOriginalLanguageAppliesBeforeAndAfterControllerStart() = runTest {
+        val resumeGate = kotlinx.coroutines.CompletableDeferred<com.velvet.core.storage.PlaybackResumeEntity?>()
+        val blockingRows = object : com.velvet.core.storage.PlaybackResumeDao {
+            override suspend fun upsert(entity: com.velvet.core.storage.PlaybackResumeEntity) = Unit
+            override suspend fun getByContentKey(contentKey: String): com.velvet.core.storage.PlaybackResumeEntity? = resumeGate.await()
+            override suspend fun getMostRecent(): com.velvet.core.storage.PlaybackResumeEntity? = null
+            override suspend fun deleteByContentKey(contentKey: String) = Unit
+        }
+        val startedRequests = mutableListOf<PlaybackRequest>()
+        val lateUpdates = mutableListOf<String?>()
+        val stub = object : StreamController {
+            override val uiState: kotlinx.coroutines.flow.StateFlow<PlayerUiState> = MutableStateFlow(PlayerUiState())
+            override val hasPlayer: Boolean = false
+            override fun start(request: PlaybackRequest) { startedRequests += request }
+            override fun togglePlayPause() = Unit
+            override fun seekTo(positionMs: Long) = Unit
+            override fun setSubtitlesEnabled(enabled: Boolean) = Unit
+            override fun updateOriginalLanguage(language: String?) { lateUpdates += language }
+            override fun attachViews(surface: android.view.SurfaceView, subtitles: androidx.media3.ui.SubtitleView) = Unit
+            override fun detachViews() = Unit
+            override fun release() = Unit
+        }
+        val engine = ControllerEngine(
+            PlaybackDeps(context, { blockingRows }, { null }, background = backgroundScope),
+            "series:tt9999051:1:1",
+            stream,
+            52 * minute,
+            false,
+            backgroundScope,
+            controllers = { stub },
+            originalLanguage = null,
+        )
+        runCurrent()
+        assertTrue("controller.start should still be waiting on resume lookup", startedRequests.isEmpty())
+
+        engine.updateOriginalLanguage("ja")
+        resumeGate.complete(null)
+        runCurrent()
+
+        assertEquals(1, startedRequests.size)
+        assertEquals("ja", startedRequests.single().originalLanguage)
+
+        engine.updateOriginalLanguage("ko")
+        engine.updateOriginalLanguage(null)
+        assertEquals(listOf<String?>("ja", "ko", null), lateUpdates)
+        engine.release()
+    }
 }

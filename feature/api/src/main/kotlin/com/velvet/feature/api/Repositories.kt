@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import java.util.concurrent.ConcurrentHashMap
 
 enum class Section { Home, Movies, Series, Library }
@@ -53,6 +55,10 @@ interface TitleRepository {
     fun watch(titleId: String): Flow<TitleWatch>
     suspend fun ratings(titleId: String): TitleRatings? = null
     fun cachedOriginalLanguage(titleId: String): String? = null
+    fun cachedOriginalLanguageState(titleId: String): OriginalLanguage? =
+        cachedOriginalLanguage(titleId)?.let(OriginalLanguage::Explicit)
+    fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> =
+        cachedOriginalLanguageState(titleId)?.let(::flowOf) ?: emptyFlow()
     fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = null
     /** The cast for the title, or for one episode of a series; null when there is none to show. */
     suspend fun cast(titleId: String, season: Int?, episode: Int?): CastInfo? = null

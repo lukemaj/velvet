@@ -51,6 +51,7 @@ interface PlayerEngine {
     fun setSubtitlesEnabled(enabled: Boolean)
     fun selectAudioTrack(ref: TrackRef) = Unit
     fun selectSubtitleTrack(ref: TrackRef?) = Unit
+    fun updateOriginalLanguage(language: String?) = Unit
     fun setSubtitleOffsetMs(offsetMs: Long) = Unit
     fun onStop()
     fun release()
@@ -85,6 +86,8 @@ class PreviewEngine(
     override val video: VideoOutput? = null
     override var tracks by mutableStateOf(selectInitial(initialTracks, trackPreferences, titleTrackMemory, originalLanguage)); private set
     private var rememberedSubtitle: SubtitleMemory? = titleTrackMemory?.subtitle
+    private var viewerSelectedAudio: Boolean = titleTrackMemory?.audio != null
+    private var currentOriginalLanguage: String? = LanguageCodes.normalizeMetadata(originalLanguage)
     var currentSubtitleOffsetMs by mutableLongStateOf(0L); private set
 
     private val startedAtMs = startPositionMs
@@ -117,6 +120,7 @@ class PreviewEngine(
 
     override fun selectAudioTrack(ref: TrackRef) {
         val picked = tracks.audio.firstOrNull { it.ref == ref } ?: return
+        viewerSelectedAudio = true
         val textChoice = TrackSelectionEngine.select(
             listOf(picked.candidate), tracks.text.map { it.candidate }, trackPreferences,
             rememberedSubtitle?.let { TitleTrackMemory(subtitle = it) },
@@ -124,6 +128,24 @@ class PreviewEngine(
         tracks = tracks.copy(
             audio = tracks.audio.map { it.copy(selected = it.ref == ref) },
             text = tracks.text.map { it.copy(selected = (textChoice as? TextChoice.Track)?.ref == it.ref) },
+        )
+    }
+
+    override fun updateOriginalLanguage(language: String?) {
+        val normalized = if (language == null) null else (LanguageCodes.normalizeMetadata(language) ?: return)
+        if (normalized == currentOriginalLanguage) return
+        currentOriginalLanguage = normalized
+        if (viewerSelectedAudio || tracks.audio.isEmpty()) return
+        val sel = TrackSelectionEngine.select(
+            tracks.audio.map { it.candidate }, tracks.text.map { it.candidate }, trackPreferences,
+            rememberedSubtitle?.let { TitleTrackMemory(subtitle = it) }, normalized,
+        )
+        val nextAudioRef = (sel.audio as? AudioChoice.Track)?.ref ?: return
+        val currentAudioRef = tracks.audio.firstOrNull { it.selected }?.ref
+        if (nextAudioRef == currentAudioRef) return
+        tracks = PlayerTracks(
+            audio = tracks.audio.map { t -> t.copy(selected = t.ref == nextAudioRef) },
+            text = tracks.text.map { t -> t.copy(selected = (sel.text as? TextChoice.Track)?.ref == t.ref) },
         )
     }
 
@@ -169,6 +191,7 @@ interface StreamController {
     fun setSubtitlesEnabled(enabled: Boolean)
     fun selectAudioTrack(ref: TrackRef) = Unit
     fun selectSubtitleTrack(ref: TrackRef?) = Unit
+    fun updateOriginalLanguage(language: String?) = Unit
     fun setSubtitleOffsetMs(offsetMs: Long) = Unit
     fun attachViews(surface: SurfaceView, subtitles: SubtitleView)
     fun detachViews()
@@ -189,6 +212,7 @@ private fun velvetController(deps: PlaybackDeps, store: PlaybackResumeStore): St
         override fun setSubtitlesEnabled(enabled: Boolean) = c.setSubtitlesEnabled(enabled)
         override fun selectAudioTrack(ref: TrackRef) = c.selectAudioTrack(ref)
         override fun selectSubtitleTrack(ref: TrackRef?) = c.selectSubtitleTrack(ref)
+        override fun updateOriginalLanguage(language: String?) = c.updateOriginalLanguage(language)
         override fun setSubtitleOffsetMs(offsetMs: Long) = c.setSubtitleOffsetMs(offsetMs)
         override fun attachViews(surface: SurfaceView, subtitles: SubtitleView) = c.attachViews(surface, subtitles)
         override fun detachViews() = c.detachViews()
@@ -224,9 +248,10 @@ class ControllerEngine(
     private val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     private val trackPreferences: TrackPreferences = TrackPreferences(),
     private val titleTrackMemory: TitleTrackMemory? = null,
-    private val originalLanguage: String? = null,
+    originalLanguage: String? = null,
     private val requestOverrides: (PlaybackRequest) -> PlaybackRequest = { it },
 ) : PlayerEngine, VideoOutput {
+    private var currentOriginalLanguage: String? = LanguageCodes.normalizeMetadata(originalLanguage)
     private val store = PlaybackResumeStore(dao = RememberingResumeDao(deps.resumeRows()))
     private val controller = controllers(store)
     private val picture = FirstFrameLatch(controller.uiState)
@@ -289,7 +314,7 @@ class ControllerEngine(
                     PlaybackRequest(
                         fixtureId = "app", contentKey = contentKey, source = stream, serverConfig = deps.serverConfig(),
                         subtitlesEnabled = subtitlesEnabled, telemetryEnabled = false, externalSubtitles = externalSubtitles,
-                        trackPreferences = trackPreferences, titleTrackMemory = titleTrackMemory, originalLanguage = originalLanguage,
+                        trackPreferences = trackPreferences, titleTrackMemory = titleTrackMemory, originalLanguage = currentOriginalLanguage,
                     ),
                 ),
             )
@@ -354,6 +379,12 @@ class ControllerEngine(
     override fun setSubtitlesEnabled(enabled: Boolean) = controller.setSubtitlesEnabled(enabled)
     override fun selectAudioTrack(ref: TrackRef) = controller.selectAudioTrack(ref)
     override fun selectSubtitleTrack(ref: TrackRef?) = controller.selectSubtitleTrack(ref)
+    override fun updateOriginalLanguage(language: String?) {
+        val normalized = if (language == null) null else (LanguageCodes.normalizeMetadata(language) ?: return)
+        if (normalized == currentOriginalLanguage) return
+        currentOriginalLanguage = normalized
+        controller.updateOriginalLanguage(normalized)
+    }
     override fun setSubtitleOffsetMs(offsetMs: Long) = controller.setSubtitleOffsetMs(offsetMs)
     override fun attach(surface: SurfaceView, subtitles: SubtitleView) = controller.attachViews(surface, subtitles)
     override fun detach() = controller.detachViews()

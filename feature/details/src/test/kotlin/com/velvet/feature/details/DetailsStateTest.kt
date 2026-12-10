@@ -451,4 +451,50 @@ class DetailsStateTest {
         assertEquals(listOf<Pair<Int?, Int?>>(1 to 2, 1 to 3), sourcesAskedFor)
         assertEquals(1 to 3, state.current)
     }
+
+    @Test
+    fun invalidatedCountryFallbackClearsDetailsLanguageAndRecomputesSelectedSource() = runTest {
+        val en4k = SourceOption(
+            "s0", "4K", "", "", null, "Relay",
+            stream = StreamSource.RemoteTorrent(infoHash = "a".repeat(40), fileIdx = 0),
+            languages = setOf("en"),
+        )
+        val ja1080p = SourceOption(
+            "s1", "1080p", "", "", null, "Relay",
+            stream = StreamSource.RemoteTorrent(infoHash = "b".repeat(40), fileIdx = 0),
+            languages = setOf("ja"),
+        )
+        val inferredFilm = film.copy(originalLanguage = "ja", originalLanguageInferred = true)
+        val langFlow = MutableStateFlow<com.velvet.feature.api.OriginalLanguage>(com.velvet.feature.api.OriginalLanguage.Inferred("ja"))
+        val ratingsGate = kotlinx.coroutines.CompletableDeferred<com.velvet.feature.api.TitleRatings?>()
+        val liveData = VelvetData(
+            home = data.home,
+            watchState = data.watchState,
+            titles = object : TitleRepository by data.titles {
+                override suspend fun details(titleId: String): TitleDetails =
+                    TitleDetails(inferredFilm, emptyList(), null, emptyList())
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
+                    listOf(en4k, ja1080p)
+                override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? = ratingsGate.await()
+                override fun cachedOriginalLanguage(titleId: String): String? = langFlow.value.code
+                override fun cachedOriginalLanguageState(titleId: String): com.velvet.feature.api.OriginalLanguage = langFlow.value
+                override fun observeOriginalLanguage(titleId: String): Flow<com.velvet.feature.api.OriginalLanguage> = langFlow
+            },
+            search = data.search,
+        )
+
+        val state = DetailsState(inferredFilm.id, liveData, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("ja", state.details?.title?.originalLanguage)
+        assertEquals("inferred ja initially highlights the Japanese source", 1, state.sourceIndex)
+
+        // Late MDBList / preview invalidates the country fallback to Unknown (ratings returns null with no chips).
+        langFlow.value = com.velvet.feature.api.OriginalLanguage.Unknown
+        ratingsGate.complete(null)
+        runCurrent()
+
+        assertEquals("invalidated fallback clears Details originalLanguage to null", null, state.details?.title?.originalLanguage)
+        assertEquals(false, state.details?.title?.originalLanguageInferred)
+        assertEquals("selected source updates to match Play (4K English source)", 0, state.sourceIndex)
+    }
 }

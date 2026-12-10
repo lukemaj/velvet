@@ -95,6 +95,9 @@ class MdbListClient(
         if (body.isBlank()) return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
         val originalLanguage = LanguageCodes.normalizeMetadata(root.strictStr("spoken_language")) ?: LanguageCodes.normalizeMetadata(root.strictStr("language"))
+        val rawCountry = root.strictStr("country")
+        val countryLanguage = if (originalLanguage == null) LanguageCodes.languageFromCountry(rawCountry) else null
+        val countryMetadataPresent = originalLanguage == null && rawCountry != null && LanguageCodes.hasCountryMetadata(listOf(rawCountry))
         var trakt: Double? = null; var traktVotes: Int? = null; var rtCritics: Int? = null; var rtAudience: Int? = null; var imdb: Double? = null; var metacritic: Int? = null
         root.arr("ratings")?.forEach { element ->
             val obj = element as? JsonObject ?: return@forEach
@@ -113,7 +116,12 @@ class MdbListClient(
                 "metacritic" -> pct()?.let { metacritic = it }
             }
         }
-        return MdbListRatings(trakt, traktVotes, rtCritics, rtAudience, imdb, metacritic, originalLanguage = originalLanguage).takeUnless { it.isEmpty }
+        return MdbListRatings(
+            trakt, traktVotes, rtCritics, rtAudience, imdb, metacritic,
+            originalLanguage = originalLanguage,
+            countryLanguage = countryLanguage,
+            countryMetadataPresent = countryMetadataPresent,
+        ).takeUnless { it.isEmpty }
     }
 
     companion object {
