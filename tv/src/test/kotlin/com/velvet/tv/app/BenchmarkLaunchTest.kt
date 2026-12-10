@@ -287,6 +287,7 @@ class BenchmarkLaunchTest {
         val gpl = context.assets.open("licenses/LICENSE").bufferedReader().use { it.readText() }
         val lgpl = context.assets.open("licenses/LGPL-2.1.txt").bufferedReader().use { it.readText() }
         val apache = context.assets.open("licenses/APACHE-2.0.txt").bufferedReader().use { it.readText() }
+        val mpl = context.assets.open("licenses/MPL-2.0.txt").bufferedReader().use { it.readText() }
         val notices = context.assets.open("licenses/THIRD_PARTY_NOTICES.md").bufferedReader().use { it.readText() }
         val fonts = context.assets.open("licenses/FONTS-OFL.txt").bufferedReader().use { it.readText() }
 
@@ -296,7 +297,9 @@ class BenchmarkLaunchTest {
         assertTrue(lgpl.contains("Version 2.1, February 1999"))
         assertTrue(apache.contains("Apache License"))
         assertTrue(apache.contains("Version 2.0, January 2004"))
+        assertTrue(mpl.contains("Mozilla Public License Version 2.0"))
         assertTrue(notices.contains("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1"))
+        assertTrue(notices.contains("publicsuffixes.gz"))
         assertTrue(fonts.contains("SIL OPEN FONT LICENSE Version 1.1"))
     }
 }

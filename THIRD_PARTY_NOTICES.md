@@ -1,6 +1,6 @@
 # Third-Party Notices and Corresponding Source
 
-Velvet is free software licensed under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE) for the full license text. Standalone APKs bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LGPL-2.1.txt`, `APACHE-2.0.txt`, and `FONTS-OFL.txt` under `assets/licenses/`.
+Velvet is free software licensed under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE) for the full license text. Standalone APKs bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LGPL-2.1.txt`, `APACHE-2.0.txt`, `MPL-2.0.txt`, and `FONTS-OFL.txt` under `assets/licenses/`.
 
 ## Bundled native libraries and GPL-3.0 / LGPL corresponding source
 
@@ -24,7 +24,8 @@ Velvet bundles the following native libraries inside `com.velvet.tv` (`armeabi-v
 | `kotlinx-coroutines` (`core`, `android`) | `1.9.0` | Apache License 2.0 | https://github.com/Kotlin/kotlinx.coroutines |
 | `kotlinx-serialization-json` (`core`, `json`) | `1.7.3` | Apache License 2.0 | https://github.com/Kotlin/kotlinx.serialization |
 | Coil (`coil`, `coil-compose`, `coil-network-okhttp`) | `3.0.4` | Apache License 2.0 | https://github.com/coil-kt/coil |
-| OkHttp (`okhttp`) and Okio (`okio`) | `4.12.0`, `3.9.1` | Apache License 2.0 | https://github.com/square/okhttp · https://github.com/square/okio |
+| OkHttp (`okhttp`) and Okio (`okio`) | `4.12.0`, `3.9.1` | Apache License 2.0 ([licenses/APACHE-2.0.txt](licenses/APACHE-2.0.txt)) | https://github.com/square/okhttp · https://github.com/square/okio |
+| Public Suffix List (`okhttp3/internal/publicsuffix/publicsuffixes.gz`, bundled via OkHttp `4.12.0`) | Bundled with OkHttp `4.12.0` | Mozilla Public License 2.0 ([licenses/MPL-2.0.txt](licenses/MPL-2.0.txt)) | https://publicsuffix.org/list/public_suffix_list.dat |
 
 ## Bundled fonts
 

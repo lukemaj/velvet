@@ -155,6 +155,9 @@ TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
 
 ensure_tv_muted
 
+# Re-verify TV is still idle after mute check so a viewer who opened ordinary Velvet during preflight is never force-stopped.
+"$SCRIPT_DIR/check-tv-idle.sh"
+
 TMP_LOG="$(mktemp)"
 TMP_INT_LOG="$(mktemp)"
 TMP_PNG=""

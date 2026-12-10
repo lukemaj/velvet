@@ -3,6 +3,7 @@ package com.velvet.player
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -12,13 +13,20 @@ import org.junit.Test
 /** Exercises scripts/bench/check-tv-idle.sh and run-bench.sh with a fake adb stub on PATH. */
 class BenchScriptSafetyTest {
     private val benchDir = File(System.getProperty("user.dir")!!).resolve("../scripts/bench").canonicalFile
+    private val tempDirs = mutableListOf<File>()
+
+    @After
+    fun cleanupTempDirs() {
+        tempDirs.forEach { it.deleteRecursively() }
+        tempDirs.clear()
+    }
 
     private fun runWithFakeAdb(
         scriptName: String,
         fakeAdbScript: String,
         env: Map<String, String> = emptyMap(),
     ): Triple<Int, String, File> {
-        val tmpDir = Files.createTempDirectory("velvet-bench-test").toFile().apply { deleteOnExit() }
+        val tmpDir = Files.createTempDirectory("velvet-bench-test").toFile().also(tempDirs::add)
         val binDir = File(tmpDir, "bin").apply { mkdirs() }
         val adbFile = File(binDir, "adb").apply {
             writeText("#!/usr/bin/env bash\n$fakeAdbScript\n")
@@ -406,7 +414,7 @@ class BenchScriptSafetyTest {
             echo '{"fixtureId": "sample_f", "freezeCount": 0}'
             echo "VELVET_TELEMETRY_JSON_END"
         """.trimIndent()
-        val outDirGood = Files.createTempDirectory("velvet-out-good").toFile().apply { deleteOnExit() }
+        val outDirGood = Files.createTempDirectory("velvet-out-good").toFile().also(tempDirs::add)
         val (goodCode, goodOut, goodTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump),
@@ -435,7 +443,7 @@ class BenchScriptSafetyTest {
             echo '{"fixtureId": "sample_f",'
             exit 1
         """.trimIndent()
-        val outDirBad = Files.createTempDirectory("velvet-out-bad").toFile().apply { deleteOnExit() }
+        val outDirBad = Files.createTempDirectory("velvet-out-bad").toFile().also(tempDirs::add)
         val (badCode, badOut, _) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(truncatedDump),
@@ -459,7 +467,7 @@ class BenchScriptSafetyTest {
             echo '{"fixtureId": "other_fixture", "freezeCount": 0}'
             echo "VELVET_TELEMETRY_JSON_END"
         """.trimIndent()
-        val outDirOpt = Files.createTempDirectory("velvet-out-opt").toFile().apply { deleteOnExit() }
+        val outDirOpt = Files.createTempDirectory("velvet-out-opt").toFile().also(tempDirs::add)
         val (optCode, optOut, _) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(wrongFixtureDump),
@@ -483,7 +491,7 @@ class BenchScriptSafetyTest {
             echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): WINDOW_CLOSED fixture=sample_f"
             echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): PLAYER_ERROR fixture=sample_f"
         """.trimIndent()
-        val outDirErr = Files.createTempDirectory("velvet-out-err").toFile().apply { deleteOnExit() }
+        val outDirErr = Files.createTempDirectory("velvet-out-err").toFile().also(tempDirs::add)
         val (errCode, errOut, errTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, telemetryLog = takeoverLog, postLaunchFocus = "com.velvet.tv/com.velvet.tv.app.MainActivity"),
@@ -508,7 +516,7 @@ class BenchScriptSafetyTest {
         assertFalse("viewer MainActivity takeover must not be force-stopped", File(errTmp, "post_launch_force_stops.txt").exists())
 
         // Viewer takes over during screencap: provisional viewer frame must be discarded, exit 4, no JSON, no force-stop.
-        val outDirCapRace = Files.createTempDirectory("velvet-out-cap-race").toFile().apply { deleteOnExit() }
+        val outDirCapRace = Files.createTempDirectory("velvet-out-cap-race").toFile().also(tempDirs::add)
         val (capRaceCode, capRaceOut, capRaceTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, takeoverOn = "screencap"),
@@ -530,7 +538,7 @@ class BenchScriptSafetyTest {
         assertFalse("screencap takeover must not force-stop viewer", File(capRaceTmp, "post_launch_force_stops.txt").exists())
 
         // Viewer takes over during end-of-run meminfo: interrupted run must exit 4, discard PNG & JSON, and preserve viewer.
-        val outDirMemRace = Files.createTempDirectory("velvet-out-mem-race").toFile().apply { deleteOnExit() }
+        val outDirMemRace = Files.createTempDirectory("velvet-out-mem-race").toFile().also(tempDirs::add)
         val (memRaceCode, memRaceOut, memRaceTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, takeoverOn = "meminfo"),
@@ -555,7 +563,7 @@ class BenchScriptSafetyTest {
             echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): SUMMARY fixture=sample_f cues=0 cuesWindow=0 cuesAfterSeek=0"
             echo "12-10 12:00:03.000 I/VelvetTelemetry( 1): BENCH_COMPLETE fixture=sample_f"
         """.trimIndent()
-        val outDirNoWindowClose = Files.createTempDirectory("velvet-out-no-wc").toFile().apply { deleteOnExit() }
+        val outDirNoWindowClose = Files.createTempDirectory("velvet-out-no-wc").toFile().also(tempDirs::add)
         val (noWcCode, noWcOut, _) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, telemetryLog = missingWindowClosedLog),
@@ -574,7 +582,7 @@ class BenchScriptSafetyTest {
         assertFalse("missing WINDOW_CLOSED must not save telemetry JSON", File(outDirNoWindowClose, "sample_f_telemetry.json").exists())
 
         // Early exit of the interference logcat recorder must fail instead of passing an empty capture as zero interference.
-        val outDirEarlyIntExit = Files.createTempDirectory("velvet-out-early-int").toFile().apply { deleteOnExit() }
+        val outDirEarlyIntExit = Files.createTempDirectory("velvet-out-early-int").toFile().also(tempDirs::add)
         val (earlyIntCode, earlyIntOut, _) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, interferenceLogcatExitsEarly = true),
@@ -613,7 +621,7 @@ class BenchScriptSafetyTest {
         assertFalse("failed retry must remove stale post-window PNG from prior run", File(outDirGood, "sample_f_post_window.png").exists())
 
         // Reusing OUT_DIR + FIXTURE_ID when ADB am start fails under set -e must still clear stale artifacts from a prior pass.
-        val outDirLaunchFail = Files.createTempDirectory("velvet-out-launch-fail").toFile().apply { deleteOnExit() }
+        val outDirLaunchFail = Files.createTempDirectory("velvet-out-launch-fail").toFile().also(tempDirs::add)
         val (passBeforeFailCode, passBeforeFailOut, _) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump),
@@ -653,7 +661,7 @@ class BenchScriptSafetyTest {
         assertFalse("am start failure must clear stale velvet log", File(outDirLaunchFail, "sample_f_velvet.log").exists())
 
         // FIXTURE_ID with path traversal must be rejected before any cleanup or ADB call.
-        val parentDir = Files.createTempDirectory("velvet-traversal-parent").toFile().apply { deleteOnExit() }
+        val parentDir = Files.createTempDirectory("velvet-traversal-parent").toFile().also(tempDirs::add)
         val sentinel = File(parentDir, "escape_telemetry.json").apply { writeText("keep") }
         val nestedOut = File(parentDir, "child").apply { mkdirs() }
         val recordAdb = """
@@ -703,7 +711,7 @@ class BenchScriptSafetyTest {
         }
 
         // Unmuted TV: toggles KEYCODE_VOLUME_MUTE once, re-verifies Muted: true, and runs normally.
-        val outDirMuteToggle = Files.createTempDirectory("velvet-out-mute-ok").toFile().apply { deleteOnExit() }
+        val outDirMuteToggle = Files.createTempDirectory("velvet-out-mute-ok").toFile().also(tempDirs::add)
         val (muteOkCode, muteOkOut, muteOkTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "unmuted_then_muted"),
@@ -754,7 +762,7 @@ class BenchScriptSafetyTest {
         assertFalse("unreadable mute state must not launch playback", File(muteUnreadableTmp, "launched").exists())
 
         // Large (>256 KiB) dumpsys audio output after STREAM_MUSIC must not fail with SIGPIPE (141) under pipefail.
-        val outDirLargeAudio = Files.createTempDirectory("velvet-out-large-audio").toFile().apply { deleteOnExit() }
+        val outDirLargeAudio = Files.createTempDirectory("velvet-out-large-audio").toFile().also(tempDirs::add)
         val (largeAudioCode, largeAudioOut, largeAudioTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "muted_large_dump"),
@@ -775,7 +783,7 @@ class BenchScriptSafetyTest {
         // Failing adb during dumpsys audio must reach the explicit unreadable error without launching or toggling mute,
         // even when adb printed partial Muted: true or Muted: false before exiting non-zero, and must clear prior OUT_DIR artifacts.
         for (partialBehavior in listOf("adb_error", "partial_true_then_error", "partial_false_then_error", "partial_true_then_timeout")) {
-            val outDirPreflightFail = Files.createTempDirectory("velvet-out-preflight-$partialBehavior").toFile().apply { deleteOnExit() }
+            val outDirPreflightFail = Files.createTempDirectory("velvet-out-preflight-$partialBehavior").toFile().also(tempDirs::add)
             File(outDirPreflightFail, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
             File(outDirPreflightFail, "sample_f_post_window.png").writeText("OLD_PNG")
             File(outDirPreflightFail, "sample_f_velvet.log").writeText("OLD_LOG")
@@ -802,7 +810,7 @@ class BenchScriptSafetyTest {
 
         // Failed dumpsys window after printing matching BenchmarkActivity focus must fail closed in bench_owns_foreground
         // (no screencap, no meminfo, no telemetry JSON, no force-stop, exit 4).
-        val outDirFocusFail = Files.createTempDirectory("velvet-out-focus-fail").toFile().apply { deleteOnExit() }
+        val outDirFocusFail = Files.createTempDirectory("velvet-out-focus-fail").toFile().also(tempDirs::add)
         val (focusFailCode, focusFailOut, focusFailTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocusFailsAfterMatch = true),
@@ -824,7 +832,7 @@ class BenchScriptSafetyTest {
         assertFalse("partial focus read error must not force-stop", File(focusFailTmp, "post_launch_force_stops.txt").exists())
 
         // Android 14 dumpsys window timeout (exit 0 + DUMP TIMEOUT marker after matching focus) must also fail closed.
-        val outDirFocusTimeout = Files.createTempDirectory("velvet-out-focus-timeout").toFile().apply { deleteOnExit() }
+        val outDirFocusTimeout = Files.createTempDirectory("velvet-out-focus-timeout").toFile().also(tempDirs::add)
         val (focusTimeoutCode, focusTimeoutOut, focusTimeoutTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
             fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocusTimeoutAfterMatch = true),
@@ -846,7 +854,7 @@ class BenchScriptSafetyTest {
         assertFalse("timed-out focus dump must not force-stop", File(focusTimeoutTmp, "post_launch_force_stops.txt").exists())
 
         // Unset SOURCE_TYPE with valid FIXTURE_ID must clear prior OUT_DIR artifacts before failing.
-        val outDirNoSource = Files.createTempDirectory("velvet-out-no-source").toFile().apply { deleteOnExit() }
+        val outDirNoSource = Files.createTempDirectory("velvet-out-no-source").toFile().also(tempDirs::add)
         File(outDirNoSource, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
         File(outDirNoSource, "sample_f_post_window.png").writeText("OLD_PNG")
         File(outDirNoSource, "sample_f_velvet.log").writeText("OLD_LOG")
@@ -866,7 +874,7 @@ class BenchScriptSafetyTest {
         assertFalse("missing SOURCE_TYPE must not invoke adb", File(noSrcTmp, "adb_called.txt").exists())
 
         // Invalid WINDOW_SEC must clear prior OUT_DIR artifacts for a valid FIXTURE_ID before exiting non-zero.
-        val outDirBadWin = Files.createTempDirectory("velvet-out-bad-win").toFile().apply { deleteOnExit() }
+        val outDirBadWin = Files.createTempDirectory("velvet-out-bad-win").toFile().also(tempDirs::add)
         File(outDirBadWin, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
         File(outDirBadWin, "sample_f_post_window.png").writeText("OLD_PNG")
         File(outDirBadWin, "sample_f_velvet.log").writeText("OLD_LOG")
@@ -887,5 +895,52 @@ class BenchScriptSafetyTest {
         assertFalse("invalid WINDOW_SEC must clear stale PNG", File(outDirBadWin, "sample_f_post_window.png").exists())
         assertFalse("invalid WINDOW_SEC must clear stale log", File(outDirBadWin, "sample_f_velvet.log").exists())
         assertFalse("invalid WINDOW_SEC must not invoke adb", File(badWinTmp, "adb_called.txt").exists())
+
+        // Viewer opens ordinary Velvet during mute verification (between first idle check and initial force-stop):
+        // the recheck must refuse before force-stopping or launching playback.
+        val viewerDuringMute = """
+            if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
+            case "${'$'}1" in
+              connect) exit 0 ;;
+              shell)
+                shift
+                REMOTE_CMD="${'$'}*"
+                case "${'$'}REMOTE_CMD" in
+                  *"dumpsys window"*)
+                    if [[ -f "${'$'}TEST_TMP/viewer_opened_during_mute" ]]; then
+                      echo "  mCurrentFocus=Window{2 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}"
+                      echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/.app.MainActivity t9}"
+                    else
+                      echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                      echo "  mFocusedApp=ActivityRecord{1 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                    fi
+                    ;;
+                  *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+                  *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+                  *"dumpsys media_session"*) echo "" ;;
+                  *"dumpsys audio"*)
+                    touch "${'$'}TEST_TMP/viewer_opened_during_mute"
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: true"
+                    ;;
+                  *"am force-stop"*|*"am start"*)
+                    echo "${'$'}REMOTE_CMD" >> "${'$'}TEST_TMP/mutations.txt"
+                    ;;
+                esac
+                ;;
+            esac
+        """.trimIndent()
+        val (preflightTakeoverCode, preflightTakeoverOut, preflightTakeoverTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = viewerDuringMute,
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+            ),
+        )
+        assertEquals(preflightTakeoverOut, 1, preflightTakeoverCode)
+        assertFalse("viewer opened during mute check must not be force-stopped or replaced", File(preflightTakeoverTmp, "mutations.txt").exists())
     }
 }

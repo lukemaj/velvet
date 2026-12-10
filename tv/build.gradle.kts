@@ -126,6 +126,7 @@ androidComponents {
                 rootProject.file("THIRD_PARTY_NOTICES.md"),
                 rootProject.file("licenses/LGPL-2.1.txt"),
                 rootProject.file("licenses/APACHE-2.0.txt"),
+                rootProject.file("licenses/MPL-2.0.txt"),
                 rootProject.file("ui/licenses/FONTS-OFL.txt"),
             )
         }
