@@ -504,6 +504,7 @@ class RealData(
                             originalLanguage = prev?.originalLanguage,
                             countryLanguage = prev?.countryLanguage,
                             countryMetadataPresent = prev?.countryMetadataPresent ?: false,
+                            languageSources = prev?.languageSources.orEmpty(),
                         )
                         result = storedMeta
                         committed = true

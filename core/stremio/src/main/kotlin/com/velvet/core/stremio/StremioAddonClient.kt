@@ -39,9 +39,11 @@ class StremioAddonClient(
         catalogId: String,
         extra: Map<String, String> = emptyMap(),
         timeoutMs: Long = defaultTimeoutMs,
-    ): List<MetaPreview> =
-        getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
-            .arr("metas")?.mapNotNull { (it as? JsonObject)?.let(::parseMetaPreview) }.orEmpty()
+    ): List<MetaPreview> {
+        val sourceKey = "${addon.manifest.id}|${TelemetryRedactor.hashToken(addon.transportUrl.trim())}|$type|$catalogId"
+        return getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
+            .arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey) } }.orEmpty()
+    }
 
     suspend fun fetchMeta(
         addon: AddonDescriptor,
@@ -466,18 +468,29 @@ class StremioAddonClient(
         return ManifestCatalog(type = type, id = id, name = obj.str("name"), extra = extras)
     }
 
-    private fun parseMetaPreview(obj: JsonObject): MetaPreview? {
+    private fun parseMetaPreview(obj: JsonObject, sourceKey: String): MetaPreview? {
         val id = obj.str("id") ?: return null
         val type = obj.str("type") ?: return null
+        val explicitLang = obj.explicitOriginalLanguage()
+        val countries = countryValues(obj["country"]) + countryValues(obj["countries"])
+        val countryLanguage = LanguageCodes.languageFromCountries(countries)
+        val countryPresent = LanguageCodes.hasCountryMetadata(countries)
         return MetaPreview(
             id = id, type = type, name = obj.str("name") ?: id, poster = obj.str("poster"),
             posterShape = obj.str("posterShape") ?: "poster", background = obj.str("background"),
             logo = obj.str("logo"), description = obj.str("description"),
             releaseInfo = obj.strOrNum("releaseInfo"), imdbRating = obj.strOrNum("imdbRating"),
-            originalLanguage = obj.explicitOriginalLanguage(),
+            originalLanguage = explicitLang,
             genres = obj.stringList("genres"),
-            countryLanguage = LanguageCodes.languageFromCountries(countryValues(obj["country"]) + countryValues(obj["countries"])),
-            countryMetadataPresent = LanguageCodes.hasCountryMetadata(countryValues(obj["country"]) + countryValues(obj["countries"])),
+            countryLanguage = countryLanguage,
+            countryMetadataPresent = countryPresent,
+            languageSources = mapOf(
+                sourceKey to CatalogLanguageEvidence(
+                    originalLanguage = explicitLang,
+                    countryMetadataPresent = countryPresent,
+                    countryLanguage = countryLanguage,
+                ),
+            ),
         )
     }
 

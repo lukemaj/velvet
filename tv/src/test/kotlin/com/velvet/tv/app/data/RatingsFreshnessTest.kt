@@ -373,6 +373,81 @@ class RatingsFreshnessTest {
             obs.cancel()
         }
 
+        // Same catalog parsed through StremioAddonClient correcting "Japan, USA" -> "Japan" across searches
+        // (with or without an interleaved details() call) must replace its superseded ambiguity so playback
+        // receives "ja", then withdrawing country clears to Unknown.
+        val catServer = okhttp3.mockwebserver.MockWebServer().apply { start() }
+        try {
+            val addonClient = com.velvet.core.stremio.StremioAddonClient()
+            val catAddon = com.velvet.core.model.AddonDescriptor(
+                transportUrl = catServer.url("/manifest.json").toString(),
+                manifest = com.velvet.core.model.AddonManifest(
+                    id = "catalog.alpha",
+                    version = "1.0.0",
+                    name = "Alpha",
+                    types = listOf("movie"),
+                    resources = listOf(com.velvet.core.model.ManifestResource("catalog")),
+                    catalogs = listOf(
+                        com.velvet.core.model.ManifestCatalog(
+                            type = "movie",
+                            id = "search",
+                            name = "Search",
+                            extra = listOf(com.velvet.core.model.ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+            catServer.enqueue(okhttp3.mockwebserver.MockResponse().setBody("""{"metas":[{"id":"tt9000001","type":"movie","name":"Fixture","country":"Japan, USA"}]}"""))
+            catServer.enqueue(okhttp3.mockwebserver.MockResponse().setBody("""{"metas":[{"id":"tt9000001","type":"movie","name":"Fixture","country":"Japan"}]}"""))
+            catServer.enqueue(okhttp3.mockwebserver.MockResponse().setBody("""{"metas":[{"id":"tt9000001","type":"movie","name":"Fixture"}]}"""))
+            val parsedAmbig = addonClient.fetchCatalog(catAddon, "movie", "search", mapOf("search" to "Fixture"))
+            val parsedJapan = addonClient.fetchCatalog(catAddon, "movie", "search", mapOf("search" to "Fixture"))
+            val parsedWithdrawn = addonClient.fetchCatalog(catAddon, "movie", "search", mapOf("search" to "Fixture"))
+
+            for (interleaveDetails in listOf(false, true)) {
+                val f = adapter(backgroundScope, dispatcher)
+                f.metaTransform = { it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = false) }
+                runCurrent()
+
+                f.searchAnswer = parsedAmbig
+                val s1 = async { f.real.data.search.search("Fixture").collect { } }
+                runCurrent()
+                s1.cancel()
+                assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, f.real.data.titles.cachedOriginalLanguageState(titleId))
+                if (interleaveDetails) {
+                    assertNull(f.real.data.titles.details(titleId)?.title?.originalLanguage)
+                    runCurrent()
+                }
+
+                f.searchAnswer = parsedJapan
+                val s2 = async { f.real.data.search.search("Fixture").collect { } }
+                runCurrent()
+                s2.cancel()
+                assertEquals(
+                    "interleaveDetails=$interleaveDetails: same catalog correcting Japan, USA -> Japan must resolve to Inferred(ja)",
+                    com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+                    f.real.data.titles.cachedOriginalLanguageState(titleId),
+                )
+                assertEquals(
+                    "interleaveDetails=$interleaveDetails: playback must receive ja after same catalog corrects country",
+                    "ja",
+                    f.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage,
+                )
+
+                f.searchAnswer = parsedWithdrawn
+                val s3 = async { f.real.data.search.search("Fixture").collect { } }
+                runCurrent()
+                s3.cancel()
+                assertEquals(
+                    "interleaveDetails=$interleaveDetails: same catalog withdrawing country must clear to Unknown",
+                    com.velvet.feature.api.OriginalLanguage.Unknown,
+                    f.real.data.titles.cachedOriginalLanguageState(titleId),
+                )
+            }
+        } finally {
+            catServer.shutdown()
+        }
+
         // Late MDBList country payloads parsed through real MdbListClient over MockWebServer:
         // - conflicting ("US") or ambiguous ("CA", "Japan, USA") invalidates addon "ja" fallback to Unknown
         // - placeholder ("N/A", even alongside rating chips) preserves addon "ja" fallback.

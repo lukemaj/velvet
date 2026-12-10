@@ -818,6 +818,75 @@ class StremioAddonClientTest {
         }
     }
 
+    @Test
+    fun fetchCatalogTracksPerCatalogLanguageSourcesSoSameCatalogReplacesAndDistinctCatalogsMerge() = kotlinx.coroutines.runBlocking {
+        val catA = MockWebServer().apply { start() }
+        val catB = MockWebServer().apply { start() }
+        try {
+            val addonA = AddonDescriptor(
+                transportUrl = catA.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "catalog.alpha",
+                    version = "1.0.0",
+                    name = "Alpha",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("catalog")),
+                    catalogs = listOf(
+                        ManifestCatalog(
+                            type = "movie",
+                            id = "top",
+                            name = "Top",
+                            extra = listOf(ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+            val addonB = AddonDescriptor(
+                transportUrl = catB.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "catalog.beta",
+                    version = "1.0.0",
+                    name = "Beta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("catalog")),
+                    catalogs = listOf(
+                        ManifestCatalog(
+                            type = "movie",
+                            id = "top",
+                            name = "Top",
+                            extra = listOf(ManifestCatalogExtra(name = "search")),
+                        ),
+                    ),
+                ),
+            )
+
+            // Same catalog corrects "Japan, USA" -> "Japan" -> merged preview replaces superseded ambiguity with "ja".
+            catA.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt9999066","type":"movie","name":"Source Replace","country":"Japan, USA"}]}"""))
+            catA.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt9999066","type":"movie","name":"Source Replace","country":"Japan"}]}"""))
+            val firstFromA = client.fetchCatalog(addonA, "movie", "top", mapOf("search" to "Source")).single()
+            val secondFromA = client.fetchCatalog(addonA, "movie", "top", mapOf("search" to "Source")).single()
+            assertEquals(1, firstFromA.languageSources.size)
+            assertFalse("Source key must not leak raw transport URL", firstFromA.languageSources.keys.single().contains("http"))
+            assertNull(firstFromA.countryLanguage)
+            assertTrue(firstFromA.countryMetadataPresent)
+            val corrected = firstFromA.mergeLanguageMetadata(secondFromA)
+            assertEquals("Same catalog correcting Japan, USA -> Japan must resolve to ja", "ja", corrected.countryLanguage)
+            assertTrue(corrected.countryMetadataPresent)
+
+            // Distinct catalogs (Alpha=Japan, Beta=Japan, USA) keep both sources and resolve to ambiguous in either order.
+            catB.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt9999066","type":"movie","name":"Source Replace","country":"Japan, USA"}]}"""))
+            val fromB = client.fetchCatalog(addonB, "movie", "top", mapOf("search" to "Source")).single()
+            val ab = secondFromA.mergeLanguageMetadata(fromB)
+            val ba = fromB.mergeLanguageMetadata(secondFromA)
+            assertNull("Distinct catalogs disagreeing must stay ambiguous (A then B)", ab.countryLanguage)
+            assertTrue(ab.countryMetadataPresent)
+            assertNull("Distinct catalogs disagreeing must stay ambiguous (B then A)", ba.countryLanguage)
+            assertTrue(ba.countryMetadataPresent)
+        } finally {
+            catA.shutdown(); catB.shutdown()
+        }
+    }
+
     private fun subtitleAddon(id: String, url: String) = AddonDescriptor(
         transportUrl = url,
         manifest = AddonManifest(

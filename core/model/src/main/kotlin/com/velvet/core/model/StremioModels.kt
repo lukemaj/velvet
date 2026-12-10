@@ -76,6 +76,13 @@ data class MdbListRatings(
 }
 
 @Serializable
+data class CatalogLanguageEvidence(
+    val originalLanguage: String? = null,
+    val countryMetadataPresent: Boolean = false,
+    val countryLanguage: String? = null,
+)
+
+@Serializable
 data class MetaPreview(
     val id: String,
     val type: String,
@@ -94,29 +101,80 @@ data class MetaPreview(
     val genres: List<String> = emptyList(),
     val countryLanguage: String? = null,
     val countryMetadataPresent: Boolean = false,
+    val languageSources: Map<String, CatalogLanguageEvidence> = emptyMap(),
 ) {
     val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
 
     /**
      * Merges language, country fallback, and MDBList evidence from [incoming] without changing display fields.
-     * Country evidence combines commutatively: absent is identity, ambiguous absorbs, and disagreeing
-     * countries become ambiguous.
+     * When catalog provenance is recorded in [languageSources], a fresh entry from the same catalog source
+     * replaces its own superseded entry while distinct sources combine commutatively via
+     * [com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence]. Source-less previews combine
+     * commutatively.
      */
     fun mergeLanguageMetadata(incoming: MetaPreview): MetaPreview {
-        val lang = originalLanguage ?: incoming.originalLanguage
-        val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
-            countryMetadataPresent, countryLanguage, incoming.countryMetadataPresent, incoming.countryLanguage,
-        )
         val mdb = mdbListRatings ?: incoming.mdbListRatings
+        if (languageSources.isEmpty() && incoming.languageSources.isEmpty()) {
+            val lang = originalLanguage ?: incoming.originalLanguage
+            val (countryPresent, country) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+                countryMetadataPresent, countryLanguage, incoming.countryMetadataPresent, incoming.countryLanguage,
+            )
+            return if (
+                lang == originalLanguage &&
+                country == countryLanguage &&
+                countryPresent == countryMetadataPresent &&
+                mdb == mdbListRatings
+            ) {
+                this
+            } else {
+                copy(originalLanguage = lang, countryLanguage = country, countryMetadataPresent = countryPresent, mdbListRatings = mdb)
+            }
+        }
+        val combined = LinkedHashMap<String, CatalogLanguageEvidence>(languageSources.size + incoming.languageSources.size + 1)
+        if (languageSources.isNotEmpty()) {
+            combined.putAll(languageSources)
+        } else if (originalLanguage != null || countryMetadataPresent || countryLanguage != null) {
+            combined[""] = CatalogLanguageEvidence(originalLanguage, countryMetadataPresent, countryLanguage)
+        }
+        if (incoming.languageSources.isNotEmpty()) {
+            combined.putAll(incoming.languageSources)
+        } else if (incoming.originalLanguage != null || incoming.countryMetadataPresent || incoming.countryLanguage != null) {
+            val prevAnon = combined[""]
+            val mergedAnonLang = prevAnon?.originalLanguage ?: incoming.originalLanguage
+            val (mergedAnonPresent, mergedAnonCountry) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+                prevAnon?.countryMetadataPresent == true,
+                prevAnon?.countryLanguage,
+                incoming.countryMetadataPresent,
+                incoming.countryLanguage,
+            )
+            combined[""] = CatalogLanguageEvidence(mergedAnonLang, mergedAnonPresent, mergedAnonCountry)
+        }
+        val lang = combined.values.firstNotNullOfOrNull { it.originalLanguage }
+        var countryPresent = false
+        var country: String? = null
+        for (ev in combined.values) {
+            val (p, c) = com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence(
+                countryPresent, country, ev.countryMetadataPresent, ev.countryLanguage,
+            )
+            countryPresent = p
+            country = c
+        }
         return if (
             lang == originalLanguage &&
             country == countryLanguage &&
             countryPresent == countryMetadataPresent &&
+            combined == languageSources &&
             mdb == mdbListRatings
         ) {
             this
         } else {
-            copy(originalLanguage = lang, countryLanguage = country, countryMetadataPresent = countryPresent, mdbListRatings = mdb)
+            copy(
+                originalLanguage = lang,
+                countryLanguage = country,
+                countryMetadataPresent = countryPresent,
+                languageSources = combined,
+                mdbListRatings = mdb,
+            )
         }
     }
 
