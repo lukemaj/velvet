@@ -795,7 +795,7 @@ class VelvetPlayerController(
         val recoveringPlayer = player ?: return false
         val resumePos = (viewerPosition(recoveringPlayer) ?: session.startPositionMs).coerceAtLeast(0L)
         if (session.corruptStreamRecoveries >= MAX_CORRUPT_STREAM_RECOVERIES) return false
-        if (session.lastCorruptRecoveryPosMs >= 0L && kotlin.math.abs(resumePos - session.lastCorruptRecoveryPosMs) < MIN_CORRUPT_RECOVERY_ADVANCE_MS) {
+        if (session.lastCorruptRecoveryPosMs >= 0L && resumePos - session.lastCorruptRecoveryPosMs < MIN_CORRUPT_RECOVERY_ADVANCE_MS) {
             return false
         }
 
@@ -1269,8 +1269,8 @@ class VelvetPlayerController(
             val detail = when (rawCause) {
                 is Loader.UnexpectedLoaderException -> describeCause(rawCause.cause) ?: "UnexpectedLoaderException"
                 else -> describeCause(rawCause)
-            } ?: error.message.orEmpty()
-            return TelemetryRedactor.redactText(if (detail.isNotEmpty()) "${error.errorCodeName}: $detail" else error.errorCodeName)
+            }
+            return TelemetryRedactor.redactText(if (detail != null) "${error.errorCodeName}: $detail" else error.errorCodeName)
         }
 
         private fun describeCause(cause: Throwable?): String? = when (cause) {
@@ -1278,6 +1278,7 @@ class VelvetPlayerController(
             is HttpDataSource.InvalidResponseCodeException -> "HTTP ${cause.responseCode}"
             is HttpDataSource.HttpDataSourceException -> describeCause(cause.cause) ?: "HttpDataSourceException"
             is ParserException -> "ParserException"
+            is AudioSink.ConfigurationException -> "AudioSinkConfigurationException"
             is AudioSink.InitializationException -> "AudioSinkInitializationException"
             is AudioSink.WriteException -> "AudioSinkWriteException"
             is MediaCodecRenderer.DecoderInitializationException -> "DecoderInitializationException"

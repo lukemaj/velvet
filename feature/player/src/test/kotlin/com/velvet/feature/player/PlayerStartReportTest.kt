@@ -2147,4 +2147,73 @@ class PlayerStartReportTest {
         assertNull(state.failure)
         assertTrue("loading HUD is shown while the newly picked source buffers", state.hudVisible)
     }
+
+    @Test
+    fun firstFrameDuringSuspendedTorrentProgressKeepsWatchingForLaterFatalError() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val started = mutableListOf<String>()
+        val secondReadGate = CompletableDeferred<TorrentProgress?>()
+        var progressReads = 0
+        offered = listOf(torrent("a", 90), torrent("b", 40))
+        val state = player(
+            mutableListOf(), engines, started, backgroundScope,
+            progress = {
+                progressReads++
+                if (progressReads == 1) TorrentProgress(1, 100L) else secondReadGate.await()
+            },
+        )
+        runCurrent()
+        // Reach the 20 s second progress read and suspend inside it.
+        advanceTimeBy(NO_PICTURE_MS)
+        runCurrent()
+        assertEquals(2, progressReads)
+
+        // First frame arrives while the stats read is still in flight; then stats returns 0 progress.
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        engines.single().nowMs = 25_000L
+        secondReadGate.complete(TorrentProgress(0, 100L))
+        runCurrent()
+
+        // No fallback yet, and no further progress reads after first frame.
+        advanceTimeBy(2 * PROGRESS_STEP_MS)
+        assertEquals(listOf("a@0"), started)
+        assertEquals("no further stats reads after picture appeared", 2, progressReads)
+
+        // A later mid-playback fatal error still triggers automatic fallback.
+        engines.single().error = "ERROR_CODE_IO_UNSPECIFIED: IllegalStateException"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        assertEquals(listOf("a@0", "b@25000"), started)
+        assertEquals(1, state.sourceIndex)
+        assertEquals("no extra stats reads triggered by the error on source A", 2, progressReads)
+    }
+
+    @Test
+    fun exhaustingAutoFallbackAfterMidPlaybackPreservesPositionForManualRetry() = runTest {
+        val engines = mutableListOf<SlowToDecideEngine>()
+        val starts = mutableListOf<EngineStart>()
+        offered = listOf(torrent("a", 90))
+        val state = PlayerState(
+            film.id, null, null, null, data(mutableListOf(), accountPositionMs = 0L), nav, backgroundScope, deps = null,
+            engines = { _, _, _, from, _, _ -> starts += from; SlowToDecideEngine(from.positionMs).also { engines += it } },
+            serverMissing = { false },
+        )
+        runCurrent()
+        engines.single().decided.complete(0L)
+        engines.single().pictureShown = true
+        engines.single().nowMs = 12 * minute
+        advanceTimeBy(HUD_HIDE_MS + 1)
+
+        // Single source fails mid-playback -> giveUpOnSources releases engine, preserves 12 min position, opens picker.
+        engines.single().error = "ERROR_CODE_IO_UNSPECIFIED: IllegalStateException"
+        advanceTimeBy(WATCH_STEP_MS + 1)
+        assertNull(state.engine)
+        assertTrue("copy reflects mid-playback stop rather than never starting", state.failure?.contains("Playback stopped") == true)
+        assertTrue(state.menu.isOpen)
+
+        // Viewer confirms retry in picker: next engine resumes at 12 minutes, not 0.
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(2, starts.size)
+        assertEquals(EngineStart.Continuing(12 * minute), starts.last())
+    }
 }

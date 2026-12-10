@@ -266,7 +266,8 @@ class PlayerState(
                 if (waitedMs == NO_PICTURE_MS - PROGRESS_STEP_MS) before = torrentProgress(torrent)
                 if (waitedMs >= NO_PICTURE_MS && (waitedMs - NO_PICTURE_MS) % PROGRESS_STEP_MS == 0L) {
                     val now = torrentProgress(torrent)
-                    if (engine !== watched || watched.hasPlayed || viewerChose || !started) return@launch
+                    if (engine !== watched || viewerChose || !started) return@launch
+                    if (watched.hasPlayed) { goingNowhere = false; continue }
                     goingNowhere = !(now != null && before != null && now.peers > 0 && now.downloadedBytes > before.downloadedBytes)
                     before = now
                 }
@@ -310,9 +311,15 @@ class PlayerState(
 
     private fun giveUpOnSources(loaded: PlaybackItem) {
         notePicture()
+        handedIn = carried()
         if (sessionOpen) report(PlaybackMoment.Stopped)
         announceJob?.cancel(); engine?.release(); engine = null
-        problem = if (triedByItself.size > 1) "None of the ${triedByItself.size} sources tried would start. Choose another one." else "This source would not start."
+        val played = everShown
+        problem = when {
+            triedByItself.size > 1 -> if (played) "Playback stopped after trying ${triedByItself.size} sources. Choose another one." else "None of the ${triedByItself.size} sources tried would start. Choose another one."
+            played -> "Playback stopped. Choose another source."
+            else -> "This source would not start."
+        }
         hudVisible = true; hideJob?.cancel()
         if (loaded.sources.isNotEmpty()) openSourceList(untried(loaded, withinGroup = false).firstOrNull() ?: sourceIndex)
     }
