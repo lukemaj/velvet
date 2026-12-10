@@ -40,11 +40,14 @@ class BulkMkvCuesParserTest {
 
     private class CountingDataSource(
         private val bytes: ByteArray,
-        private val failReadOnceAtOffset: Long = -1L,
+        private val maxBytesPerCuesConnection: Long = Long.MAX_VALUE,
+        private val cuesStartOffset: Long = Long.MAX_VALUE,
+        private val maxReadChunkBytes: Int = Int.MAX_VALUE,
     ) : DataSource {
         private var inner: ByteArrayDataSource? = null
         private var pos = 0L
-        private var failedOnce = false
+        private var openBytesRead = 0L
+        private var openStartPos = 0L
         val openPositions = mutableListOf<Long>()
         var readCalls = 0
             private set
@@ -54,6 +57,8 @@ class BulkMkvCuesParserTest {
         override fun open(dataSpec: DataSpec): Long {
             openPositions += dataSpec.position
             pos = dataSpec.position
+            openStartPos = pos
+            openBytesRead = 0L
             val ds = ByteArrayDataSource(bytes)
             inner = ds
             return ds.open(dataSpec)
@@ -61,12 +66,20 @@ class BulkMkvCuesParserTest {
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             readCalls++
-            if (failReadOnceAtOffset >= 0L && !failedOnce && pos >= failReadOnceAtOffset) {
-                failedOnce = true
+            if (openStartPos >= cuesStartOffset && openBytesRead >= maxBytesPerCuesConnection) {
                 throw IOException("simulated mid-cues disconnect at $pos")
             }
-            val n = inner!!.read(buffer, offset, length)
-            if (n > 0) pos += n
+            val remainingCap = if (openStartPos >= cuesStartOffset && maxBytesPerCuesConnection < Long.MAX_VALUE) {
+                (maxBytesPerCuesConnection - openBytesRead).coerceAtLeast(1L).toInt()
+            } else {
+                Int.MAX_VALUE
+            }
+            val cappedLen = minOf(length, maxReadChunkBytes, remainingCap)
+            val n = inner!!.read(buffer, offset, cappedLen)
+            if (n > 0) {
+                pos += n
+                openBytesRead += n
+            }
             return n
         }
 
@@ -109,7 +122,9 @@ class BulkMkvCuesParserTest {
         file: ByteArray,
         extractor: Extractor,
         useReadAhead: Boolean = true,
-        failReadOnceAtOffset: Long = -1L,
+        maxBytesPerCuesConnection: Long = Long.MAX_VALUE,
+        cuesStartOffset: Long = Long.MAX_VALUE,
+        maxReadChunkBytes: Int = Int.MAX_VALUE,
     ): RunResult {
         var capturedSeekMap: SeekMap? = null
         var cuesStartNs = -1L
@@ -125,7 +140,7 @@ class BulkMkvCuesParserTest {
                 }
             },
         )
-        val counting = CountingDataSource(file, failReadOnceAtOffset = failReadOnceAtOffset)
+        val counting = CountingDataSource(file, maxBytesPerCuesConnection, cuesStartOffset, maxReadChunkBytes)
         val source: DataSource = if (useReadAhead) ReadAheadDataSource(counting) else counting
         val position = PositionHolder()
         var currentPos = 0L
@@ -198,6 +213,27 @@ class BulkMkvCuesParserTest {
             actual as TrackAwareSeekMap
             for (trackId in trackIds) {
                 assertEquals("isSeekable(track=$trackId)", expected.isSeekable(trackId), actual.isSeekable(trackId))
+                if (expected.isSeekable(trackId)) {
+                    var cursor = 0L
+                    var visited = 0
+                    while (true) {
+                        val sp = expected.getSeekPoints(cursor, trackId)
+                        val firstTime = sp.first.timeUs
+                        for (t in longArrayOf(cursor - 1L, cursor, cursor + 1L, firstTime - 1L, firstTime, firstTime + 1L)) {
+                            assertEquals(
+                                "exhaustive getSeekPoints($t, track=$trackId)",
+                                expected.getSeekPoints(t, trackId),
+                                actual.getSeekPoints(t, trackId),
+                            )
+                        }
+                        val next = expected.getSeekPoints(maxOf(cursor, firstTime) + 1L, trackId).second.timeUs
+                        visited++
+                        assertTrue("walk bound exceeded for track=$trackId", visited <= 200_000)
+                        if (next <= maxOf(cursor, firstTime)) break
+                        cursor = next
+                    }
+                    assertTrue("visited >= 1 cue on seekable track=$trackId", visited >= 1)
+                }
                 for (t in probes) {
                     assertEquals(
                         "getSeekPoints($t, track=$trackId)",
@@ -526,19 +562,27 @@ class BulkMkvCuesParserTest {
 
     @Test
     fun midCuesIoExceptionRetriesCleanlyWithParity() {
-        val cuesPayload = buildRealisticCuesPayload(cueCount = 2_000, includeAudioTrack = false)
-        val mkv = buildSyntheticMkv(cuesPayload = cuesPayload)
+        val cuesPayload = buildRealisticCuesPayload(cueCount = 10_000, includeAudioTrack = true)
+        val mkv = buildSyntheticMkv(cuesPayload = cuesPayload, extraTracks = true)
         val stock = extractUntilFirstSample(mkv, MatroskaExtractor(DefaultSubtitleParserFactory(), 0))
         val cuesStart = stock.openPositions[1]
 
+        // Drop every Cues connection after 64 KB (forcing 3+ consecutive disconnects across ~218 KB).
         val velvet = extractUntilFirstSample(
             file = mkv,
             extractor = newVelvetMatroskaExtractor(),
             useReadAhead = true,
-            failReadOnceAtOffset = cuesStart + 4096L,
+            maxBytesPerCuesConnection = 64 * 1024L,
+            cuesStartOffset = cuesStart,
+            maxReadChunkBytes = 16 * 1024,
         )
-        assertSeekMapsEqual(stock.seekMap, velvet.seekMap)
-        assertTrue("samples emitted after mid-Cues IOException retry", velvet.sampleCount > 0)
+        val cuesOpens = velvet.openPositions.filter { it >= cuesStart }
+        assertTrue("expected >= 4 Cues opens across repeated disconnects, got $cuesOpens", cuesOpens.size >= 4)
+        for (i in 1 until cuesOpens.size) {
+            assertTrue("each retry must advance past previous open offset (got $cuesOpens)", cuesOpens[i] > cuesOpens[i - 1])
+        }
+        assertSeekMapsEqual(stock.seekMap, velvet.seekMap, listOf(1, 2))
+        assertTrue("samples emitted after repeated mid-Cues IOException retries", velvet.sampleCount > 0)
     }
 
     @Test

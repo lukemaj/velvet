@@ -183,6 +183,7 @@ internal class MatroskaJocAndFormatGuardExtractor(
 
     override fun release() {
         cuesSniffer?.reset()
+        (delegate as? TrackFlagsMatroskaExtractor)?.clearBulkCuesBuffer()
         trackedOutputs.clear()
         delegate.release()
     }
@@ -331,6 +332,9 @@ internal class TrackFlagsMatroskaExtractor(
     internal var cuesHeaderSniffer: CuesHeaderSniffer? = null
     private var seekMapEmitted = false
     private var pendingBulkSeekMap: SeekMap? = null
+    private var bulkCuesBuffer: ByteArray? = null
+    private var bulkCuesStartPos = -1L
+    private var bulkCuesFilled = 0
 
     private var segmentContentPosition = -1L
     private var segmentContentSize = -1L
@@ -356,16 +360,17 @@ internal class TrackFlagsMatroskaExtractor(
     fun bcp47Language(trackNumber: Int): String? = languageByTrackNumber[trackNumber]
 
     override fun seek(position: Long, timeUs: Long) {
-        pendingBulkSeekMap = null
-        resetChapterDrafts()
-        super.seek(position, timeUs)
+        pendingBulkSeekMap = null; clearBulkCuesBuffer(); resetChapterDrafts(); super.seek(position, timeUs)
     }
+
+    internal fun clearBulkCuesBuffer() { bulkCuesBuffer = null; bulkCuesStartPos = -1L; bulkCuesFilled = 0 }
 
     override fun isLevel1Element(id: Int): Boolean = id == ID_CHAPTERS || super.isLevel1Element(id)
 
     override fun getElementType(id: Int): Int = when (id) {
         ID_CUES -> {
-            val bulkSize = cuesHeaderSniffer?.matchBulkCuesSize(maxBulkCuesBytes) ?: -1
+            val resuming = bulkCuesBuffer != null && cuesHeaderSniffer?.currentPosition() == bulkCuesStartPos + bulkCuesFilled
+            val bulkSize = if (resuming) bulkCuesBuffer!!.size else (cuesHeaderSniffer?.matchBulkCuesSize(maxBulkCuesBytes) ?: -1)
             when {
                 bulkSize < 0 -> super.getElementType(id)
                 seekMapEmitted -> EbmlProcessor.ELEMENT_TYPE_UNKNOWN
@@ -384,23 +389,10 @@ internal class TrackFlagsMatroskaExtractor(
 
     override fun startMasterElement(id: Int, contentPosition: Long, contentSize: Long) {
         when (id) {
-            ID_SEGMENT -> {
-                super.startMasterElement(id, contentPosition, contentSize)
-                segmentContentPosition = contentPosition
-                segmentContentSize = contentSize
-            }
-            ID_TRACK_ENTRY -> {
-                currentTrackFlagDefault = true
-                super.startMasterElement(id, contentPosition, contentSize)
-            }
-            ID_CHAPTERS -> {
-                resetChapterDrafts()
-                inChapters = true
-            }
-            ID_EDITION_ENTRY -> if (inChapters) {
-                currentEdition = EditionDraft()
-                chapterStack.clear()
-            }
+            ID_SEGMENT -> { super.startMasterElement(id, contentPosition, contentSize); segmentContentPosition = contentPosition; segmentContentSize = contentSize }
+            ID_TRACK_ENTRY -> { currentTrackFlagDefault = true; super.startMasterElement(id, contentPosition, contentSize) }
+            ID_CHAPTERS -> { resetChapterDrafts(); inChapters = true }
+            ID_EDITION_ENTRY -> if (inChapters) { currentEdition = EditionDraft(); chapterStack.clear() }
             ID_CHAPTER_ATOM -> if (currentEdition != null) chapterStack.addLast(ChapterDraft())
             ID_CHAPTER_DISPLAY -> chapterStack.lastOrNull()?.currentDisplay = ChapterDisplayDraft()
             else -> super.startMasterElement(id, contentPosition, contentSize)
@@ -424,8 +416,19 @@ internal class TrackFlagsMatroskaExtractor(
     override fun binaryElement(id: Int, contentSize: Int, input: ExtractorInput) {
         when (id) {
             ID_CUES -> {
-                val contentPos = input.position
-                val bytes = if (contentSize > 0) ByteArray(contentSize).also { input.readFully(it, 0, contentSize) } else ByteArray(0)
+                val bytes = if (bulkCuesBuffer != null && bulkCuesBuffer!!.size == contentSize && input.position == bulkCuesStartPos + bulkCuesFilled) {
+                    bulkCuesBuffer!!
+                } else {
+                    clearBulkCuesBuffer()
+                    ByteArray(contentSize).also { bulkCuesBuffer = it; bulkCuesStartPos = input.position; bulkCuesFilled = 0 }
+                }
+                while (bulkCuesFilled < contentSize) {
+                    val read = input.read(bytes, bulkCuesFilled, contentSize - bulkCuesFilled)
+                    if (read == C.RESULT_END_OF_INPUT) throw java.io.EOFException()
+                    bulkCuesFilled += read
+                }
+                val contentPos = bulkCuesStartPos
+                clearBulkCuesBuffer()
                 cuesHeaderSniffer?.onBulkCuesConsumed()
                 pendingBulkSeekMap = if (segmentContentPosition >= 0L && timecodeScale != C.TIME_UNSET) {
                     buildBulkMkvSeekMap(bytes, segmentContentPosition, segmentContentSize, timecodeScale, durationUs, primarySeekTrackNumber)
@@ -598,6 +601,7 @@ internal class CuesHeaderSniffer {
         pendingBulkPos = -1L; pendingBulkSize = -1
     }
 
+    fun currentPosition(): Long = activeInput?.position ?: -1L
     fun onBulkCuesConsumed() { pendingBulkPos = -1L; pendingBulkSize = -1; clearRing() }
 
     fun wrap(input: ExtractorInput): ExtractorInput {

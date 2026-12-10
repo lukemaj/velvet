@@ -516,4 +516,108 @@ class MkvRetryTest {
             transferred < 25_000L,
         )
     }
+
+    @Test
+    fun repeatedMidCuesDisconnectsResumeAndBufferPlayback() {
+        val base = javaClass.getResourceAsStream("/media/av-16x16-120s.mkv")!!.readBytes()
+        val cuesOffset = 131_544
+        val origCuesPayload = base.copyOfRange(cuesOffset + 6, base.size)
+        // Build a ~480 KB Cues payload from real CuePoints (original CuePoints repeated in small
+        // blocks so both stock Media3 and Velvet parse element-by-element / bulk across >480 KB).
+        val largeCuesBody = java.io.ByteArrayOutputStream(500_000).apply {
+            repeat(410) { write(origCuesPayload) }
+        }.toByteArray()
+        val cuesSize = largeCuesBody.size
+        val cuesHeader = byteArrayOf(
+            0x1C, 0x53, 0xBB.toByte(), 0x6B,
+            ((cuesSize ushr 16) or 0x20).toByte(),
+            ((cuesSize ushr 8) and 0xFF).toByte(),
+            (cuesSize and 0xFF).toByte(),
+        )
+        mkv = ByteArray(cuesOffset + cuesHeader.size + cuesSize).apply {
+            System.arraycopy(base, 0, this, 0, cuesOffset)
+            System.arraycopy(cuesHeader, 0, this, cuesOffset, cuesHeader.size)
+            System.arraycopy(largeCuesBody, 0, this, cuesOffset + cuesHeader.size, cuesSize)
+            // Update 8-byte Segment VINT size at bytes 44..51 (segment content starts at byte 52).
+            val segContentSize = (size - 52L) or (1L shl 56)
+            for (i in 0 until 8) this[44 + i] = ((segContentSize ushr (56 - i * 8)) and 0xFFL).toByte()
+        }
+
+        // Cap every Cues connection to 180 KB then drop the socket mid-body, forcing 2 consecutive
+        // mid-Cues disconnects across the ~480 KB payload (3 total Cues connections).
+        val maxCuesBytesPerConnection = 180_000
+        val loadErrors = java.util.Collections.synchronizedList(mutableListOf<java.io.IOException>())
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")?.removePrefix("bytes=")?.split("-")
+                val from = range?.getOrNull(0)?.toLongOrNull() ?: 0L
+                requests += from
+                val to = range?.getOrNull(1)?.toLongOrNull() ?: (mkv.size - 1L)
+                val fullLen = (to - from + 1).toInt()
+                if (from >= cuesOffset.toLong() && fullLen > maxCuesBytesPerConnection) {
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader("Content-Range", "bytes $from-$to/${mkv.size}")
+                        .setBody(Buffer().write(mkv, from.toInt(), maxCuesBytesPerConnection))
+                        .setHeader("Content-Length", fullLen.toString())
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                }
+                return MockResponse().setResponseCode(if (range != null) 206 else 200)
+                    .apply { if (range != null) setHeader("Content-Range", "bytes $from-$to/${mkv.size}") }
+                    .setBody(Buffer().write(mkv, from.toInt(), fullLen))
+            }
+        }
+
+        var error: PlaybackException? = null
+        controller.start(
+            PlaybackRequest(
+                "mkv",
+                "mkv",
+                StreamSource.DirectHttp(server.url("/clip.mkv").toString()),
+                resumeFromSaved = false,
+                telemetryEnabled = false,
+            ),
+        )
+        val exo = controller.playerForTest!!
+        exo.addListener(object : Player.Listener {
+            override fun onPlayerError(e: PlaybackException) {
+                error = e
+            }
+        })
+        exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                loadError: java.io.IOException,
+                wasCanceled: Boolean,
+            ) {
+                loadErrors += loadError
+            }
+        })
+        shadowOf(Looper.getMainLooper()).idle()
+        waitFor(deadlineMs = 20_000L) {
+            error != null || (
+                exo.duration > 0L &&
+                    exo.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+                    exo.bufferedPosition >= 115_000L
+                )
+        }
+
+        assertNull("playback must start and buffer across repeated mid-Cues disconnects (requests=$requests):\n" + describe(error), error)
+        assertTrue("video track selected", exo.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
+        assertTrue("buffered full 120s clip (was ${exo.bufferedPosition} ms)", exo.bufferedPosition >= 115_000L)
+        val cuesRequests = requests.filter { it >= cuesOffset.toLong() }
+        assertTrue("expected >= 3 Cues requests across 2 disconnects, got $cuesRequests", cuesRequests.size >= 3)
+        for (i in 1 until cuesRequests.size) {
+            assertTrue(
+                "each retry must resume past the previous offset (got $cuesRequests)",
+                cuesRequests[i] > cuesRequests[i - 1],
+            )
+        }
+        assertTrue(
+            "expected >= 2 HTTP read IOExceptions during Cues, got ${loadErrors.size}",
+            loadErrors.count { it is HttpDataSource.HttpDataSourceException && it.type == HttpDataSource.HttpDataSourceException.TYPE_READ } >= 2,
+        )
+    }
 }
