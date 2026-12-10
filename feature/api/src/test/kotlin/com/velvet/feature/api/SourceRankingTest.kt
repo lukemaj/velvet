@@ -679,4 +679,35 @@ class SourceRankingTest {
         assertEquals(emptySet<String>(), parseSourceLanguages("Audio: JA.Soft.SoftSub"))
         assertEquals(emptySet<String>(), parseSourceLanguages("Audio: \uD83C\uDDEF\uD83C\uDDF5.Hard.HardSub"))
     }
+
+    @Test
+    fun fullwidthDigitsPreserveWordBoundariesForSubtitlesAndAudioTags() {
+        val rusSub2 = parseSourceLanguages("2160p RUS SUB\uFF12")
+        assertEquals(emptySet<String>(), rusSub2)
+        val ruFlag1080 = parseSourceLanguages("1080p \uD83C\uDDF7\uD83C\uDDFA")
+        assertEquals(setOf("ru"), ruFlag1080)
+        assertEquals(
+            1,
+            chooseSource(
+                listOf(
+                    SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = rusSub2),
+                    SourceOption("s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon", languages = ruFlag1080),
+                ),
+                remembered = null, runtimeMs = 0L, originalLanguage = "ru",
+            ),
+        )
+
+        val rus51 = parseSourceLanguages("1080p RUS\uFF15.\uFF11")
+        assertEquals(setOf("ru"), rus51)
+        assertEquals(
+            1,
+            chooseSource(
+                listOf(
+                    SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = emptySet()),
+                    SourceOption("s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon", languages = rus51),
+                ),
+                remembered = null, runtimeMs = 0L, originalLanguage = "ru",
+            ),
+        )
+    }
 }
