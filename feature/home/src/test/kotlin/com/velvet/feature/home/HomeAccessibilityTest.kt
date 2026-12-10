@@ -410,7 +410,7 @@ class HomeAccessibilityTest {
             },
             search = object : SearchRepository {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
             },
         )
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -489,7 +489,7 @@ class HomeAccessibilityTest {
         }
         val searchRepo = object : SearchRepository {
             override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-            override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+            override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
         }
         return VelvetData(homeRepo, watchState, titlesRepo, searchRepo)
     }

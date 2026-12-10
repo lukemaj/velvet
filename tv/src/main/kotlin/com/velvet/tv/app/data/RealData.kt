@@ -522,11 +522,20 @@ class RealData(
             return SearchResults("", items.take(4), items.drop(4).take(16))
         }
 
-        override suspend fun search(query: String): SearchResults {
+        override fun search(query: String): Flow<SearchResults> = flow {
             val startedIn = epoch
-            val found = withContext(io) { runCatching { client.search.search(query).items }.getOrNull().orEmpty() }.map { seen(it, startedIn) }.uniqueTitles()
-            return SearchResults(query, found.take(4), found.drop(4).take(24))
-        }
+            val priors = withTimeoutOrNull(SEARCH_PRIORS_WAIT_MS) { client.library.observeLibrary().first() }.orEmpty()
+                .filter { it.isInLibrary || it.isInContinueWatching }.mapTo(HashSet()) { ContentKey.of(it.type, it.id).titleId }
+            val found = ArrayList<Title>()
+            var answered = false
+            client.search.observeSearch(query).catch { }.collect { batch ->
+                found += batch.map { seen(it, startedIn) }
+                val ranked = rankSearch(query, found.uniqueTitles(), priors)
+                answered = true
+                emit(SearchResults(query, ranked.take(4), ranked.drop(4).take(24)))
+            }
+            if (!answered) emit(SearchResults(query, emptyList(), emptyList()))
+        }.flowOn(io)
     }
 
     suspend fun episodeFor(titleId: String, videoId: String): EpisodeRef? =
@@ -686,6 +695,7 @@ class RealData(
         const val SETTLE_ATTEMPTS = 3; const val SETTLE_RETRY_MS = 500L; const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
+        const val SEARCH_PRIORS_WAIT_MS = 500L
         const val TYPE_CONFLICT = "This title conflicts with another one in your library"
         const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
     }

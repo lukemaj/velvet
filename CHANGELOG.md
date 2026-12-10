@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.0] - 2026-12-10
+
+### Added
+
+- Search uses the TV's own keyboard with title suggestions, shows each addon's results as they arrive, ranks name matches and your library first, and voice search shows what it hears and picks the hypothesis that names a real title
+
 ## [0.4.16] - 2026-12-10
 
 ### Changed

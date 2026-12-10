@@ -317,6 +317,34 @@ class StremioAddonClientTest {
     }
 
     @Test
+    fun searchCatalogsIncrementalEmitsFastAddonBeforeSlowAddonAnswers() = kotlinx.coroutines.runBlocking {
+        fastServer.enqueue(MockResponse().setBody("""{"metas":[{"id":"tt0001","type":"movie","name":"Orbit"}]}"""))
+        slowServer.enqueue(
+            MockResponse()
+                .setBodyDelay(5_000, TimeUnit.MILLISECONDS)
+                .setBody("""{"metas":[{"id":"tt0002","type":"movie","name":"Orbit Two"}]}"""),
+        )
+        val fast = searchAddon("fast.search", fastServer.url("/manifest.json").toString())
+        val slow = searchAddon("slow.search", slowServer.url("/manifest.json").toString())
+
+        val collected = mutableListOf<String>()
+        kotlinx.coroutines.withTimeoutOrNull(1_000L) {
+            client.searchCatalogsIncremental(listOf(slow, fast), "Orbit", perAddonTimeoutMs = 5_000L).collect { batch -> collected += batch.map { it.id } }
+        }
+        assertEquals(listOf("tt0001"), collected)
+        assertEquals("/catalog/movie/top/search=Orbit.json", fastServer.takeRequest().path)
+    }
+
+    private fun searchAddon(id: String, url: String) = AddonDescriptor(
+        transportUrl = url,
+        manifest = AddonManifest(
+            id = id, version = "1.0.0", name = id, types = listOf("movie"),
+            resources = listOf(ManifestResource("catalog")),
+            catalogs = listOf(ManifestCatalog(type = "movie", id = "top", extra = listOf(ManifestCatalogExtra("search")))),
+        ),
+    )
+
+    @Test
     fun parallelQueriesAskEachAddonInItsOwnSeriesOrShowWord() = runTest {
         fastServer.enqueue(
             MockResponse().setBody(

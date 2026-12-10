@@ -168,6 +168,33 @@ class StremioAddonClient(
         }
     }
 
+    /**
+     * Searches every catalog that supports search at once and emits each catalog's results as soon as
+     * it answers, so a slow or timed-out addon never holds back the others.
+     */
+    fun searchCatalogsIncremental(
+        addons: List<AddonDescriptor>,
+        query: String,
+        typeFilter: String? = null,
+        perAddonTimeoutMs: Long = defaultTimeoutMs,
+    ): Flow<List<MetaPreview>> = channelFlow {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@channelFlow
+        for (addon in addons) for (catalog in addon.manifest.catalogs) {
+            if (!catalog.supportsSearch() || (typeFilter != null && catalog.type != typeFilter)) continue
+            launch(Dispatchers.IO) {
+                val items = try {
+                    fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (items.isNotEmpty()) send(items)
+            }
+        }
+    }
+
     suspend fun searchCatalogsParallel(
         addons: List<AddonDescriptor>,
         query: String,

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -20,73 +21,88 @@ enum class VoiceRoute { InApp, SystemScreen, None }
 
 fun voiceRoute(context: Context): VoiceRoute = when {
     SpeechRecognizer.isRecognitionAvailable(context) -> VoiceRoute.InApp
-    recognizeIntent().resolveActivity(context.packageManager) != null -> VoiceRoute.SystemScreen
+    recognizeIntent(emptyList()).resolveActivity(context.packageManager) != null -> VoiceRoute.SystemScreen
     else -> VoiceRoute.None
 }
 
-private fun recognizeIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+internal const val VOICE_HYPOTHESES = 5
+
+/** Asks for partial results and five hypotheses; on Android 13+ biases recognition towards the given titles. */
+private fun recognizeIntent(bias: List<String>) = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, VOICE_HYPOTHESES)
+    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+    .apply { if (Build.VERSION.SDK_INT >= 33 && bias.isNotEmpty()) putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(bias)) }
 
 @Composable
 fun VoiceBinding(state: SearchState) {
     val context = LocalContext.current
     val route = remember { voiceRoute(context) }
-    val canUseScreen = remember { recognizeIntent().resolveActivity(context.packageManager) != null }
-    val holder = remember { PendingResult() }
+    val canUseScreen = remember { recognizeIntent(emptyList()).resolveActivity(context.packageManager) != null }
+    val pending = remember { PendingVoice() }
     val screen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        holder.deliver(if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() else null)
+        val events = pending.take() ?: return@rememberLauncherForActivityResult
+        val heard = if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty() else emptyList()
+        if (heard.isEmpty()) events.nothing() else events.results(heard)
     }
     val recognizer = remember { InAppRecognizer(context) }
     val useScreen: () -> Unit = {
-        if (canUseScreen) runCatching { screen.launch(recognizeIntent()) }.onFailure { holder.callback = null; state.voiceUnavailable() }
-        else { holder.callback = null; state.voiceUnavailable() }
+        val bias = pending.bias
+        if (canUseScreen) runCatching { screen.launch(recognizeIntent(bias)) }.onFailure { pending.take(); state.voiceUnavailable() }
+        else { pending.take(); state.voiceUnavailable() }
     }
+    val inApp: () -> Unit = { pending.events?.let { recognizer.listen(it, pending.bias, useScreen) } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) recognizer.listen(holder::deliver, useScreen) else useScreen()
+        if (granted) inApp() else useScreen()
     }
     DisposableEffect(state) {
         state.micAvailability(route != VoiceRoute.None)
-        state.startVoice = { onResult ->
-            holder.callback = onResult
+        state.startVoice = { bias, events ->
+            pending.events = events; pending.bias = bias
             when (route) {
                 VoiceRoute.InApp -> if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-                    recognizer.listen(holder::deliver, useScreen) else permission.launch(Manifest.permission.RECORD_AUDIO)
+                    inApp() else permission.launch(Manifest.permission.RECORD_AUDIO)
                 VoiceRoute.SystemScreen -> useScreen()
-                VoiceRoute.None -> holder.deliver(null)
+                VoiceRoute.None -> pending.take()?.nothing()
             }
         }
-        state.cancelVoice = { recognizer.cancel(); holder.callback = null }
+        state.cancelVoice = { recognizer.cancel(); pending.take() }
         onDispose { state.startVoice = null; state.cancelVoice = null; recognizer.destroy() }
     }
 }
 
 fun heardNothing(error: Int): Boolean = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
 
-private class PendingResult {
-    var callback: ((String?) -> Unit)? = null
-    fun deliver(text: String?) { val cb = callback; callback = null; cb?.invoke(text) }
+private class PendingVoice {
+    var events: VoiceEvents? = null
+    var bias: List<String> = emptyList()
+    fun take(): VoiceEvents? = events.also { events = null }
 }
 
 private class InAppRecognizer(private val context: Context) {
     private var recognizer: SpeechRecognizer? = null
 
-    fun listen(onResult: (String?) -> Unit, onBroken: () -> Unit) {
+    fun listen(events: VoiceEvents, bias: List<String>, onBroken: () -> Unit) {
         cancel()
         val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return onBroken()
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
-            override fun onResults(results: Bundle?) = onResult(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull())
-            override fun onError(error: Int) = if (heardNothing(error)) onResult(null) else onBroken()
-            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onResults(results: Bundle?) {
+                val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                if (heard.isEmpty()) events.nothing() else events.results(heard)
+            }
+            override fun onError(error: Int) = if (heardNothing(error)) events.nothing() else onBroken()
+            override fun onReadyForSpeech(params: Bundle?) = events.ready()
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) = Unit
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
-            override fun onPartialResults(partialResults: Bundle?) = Unit
+            override fun onPartialResults(partialResults: Bundle?) {
+                partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let(events::partial)
+            }
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
-        runCatching { r.startListening(recognizeIntent()) }.onFailure { onBroken() }
+        runCatching { r.startListening(recognizeIntent(bias)) }.onFailure { onBroken() }
     }
 
     fun cancel() { recognizer?.let { runCatching { it.cancel(); it.destroy() } }; recognizer = null }
