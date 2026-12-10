@@ -647,6 +647,34 @@ class StremioAddonClientTest {
                 "Definitive 404 from secondary addon must report completedCleanly=true",
                 withTimeout(3_000L) { notFoundComplete.await() },
             )
+
+            // Both 200 {} and zero-byte 200 "" from secondary addon are Absent (not transient failures)
+            // and must report completedCleanly=true so Room does not repeat lookups on restart.
+            for ((caseId, body) in listOf("tt9999056" to "{}", "tt9999057" to "")) {
+                primary.enqueue(
+                    MockResponse()
+                        .setBody("""{"meta":{"id":"$caseId","type":"movie","name":"Primary Empty Check"}}"""),
+                )
+                secondary.enqueue(
+                    MockResponse()
+                        .setHeadersDelay(120L, TimeUnit.MILLISECONDS)
+                        .setBody(body),
+                )
+                val emptyComplete = CompletableDeferred<Boolean>()
+                client.fetchMetaParallel(
+                    addons = listOf(primaryAddon, secondaryAddon),
+                    type = "movie",
+                    id = caseId,
+                    perAddonTimeoutMs = 1_000L,
+                    lateScope = this,
+                    onLateMeta = {},
+                    onLateComplete = { emptyComplete.complete(it) },
+                )
+                assertTrue(
+                    "HTTP 200 with body='$body' from secondary addon must report completedCleanly=true",
+                    withTimeout(3_000L) { emptyComplete.await() },
+                )
+            }
         } finally {
             primary.shutdown(); secondary.shutdown()
         }

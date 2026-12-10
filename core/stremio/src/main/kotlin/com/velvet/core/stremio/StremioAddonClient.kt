@@ -56,9 +56,12 @@ class StremioAddonClient(
         type: String,
         id: String,
         timeoutMs: Long = defaultTimeoutMs,
-    ): MetaItem? =
-        getJsonObject(buildResourceUrl(addon.baseUrl(), "meta", type, id, emptyMap()), timeoutMs)
+    ): MetaItem? {
+        val body = executeGet(buildResourceUrl(addon.baseUrl(), "meta", type, id, emptyMap()), timeoutMs)
+        if (body.isBlank()) return null
+        return json.parseObjectOrThrow(body) { StremioAddonException("invalid_json", cause = it) }
             .obj("meta")?.let(::parseMetaItem)
+    }
 
     suspend fun fetchStreams(
         addon: AddonDescriptor,
