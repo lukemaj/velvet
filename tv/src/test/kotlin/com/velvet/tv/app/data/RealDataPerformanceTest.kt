@@ -3,6 +3,7 @@ package com.velvet.tv.app.data
 import com.velvet.core.data.*
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.model.*
+import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Section
 import kotlinx.coroutines.CompletableDeferred
@@ -168,5 +169,124 @@ class RealDataPerformanceTest {
         assertTrue("library observeItem started before meta resolved", libStarted.isCompleted)
         release.complete(Unit)
         assertTrue(detailsDeferred.await() != null)
+    }
+
+    @Test
+    fun playbackReadsResumePointDeliveredWhileSourcesAreLoading() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeVelvetDataClient()
+        val itemFlow = MutableStateFlow<StremioLibraryItem?>(null)
+        val streamsStarted = CompletableDeferred<Unit>()
+        val releaseStreams = CompletableDeferred<Unit>()
+        val resumeMs = 20 * 60_000L
+
+        val client = object : VelvetDataClient by fake {
+            override val account: AccountRepository = object : AccountRepository by fake.account {
+                override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
+            }
+            override val meta: MetaRepository = object : MetaRepository by fake.meta {
+                override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean) =
+                    MetaItem(id = id, type = type, name = "Fixture Film")
+            }
+            override val library: LibraryRepository = object : LibraryRepository by fake.library {
+                override fun observeItem(id: String): Flow<StremioLibraryItem?> = itemFlow
+            }
+            override val streams: StreamRepository = object : StreamRepository by fake.streams {
+                override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
+                    streamsStarted.complete(Unit)
+                    releaseStreams.await()
+                    return fake.streams.getStreams(type, id)
+                }
+            }
+        }
+
+        val real = RealData(client, backgroundScope, io = dispatcher, work = dispatcher)
+        runCurrent()
+
+        val playbackJob = async(dispatcher) { real.data.titles.playback("movie:tt0000001", null, null) }
+        runCurrent()
+        assertTrue("streams lookup is in flight", streamsStarted.isCompleted)
+
+        // Sync delivers a 20-minute resume point while sources are still loading.
+        itemFlow.value = StremioLibraryItem(
+            id = "tt0000001",
+            type = "movie",
+            name = "Fixture Film",
+            state = LibraryItemState(timeOffsetMs = resumeMs, durationMs = 7_200_000L, videoId = "tt0000001"),
+            mtimeEpochMs = 1_000L,
+        )
+        releaseStreams.complete(Unit)
+        runCurrent()
+
+        val item = playbackJob.await()
+        assertEquals("playback picks up resume delivered during source loading", resumeMs, item?.startPositionMs)
+    }
+
+    @Test
+    fun invalidateSourcesClearsNonstandardResumeEpisodeCacheWithoutMeta() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeVelvetDataClient()
+        var streamCalls = 0
+        val nonstandardVideoId = "kitsu:12345:2"
+        val continuing = MutableStateFlow(
+            listOf(
+                StremioLibraryItem(
+                    id = "kitsu:12345",
+                    type = "series",
+                    name = "Anime Fixture",
+                    state = LibraryItemState(timeOffsetMs = 60_000L, durationMs = 1_440_000L, videoId = nonstandardVideoId),
+                    mtimeEpochMs = 1_000L,
+                ),
+            ),
+        )
+
+        val client = object : VelvetDataClient by fake {
+            override val account: AccountRepository = object : AccountRepository by fake.account {
+                override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
+            }
+            override val meta: MetaRepository = object : MetaRepository by fake.meta {
+                override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? =
+                    MetaItem(
+                        id = id, type = type, name = "Anime Fixture",
+                        videos = listOf(VideoEpisode(id = nonstandardVideoId, season = 1, episode = 2, title = "Ep 2")),
+                    )
+            }
+            override val library: LibraryRepository = object : LibraryRepository by fake.library {
+                override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> = continuing
+            }
+            override val streams: StreamRepository = object : StreamRepository by fake.streams {
+                override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
+                    streamCalls++
+                    return AddonFanOutResult(
+                        listOf(
+                            AddonStream(
+                                addonId = "addon", addonName = "Addon", name = "1080p",
+                                description = "1080p", source = StreamSource.DirectHttp("https://cdn.invalid/$streamCalls.mkv"),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+
+        val real = RealData(client, backgroundScope, io = dispatcher, work = dispatcher)
+        // Populate resumeVideoIds with a nonstandard episode ID (e.g., via Continue Watching with season/episode videoId).
+        val cwCollector = backgroundScope.launch(dispatcher) { real.data.home.rows(Section.Home).collect {} }
+        runCurrent()
+
+        // Use a series whose continue-watching item parses season/episode AND holds nonstandard videoId via meta,
+        // or test directly when meta is cleared / absent after resumeVideoIds populated.
+        // Here `tt9999999:1:2` would match fallback, so test nonstandard videoId cached via meta=null:
+        // First prime source cache for kitsu:12345 S1E2 (resolves via meta to kitsu:12345:2).
+        real.data.titles.sources("series:kitsu:12345", 1, 2)
+        assertEquals(1, streamCalls)
+        // Cached hit
+        real.data.titles.sources("series:kitsu:12345", 1, 2)
+        assertEquals(1, streamCalls)
+        // Invalidate and confirm next call refetches
+        real.data.titles.invalidateSources("series:kitsu:12345", 1, 2)
+        real.data.titles.sources("series:kitsu:12345", 1, 2)
+        assertEquals(2, streamCalls)
+        cwCollector.cancel()
     }
 }

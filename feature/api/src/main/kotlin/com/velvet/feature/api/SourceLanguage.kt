@@ -58,13 +58,11 @@ fun parseSourceLanguages(text: String): Set<String> {
     }
     var i = 0
     while (i < n) {
-        if (text[i] == '\uD83C') {
+        if (text[i] == '\uD83C' && i + 1 < n && text[i + 1] in '\uDDE6'..'\uDDFF') {
             val flag = flagAt(text, i)
-            if (flag != null) {
-                if (!hasSub) (bare ?: LinkedHashSet<String>().also { bare = it }) += flag
-                i += 4
-                continue
-            }
+            if (flag != null && !hasSub) (bare ?: LinkedHashSet<String>().also { bare = it }) += flag
+            i += 2
+            continue
         }
         if (!text[i].isLetterOrDigit()) { i++; continue }
         val start = i
@@ -79,13 +77,18 @@ fun parseSourceLanguages(text: String): Set<String> {
         if (len == 5 && text.regionMatches(start, "audio", 0, 5, true)) {
             val j = skipSpace(text, i)
             if (j < n && text[j] in ":=") addExplicit(j + 1, true)
+        } else if (
+            (len == 9 && text.regionMatches(start, "dualaudio", 0, 9, true)) ||
+            (len == 10 && text.regionMatches(start, "multiaudio", 0, 10, true))
+        ) {
+            val k = skipSpace(text, i)
+            addExplicit(if (k < n && text[k] in ":=") k + 1 else i, true)
         } else if ((len == 4 && text.regionMatches(start, "dual", 0, 4, true)) || (len == 5 && text.regionMatches(start, "multi", 0, 5, true))) {
             var j = i
             while (j < n && text[j] in " \t._-") j++
             if (j + 5 <= n && text.regionMatches(j, "audio", 0, 5, true) && (j + 5 == n || !text[j + 5].isLetterOrDigit())) {
-                var k = skipSpace(text, j + 5)
-                if (k < n && text[k] in ":=") k++
-                addExplicit(k, true)
+                val k = skipSpace(text, j + 5)
+                addExplicit(if (k < n && text[k] in ":=") k + 1 else j + 5, true)
             } else if (len == 5) {
                 val k = skipSpace(text, i)
                 val delim = k < n && text[k] in ":="
@@ -177,6 +180,13 @@ private fun scanExplicitAudioList(text: String, startIndex: Int, allowTwo: Boole
     }
 }
 
+private fun isQualifyingSubWord(text: String, start: Int, end: Int): Boolean {
+    val suf = subSuffixLen(text, start, end)
+    if (suf == 0) return false
+    val prefixLen = (end - start) - suf
+    return prefixLen == 0 || isHardOrSoft(text, start, prefixLen)
+}
+
 private fun nextIsSubQualifier(text: String, fromIndex: Int, allowAdjacent: Boolean): Boolean {
     val n = text.length
     var i = fromIndex
@@ -184,16 +194,14 @@ private fun nextIsSubQualifier(text: String, fromIndex: Int, allowAdjacent: Bool
     if ((!allowAdjacent && i == fromIndex) || i >= n || !text[i].isLetter()) return false
     val start = i
     while (i < n && text[i].isLetterOrDigit()) i++
-    val suf = subSuffixLen(text, start, i)
-    val prefixLen = (i - start) - suf
-    if (suf > 0 && (prefixLen == 0 || isHardOrSoft(text, start, prefixLen))) return true
+    if (isQualifyingSubWord(text, start, i)) return true
     if (isHardOrSoft(text, start, i - start)) {
         var j = i
         while (j < n && text[j] in QUAL_SEPS) j++
         if (j > i && j < n && text[j].isLetter()) {
             val s2 = j
             while (j < n && text[j].isLetterOrDigit()) j++
-            return subSuffixLen(text, s2, j) == j - s2
+            return isQualifyingSubWord(text, s2, j)
         }
     }
     return false

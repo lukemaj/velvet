@@ -454,4 +454,25 @@ class AccountStorageTest {
             dataDb.close()
         }
     }
+
+    @Test
+    fun wipeLocalDataStillClearsWatchNextWhenResumeDatabaseFails() = runTest {
+        val brokenDb = Room.inMemoryDatabaseBuilder(context, VelvetDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val brokenResume = ResumeStorage(brokenDb)
+            val picks = StoredSourcePicks(context, open = { true }, session = { 1 })
+            val tables = ResumeTables(brokenResume.rows, open = { true }, session = { 1 })
+            publisher.sync(listOf(card("movie:prev-viewer")))
+            assertEquals(1, launcher.rows.size)
+
+            // Simulate resume database failure while launcher Watch Next is available.
+            brokenDb.openHelper.writableDatabase.execSQL("DROP TABLE playback_resume")
+            val wiped = wipeLocalData(picks, tables, brokenResume, publisher)
+
+            assertFalse("failed resume wipe keeps wipe pending", wiped)
+            assertTrue("Watch Next cards must still be cleared when resume DB fails", launcher.rows.isEmpty())
+        } finally {
+            brokenDb.close()
+        }
+    }
 }

@@ -386,12 +386,14 @@ class RealData(
         return item.takeIf { it.isRowOf(key) && accountKnown && startedIn == epoch }
     }
 
-    private suspend fun resolveVideoId(key: ContentKey, season: Int?, episode: Int?): String {
+    private fun cachedVideoId(key: ContentKey, season: Int?, episode: Int?): String? {
         if (season == null || episode == null) return key.id
         metas[key.titleId]?.let { return videoIdOf(it, key, season, episode) }
-        resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.let { return it.second }
-        return videoIdOf(meta(key), key, season, episode)
+        return resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.second
     }
+
+    private suspend fun resolveVideoId(key: ContentKey, season: Int?, episode: Int?): String =
+        cachedVideoId(key, season, episode) ?: videoIdOf(meta(key), key, season, episode)
 
     private suspend inline fun <T> safeCall(block: () -> T): T? = try { block() } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
 
@@ -461,6 +463,10 @@ class RealData(
         override fun invalidateSources(titleId: String, season: Int?, episode: Int?) {
             val key = ContentKey.parse(titleId) ?: return
             sourceCache.remove("${key.type}|${videoIdOf(metas[key.titleId], key, season, episode)}")
+            if (season != null && episode != null) {
+                resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.let { sourceCache.remove("${key.type}|${it.second}") }
+                sourceCache.remove("${key.type}|${key.id}:$season:$episode")
+            }
         }
 
         override suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
@@ -471,10 +477,7 @@ class RealData(
 
         override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? {
             val key = ContentKey.parse(titleId) ?: return null
-            val (meta, item) = coroutineScope {
-                val m = async { meta(key) }; val l = async { libraryItem(key) }
-                m.await() to l.await()
-            }
+            val meta = meta(key)
             val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val videoId = videoIdOf(meta, key, season, episode)
             val startedIn = epoch
@@ -494,6 +497,7 @@ class RealData(
             }
             val latestLang = cachedOriginalLanguage(titleId) ?: baseTitle.originalLanguage
             val title = if (latestLang != baseTitle.originalLanguage) baseTitle.copy(originalLanguage = latestLang) else baseTitle
+            val item = libraryItem(key)
             val saved = item?.state?.takeIf { season == null || it.videoId == videoId }
             val ep = if (season != null && episode != null) episodesOf(meta?.videos.orEmpty(), season).firstOrNull { it.number == episode } else null
             val kitsu = kitsuEpisodeOf(videoId, key.id, episode)

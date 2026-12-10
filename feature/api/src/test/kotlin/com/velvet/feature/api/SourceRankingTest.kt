@@ -635,4 +635,35 @@ class SourceRankingTest {
             ),
         )
     }
+
+    @Test
+    fun joinedDualAudioAndMultiAudioHeadersKeepExplicitLanguageTagsAndBeatUnmarked4k() {
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("Movie.2024.1080p.DualAudio.EN.JA.mkv"))
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("Movie.2024.1080p.MultiAudio.EN.JA.1080p.Subs.mkv"))
+        assertEquals(setOf("en"), parseSourceLanguages("Movie.2024.1080p.MultiAudio.EN.JA.Subs.mkv"))
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("DualAudio: EN, JA | HardSub"))
+        assertEquals(setOf("fr", "en"), parseSourceLanguages("MultiAudio=FR/EN"))
+
+        val unmarked4k = SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = emptySet())
+        val dualAudio1080 = SourceOption(
+            "s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon",
+            languages = parseSourceLanguages("Film.1080p.DualAudio.EN.JA.mkv"),
+        )
+        assertEquals(1, chooseSource(listOf(unmarked4k, dualAudio1080), remembered = null, runtimeMs = 0L, originalLanguage = "ja"))
+    }
+
+    @Test
+    fun adjacentFlagsAfterUnmappedFlagRetainMappedFlagMatch() {
+        val caRu = parseSourceLanguages("\uD83C\uDDE8\uD83C\uDDE6\uD83C\uDDF7\uD83C\uDDFA") // 🇨🇦🇷🇺
+        assertEquals(setOf("ru", "es"), caRu)
+        val frUa = parseSourceLanguages("\uD83C\uDDEB\uD83C\uDDF7\uD83C\uDDFA\uD83C\uDDE6") // 🇫🇷🇺🇦
+        assertEquals(setOf("fr", "ru", "uk"), frUa)
+    }
+
+    @Test
+    fun doubledSubtitleQualifiersRejectPrecedingLanguageInExplicitAudioLists() {
+        assertEquals(emptySet<String>(), parseSourceLanguages("Audio: EN.Hard.HardSub"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Audio: JA.Soft.SoftSub"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Audio: \uD83C\uDDEF\uD83C\uDDF5.Hard.HardSub"))
+    }
 }

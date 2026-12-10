@@ -96,11 +96,12 @@ suspend fun wipeLocalData(
         fallback != null -> runCatching { fallback() }.isSuccess
         else -> true
     }
-    return picks.clear() &&
-        runCatching { tables.wipe { resume.deleteAll() } }.isSuccess &&
-        watchNext.clear() &&
-        wipeOptional(trackMemoryWipe, trackMemory?.let { { it.clear() } }) &&
-        wipeOptional(subtitleOffsetWipe, subtitleOffsets?.let { { it.clear() } })
+    val picksGone = picks.clear()
+    val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
+    val cardsGone = watchNext.clear()
+    val memoryGone = wipeOptional(trackMemoryWipe, trackMemory?.let { { it.clear() } })
+    val offsetsGone = wipeOptional(subtitleOffsetWipe, subtitleOffsets?.let { { it.clear() } })
+    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone
 }
 
 /** Serializes session-bound reads/writes against [wipe], dropping stale ops after sign-out or switch. */
