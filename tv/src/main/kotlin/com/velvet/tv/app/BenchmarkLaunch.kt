@@ -104,7 +104,7 @@ data class BenchmarkLaunch(
         }
         val emptySearch = object : SearchRepository {
             override suspend fun trending(): SearchResults = SearchResults("", emptyList(), emptyList())
-            override suspend fun search(query: String): SearchResults = SearchResults(query, emptyList(), emptyList())
+            override fun search(query: String): Flow<SearchResults> = emptyFlow()
         }
         return VelvetData(
             home = emptyHome,

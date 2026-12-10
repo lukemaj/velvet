@@ -248,6 +248,16 @@ class BenchScriptSafetyTest {
                     echo "- STREAM_MUSIC:"
                     echo "   Muted: true"
                     ;;
+                  muted_large_dump)
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: true"
+                    echo "- STREAM_RING:"
+                    # Emit >256 KiB of trailing dumpsys audio output to catch early-exit SIGPIPE under pipefail.
+                    python3 -c 'print(("   padding_line_0123456789abcdef0123456789abcdef0123456789abcdef\n") * 4500, end="")'
+                    ;;
+                  adb_error)
+                    exit 1
+                    ;;
                   unmuted_then_muted)
                     echo "- STREAM_MUSIC:"
                     if [[ -f "${'$'}TEST_TMP/mute_toggled" ]]; then
@@ -659,5 +669,40 @@ class BenchScriptSafetyTest {
         assertTrue(muteUnreadableOut, muteUnreadableOut.contains("mute state unreadable"))
         assertFalse("unreadable mute state must not toggle KEYCODE_VOLUME_MUTE", File(muteUnreadableTmp, "mute_toggled").exists())
         assertFalse("unreadable mute state must not launch playback", File(muteUnreadableTmp, "launched").exists())
+
+        // Large (>256 KiB) dumpsys audio output after STREAM_MUSIC must not fail with SIGPIPE (141) under pipefail.
+        val outDirLargeAudio = Files.createTempDirectory("velvet-out-large-audio").toFile().apply { deleteOnExit() }
+        val (largeAudioCode, largeAudioOut, largeAudioTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "muted_large_dump"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirLargeAudio.path,
+            ),
+        )
+        assertEquals(largeAudioOut, 0, largeAudioCode)
+        assertTrue("large dumpsys audio with Muted: true must launch playback", File(largeAudioTmp, "launched").isFile)
+        assertFalse("already-muted TV must not toggle mute", File(largeAudioTmp, "mute_toggled").exists())
+
+        // Failing adb during dumpsys audio must reach the explicit unreadable error without launching or toggling mute.
+        val (adbAudioErrCode, adbAudioErrOut, adbAudioErrTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, audioMuteBehavior = "adb_error"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+            ),
+        )
+        assertNotEquals("failed adb dumpsys audio must refuse playback", 0, adbAudioErrCode)
+        assertTrue(adbAudioErrOut, adbAudioErrOut.contains("mute state unreadable"))
+        assertFalse("failed adb dumpsys audio must not toggle mute", File(adbAudioErrTmp, "mute_toggled").exists())
+        assertFalse("failed adb dumpsys audio must not launch playback", File(adbAudioErrTmp, "launched").exists())
     }
 }

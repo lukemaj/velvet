@@ -10,8 +10,8 @@ object TelemetryRedactor {
     private val URL_REGEX = Regex("""(?i)\b(?:https?|udp|ws|wss)://[^\s"'<>]+""")
     private val MAGNET_REGEX = Regex("""(?i)\bmagnet:\?[^\s"'<>]+""")
     private val TRACKER_OR_DHT_REGEX = Regex("""(?i)\b(?:tracker|dht):[^\s"'<>,]+""")
-    private val IPV4_REGEX = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b""")
-    private val HEX_HASH_REGEX = Regex("""(?i)\b[0-9a-f]{40}\b""")
+    private val IPV4_REGEX = Regex("""(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![0-9])""")
+    private val HEX_HASH_REGEX = Regex("""(?i)(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])""")
     private val SAFE_FIXTURE_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,64}$""")
 
     private val SENSITIVE_HEADER_NAMES = setOf(

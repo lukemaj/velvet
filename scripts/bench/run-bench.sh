@@ -59,17 +59,20 @@ bench_owns_foreground() {
 }
 
 # Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable).
+# Consume the full dump in awk (no early exit) so adb/tr never hit SIGPIPE under pipefail on large dumps.
 music_muted_state() {
   adb -s "$TV_ADB" shell 'dumpsys audio' 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
-    /^- STREAM_MUSIC:/ { in_music=1; next }
-    in_music && /^- / { exit }
+    /^- STREAM_MUSIC:/ { if (!found) in_music=1; next }
+    in_music && /^- / { in_music=0; next }
     in_music && /^[[:space:]]*Muted:[[:space:]]*(true|false)[[:space:]]*$/ {
       sub(/^[[:space:]]*Muted:[[:space:]]*/, "")
       sub(/[[:space:]]*$/, "")
-      print
-      exit
+      val=$0
+      found=1
+      in_music=0
     }
-  '
+    END { if (found) print val }
+  ' || true
 }
 
 # Enforce AGENTS.md TV protocol: confirm STREAM_MUSIC is muted before playback, toggle only on confirmed false,
