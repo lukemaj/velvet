@@ -16,9 +16,9 @@ fun defaultSourceIndex(sources: List<SourceOption>, runtimeMs: Long, originalLan
 fun rankedSourceIndices(sources: List<SourceOption>, runtimeMs: Long, originalLanguage: String? = null): List<Int> =
     sources.indices.sortedWith(
         compareBy<Int>(
+            { sourceLanguageRank(sources[it], originalLanguage) },
             { if (sources[it].overBitrateCap(runtimeMs)) 0 else 1 },
             { if (sources[it].poorlySeeded) 0 else 1 },
-            { sourceLanguageRank(sources[it], originalLanguage) },
             { resolutionRank(sources[it].quality) },
             { dynamicRangeRank(sources[it].dynamicRange) },
             { audioRank(sources[it].audio) },
