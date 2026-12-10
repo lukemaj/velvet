@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.8] - 2026-12-10
+
+### Changed
+
+- Simplify core/data intent queue, parallelize cache reads, cache Keystore session reads, share OkHttp pool, and fast-cancel fetchMetaParallel (#21, #16, #17)
+
 ## [0.4.7] - 2026-12-10
 
 ### Changed
