@@ -60,16 +60,35 @@ class SearchRankingDataTest {
     }
 
     @Test
-    fun detailsFallsBackOnTheVersionOfATitleTheResultsShow() = runTest {
+    fun theCardAndItsDetailsShowTheSameVersionWhicheverCatalogAnsweredFirst() = runTest {
         val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
         f.noDetails = true
-        // The second installed catalog answers first; the first installed catalog's version wins in the end.
         f.searchSnapshots = listOf(
             listOf(MetaPreview("tt7200001", "movie", "Second Catalog Name")),
             listOf(MetaPreview("tt7200001", "movie", "First Catalog Name")),
         )
         val shown = f.real.data.search.search("name").last().top.single()
-        assertEquals("First Catalog Name", shown.name)
-        assertEquals("First Catalog Name", f.real.data.titles.details(shown.id)?.title?.name)
+        assertEquals(shown.name, f.real.data.titles.details(shown.id)?.title?.name)
+    }
+
+    @Test
+    fun aSeriesAndAShowWithOneIdShowOneVersionOnTheCardAndInDetails() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.noDetails = true
+        f.searchSnapshots = listOf(listOf(MetaPreview("tt7300001", "series", "Series Name"), MetaPreview("tt7300001", "show", "Show Name")))
+        val shown = f.real.data.search.search("name").last().let { it.top + it.more }.single()
+        assertEquals(shown.name, f.real.data.titles.details(shown.id)?.title?.name)
+    }
+
+    @Test
+    fun aLaterSearchNeverReplacesThePreviewAnEarlierCardOpens() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.noDetails = true
+        f.searchSnapshots = listOf(listOf(MetaPreview("tt7400001", "movie", "Name From Before")))
+        val first = f.real.data.search.search("name").last().top.single()
+        f.searchSnapshots = listOf(listOf(MetaPreview("tt7400001", "movie", "Another Catalog's Name")))
+        val again = f.real.data.search.search("name").last().top.single()
+        assertEquals("Name From Before", again.name)
+        assertEquals("Name From Before", f.real.data.titles.details(first.id)?.title?.name)
     }
 }

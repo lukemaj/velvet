@@ -41,16 +41,14 @@ class SearchVoiceTest {
     private var answers: (String) -> List<Pair<Long, List<Title>>> = { emptyList() }
     private val asked = mutableListOf<String>()
     private var libraryTitles = listOf(title("Mine"))
+    private val homeRows = MutableStateFlow<List<HomeRow>>((1..3).map { row -> HomeRow.Posters("row$row", "Row $row", (1..50).map { title("Home $row $it") }) })
     private val cancelled = mutableListOf<String>()
 
     private fun data() = VelvetData(
         home = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(emptyList())
             override fun rows(section: Section): Flow<List<HomeRow>> =
-                flowOf(
-                    if (section == Section.Library) listOf(HomeRow.Posters("lib", "Movies", libraryTitles))
-                    else (1..3).map { row -> HomeRow.Posters("row$row", "Row $row", (1..50).map { title("Home $row $it") }) },
-                )
+                if (section == Section.Library) flowOf(listOf(HomeRow.Posters("lib", "Movies", libraryTitles))) else homeRows
         },
         watchState = object : WatchStateRepository {
             override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
@@ -363,6 +361,33 @@ class SearchVoiceTest {
         state.typed("abc")
         state.typed("ab")
         advanceTimeBy(1_000L); runCurrent()
+        assertEquals("ab", state.results!!.query)
+        assertEquals(QUERY, state.focus.zoneId)
+    }
+
+    @Test
+    fun homeTitlesThatArriveBeforeTheMicPressAreInTheBias() = runTest {
+        homeRows.value = emptyList()
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        advanceTimeBy(120L)
+        homeRows.value = listOf(HomeRow.Posters("late", "Late", listOf(title("Arrived Late"))))
+        runCurrent()
+        state.pressMic()
+        assertTrue("Arrived Late" in rec.bias)
+    }
+
+    @Test
+    fun switchingToTheMicDropsAPendingKeyboardSubmit() = runTest {
+        answers = { q -> listOf(1_000L to listOf(title("$q hit"))) }
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.typed("ab")
+        state.keyboardSearch() // waits for "ab"
+        state.pressMic(); rec.events!!.ready()
+        rec.events!!.partial("a")
+        rec.events!!.results(listOf("ab"))
+        advanceTimeBy(5_000L); runCurrent()
         assertEquals("ab", state.results!!.query)
         assertEquals(QUERY, state.focus.zoneId)
     }

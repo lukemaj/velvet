@@ -170,9 +170,17 @@ class RealData(
     private fun seen(preview: MetaPreview, startedIn: Int): Title =
         preview.toTitle().also { commit(startedIn) { previews.putIfAbsent(it.id, preview) } }
 
-    /** Like [seen], but this preview is the one on screen now, so Details falls back on it rather than an earlier answer. */
-    private fun shown(preview: MetaPreview, startedIn: Int): Title =
-        preview.toTitle().also { commit(startedIn) { previews[it.id] = preview } }
+    /**
+     * A search result as the screens already know it: a preview cached earlier (from a row, an earlier search
+     * answer or a meta and ratings fetch) wins over this one, so the card shows what its Details falls back on
+     * and a search never replaces what another screen or a fetch stored.
+     */
+    private fun shown(preview: MetaPreview, startedIn: Int): Title {
+        val title = preview.toTitle()
+        return synchronized(caches) {
+            if (startedIn != epoch) title else previews.putIfAbsent(title.id, preview)?.toTitle() ?: title
+        }
+    }
 
     private fun previewFor(titleId: String): MetaPreview? =
         ContentKey.parse(titleId)?.let { k -> previews[k.titleId] ?: MetaPreview(id = k.id, type = k.type, name = "") }

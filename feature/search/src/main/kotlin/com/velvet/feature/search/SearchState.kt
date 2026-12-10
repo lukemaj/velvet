@@ -14,7 +14,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -29,7 +29,6 @@ internal const val MORE = "more"
 private const val SEARCH_DEBOUNCE_MS = 250L
 private const val SUGGESTION_COUNT = 5
 private const val VOICE_PICK_WAIT_MS = 2_000L
-private const val BIAS_WAIT_MS = 3_000L
 private const val BIAS_LIMIT = 100
 
 enum class VoicePhase { Idle, Starting, Listening }
@@ -207,20 +206,21 @@ class SearchState(
         else -> false
     }
 
+    /** Keeps [biasTitles] current while Search is open, so the mic uses the Home and library titles known when it is pressed. */
     private fun loadBias() {
         if (biasLoad != null) return
+        fun names(rows: List<HomeRow>) = rows.flatMap { row ->
+            when (row) {
+                is HomeRow.ContinueWatching -> row.items.map { it.title.name }
+                is HomeRow.Posters -> row.items.map { it.name }
+            }
+        }
         biasLoad = scope.launch {
-            biasTitles = withTimeoutOrNull(BIAS_WAIT_MS) {
-                suspend fun names(section: Section) = data.home.rows(section).first().flatMap { row ->
-                    when (row) {
-                        is HomeRow.ContinueWatching -> row.items.map { it.title.name }
-                        is HomeRow.Posters -> row.items.map { it.name }
-                    }
-                }
-                val library = names(Section.Library)
+            combine(data.home.rows(Section.Library), data.home.rows(Section.Home)) { library, home ->
+                val mine = names(library)
                 // Half the room for the library, the rest for Home, so neither can crowd the other out.
-                (library.take(BIAS_LIMIT / 2) + names(Section.Home) + library.drop(BIAS_LIMIT / 2)).distinct().take(BIAS_LIMIT)
-            }.orEmpty()
+                (mine.take(BIAS_LIMIT / 2) + names(home) + mine.drop(BIAS_LIMIT / 2)).distinct().take(BIAS_LIMIT)
+            }.collect { biasTitles = it }
         }
     }
 
@@ -229,6 +229,7 @@ class SearchState(
         if (listening) return
         closeKeyboard?.invoke()
         pickJob?.cancel()
+        submitted = null // the viewer moved on from the keyboard's Search key to the mic
         val session = ++voiceSession
         voice = VoicePhase.Starting
         heardSomething = false
