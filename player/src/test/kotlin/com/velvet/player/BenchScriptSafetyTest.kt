@@ -186,6 +186,21 @@ class BenchScriptSafetyTest {
         """.trimIndent()
         val (bgNumCode, bgNumOut, _) = runWithFakeAdb("check-tv-idle.sh", bgMediaPlayingNumeric)
         assertEquals(bgNumOut, 1, bgNumCode)
+
+        val mediaSessionReadFails = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*) exit 1 ;;
+            esac
+        """.trimIndent()
+        val (mediaErrCode, mediaErrOut, _) = runWithFakeAdb("check-tv-idle.sh", mediaSessionReadFails)
+        assertEquals(mediaErrOut, 1, mediaErrCode)
+        assertTrue(mediaErrOut, mediaErrOut.contains("Failed to read media_session"))
     }
 
     private fun runBenchStubAdb(
@@ -200,6 +215,7 @@ class BenchScriptSafetyTest {
         interferenceLogcatExitsEarly: Boolean = false,
         amStartFails: Boolean = false,
         audioMuteBehavior: String = "muted",
+        postLaunchFocusFailsAfterMatch: Boolean = false,
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -235,6 +251,9 @@ class BenchScriptSafetyTest {
                   echo "  mCurrentFocus=Window{3 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}"
                 elif [[ -f "${'$'}TEST_TMP/launched" ]]; then
                   echo "  mCurrentFocus=Window{2 u0 $postLaunchFocus}"
+                  if [[ "$postLaunchFocusFailsAfterMatch" == "true" ]]; then
+                    exit 1
+                  fi
                 else
                   echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/.MainActivity}"
                 fi
@@ -729,5 +748,51 @@ class BenchScriptSafetyTest {
             assertFalse("preflight failure ($partialBehavior) must clear stale PNG", File(outDirPreflightFail, "sample_f_post_window.png").exists())
             assertFalse("preflight failure ($partialBehavior) must clear stale log", File(outDirPreflightFail, "sample_f_velvet.log").exists())
         }
+
+        // Failed dumpsys window after printing matching BenchmarkActivity focus must fail closed in bench_owns_foreground
+        // (no screencap, no meminfo, no telemetry JSON, no force-stop, exit 4).
+        val outDirFocusFail = Files.createTempDirectory("velvet-out-focus-fail").toFile().apply { deleteOnExit() }
+        val (focusFailCode, focusFailOut, focusFailTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocusFailsAfterMatch = true),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirFocusFail.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertEquals(focusFailOut, 4, focusFailCode)
+        assertFalse("partial focus read error must not invoke screencap", File(focusFailTmp, "screencap_called.txt").exists())
+        assertFalse("partial focus read error must not sample meminfo", File(focusFailTmp, "meminfo_called.txt").exists())
+        assertFalse("partial focus read error must not write telemetry JSON", File(outDirFocusFail, "sample_f_telemetry.json").exists())
+        assertFalse("partial focus read error must not force-stop", File(focusFailTmp, "post_launch_force_stops.txt").exists())
+
+        // Invalid WINDOW_SEC must clear prior OUT_DIR artifacts for a valid FIXTURE_ID before exiting non-zero.
+        val outDirBadWin = Files.createTempDirectory("velvet-out-bad-win").toFile().apply { deleteOnExit() }
+        File(outDirBadWin, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
+        File(outDirBadWin, "sample_f_post_window.png").writeText("OLD_PNG")
+        File(outDirBadWin, "sample_f_velvet.log").writeText("OLD_LOG")
+        val (badWinCode, _, badWinTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = recordAdb,
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "bad_window",
+                "OUT_DIR" to outDirBadWin.path,
+            ),
+        )
+        assertNotEquals("invalid WINDOW_SEC must exit non-zero", 0, badWinCode)
+        assertFalse("invalid WINDOW_SEC must clear stale JSON", File(outDirBadWin, "sample_f_telemetry.json").exists())
+        assertFalse("invalid WINDOW_SEC must clear stale PNG", File(outDirBadWin, "sample_f_post_window.png").exists())
+        assertFalse("invalid WINDOW_SEC must clear stale log", File(outDirBadWin, "sample_f_velvet.log").exists())
+        assertFalse("invalid WINDOW_SEC must not invoke adb", File(badWinTmp, "adb_called.txt").exists())
     }
 }

@@ -12,10 +12,27 @@ fi
 
 adb connect "$TV_ADB" >/dev/null 2>&1 || true
 
-FOCUS_OUT="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"' 2>/dev/null || true)"
-POWER_OUT="$(adb -s "$TV_ADB" shell 'dumpsys power | grep -E "mWakefulness="' 2>/dev/null || true)"
-HDMI_OUT="$(adb -s "$TV_ADB" shell 'dumpsys hdmi_control | grep -E "mActiveSource:" | head -n 5' 2>/dev/null || true)"
-MEDIA_OUT="$(adb -s "$TV_ADB" shell 'dumpsys media_session | grep -E "package=|state=PlaybackState" | head -n 40' 2>/dev/null || true)"
+if ! RAW_WINDOW="$(adb -s "$TV_ADB" shell dumpsys window 2>/dev/null)"; then
+  echo "BUSY: Failed to read window focus state from TV." >&2
+  exit 1
+fi
+if ! RAW_POWER="$(adb -s "$TV_ADB" shell dumpsys power 2>/dev/null)"; then
+  echo "BUSY: Failed to read power wakefulness state from TV." >&2
+  exit 1
+fi
+if ! RAW_HDMI="$(adb -s "$TV_ADB" shell dumpsys hdmi_control 2>/dev/null)"; then
+  echo "BUSY: Failed to read HDMI-CEC state from TV." >&2
+  exit 1
+fi
+if ! RAW_MEDIA="$(adb -s "$TV_ADB" shell dumpsys media_session 2>/dev/null)"; then
+  echo "BUSY: Failed to read media_session state from TV." >&2
+  exit 1
+fi
+
+FOCUS_OUT="$(printf '%s\n' "$RAW_WINDOW" | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' || true)"
+POWER_OUT="$(printf '%s\n' "$RAW_POWER" | tr -d '\r' | grep -E 'mWakefulness=' || true)"
+HDMI_OUT="$(printf '%s\n' "$RAW_HDMI" | tr -d '\r' | grep -E 'mActiveSource:' || true)"
+MEDIA_OUT="$(printf '%s\n' "$RAW_MEDIA" | tr -d '\r' | grep -E 'package=|state=PlaybackState' || true)"
 
 WAKEFULNESS="$(echo "$POWER_OUT" | grep -oE 'mWakefulness=[A-Za-z]+' | head -n 1 || echo "mWakefulness=Unknown")"
 CURRENT_FOCUS="$(echo "$FOCUS_OUT" | grep 'mCurrentFocus=' | head -n 1 || true)"

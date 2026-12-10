@@ -51,10 +51,14 @@ shq() {
 }
 
 # For com.velvet.tv, confirm BenchmarkActivity still owns the foreground before touching display, memory, or process state.
+# Fail closed if adb fails even when partial mCurrentFocus output was printed.
 bench_owns_foreground() {
   [[ "$PKG" != "com.velvet.tv" ]] && return 0
-  local focus
-  focus="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus"' 2>/dev/null || true)"
+  local raw focus
+  if ! raw="$(adb -s "$TV_ADB" shell dumpsys window 2>/dev/null)"; then
+    return 1
+  fi
+  focus="$(printf '%s\n' "$raw" | tr -d '\r' | LC_ALL=C awk '/mCurrentFocus=/ { if (!found) { print; found=1 } }')"
   echo "$focus" | grep -qE 'com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
 }
 
@@ -118,21 +122,25 @@ if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
   exit 2
 fi
 
+# Invalidate any prior attempt's artifacts for this fixture immediately after FIXTURE_ID validation
+# so bad parameters, idle refusals, unreadable mute checks, or early ADB failures never leave stale evidence behind.
+if [[ -n "${OUT_DIR:-}" ]]; then
+  mkdir -p "$OUT_DIR"
+  rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png" "${OUT_DIR}/${FIXTURE_ID}_velvet.log"
+fi
+
 WINDOW_SEC="${WINDOW_SEC:-90}"
 TAIL_SEC="${TAIL_SEC:-10}"
+if [[ ! "$WINDOW_SEC" =~ ^[0-9]+$ || ! "$TAIL_SEC" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: WINDOW_SEC and TAIL_SEC must be non-negative integers." >&2
+  exit 2
+fi
 SUBTITLES_ENABLED="${SUBTITLES_ENABLED:-false}"
 WINDOW_AFTER_LAST_SEEK="${WINDOW_AFTER_LAST_SEEK:-false}"
 SELF_CHECK_INJECT_GAP_MS="${SELF_CHECK_INJECT_GAP_MS:-0}"
 TARGET_BUFFER_MB="${TARGET_BUFFER_MB:-0}"
 SHOW_HUD="${SHOW_HUD:-false}"
 TIMEOUT_SEC="$((WINDOW_SEC + TAIL_SEC + 180))"
-
-# Invalidate any prior attempt's artifacts for this fixture before preflight checks so an idle refusal,
-# unreadable mute check, or early ADB failure can never leave stale passing evidence behind.
-if [[ -n "${OUT_DIR:-}" ]]; then
-  mkdir -p "$OUT_DIR"
-  rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png" "${OUT_DIR}/${FIXTURE_ID}_velvet.log"
-fi
 
 "$SCRIPT_DIR/check-tv-idle.sh"
 
