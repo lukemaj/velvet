@@ -896,51 +896,71 @@ class BenchScriptSafetyTest {
         assertFalse("invalid WINDOW_SEC must clear stale log", File(outDirBadWin, "sample_f_velvet.log").exists())
         assertFalse("invalid WINDOW_SEC must not invoke adb", File(badWinTmp, "adb_called.txt").exists())
 
-        // Viewer opens ordinary Velvet during mute verification (between first idle check and initial force-stop):
-        // the recheck must refuse before force-stopping or launching playback.
-        val viewerDuringMute = """
-            if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
-            case "${'$'}1" in
-              connect) exit 0 ;;
-              shell)
-                shift
-                REMOTE_CMD="${'$'}*"
-                case "${'$'}REMOTE_CMD" in
-                  *"dumpsys window"*)
-                    if [[ -f "${'$'}TEST_TMP/viewer_opened_during_mute" ]]; then
-                      echo "  mCurrentFocus=Window{2 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}"
-                      echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/.app.MainActivity t9}"
-                    else
-                      echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
-                      echo "  mFocusedApp=ActivityRecord{1 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
-                    fi
-                    ;;
-                  *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
-                  *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
-                  *"dumpsys media_session"*) echo "" ;;
-                  *"dumpsys audio"*)
-                    touch "${'$'}TEST_TMP/viewer_opened_during_mute"
-                    echo "- STREAM_MUSIC:"
-                    echo "   Muted: true"
-                    ;;
-                  *"am force-stop"*|*"am start"*)
-                    echo "${'$'}REMOTE_CMD" >> "${'$'}TEST_TMP/mutations.txt"
+        // Viewer opens ordinary Velvet during mute verification (both Muted: true and Muted: false):
+        // the rechecks must refuse before sending KEYCODE_VOLUME_MUTE, am force-stop, or 'am' 'start'.
+        for (reportedMute in listOf("true", "false")) {
+            val viewerDuringMute = """
+                if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
+                case "${'$'}1" in
+                  connect) exit 0 ;;
+                  shell)
+                    shift
+                    REMOTE_CMD="${'$'}*"
+                    case "${'$'}REMOTE_CMD" in
+                      *"dumpsys window"*)
+                        if [[ -f "${'$'}TEST_TMP/viewer_opened_during_mute" ]]; then
+                          echo "  mCurrentFocus=Window{2 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}"
+                          echo "  mFocusedApp=ActivityRecord{2 u0 com.velvet.tv/.app.MainActivity t9}"
+                        else
+                          echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                          echo "  mFocusedApp=ActivityRecord{1 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                        fi
+                        ;;
+                      *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+                      *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+                      *"dumpsys media_session"*) echo "" ;;
+                      *"dumpsys audio"*)
+                        touch "${'$'}TEST_TMP/viewer_opened_during_mute"
+                        echo "- STREAM_MUSIC:"
+                        echo "   Muted: $reportedMute"
+                        ;;
+                      *"KEYCODE_VOLUME_MUTE"*|*"am force-stop"*|*"'am' 'start'"*|*"am start"*)
+                        echo "${'$'}REMOTE_CMD" >> "${'$'}TEST_TMP/mutations.txt"
+                        ;;
+                    esac
                     ;;
                 esac
-                ;;
-            esac
-        """.trimIndent()
-        val (preflightTakeoverCode, preflightTakeoverOut, preflightTakeoverTmp) = runWithFakeAdb(
+            """.trimIndent()
+            val (preflightTakeoverCode, preflightTakeoverOut, preflightTakeoverTmp) = runWithFakeAdb(
+                scriptName = "run-bench.sh",
+                fakeAdbScript = viewerDuringMute,
+                env = mapOf(
+                    "PKG" to "com.velvet.tv",
+                    "FIXTURE_ID" to "sample_f",
+                    "SOURCE_TYPE" to "direct_http",
+                    "STREAM_URL" to trickyUrl,
+                ),
+            )
+            assertEquals("Muted:$reportedMute -> $preflightTakeoverOut", 1, preflightTakeoverCode)
+            assertFalse(
+                "viewer opened during mute check (Muted:$reportedMute) must not be muted, force-stopped, or replaced",
+                File(preflightTakeoverTmp, "mutations.txt").exists(),
+            )
+        }
+
+        // SOURCE_TYPE=direct_http without STREAM_URL must fail with exit 2 even if stale INFO_HASH/SERVER_URL are exported.
+        val (mismatchSrcCode, mismatchSrcOut, mismatchSrcTmp) = runWithFakeAdb(
             scriptName = "run-bench.sh",
-            fakeAdbScript = viewerDuringMute,
+            fakeAdbScript = recordAdb,
             env = mapOf(
                 "PKG" to "com.velvet.tv",
                 "FIXTURE_ID" to "sample_f",
                 "SOURCE_TYPE" to "direct_http",
-                "STREAM_URL" to trickyUrl,
+                "SERVER_URL" to "http://192.0.2.10:11470",
+                "INFO_HASH" to "0123456789abcdef0123456789abcdef01234567",
             ),
         )
-        assertEquals(preflightTakeoverOut, 1, preflightTakeoverCode)
-        assertFalse("viewer opened during mute check must not be force-stopped or replaced", File(preflightTakeoverTmp, "mutations.txt").exists())
+        assertEquals(mismatchSrcOut, 2, mismatchSrcCode)
+        assertFalse("mismatched SOURCE_TYPE inputs must not invoke adb", File(mismatchSrcTmp, "adb_called.txt").exists())
     }
 }

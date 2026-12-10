@@ -190,11 +190,11 @@ data class BenchmarkLaunch(
                 null
             }
 
-            val sourceType = extras.getString(EXTRA_SOURCE_TYPE)?.lowercase()
+            val sourceType = extras.getString(EXTRA_SOURCE_TYPE)?.trim()?.lowercase()
             val infoHash = extras.getString(EXTRA_INFO_HASH)?.trim()
             val streamUrl = extras.getString(EXTRA_STREAM_URL)?.trim()
-            val source: StreamSource = when {
-                sourceType == "remote_torrent" || (!infoHash.isNullOrEmpty() && streamUrl.isNullOrEmpty()) -> {
+            val source: StreamSource = when (sourceType) {
+                "remote_torrent" -> {
                     if (infoHash.isNullOrEmpty() || serverConfig == null) return null
                     val fileIdx = extras.getInt(EXTRA_FILE_IDX, -1).takeIf { it >= 0 }
                     val sources = extras.getString(EXTRA_SOURCES).orEmpty()
@@ -206,7 +206,10 @@ data class BenchmarkLaunch(
                     val seriesInfo = if (season != null || episode != null) SeriesInfo(season, episode) else null
                     StreamSource.RemoteTorrent(infoHash = infoHash, fileIdx = fileIdx, sources = sources, seriesInfo = seriesInfo)
                 }
-                !streamUrl.isNullOrEmpty() -> runCatching { StreamSource.DirectHttp(url = streamUrl) }.getOrNull() ?: return null
+                "direct_http" -> {
+                    if (streamUrl.isNullOrEmpty()) return null
+                    runCatching { StreamSource.DirectHttp(url = streamUrl) }.getOrNull() ?: return null
+                }
                 else -> return null
             }
 

@@ -148,6 +148,17 @@ class BenchmarkLaunchTest {
     }
 
     @Test
+    fun parseRejectsDirectHttpWithoutStreamUrlEvenWhenTorrentExtrasArePresent() {
+        val intent = Intent().apply {
+            putExtra(BenchmarkLaunch.EXTRA_BENCH, true)
+            putExtra(BenchmarkLaunch.EXTRA_SOURCE_TYPE, "direct_http")
+            putExtra(BenchmarkLaunch.EXTRA_SERVER_URL, "http://192.0.2.10:11470")
+            putExtra(BenchmarkLaunch.EXTRA_INFO_HASH, "0123456789abcdef0123456789abcdef01234567")
+        }
+        assertNull(BenchmarkLaunch.parse(intent))
+    }
+
+    @Test
     fun benchmarkActivityManifestRequiresDumpPermissionAndExcludesRecents() {
         val info: ActivityInfo = context.packageManager.getActivityInfo(
             ComponentName(context, BenchmarkActivity::class.java),

@@ -103,6 +103,8 @@ ensure_tv_muted() {
     return 0
   fi
   if [[ "$state" == "false" ]]; then
+    # Re-verify TV is still idle right before sending KEYCODE_VOLUME_MUTE so a viewer is never muted.
+    "$SCRIPT_DIR/check-tv-idle.sh"
     adb -s "$TV_ADB" shell input keyevent KEYCODE_VOLUME_MUTE >/dev/null 2>&1 || true
     sleep 1
     state="$(music_muted_state)"
@@ -137,6 +139,25 @@ fi
 
 : "${TV_ADB:?TV_ADB is required}"
 : "${SOURCE_TYPE:?SOURCE_TYPE is required}"
+
+case "$SOURCE_TYPE" in
+  direct_http)
+    if [[ -z "${STREAM_URL:-}" ]]; then
+      echo "ERROR: STREAM_URL is required when SOURCE_TYPE=direct_http." >&2
+      exit 2
+    fi
+    ;;
+  remote_torrent)
+    if [[ -z "${INFO_HASH:-}" || -z "${SERVER_URL:-}" ]]; then
+      echo "ERROR: INFO_HASH and SERVER_URL are required when SOURCE_TYPE=remote_torrent." >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "ERROR: invalid SOURCE_TYPE (expected direct_http or remote_torrent)." >&2
+    exit 2
+    ;;
+esac
 
 WINDOW_SEC="${WINDOW_SEC:-90}"
 TAIL_SEC="${TAIL_SEC:-10}"
@@ -197,13 +218,15 @@ AM_ARGS=(am start -W -n "$ACTIVITY"
 )
 [[ "$PKG" == "com.velvet.tv" ]] && AM_ARGS+=(--ez velvet.bench true)
 
-[[ -n "${SERVER_URL:-}" ]] && AM_ARGS+=(--es server_url "$SERVER_URL")
-[[ -n "${INFO_HASH:-}" ]] && AM_ARGS+=(--es info_hash "$INFO_HASH")
-[[ -n "${FILE_IDX:-}" ]] && AM_ARGS+=(--ei file_idx "$FILE_IDX")
-[[ -n "${SOURCES:-}" ]] && AM_ARGS+=(--es sources "$SOURCES")
-[[ -n "${SEASON:-}" ]] && AM_ARGS+=(--ei season "$SEASON")
-[[ -n "${EPISODE:-}" ]] && AM_ARGS+=(--ei episode "$EPISODE")
-[[ -n "${STREAM_URL:-}" ]] && AM_ARGS+=(--es stream_url "$STREAM_URL")
+if [[ "$SOURCE_TYPE" == "remote_torrent" ]]; then
+  AM_ARGS+=(--es server_url "$SERVER_URL" --es info_hash "$INFO_HASH")
+  [[ -n "${FILE_IDX:-}" ]] && AM_ARGS+=(--ei file_idx "$FILE_IDX")
+  [[ -n "${SOURCES:-}" ]] && AM_ARGS+=(--es sources "$SOURCES")
+  [[ -n "${SEASON:-}" ]] && AM_ARGS+=(--ei season "$SEASON")
+  [[ -n "${EPISODE:-}" ]] && AM_ARGS+=(--ei episode "$EPISODE")
+else
+  AM_ARGS+=(--es stream_url "$STREAM_URL")
+fi
 [[ -n "${SUBTITLE_LANG:-}" ]] && AM_ARGS+=(--es subtitle_lang "$SUBTITLE_LANG")
 [[ -n "${PREFERRED_AUDIO_MIME:-}" ]] && AM_ARGS+=(--es preferred_audio_mime "$PREFERRED_AUDIO_MIME")
 [[ -n "${SEEK_SCHEDULE_SEC:-}" ]] && AM_ARGS+=(--es seek_schedule_sec "$SEEK_SCHEDULE_SEC")
