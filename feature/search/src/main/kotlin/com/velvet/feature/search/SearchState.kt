@@ -15,7 +15,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -44,6 +43,8 @@ interface VoiceEvents {
     fun results(hypotheses: List<String>)
     /** Heard nothing, or the listening was cancelled. */
     fun nothing()
+    /** This recognizer failed: try the next voice route for the same listening. */
+    fun broken()
 }
 
 /**
@@ -80,6 +81,8 @@ class SearchState(
             ?.let { r -> (r.top + r.more).map { it.name }.distinct().take(SUGGESTION_COUNT) }.orEmpty()
 
     var startVoice: ((bias: List<String>, events: VoiceEvents) -> Unit)? = null
+    /** The next voice route after the recognizer broke; null when there is none. */
+    var retryVoice: ((events: VoiceEvents) -> Unit)? = null
     var cancelVoice: (() -> Unit)? = null
     /** Opens the TV's own keyboard on the query field. */
     var openKeyboard: (() -> Unit)? = null
@@ -93,6 +96,8 @@ class SearchState(
     private var voiceSession = 0
     private var biasTitles: List<String> = emptyList()
     private var biasLoad: Job? = null
+    /** The query whose results the keyboard's Search key asked to go to, until they arrive. */
+    private var submitted: String? = null
 
     val focus = ZoneFocus(
         listOf(
@@ -144,9 +149,12 @@ class SearchState(
     /** The keyboard's Search key: put the keyboard away and go to the results. */
     fun keyboardSearch() {
         closeKeyboard?.invoke()
-        val r = results ?: return
-        if (r.top.isNotEmpty()) focus.focus(TOP, 0) else if (r.more.isNotEmpty()) focus.focus(MORE, 0)
+        val r = results
+        if (r != null && r.query == query && !r.isEmpty) { submitted = null; focusFirstResult(r) } else submitted = query
     }
+
+    private fun focusFirstResult(r: SearchResults) =
+        if (r.top.isNotEmpty()) focus.focus(TOP, 0) else if (r.more.isNotEmpty()) focus.focus(MORE, 0) else false
 
     private fun updateQuery(text: String) {
         if (text == query) return
@@ -168,6 +176,13 @@ class SearchState(
     private suspend fun show(found: SearchResults, first: Boolean) {
         val keep = if (first) null else focusedTitle()
         results = found
+        if (submitted != null && submitted == found.query && !found.isEmpty) {
+            submitted = null
+            focus.forget(TOP); focus.forget(MORE)
+            focusFirstResult(found)
+            topState.scrollToItem(0); moreState.scrollToItem(0)
+            return
+        }
         if (keep != null) {
             val top = found.top.indexOfFirst { it.id == keep }
             val more = found.more.indexOfFirst { it.id == keep }
@@ -195,7 +210,7 @@ class SearchState(
         if (biasLoad != null) return
         biasLoad = scope.launch {
             biasTitles = withTimeoutOrNull(BIAS_WAIT_MS) {
-                listOf(Section.Home, Section.Library).flatMap { data.home.rows(it).first() }.flatMap { row ->
+                listOf(Section.Library, Section.Home).flatMap { data.home.rows(it).first() }.flatMap { row ->
                     when (row) {
                         is HomeRow.ContinueWatching -> row.items.map { it.title.name }
                         is HomeRow.Posters -> row.items.map { it.name }
@@ -233,16 +248,27 @@ class SearchState(
                 }
             }
             override fun nothing() { if (live) stopVoice() }
+            override fun broken() {
+                if (!live) return
+                val retry = retryVoice
+                if (retry != null) retry(this) else voiceUnavailable()
+            }
         })
     }
 
-    private suspend fun topResultFor(hypothesis: String): Title? = withTimeoutOrNull(VOICE_PICK_WAIT_MS) {
-        data.search.search(hypothesis).firstOrNull { !it.isEmpty }?.let { (it.top + it.more).firstOrNull() }
+    /** The best-ranked result once every addon answered, or whatever had arrived when the wait ran out. */
+    private suspend fun topResultFor(hypothesis: String): Title? {
+        var latest: SearchResults? = null
+        withTimeoutOrNull(VOICE_PICK_WAIT_MS) { data.search.search(hypothesis).collect { latest = it } }
+        return latest?.let { (it.top + it.more).firstOrNull() }
     }
 
     private fun stopVoice() { voiceSession++; voice = VoicePhase.Idle; heardSomething = false }
 
     fun voiceUnavailable() { stopVoice(); micAvailability(false) }
+
+    /** The screen's voice binding went away (another screen opened): whatever was listening is gone. */
+    fun voiceDetached() { if (listening) stopVoice() }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {

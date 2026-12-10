@@ -284,7 +284,7 @@ interface SearchRepository {
         typeFilter: String? = null,
     ): AddonFanOutResult<MetaPreview>
 
-    /** Emits each catalog's results as it answers, so a slow addon never holds back a fast one. */
+    /** Each time a catalog answers, emits everything found so far in installed-catalog order, so a slow addon never holds back a fast one. */
     fun observeSearch(query: String, typeFilter: String? = null): Flow<List<MetaPreview>> =
         flow { search(query, typeFilter).items.takeIf { it.isNotEmpty() }?.let { emit(it) } }
 }

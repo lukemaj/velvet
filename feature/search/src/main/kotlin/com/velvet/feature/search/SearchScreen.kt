@@ -40,7 +40,7 @@ private fun Query(state: SearchState) {
     ) {
         if (state.micAvailable) {
             val focused by focus.focusedState(QUERY, 0)
-            Mic(focused, state.voice == VoicePhase.Listening, Modifier.zoneItem(focus, QUERY, 0, "Voice search", if (state.listening) "Listening" else null))
+            Mic(focused, state.voice == VoicePhase.Listening, Modifier.zoneItem(focus, QUERY, 0, "Voice search", if (state.voice == VoicePhase.Listening) "Listening" else null))
             Spacer(Modifier.width(32.px))
         }
         val fieldFocused by focus.focusedState(QUERY, state.fieldIndex)

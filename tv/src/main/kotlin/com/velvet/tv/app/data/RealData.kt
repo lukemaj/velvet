@@ -524,13 +524,12 @@ class RealData(
 
         override fun search(query: String): Flow<SearchResults> = flow {
             val startedIn = epoch
-            val priors = withTimeoutOrNull(SEARCH_PRIORS_WAIT_MS) { client.library.observeLibrary().first() }.orEmpty()
-                .filter { it.isInLibrary || it.isInContinueWatching }.mapTo(HashSet()) { ContentKey.of(it.type, it.id).titleId }
-            val found = ArrayList<Title>()
+            val priors = withTimeoutOrNull(SEARCH_PRIORS_WAIT_MS) {
+                client.library.observeLibrary().first() + client.library.observeContinueWatching().first()
+            }.orEmpty().mapTo(HashSet()) { ContentKey.of(it.type, it.id).titleId }
             var answered = false
-            client.search.observeSearch(query).catch { }.collect { batch ->
-                found += batch.map { seen(it, startedIn) }
-                val ranked = rankSearch(query, found.uniqueTitles(), priors)
+            client.search.observeSearch(query).catch { }.collect { snapshot ->
+                val ranked = rankSearch(query, snapshot.map { seen(it, startedIn) }.uniqueTitles(), priors)
                 answered = true
                 emit(SearchResults(query, ranked.take(4), ranked.drop(4).take(24)))
             }

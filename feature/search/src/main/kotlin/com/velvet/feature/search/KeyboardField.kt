@@ -54,8 +54,12 @@ internal fun KeyboardField(state: SearchState, modifier: Modifier = Modifier) {
             onCompletion = { picked -> state.typed(picked) }
         }
     }
+    val showCompletions: (List<String>) -> Unit = { titles ->
+        if (field.hasFocus()) imm.displayCompletions(field, titles.mapIndexed { i, t -> CompletionInfo(i.toLong(), i, t) }.toTypedArray())
+    }
     DisposableEffect(state) {
-        state.openKeyboard = { field.requestFocus(); field.post { imm.showSoftInput(field, 0) } }
+        // A reopened keyboard starts with an empty strip: offer the current titles again.
+        state.openKeyboard = { field.requestFocus(); field.post { imm.showSoftInput(field, 0); showCompletions(state.suggestions) } }
         state.closeKeyboard = { imm.hideSoftInputFromWindow(field.windowToken, 0) }
         onDispose { state.openKeyboard = null; state.closeKeyboard = null; imm.hideSoftInputFromWindow(field.windowToken, 0) }
     }
@@ -69,9 +73,7 @@ internal fun KeyboardField(state: SearchState, modifier: Modifier = Modifier) {
         }
     }
     LaunchedEffect(state) {
-        snapshotFlow { state.suggestions }.collect { titles ->
-            if (field.hasFocus()) imm.displayCompletions(field, titles.mapIndexed { i, t -> CompletionInfo(i.toLong(), i, t) }.toTypedArray())
-        }
+        snapshotFlow { state.suggestions }.collect(showCompletions)
     }
     AndroidView(factory = { field }, modifier = modifier)
 }

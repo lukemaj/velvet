@@ -15,6 +15,7 @@ import com.velvet.feature.api.TitleWatch
 import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.WriteOutcome
+import com.velvet.feature.api.rankSearch
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Tab
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -45,7 +46,10 @@ class SearchVoiceTest {
         home = object : HomeRepository {
             override val featured: Flow<List<Title>> = flowOf(emptyList())
             override fun rows(section: Section): Flow<List<HomeRow>> =
-                flowOf(if (section == Section.Library) listOf(HomeRow.Posters("lib", "Movies", listOf(title("Mine")))) else emptyList())
+                flowOf(
+                    if (section == Section.Library) listOf(HomeRow.Posters("lib", "Movies", listOf(title("Mine"))))
+                    else (1..3).map { row -> HomeRow.Posters("row$row", "Row $row", (1..50).map { title("Home $row $it") }) },
+                )
         },
         watchState = object : WatchStateRepository {
             override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
@@ -70,7 +74,8 @@ class SearchVoiceTest {
                     for ((after, batch) in answers(query).sortedBy { it.first }) {
                         delay(after - at); at = after
                         found += batch
-                        emit(SearchResults(query, found.take(4), found.drop(4)))
+                        val ranked = rankSearch(query, found)
+                        emit(SearchResults(query, ranked.take(4), ranked.drop(4)))
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     cancelled += query; throw e
@@ -87,12 +92,15 @@ class SearchVoiceTest {
     private class Recognizer {
         var events: VoiceEvents? = null
         var bias: List<String> = emptyList()
+        var starts = 0
+        val retried = mutableListOf<VoiceEvents>()
     }
 
     private fun stateWithVoice(scope: kotlinx.coroutines.CoroutineScope): Pair<SearchState, Recognizer> {
         val rec = Recognizer()
         val state = SearchState(data(), nav, scope)
-        state.startVoice = { bias, events -> rec.bias = bias; rec.events = events }
+        state.startVoice = { bias, events -> rec.bias = bias; rec.events = events; rec.starts++ }
+        state.retryVoice = { events -> rec.retried += events }
         state.micAvailability(true)
         return state to rec
     }
@@ -178,7 +186,8 @@ class SearchVoiceTest {
         val (state, rec) = stateWithVoice(backgroundScope)
         runCurrent()
         state.pressMic()
-        assertEquals(listOf("Mine"), rec.bias)
+        assertEquals("Mine", rec.bias.first())
+        assertEquals(100, rec.bias.size)
     }
 
     @Test
@@ -209,15 +218,126 @@ class SearchVoiceTest {
     }
 
     @Test
-    fun focusStaysOnTheSameTitleWhenALaterAddonAddsResults() = runTest {
-        answers = { listOf(100L to listOf(title("A"), title("B")), 1_000L to listOf(title("C"))) }
-        val state = SearchState(data(), nav, backgroundScope)
+    fun focusFollowsTheSameTitleWhenALaterAddonRanksAheadOfIt() = runTest {
+        answers = { listOf(100L to listOf(title("A x"), title("B x")), 1_000L to listOf(title("X"))) }
+        val opened = mutableListOf<String>()
+        val state = SearchState(data(), object : SearchNavigator {
+            override fun openDetails(titleId: String) { opened += titleId }
+            override fun openTab(tab: Tab) = Unit
+        }, backgroundScope)
         runCurrent()
         state.typed("x")
         advanceTimeBy(400L); runCurrent()
         state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Right)
         assertEquals(TOP to 1, state.focus.zoneId to state.focus.index)
         advanceTimeBy(10_000L); runCurrent()
-        assertEquals(TOP to 1, state.focus.zoneId to state.focus.index)
+        assertEquals(listOf("X", "A x", "B x"), state.results!!.top.map { it.name })
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("b-x"), opened)
+    }
+
+    @Test
+    fun theVoicePickWaitsForEveryAddonWithinItsDeadlineBeforeJudging() = runTest {
+        answers = { q ->
+            when (q) {
+                "the wit share" -> listOf(0L to listOf(title("Share the Wit Club")))
+                "the witcher" -> listOf(50L to listOf(title("Witches")), 100L to listOf(title("The Witcher")))
+                else -> emptyList()
+            }
+        }
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.pressMic(); rec.events!!.ready()
+        rec.events!!.results(listOf("the wit share", "the witcher"))
+        advanceTimeBy(10_000L); runCurrent()
+        assertEquals("the witcher", state.query)
+    }
+
+    @Test
+    fun aFullTitleBeatsTheRecognizersShorterFirstGuess() = runTest {
+        answers = { listOf(0L to listOf(title("Dune: Part Two"))) }
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.pressMic(); rec.events!!.ready()
+        rec.events!!.results(listOf("dune part", "dune part two"))
+        advanceTimeBy(10_000L); runCurrent()
+        assertEquals("dune part two", state.query)
+    }
+
+    @Test
+    fun aBrokenRecognizerTriesTheNextRouteOnlyWhileItsListeningIsLive() = runTest {
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.pressMic()
+        val first = rec.events!!
+        first.broken()
+        assertEquals(listOf(first), rec.retried)
+
+        state.onRemoteKey(RemoteKey.Back)
+        first.broken()
+        assertEquals(1, rec.retried.size)
+        assertTrue(state.micAvailable)
+    }
+
+    @Test
+    fun aBrokenRecognizerWithNoOtherRouteTurnsTheMicOff() = runTest {
+        val (state, rec) = stateWithVoice(backgroundScope)
+        state.retryVoice = null
+        runCurrent()
+        state.pressMic()
+        rec.events!!.broken()
+        assertFalse(state.listening)
+        assertFalse(state.micAvailable)
+    }
+
+    @Test
+    fun leavingSearchWhileListeningLetsTheMicStartAgainOnReturn() = runTest {
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.pressMic(); rec.events!!.ready()
+        val old = rec.events!!
+        state.voiceDetached()
+        assertFalse(state.listening)
+        old.partial("stale")
+        assertEquals("", state.query)
+        state.pressMic()
+        assertEquals(2, rec.starts)
+        assertEquals(VoicePhase.Starting, state.voice)
+    }
+
+    @Test
+    fun keyboardSearchDuringTheDebounceWaitsForTheNewQuerysResults() = runTest {
+        answers = { q -> listOf(100L to listOf(title("$q hit"))) }
+        val opened = mutableListOf<String>()
+        val state = SearchState(data(), object : SearchNavigator {
+            override fun openDetails(titleId: String) { opened += titleId }
+            override fun openTab(tab: Tab) = Unit
+        }, backgroundScope)
+        runCurrent()
+        state.typed("old")
+        advanceTimeBy(1_000L); runCurrent()
+        assertEquals(listOf("old hit"), state.results!!.top.map { it.name })
+
+        state.typed("new")
+        state.keyboardSearch()
+        assertEquals(QUERY, state.focus.zoneId)
+        advanceTimeBy(1_000L); runCurrent()
+        assertEquals(TOP to 0, state.focus.zoneId to state.focus.index)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("new-hit"), opened)
+    }
+
+    @Test
+    fun keyboardSearchFromEmptyResultsMovesToTheResultsOnceTheyArrive() = runTest {
+        answers = { q -> if (q == "none") emptyList() else listOf(100L to listOf(title("Found"))) }
+        val state = SearchState(data(), nav, backgroundScope)
+        runCurrent()
+        state.typed("none")
+        advanceTimeBy(1_000L); runCurrent()
+        assertTrue(state.results!!.isEmpty)
+        state.typed("found")
+        state.keyboardSearch()
+        advanceTimeBy(1_000L); runCurrent()
+        assertEquals(TOP to 0, state.focus.zoneId to state.focus.index)
     }
 }

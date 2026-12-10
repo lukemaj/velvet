@@ -10,13 +10,19 @@ class SearchRankingTest {
     fun aPolishTitleTypedWithoutDiacriticsComesFirst() {
         val catalog = listOf(t("a", "Blinded by the Lights"), t("b", "Light Years"), t("c", "Ślepnąc od świateł"))
         assertEquals(listOf("c", "a", "b"), rankSearch("slepnac od swiatel", catalog).map { it.id })
-        assertEquals(SearchMatch.Prefix, searchMatch("lodz", "Łódź"))
+        assertEquals(SearchMatch.Exact, searchMatch("lodz", "Łódź"))
     }
 
     @Test
     fun aTwoLetterPrefixPutsNameStartsBeforeWordStartsBeforeTheRest() {
         val catalog = listOf(t("other", "Arrival"), t("word", "The Duke"), t("start", "Dune"))
         assertEquals(listOf("start", "word", "other"), rankSearch("du", catalog).map { it.id })
+    }
+
+    @Test
+    fun anExactNameComesBeforeALongerNameStartingTheSame() {
+        val catalog = listOf(t("long", "Heat Wave"), t("exact", "Heat"))
+        assertEquals(listOf("exact", "long"), rankSearch("heat", catalog).map { it.id })
     }
 
     @Test
@@ -35,6 +41,7 @@ class SearchRankingTest {
     fun wordsMayComeInAnyOrderAndPunctuationIsIgnored() {
         assertEquals(SearchMatch.Tokens, searchMatch("wars star", "Star Wars: A New Hope"))
         assertEquals(SearchMatch.Prefix, searchMatch("star wars a new", "Star Wars: A New Hope"))
+        assertEquals(SearchMatch.Exact, searchMatch("dune part two", "Dune: Part Two"))
         assertEquals(SearchMatch.None, searchMatch("", "Heat"))
     }
 }

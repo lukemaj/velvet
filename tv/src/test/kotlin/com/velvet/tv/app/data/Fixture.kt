@@ -180,6 +180,9 @@ internal class Fixture(
     /** When set, a search that has already been sent waits here for its answer. */
     var searchGate: CompletableDeferred<Unit>? = null
 
+    /** When set, every search finds exactly these, in this order. */
+    var searchAnswer: List<MetaPreview>? = null
+
     /** When true the addons cannot describe any title, so a screen falls back on what a row or a search showed. */
     var noDetails = false
 
@@ -257,7 +260,7 @@ internal class Fixture(
         }
         override val search: com.velvet.core.data.SearchRepository = object : com.velvet.core.data.SearchRepository {
             override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> {
-                val answer = fake.search.search(query, typeFilter)
+                val answer = searchAnswer?.let { AddonFanOutResult(it) } ?: fake.search.search(query, typeFilter)
                 searchGate?.await()
                 return answer
             }

@@ -3,7 +3,7 @@ package com.velvet.feature.api
 import java.text.Normalizer
 
 /** How well a typed or spoken query matches a title's name. Lower is better. */
-enum class SearchMatch { Prefix, Tokens, None }
+enum class SearchMatch { Exact, Prefix, Tokens, None }
 
 private val MARKS = Regex("\\p{M}+")
 private val SEPARATORS = Regex("[^\\p{L}\\p{N}]+")
@@ -30,12 +30,15 @@ fun searchMatch(query: String, name: String): SearchMatch {
     val q = tokens(query)
     if (q.isEmpty()) return SearchMatch.None
     val n = tokens(name)
-    if (n.joinToString(" ").startsWith(q.joinToString(" "))) return SearchMatch.Prefix
+    val name = n.joinToString(" ")
+    val typed = q.joinToString(" ")
+    if (name == typed) return SearchMatch.Exact
+    if (name.startsWith(typed)) return SearchMatch.Prefix
     return if (q.all { qt -> n.any { it.startsWith(qt) } }) SearchMatch.Tokens else SearchMatch.None
 }
 
 /**
- * Orders search results: titles whose name starts with or contains every word of the query first,
+ * Orders search results: titles named exactly as the query, then names starting with it, then names holding every word of it,
  * then titles in the user's library or Continue Watching, then the order the catalogs gave.
  */
 fun rankSearch(query: String, titles: List<Title>, priors: Set<String> = emptySet()): List<Title> =

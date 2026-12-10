@@ -46,12 +46,14 @@ fun VoiceBinding(state: SearchState) {
         if (heard.isEmpty()) events.nothing() else events.results(heard)
     }
     val recognizer = remember { InAppRecognizer(context) }
+    // Only for a listening still pending: Back or a finished result clears it, and a late callback must not reopen voice.
     val useScreen: () -> Unit = {
-        val bias = pending.bias
-        if (canUseScreen) runCatching { screen.launch(recognizeIntent(bias)) }.onFailure { pending.take(); state.voiceUnavailable() }
-        else { pending.take(); state.voiceUnavailable() }
+        if (pending.events != null) {
+            if (canUseScreen) runCatching { screen.launch(recognizeIntent(pending.bias)) }.onFailure { pending.take()?.let { state.voiceUnavailable() } }
+            else pending.take()?.let { state.voiceUnavailable() }
+        }
     }
-    val inApp: () -> Unit = { pending.events?.let { recognizer.listen(it, pending.bias, useScreen) } }
+    val inApp: () -> Unit = { pending.events?.let { recognizer.listen(it, pending.bias) } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) inApp() else useScreen()
     }
@@ -66,8 +68,13 @@ fun VoiceBinding(state: SearchState) {
                 VoiceRoute.None -> pending.take()?.nothing()
             }
         }
+        state.retryVoice = { events -> if (pending.events === events) { recognizer.cancel(); useScreen() } }
         state.cancelVoice = { recognizer.cancel(); pending.take() }
-        onDispose { state.startVoice = null; state.cancelVoice = null; recognizer.destroy() }
+        onDispose {
+            state.startVoice = null; state.retryVoice = null; state.cancelVoice = null
+            recognizer.destroy(); pending.take()
+            state.voiceDetached()
+        }
     }
 }
 
@@ -82,16 +89,20 @@ private class PendingVoice {
 private class InAppRecognizer(private val context: Context) {
     private var recognizer: SpeechRecognizer? = null
 
-    fun listen(events: VoiceEvents, bias: List<String>, onBroken: () -> Unit) {
+    fun listen(events: VoiceEvents, bias: List<String>) {
         cancel()
-        val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return onBroken()
+        val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return events.broken()
         recognizer = r
+        // Every callback goes through the SearchState session guard; a cancelled recognizer says nothing more.
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle?) {
                 val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 if (heard.isEmpty()) events.nothing() else events.results(heard)
             }
-            override fun onError(error: Int) = if (heardNothing(error)) events.nothing() else onBroken()
+            override fun onError(error: Int) {
+                if (recognizer !== r) return
+                if (heardNothing(error)) events.nothing() else events.broken()
+            }
             override fun onReadyForSpeech(params: Bundle?) = events.ready()
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) = Unit
@@ -102,7 +113,7 @@ private class InAppRecognizer(private val context: Context) {
             }
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
-        runCatching { r.startListening(recognizeIntent(bias)) }.onFailure { onBroken() }
+        runCatching { r.startListening(recognizeIntent(bias)) }.onFailure { events.broken() }
     }
 
     fun cancel() { recognizer?.let { runCatching { it.cancel(); it.destroy() } }; recognizer = null }
