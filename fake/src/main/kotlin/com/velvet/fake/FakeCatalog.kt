@@ -148,8 +148,9 @@ object FakeCatalog {
                 CastPerson(person(seed.seed + i), roles[(seed.seed + i) % roles.size], seed.art(240, 320, 0.5f, 0, scene = "figure", seed = seed.seed + i * 17))
             }
             val ep = (season ?: 1) * 10 + (episode ?: 1)
-            val guests = (0 until 2).map { i ->
-                val n = seed.seed + 40 + ep * 3 + i
+            val taken = regulars.map { it.name }.toMutableSet()
+            val guestNumbers = generateSequence(seed.seed + 40 + ep * 3) { it + 1 }.filter { taken.add(person(it)) }.take(2).toList()
+            val guests = guestNumbers.mapIndexed { i, n ->
                 CastPerson(person(n), roles[n % roles.size], seed.art(240, 320, 0.5f, 0, scene = "figure", seed = n * 31).takeIf { i == 0 }, guestStar = true)
             }
             return CastInfo.Credited(regulars + guests)

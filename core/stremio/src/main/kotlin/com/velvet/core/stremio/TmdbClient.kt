@@ -70,8 +70,9 @@ class TmdbClient(
     }
 
     /**
-     * Regular cast in billing order, then the episode's guest stars. Guests keep up to half of
-     * [MAX_PEOPLE] so a long regular cast never pushes them out. A person is one TMDB `id`: a guest who
+     * Regular cast in billing order, then the episode's guest stars. Everyone is kept when they fit
+     * in [MAX_PEOPLE]; otherwise guests keep at least half the places (more if there are few regulars),
+     * so a long regular cast never pushes them out. A person is one TMDB `id`: a guest who
      * is also listed as a regular appears once, as a regular; different people who share a name stay.
      */
     internal fun parseCredits(root: JsonObject): List<TmdbCastMember> {
@@ -86,7 +87,9 @@ class TmdbClient(
                 Triple(o.int("order") ?: i, identity, TmdbCastMember(name, character, photo, guest))
             }.sortedBy { it.first }.filter { seen.add(it.second) }.map { it.third }
         val regulars = people("cast", guest = false)
-        val guests = people("guest_stars", guest = true).take(MAX_PEOPLE / 2)
+        val allGuests = people("guest_stars", guest = true)
+        val guestPlaces = maxOf(MAX_PEOPLE / 2, MAX_PEOPLE - regulars.size)
+        val guests = allGuests.take(guestPlaces)
         return regulars.take(MAX_PEOPLE - guests.size) + guests
     }
 

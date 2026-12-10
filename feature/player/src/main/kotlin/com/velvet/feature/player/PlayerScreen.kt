@@ -287,13 +287,15 @@ private fun CastOverlay(state: PlayerState, item: PlaybackItem, modifier: Modifi
             }
             when (cast) {
                 is CastInfo.Credited -> CardRow(
-                    cast.people, state.focus, CAST, rowState, itemWidth = CAST_CARD_W, key = { it.name }, label = { it.name },
-                    stateDescription = { p -> listOfNotNull(p.character, "Guest star".takeIf { p.guestStar }).joinToString(", ").ifEmpty { null } },
+                    remember(cast) { cast.people.withIndex().toList() }, state.focus, CAST, rowState, itemWidth = CAST_CARD_W,
+                    key = { it.index }, label = { it.value.name },
+                    stateDescription = { (_, p) -> listOfNotNull(p.character, "Guest star".takeIf { p.guestStar }).joinToString(", ").ifEmpty { null } },
                     gap = 32,
-                ) { person, _, focused, _ -> CreditedCard(person, focused) }
+                ) { person, _, focused, _ -> CreditedCard(person.value, focused) }
                 is CastInfo.NamesOnly -> CardRow(
-                    cast.names, state.focus, CAST, rowState, itemWidth = NAME_CARD_W, key = { it }, label = { it }, gap = 24,
-                ) { name, _, focused, _ -> NameCard(name, focused) }
+                    remember(cast) { cast.names.withIndex().toList() }, state.focus, CAST, rowState, itemWidth = NAME_CARD_W,
+                    key = { it.index }, label = { it.value }, gap = 24,
+                ) { name, _, focused, _ -> NameCard(name.value, focused) }
             }
             val credit = if (cast is CastInfo.Credited) "Cast and photos from TMDB · " else ""
             VText("${credit}Back returns to the video", 20, Modifier.padding(start = 80.px, end = 80.px, top = 30.px), color = VelvetColors.Dim, maxLines = 1)

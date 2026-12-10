@@ -131,6 +131,26 @@ class TmdbClientTest {
     }
 
     @Test
+    fun capKeepsEveryoneWhoFitsAndGuestsKeepAtLeastHalf() {
+        fun credits(regulars: Int, guests: Int): Pair<Int, Int> {
+            val r = (0 until regulars).joinToString(",") { """{ "id": ${it + 1}, "name": "R$it", "order": $it }""" }
+            val g = (0 until guests).joinToString(",") { """{ "id": ${it + 10_000}, "name": "G$it", "order": $it }""" }
+            val root = kotlinx.serialization.json.Json.parseToJsonElement("""{ "cast": [ $r ], "guest_stars": [ $g ] }""") as kotlinx.serialization.json.JsonObject
+            val cast = client.parseCredits(root)
+            return cast.count { !it.guest } to cast.count { it.guest }
+        }
+        // (regulars, guests) in -> (regulars, guests) shown
+        assertEquals(5 to 21, credits(5, 21))
+        assertEquals(20 to 20, credits(20, 20))
+        assertEquals(39 to 1, credits(45, 1))
+        assertEquals(20 to 20, credits(45, 30))
+        assertEquals(10 to 30, credits(10, 45))
+        assertEquals(0 to 40, credits(0, 50))
+        assertEquals(40 to 0, credits(50, 0))
+        assertEquals(0 to 0, credits(0, 0))
+    }
+
+    @Test
     fun profileUrlUsesTmdbImageHost() {
         assertEquals("https://image.tmdb.org/t/p/w185/p1.jpg", TmdbClient.profileUrl("/p1.jpg"))
     }
