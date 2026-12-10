@@ -293,7 +293,9 @@ class RealData(
                     refs.forEachIndexed { i, ref ->
                         launch {
                             try {
-                                val items = runCatching { client.catalogs.loadCatalogPage(ref).items }.getOrNull().orEmpty()
+                                val page = runCatching { client.catalogs.loadCatalogPage(ref) }.getOrNull()
+                                val sourceKey = MetaPreview.catalogSourceKey(ref.addonId, ref.transportUrl, ref.type, ref.catalogId)
+                                val items = page?.items?.map { it.withCatalogFreshness(page.fetchedAtEpochMs, page.fromCache, sourceKey) }.orEmpty()
                                 if (items.isNotEmpty()) {
                                     val row = HomeRow.Posters(
                                         "${ref.addonId}|${ref.type}|${ref.catalogId}",

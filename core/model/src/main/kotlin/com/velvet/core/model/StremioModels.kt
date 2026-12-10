@@ -80,7 +80,15 @@ data class CatalogLanguageEvidence(
     val originalLanguage: String? = null,
     val countryMetadataPresent: Boolean = false,
     val countryLanguage: String? = null,
-)
+    val fetchedAtMs: Long = 0L,
+    val fromCache: Boolean = false,
+) {
+    fun isNotOlderThan(prior: CatalogLanguageEvidence): Boolean =
+        when {
+            fetchedAtMs != prior.fetchedAtMs -> fetchedAtMs > prior.fetchedAtMs
+            else -> !fromCache || prior.fromCache
+        }
+}
 
 @Serializable
 data class MetaPreview(
@@ -105,10 +113,34 @@ data class MetaPreview(
 ) {
     val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
 
+    fun withCatalogFreshness(
+        fetchedAtMs: Long,
+        fromCache: Boolean,
+        fallbackSourceKey: String? = null,
+    ): MetaPreview {
+        val updatedSources = when {
+            languageSources.isNotEmpty() -> languageSources.mapValues { (_, ev) ->
+                ev.copy(fetchedAtMs = fetchedAtMs, fromCache = fromCache)
+            }
+            fallbackSourceKey != null -> mapOf(
+                fallbackSourceKey to CatalogLanguageEvidence(
+                    originalLanguage = originalLanguage,
+                    countryMetadataPresent = countryMetadataPresent,
+                    countryLanguage = countryLanguage,
+                    fetchedAtMs = fetchedAtMs,
+                    fromCache = fromCache,
+                ),
+            )
+            else -> return this
+        }
+        return if (updatedSources == languageSources) this else copy(languageSources = updatedSources)
+    }
+
     /**
      * Merges language, country fallback, and MDBList evidence from [incoming] without changing display fields.
      * When catalog provenance is recorded in [languageSources], a fresh entry from the same catalog source
-     * replaces its own superseded entry while distinct sources combine commutatively via
+     * replaces its own superseded entry only if it is at least as fresh (an older cached replay never overwrites
+     * newer live evidence), while distinct sources combine commutatively via
      * [com.velvet.core.model.tracks.LanguageCodes.mergeCountryEvidence]. Source-less previews combine
      * commutatively.
      */
@@ -137,7 +169,12 @@ data class MetaPreview(
             combined[""] = CatalogLanguageEvidence(originalLanguage, countryMetadataPresent, countryLanguage)
         }
         if (incoming.languageSources.isNotEmpty()) {
-            combined.putAll(incoming.languageSources)
+            for ((key, incomingEv) in incoming.languageSources) {
+                val priorEv = combined[key]
+                if (priorEv == null || incomingEv.isNotOlderThan(priorEv)) {
+                    combined[key] = incomingEv
+                }
+            }
         } else if (incoming.originalLanguage != null || incoming.countryMetadataPresent || incoming.countryLanguage != null) {
             val prevAnon = combined[""]
             val mergedAnonLang = prevAnon?.originalLanguage ?: incoming.originalLanguage
@@ -179,6 +216,11 @@ data class MetaPreview(
     }
 
     override fun toString(): String = "MetaPreview(id=${TelemetryRedactor.hashToken(id)}, type=$type, posterShape=$posterShape)"
+
+    companion object {
+        fun catalogSourceKey(addonId: String, transportUrl: String, type: String, catalogId: String): String =
+            "$addonId|${TelemetryRedactor.hashToken(transportUrl.trim())}|$type|$catalogId"
+    }
 }
 
 @Serializable

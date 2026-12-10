@@ -444,6 +444,68 @@ class RatingsFreshnessTest {
                     f.real.data.titles.cachedOriginalLanguageState(titleId),
                 )
             }
+
+            // Reopening Movies with an older cached page from the same catalog must NOT overwrite a newer
+            // live search correction ("Japan, USA" -> "Japan"), whereas a genuinely newer fresh Movies fetch does.
+            val fMovies = adapter(backgroundScope, dispatcher)
+            val movieRef = com.velvet.core.model.CatalogRef(
+                addonId = "catalog.alpha",
+                addonName = "Alpha",
+                transportUrl = catAddon.transportUrl,
+                type = "movie",
+                catalogId = "search",
+                name = "Search",
+            )
+            fMovies.showCatalog = movieRef
+            fMovies.metaTransform = { it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = false) }
+            val ambigAt1000 = parsedAmbig.map { it.withCatalogFreshness(fetchedAtMs = 1_000L, fromCache = false) }
+            val japanAt2000 = parsedJapan.map { it.withCatalogFreshness(fetchedAtMs = 2_000L, fromCache = false) }
+            var currentPage = com.velvet.core.model.CatalogPage(movieRef, ambigAt1000, fromCache = false, fetchedAtEpochMs = 1_000L)
+            fMovies.catalogPageOverride = { ref -> if (ref == movieRef) currentPage else com.velvet.core.model.CatalogPage(ref, emptyList()) }
+            runCurrent()
+
+            // 1. Initial Movies open caches "Japan, USA" at t=1000.
+            val moviesOpen1 = async { fMovies.real.data.home.rows(com.velvet.feature.api.Section.Movies).collect { } }
+            runCurrent()
+            moviesOpen1.cancel()
+            assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fMovies.real.data.titles.cachedOriginalLanguageState(titleId))
+            assertNull(fMovies.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+
+            // 2. Fresh search from the same catalog at t=2000 corrects country to "Japan" -> playback gets "ja".
+            fMovies.searchAnswer = japanAt2000
+            val searchCorrect = async { fMovies.real.data.search.search("Fixture").collect { } }
+            runCurrent()
+            searchCorrect.cancel()
+            assertEquals(com.velvet.feature.api.OriginalLanguage.Inferred("ja"), fMovies.real.data.titles.cachedOriginalLanguageState(titleId))
+            assertEquals("ja", fMovies.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+
+            // 3. Reopening Movies replays the older cached page (fromCache=true, fetchedAtMs=1000) -> playback MUST keep "ja".
+            currentPage = com.velvet.core.model.CatalogPage(movieRef, ambigAt1000, fromCache = true, fetchedAtEpochMs = 1_000L)
+            val moviesOpen2 = async { fMovies.real.data.home.rows(com.velvet.feature.api.Section.Movies).collect { } }
+            runCurrent()
+            moviesOpen2.cancel()
+            assertEquals(
+                "Replaying older cached Movies page must keep newer live search ja",
+                com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+                fMovies.real.data.titles.cachedOriginalLanguageState(titleId),
+            )
+            assertEquals("ja", fMovies.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+
+            // 4. Even a same-timestamp cached replay (fromCache=true, fetchedAtMs=2000) must NOT overwrite live search.
+            currentPage = com.velvet.core.model.CatalogPage(movieRef, ambigAt1000, fromCache = true, fetchedAtEpochMs = 2_000L)
+            val moviesOpen3 = async { fMovies.real.data.home.rows(com.velvet.feature.api.Section.Movies).collect { } }
+            runCurrent()
+            moviesOpen3.cancel()
+            assertEquals(com.velvet.feature.api.OriginalLanguage.Inferred("ja"), fMovies.real.data.titles.cachedOriginalLanguageState(titleId))
+            assertEquals("ja", fMovies.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
+
+            // 5. A genuinely newer fresh Movies fetch (fromCache=false, fetchedAtMs=3000) DOES supersede t=2000 search.
+            currentPage = com.velvet.core.model.CatalogPage(movieRef, ambigAt1000, fromCache = false, fetchedAtEpochMs = 3_000L)
+            val moviesOpen4 = async { fMovies.real.data.home.rows(com.velvet.feature.api.Section.Movies).collect { } }
+            runCurrent()
+            moviesOpen4.cancel()
+            assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fMovies.real.data.titles.cachedOriginalLanguageState(titleId))
+            assertNull(fMovies.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
         } finally {
             catServer.shutdown()
         }

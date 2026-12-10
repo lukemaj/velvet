@@ -40,9 +40,10 @@ class StremioAddonClient(
         extra: Map<String, String> = emptyMap(),
         timeoutMs: Long = defaultTimeoutMs,
     ): List<MetaPreview> {
-        val sourceKey = "${addon.manifest.id}|${TelemetryRedactor.hashToken(addon.transportUrl.trim())}|$type|$catalogId"
+        val sourceKey = MetaPreview.catalogSourceKey(addon.manifest.id, addon.transportUrl, type, catalogId)
+        val fetchedAtMs = System.currentTimeMillis()
         return getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
-            .arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey) } }.orEmpty()
+            .arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs) } }.orEmpty()
     }
 
     suspend fun fetchMeta(
@@ -468,7 +469,7 @@ class StremioAddonClient(
         return ManifestCatalog(type = type, id = id, name = obj.str("name"), extra = extras)
     }
 
-    private fun parseMetaPreview(obj: JsonObject, sourceKey: String): MetaPreview? {
+    private fun parseMetaPreview(obj: JsonObject, sourceKey: String, fetchedAtMs: Long): MetaPreview? {
         val id = obj.str("id") ?: return null
         val type = obj.str("type") ?: return null
         val explicitLang = obj.explicitOriginalLanguage()
@@ -489,6 +490,8 @@ class StremioAddonClient(
                     originalLanguage = explicitLang,
                     countryMetadataPresent = countryPresent,
                     countryLanguage = countryLanguage,
+                    fetchedAtMs = fetchedAtMs,
+                    fromCache = false,
                 ),
             ),
         )

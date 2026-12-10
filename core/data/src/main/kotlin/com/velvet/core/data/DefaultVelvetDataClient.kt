@@ -1123,12 +1123,15 @@ class DefaultVelvetDataClient private constructor(
             val startSession = snap.session
             val ownedAddon = snap.value.addon ?: return@withContext CatalogPage(ref, emptyList(), false, false, now)
             val cached = snap.value.cached
+            val sourceKey = MetaPreview.catalogSourceKey(ref.addonId, ref.transportUrl, ref.type, ref.catalogId)
             snap.value.decoded?.let { decoded ->
-                return@withContext CatalogPage(ref, decoded, decoded.size >= 20, true, cached!!.fetchedAtMs)
+                val stamped = decoded.map { it.withCatalogFreshness(cached!!.fetchedAtMs, fromCache = true, fallbackSourceKey = sourceKey) }
+                return@withContext CatalogPage(ref, stamped, stamped.size >= 20, true, cached!!.fetchedAtMs)
             }
 
             try {
                 val items = addonClient.fetchCatalog(ownedAddon, ref.type, ref.catalogId, extra)
+                    .map { it.withCatalogFreshness(now, fromCache = false, fallbackSourceKey = sourceKey) }
                 val encoded = json.encodeToString(ListSerializer(MetaPreview.serializer()), items)
                 val ok = runActor {
                     if (readStremioSessionInActor().key != startSession.key) return@runActor false
@@ -1140,7 +1143,9 @@ class DefaultVelvetDataClient private constructor(
                 throw e
             } catch (e: Exception) {
                 if (cached != null && runActor { readStremioSessionInActor().key == startSession.key }) {
-                    val stale = runCatching { json.decodeFromString(ListSerializer(MetaPreview.serializer()), cached.itemsJson) }.getOrDefault(emptyList())
+                    val stale = runCatching { json.decodeFromString(ListSerializer(MetaPreview.serializer()), cached.itemsJson) }
+                        .getOrDefault(emptyList())
+                        .map { it.withCatalogFreshness(cached.fetchedAtMs, fromCache = true, fallbackSourceKey = sourceKey) }
                     CatalogPage(ref, stale, false, true, cached.fetchedAtMs)
                 } else {
                     throw e
@@ -1470,7 +1475,11 @@ class DefaultVelvetDataClient private constructor(
     }
 
     private inner class DefaultSearchRepository : SearchRepository {
-        override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> = runAddonFanOut { addonClient.searchCatalogsParallel(it, query, typeFilter) }
+        override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> = runAddonFanOut {
+            val result = addonClient.searchCatalogsParallel(it, query, typeFilter)
+            val fetchedAtMs = clockMs()
+            result.copy(items = result.items.map { item -> item.withCatalogFreshness(fetchedAtMs, fromCache = false) })
+        }
 
         override fun observeSearch(query: String, typeFilter: String?): Flow<List<MetaPreview>> = flow {
             val snap = readStremioCoherentParallel<List<AddonDescriptor>?>(null) { getInstalledAddonsDirect() }
@@ -1478,7 +1487,10 @@ class DefaultVelvetDataClient private constructor(
             val addons = snap.value ?: return@flow
             addonClient.searchCatalogsIncremental(addons, query, typeFilter).collect { batch ->
                 val live = runActor { readStremioSessionInActor() }
-                if (!live.isUnreadable && live.key == snap.session.key) emit(batch)
+                if (!live.isUnreadable && live.key == snap.session.key) {
+                    val fetchedAtMs = clockMs()
+                    emit(batch.map { item -> item.withCatalogFreshness(fetchedAtMs, fromCache = false) })
+                }
             }
         }
     }

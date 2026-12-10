@@ -201,6 +201,7 @@ internal class Fixture(
     /** When set, the account also has this catalog, from an addon that calls a series a "show". */
     var showCatalog: CatalogRef? = null
     val showCatalogItems = listOf(MetaPreview(id = "tt7700001", type = "show", name = "Fixture Show"))
+    var catalogPageOverride: ((CatalogRef) -> CatalogPage?)? = null
 
     /** When set, the only type word the account's addons answer to, as an addon does that declares "show" and not "series". */
     var addonsWord: String? = null
@@ -297,7 +298,8 @@ internal class Fixture(
                 }
 
             override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage =
-                if (ref == showCatalog) CatalogPage(ref, showCatalogItems) else fake.catalogs.loadCatalogPage(ref, extra, forceRefresh)
+                catalogPageOverride?.invoke(ref)
+                    ?: if (ref == showCatalog) CatalogPage(ref, showCatalogItems) else fake.catalogs.loadCatalogPage(ref, extra, forceRefresh)
         }
     }
 
