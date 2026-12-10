@@ -143,6 +143,7 @@ class SearchState(
         if (text == query) return
         if (listening) { cancelVoice?.invoke(); stopVoice() }
         pickJob?.cancel()
+        submitted = null
         updateQuery(text)
     }
 
@@ -210,12 +211,15 @@ class SearchState(
         if (biasLoad != null) return
         biasLoad = scope.launch {
             biasTitles = withTimeoutOrNull(BIAS_WAIT_MS) {
-                listOf(Section.Library, Section.Home).flatMap { data.home.rows(it).first() }.flatMap { row ->
+                suspend fun names(section: Section) = data.home.rows(section).first().flatMap { row ->
                     when (row) {
                         is HomeRow.ContinueWatching -> row.items.map { it.title.name }
                         is HomeRow.Posters -> row.items.map { it.name }
                     }
-                }.distinct().take(BIAS_LIMIT)
+                }
+                val library = names(Section.Library)
+                // Half the room for the library, the rest for Home, so neither can crowd the other out.
+                (library.take(BIAS_LIMIT / 2) + names(Section.Home) + library.drop(BIAS_LIMIT / 2)).distinct().take(BIAS_LIMIT)
             }.orEmpty()
         }
     }

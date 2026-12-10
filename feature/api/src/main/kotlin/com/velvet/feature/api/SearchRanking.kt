@@ -30,10 +30,10 @@ fun searchMatch(query: String, name: String): SearchMatch {
     val q = tokens(query)
     if (q.isEmpty()) return SearchMatch.None
     val n = tokens(name)
-    val name = n.joinToString(" ")
+    val named = n.joinToString(" ")
     val typed = q.joinToString(" ")
-    if (name == typed) return SearchMatch.Exact
-    if (name.startsWith(typed)) return SearchMatch.Prefix
+    if (named == typed) return SearchMatch.Exact
+    if (named.startsWith(typed)) return SearchMatch.Prefix
     return if (q.all { qt -> n.any { it.startsWith(qt) } }) SearchMatch.Tokens else SearchMatch.None
 }
 

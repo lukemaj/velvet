@@ -40,6 +40,7 @@ class SearchVoiceTest {
     /** Per query: the batches each addon answers with, and after how long. */
     private var answers: (String) -> List<Pair<Long, List<Title>>> = { emptyList() }
     private val asked = mutableListOf<String>()
+    private var libraryTitles = listOf(title("Mine"))
     private val cancelled = mutableListOf<String>()
 
     private fun data() = VelvetData(
@@ -47,7 +48,7 @@ class SearchVoiceTest {
             override val featured: Flow<List<Title>> = flowOf(emptyList())
             override fun rows(section: Section): Flow<List<HomeRow>> =
                 flowOf(
-                    if (section == Section.Library) listOf(HomeRow.Posters("lib", "Movies", listOf(title("Mine"))))
+                    if (section == Section.Library) listOf(HomeRow.Posters("lib", "Movies", libraryTitles))
                     else (1..3).map { row -> HomeRow.Posters("row$row", "Row $row", (1..50).map { title("Home $row $it") }) },
                 )
         },
@@ -339,5 +340,30 @@ class SearchVoiceTest {
         state.keyboardSearch()
         advanceTimeBy(1_000L); runCurrent()
         assertEquals(TOP to 0, state.focus.zoneId to state.focus.index)
+    }
+
+    @Test
+    fun aFullLibraryLeavesRoomForHomeTitlesInTheVoiceBias() = runTest {
+        libraryTitles = (1..120).map { title("Library $it") }
+        val (state, rec) = stateWithVoice(backgroundScope)
+        runCurrent()
+        state.pressMic()
+        assertEquals(100, rec.bias.size)
+        assertTrue("Library 1" in rec.bias)
+        assertTrue("Home 1 1" in rec.bias)
+    }
+
+    @Test
+    fun anAbandonedSubmitDoesNotMoveFocusWhenTheSameTextIsTypedAgain() = runTest {
+        answers = { q -> listOf(100L to listOf(title("$q hit"))) }
+        val state = SearchState(data(), nav, backgroundScope)
+        runCurrent()
+        state.typed("ab")
+        state.keyboardSearch() // before any answer: waits for "ab"
+        state.typed("abc")
+        state.typed("ab")
+        advanceTimeBy(1_000L); runCurrent()
+        assertEquals("ab", state.results!!.query)
+        assertEquals(QUERY, state.focus.zoneId)
     }
 }

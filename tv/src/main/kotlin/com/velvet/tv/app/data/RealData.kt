@@ -170,6 +170,10 @@ class RealData(
     private fun seen(preview: MetaPreview, startedIn: Int): Title =
         preview.toTitle().also { commit(startedIn) { previews.putIfAbsent(it.id, preview) } }
 
+    /** Like [seen], but this preview is the one on screen now, so Details falls back on it rather than an earlier answer. */
+    private fun shown(preview: MetaPreview, startedIn: Int): Title =
+        preview.toTitle().also { commit(startedIn) { previews[it.id] = preview } }
+
     private fun previewFor(titleId: String): MetaPreview? =
         ContentKey.parse(titleId)?.let { k -> previews[k.titleId] ?: MetaPreview(id = k.id, type = k.type, name = "") }
 
@@ -524,17 +528,19 @@ class RealData(
 
         override fun search(query: String): Flow<SearchResults> = flow {
             val startedIn = epoch
-            val priors = withTimeoutOrNull(SEARCH_PRIORS_WAIT_MS) {
-                client.library.observeLibrary().first() + client.library.observeContinueWatching().first()
-            }.orEmpty().mapTo(HashSet()) { ContentKey.of(it.type, it.id).titleId }
+            // The addons are asked at once; library and Continue Watching join the ranking as each is read.
+            fun read(items: suspend () -> List<StremioLibraryItem>) = flow { withTimeoutOrNull(SEARCH_PRIORS_WAIT_MS) { items() }?.let { emit(it) } }
+            val priors = merge(read { client.library.observeLibrary().first() }, read { client.library.observeContinueWatching().first() })
+                .runningFold(emptySet<String>()) { known, items -> known + items.map { ContentKey.of(it.type, it.id).titleId } }
+            val snapshots = client.search.observeSearch(query).catch { }.map<List<MetaPreview>, List<MetaPreview>?> { it }.onStart { emit(null) }
             var answered = false
-            client.search.observeSearch(query).catch { }.collect { snapshot ->
-                val ranked = rankSearch(query, snapshot.map { seen(it, startedIn) }.uniqueTitles(), priors)
+            combine(snapshots, priors) { snapshot, known -> snapshot?.let { it to known } }.filterNotNull().collect { (snapshot, known) ->
+                val ranked = rankSearch(query, snapshot.map { shown(it, startedIn) }.uniqueTitles(), known)
                 answered = true
                 emit(SearchResults(query, ranked.take(4), ranked.drop(4).take(24)))
             }
             if (!answered) emit(SearchResults(query, emptyList(), emptyList()))
-        }.flowOn(io)
+        }.distinctUntilChanged().flowOn(io)
     }
 
     suspend fun episodeFor(titleId: String, videoId: String): EpisodeRef? =

@@ -46,7 +46,7 @@ fun VoiceBinding(state: SearchState) {
         if (heard.isEmpty()) events.nothing() else events.results(heard)
     }
     val recognizer = remember { InAppRecognizer(context) }
-    // Only for a listening still pending: Back or a finished result clears it, and a late callback must not reopen voice.
+    // Only for a listening still pending (Back, the speech screen's answer and leaving Search clear it); SearchState's session guard stops late in-app callbacks first.
     val useScreen: () -> Unit = {
         if (pending.events != null) {
             if (canUseScreen) runCatching { screen.launch(recognizeIntent(pending.bias)) }.onFailure { pending.take()?.let { state.voiceUnavailable() } }
