@@ -166,6 +166,7 @@ data class MetaItem(
     val behaviorHints: MetaBehaviorHints = MetaBehaviorHints(),
     val countryLanguage: String? = null,
     val countryMetadataPresent: Boolean = false,
+    val languageLookupPending: Boolean = false,
 ) {
     val effectiveOriginalLanguage: String? get() = originalLanguage ?: countryLanguage
 

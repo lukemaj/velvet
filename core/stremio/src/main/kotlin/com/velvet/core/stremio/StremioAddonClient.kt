@@ -114,16 +114,24 @@ class StremioAddonClient(
         id: String,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
         lateScope: CoroutineScope? = null,
+        onLateStart: (() -> Unit)? = null,
         onLateMeta: (suspend (MetaItem) -> Unit)? = null,
+        onLateComplete: (suspend () -> Unit)? = null,
     ): MetaItem? {
         val eligible = eligibleFor(addons, "meta", type, id)
         if (eligible.isEmpty()) return null
         if (lateScope == null || onLateMeta == null) {
             return supervisorScope {
-                runMetaParallel(this, eligible, id, perAddonTimeoutMs, lateScope = null, onLateMeta = null)
+                runMetaParallel(
+                    this, eligible, id, perAddonTimeoutMs,
+                    lateScope = null, onLateStart = null, onLateMeta = null, onLateComplete = null,
+                )
             }
         }
-        return runMetaParallel(lateScope, eligible, id, perAddonTimeoutMs, lateScope = lateScope, onLateMeta = onLateMeta)
+        return runMetaParallel(
+            lateScope, eligible, id, perAddonTimeoutMs,
+            lateScope = lateScope, onLateStart = onLateStart, onLateMeta = onLateMeta, onLateComplete = onLateComplete,
+        )
     }
 
     private suspend fun runMetaParallel(
@@ -132,7 +140,9 @@ class StremioAddonClient(
         id: String,
         perAddonTimeoutMs: Long,
         lateScope: CoroutineScope?,
+        onLateStart: (() -> Unit)?,
         onLateMeta: (suspend (MetaItem) -> Unit)?,
+        onLateComplete: (suspend () -> Unit)?,
     ): MetaItem? {
         val jobs = eligible.map { (addon, addonType) ->
             launchScope.async(Dispatchers.IO) {
@@ -161,11 +171,12 @@ class StremioAddonClient(
                     }
                     if (lateScope != null && onLateMeta != null && merged.originalLanguage == null && pending.isNotEmpty()) {
                         handedOff = true
+                        onLateStart?.invoke()
                         val baseline = merged
                         val mergeMutex = Mutex()
                         var latest = baseline
                         lateScope.launch(Dispatchers.IO) {
-                            for (job in pending) {
+                            val watchers = pending.map { job ->
                                 launch {
                                     val other = runCatching { job.await() }.getOrNull() ?: return@launch
                                     if (!matchesSameMeta(baseline, other)) return@launch
@@ -185,6 +196,8 @@ class StremioAddonClient(
                                     }
                                 }
                             }
+                            watchers.joinAll()
+                            onLateComplete?.invoke()
                         }
                     } else {
                         pending.forEach { it.cancel() }

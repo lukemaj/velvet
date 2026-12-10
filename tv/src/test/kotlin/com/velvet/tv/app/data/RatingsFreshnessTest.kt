@@ -612,13 +612,16 @@ class RatingsFreshnessTest {
         assertEquals(listOf(com.velvet.feature.api.OriginalLanguage.Inferred("ja")), observed)
 
         fixtureExplicit.metaUpdates.emit(
-            com.velvet.core.model.MetaItem(
-                id = "tt9000001",
-                type = "movie",
-                name = "Orbital Horizon",
-                originalLanguage = "fr",
-                countryLanguage = "ja",
-                countryMetadataPresent = true,
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = "fr",
+                    countryLanguage = "ja",
+                    countryMetadataPresent = true,
+                ),
             ),
         )
         runCurrent()
@@ -647,13 +650,16 @@ class RatingsFreshnessTest {
         runCurrent()
 
         fixtureCoProd.metaUpdates.emit(
-            com.velvet.core.model.MetaItem(
-                id = "tt9000001",
-                type = "movie",
-                name = "Orbital Horizon",
-                originalLanguage = null,
-                countryLanguage = null,
-                countryMetadataPresent = true,
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = null,
+                    countryMetadataPresent = true,
+                ),
             ),
         )
         runCurrent()
@@ -666,5 +672,55 @@ class RatingsFreshnessTest {
         )
         assertEquals(com.velvet.feature.api.OriginalLanguage.Unknown, fixtureCoProd.real.data.titles.cachedOriginalLanguageState(titleId))
         obsCoProdJob.cancel()
+
+        // Case 3: Account switch drops a late MetaUpdate queued for Account A even if Account B has an in-flight
+        // or cached fetch for the same title — Account B keeps its own title details and language.
+        val fixtureSwitch = adapter(backgroundScope, dispatcher)
+        runCurrent()
+        fixtureSwitch.account.value = Fixture.signedInAs("user-b")
+        runCurrent()
+        val accountBGate = CompletableDeferred<Unit>()
+        fixtureSwitch.metaGate = accountBGate
+        fixtureSwitch.metaVariant = " [Account B]"
+        fixtureSwitch.metaTransform = { it.copy(originalLanguage = "de", countryLanguage = null, countryMetadataPresent = false) }
+        val detailsBJob = async { fixtureSwitch.real.data.titles.details(titleId) }
+        runCurrent()
+
+        // Stale queued update from Account A arrives while Account B's fetch is in flight.
+        fixtureSwitch.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Account A Title",
+                    originalLanguage = "fr",
+                ),
+            ),
+        )
+        runCurrent()
+
+        accountBGate.complete(Unit)
+        runCurrent()
+        val detailsB = detailsBJob.await()
+        assertEquals("Orbital Horizon [Account B]", detailsB?.title?.name)
+        assertEquals("Account B must not inherit Account A's queued language update", "de", detailsB?.title?.originalLanguage)
+        assertEquals(com.velvet.feature.api.OriginalLanguage.Explicit("de"), fixtureSwitch.real.data.titles.cachedOriginalLanguageState(titleId))
+
+        // Another stale Account A update after Account B's cache is populated is also ignored.
+        fixtureSwitch.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Account A Title",
+                    originalLanguage = "fr",
+                ),
+            ),
+        )
+        runCurrent()
+        assertEquals("Orbital Horizon [Account B]", fixtureSwitch.real.data.titles.details(titleId)?.title?.name)
+        assertEquals("de", fixtureSwitch.real.data.titles.details(titleId)?.title?.originalLanguage)
     }
 }

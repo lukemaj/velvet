@@ -337,7 +337,7 @@ class RatingsCacheTest {
             }
 
             val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
-            val lateEmission = CompletableDeferred<MetaItem>()
+            val lateEmission = CompletableDeferred<MetaUpdate>()
             val collector = launch(Dispatchers.IO) {
                 client.meta.observeMetaUpdates().collect { lateEmission.complete(it) }
             }
@@ -352,8 +352,8 @@ class RatingsCacheTest {
                 // Release slower lower-priority addon -> updates Room and emits live meta update.
                 allowSecondary.countDown()
                 val emitted = withTimeout(5_000L) { lateEmission.await() }
-                assertEquals("Primary Display", emitted.name)
-                assertEquals("fr", emitted.originalLanguage)
+                assertEquals("Primary Display", emitted.item.name)
+                assertEquals("fr", emitted.item.originalLanguage)
 
                 // Fresh client reading Room sees explicit "fr" without extra HTTP requests.
                 val restarted = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
@@ -367,6 +367,110 @@ class RatingsCacheTest {
             }
         } finally {
             allowSecondary.countDown()
+            secondaryServer.shutdown()
+        }
+    }
+
+    @Test
+    fun restartDuringIncompleteLowerPriorityLookupRetriesAddonAndResolvesLanguage() = runBlocking {
+        val secondaryServer = MockWebServer().apply { start() }
+        val blockFirstRunSecondary = java.util.concurrent.CountDownLatch(1)
+        val firstRunSecondaryHit = java.util.concurrent.CountDownLatch(1)
+        val secondaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            val primaryDescriptor = AddonDescriptor(
+                transportUrl = addonServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "meta.primary",
+                    version = "1.0.0",
+                    name = "Primary Meta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("meta")),
+                ),
+            )
+            val secondaryDescriptor = AddonDescriptor(
+                transportUrl = secondaryServer.url("/manifest.json").toString(),
+                manifest = AddonManifest(
+                    id = "meta.secondary",
+                    version = "1.0.0",
+                    name = "Secondary Meta",
+                    types = listOf("movie"),
+                    resources = listOf(ManifestResource("meta")),
+                ),
+            )
+            db.installedAddonDao().replaceAll(
+                listOf(
+                    InstalledAddonEntity(
+                        transportUrl = primaryDescriptor.transportUrl,
+                        addonId = primaryDescriptor.manifest.id,
+                        orderIndex = 0,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), primaryDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                    InstalledAddonEntity(
+                        transportUrl = secondaryDescriptor.transportUrl,
+                        addonId = secondaryDescriptor.manifest.id,
+                        orderIndex = 1,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), secondaryDescriptor),
+                        updatedAtMs = clock.get(),
+                    ),
+                ),
+            )
+
+            addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                    MockResponse().setBody("""{"meta":{"id":"tt9999053","type":"movie","name":"Restart Fixture","country":"Japan"}}""")
+            }
+            secondaryServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val call = secondaryCalls.incrementAndGet()
+                    if (call == 1) {
+                        firstRunSecondaryHit.countDown()
+                        blockFirstRunSecondary.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return MockResponse().setBody("""{"meta":{"id":"tt9999053","type":"movie","name":"Restart Secondary","language":"French"}}""")
+                }
+            }
+
+            // First run: primary responds fast with country="Japan", app exits before secondary answers.
+            val firstClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val initial = firstClient.meta.getMeta("movie", "tt9999053")
+            assertNull(initial?.originalLanguage)
+            assertEquals("ja", initial?.countryLanguage)
+            assertEquals(true, firstRunSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            firstClient.closeActor()
+            blockFirstRunSecondary.countDown()
+
+            // Second run (restarted within 6h TTL): incomplete Room row must NOT suppress retrying secondary addon.
+            val secondClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            val lateAfterRestart = CompletableDeferred<MetaUpdate>()
+            val collector = launch(Dispatchers.IO) {
+                secondClient.meta.observeMetaUpdates().collect { lateAfterRestart.complete(it) }
+            }
+            try {
+                val afterRestart = secondClient.meta.getMeta("movie", "tt9999053")
+                val resolvedLang = afterRestart?.originalLanguage
+                    ?: withTimeout(5_000L) { lateAfterRestart.await() }.item.originalLanguage
+                assertEquals("Restart after interrupted lookup must resolve explicit fr from secondary addon", "fr", resolvedLang)
+            } finally {
+                collector.cancel()
+                secondClient.closeActor()
+            }
+
+            // Third run (now complete in Room): served directly from cache with no extra HTTP requests.
+            val primaryCountBeforeThird = addonServer.requestCount
+            val secondaryCountBeforeThird = secondaryServer.requestCount
+            val thirdClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+            try {
+                val cached = thirdClient.meta.getMeta("movie", "tt9999053")
+                assertEquals("fr", cached?.originalLanguage)
+                assertEquals(primaryCountBeforeThird, addonServer.requestCount)
+                assertEquals(secondaryCountBeforeThird, secondaryServer.requestCount)
+            } finally {
+                thirdClient.closeActor()
+            }
+        } finally {
+            blockFirstRunSecondary.countDown()
             secondaryServer.shutdown()
         }
     }

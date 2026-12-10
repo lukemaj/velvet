@@ -35,6 +35,7 @@ class RealData(
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
     private val metaActiveCounts = HashMap<String, Int>()
+    private val lateMetaEvidence = HashMap<String, MetaItem>()
     private val sourceCache = ConcurrentHashMap<String, List<SourceOption>>()
     private val words = ConcurrentHashMap<String, String>()
     private val resumeEpisodes = ConcurrentHashMap<String, Pair<Int, Int>>()
@@ -96,7 +97,7 @@ class RealData(
 
     private fun hide() = synchronized(caches) {
         val next = ++epoch
-        previews.clear(); metas.clear(); metaActiveCounts.clear(); sourceCache.clear(); words.clear()
+        previews.clear(); metas.clear(); metaActiveCounts.clear(); lateMetaEvidence.clear(); sourceCache.clear(); words.clear()
         resumeEpisodes.clear(); resumeVideoIds.clear(); sessions.clear()
         current = NO_ACCOUNT
         session.value = AccountSession(next, signedIn = false)
@@ -471,8 +472,10 @@ class RealData(
                     var committed = false
                     commit(startedIn) {
                         val prev = previews[key.titleId]
+                        val late = lateMetaEvidence.remove(key.titleId)
+                        val fetchedWithLate = if (late != null) fetched.mergeLanguageMetadata(late) else fetched
                         val existingMeta = metas[key.titleId]
-                        val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetched) else fetched
+                        val combined = if (existingMeta != null) existingMeta.mergeLanguageMetadata(fetchedWithLate) else fetchedWithLate
                         val storedMeta = combined.copy(
                             traktRating = combined.traktRating ?: prev?.traktRating,
                             traktVotes = combined.traktVotes ?: prev?.traktVotes,
@@ -791,10 +794,13 @@ class RealData(
         }
         scope.launch(io) { for (r in reports) runCatching { handle(r) } }
         scope.launch(io) {
-            client.meta.observeMetaUpdates().collect { updated ->
+            client.meta.observeMetaUpdates().collect { update ->
+                val updated = update.item
                 val titleId = ContentKey.of(updated.type, updated.id).titleId
+                val updateOwner = update.accountUserId?.takeIf { it.isNotBlank() }?.let(::shortSha256) ?: NO_ACCOUNT
                 var changed = false
                 synchronized(caches) {
+                    if (pending != null || updateOwner != current) return@synchronized
                     val existing = metas[titleId]
                     if (existing != null) {
                         val merged = existing.mergeLanguageMetadata(updated)
@@ -803,8 +809,11 @@ class RealData(
                             changed = true
                         }
                     } else if ((metaActiveCounts[titleId] ?: 0) > 0) {
-                        metas[titleId] = updated
-                        changed = true
+                        val prior = lateMetaEvidence[titleId]
+                        val merged = prior?.mergeLanguageMetadata(updated) ?: updated
+                        if (prior == null || merged != prior) {
+                            lateMetaEvidence[titleId] = merged
+                        }
                     }
                 }
                 if (changed) originalLanguageVersion.update { v -> v + 1 }

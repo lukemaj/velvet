@@ -196,7 +196,7 @@ internal class Fixture(
     /** Added to every title name the addons answer with, as another account's addons may describe a title differently. */
     var metaVariant = ""
     var metaTransform: (suspend (MetaItem) -> MetaItem)? = null
-    val metaUpdates = kotlinx.coroutines.flow.MutableSharedFlow<MetaItem>(extraBufferCapacity = 8)
+    val metaUpdates = kotlinx.coroutines.flow.MutableSharedFlow<com.velvet.core.data.MetaUpdate>(extraBufferCapacity = 8)
 
     /** When set, the account also has this catalog, from an addon that calls a series a "show". */
     var showCatalog: CatalogRef? = null
@@ -250,7 +250,7 @@ internal class Fixture(
             }
         }
         override val meta: MetaRepository = object : MetaRepository {
-            override fun observeMetaUpdates(): Flow<MetaItem> = metaUpdates
+            override fun observeMetaUpdates(): Flow<com.velvet.core.data.MetaUpdate> = metaUpdates
 
             override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? {
                 metaAskedWith += type

@@ -57,7 +57,7 @@ class DefaultVelvetDataClient private constructor(
     private val actorScope = CoroutineScope(actorJob + Dispatchers.IO.limitedParallelism(1))
     private val backgroundScope = CoroutineScope(actorJob + Dispatchers.IO)
     private val commandChannel = Channel<ActorCommand>(Channel.UNLIMITED)
-    private val metaUpdates = MutableSharedFlow<MetaItem>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val metaUpdates = MutableSharedFlow<MetaUpdate>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     private data class EstablishedPlay(
         val timeWatchedBaselineMs: Long,
@@ -1138,7 +1138,7 @@ class DefaultVelvetDataClient private constructor(
     private inner class DefaultMetaRepository : MetaRepository {
         override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? = fetchMetaForSession(type, id, forceRefresh, null)
 
-        override fun observeMetaUpdates(): Flow<MetaItem> = metaUpdates.asSharedFlow()
+        override fun observeMetaUpdates(): Flow<MetaUpdate> = metaUpdates.asSharedFlow()
 
         override suspend fun getTraktRating(type: String, id: String): TraktRating? = fetchRating(
             type, id, traktRatingsMemoryCache,
@@ -1239,7 +1239,7 @@ class DefaultVelvetDataClient private constructor(
             if (expectedKey != null && session.key != expectedKey) return@readStremioCoherentParallel emptyMeta
             val cached = database.metaCacheDao().get(cacheKey)
             val parsed = cached?.let { runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull() }
-            val freshHit = !forceRefresh && cached != null && parsed != null && (now - cached.fetchedAtMs) <= metaCacheTtlMs
+            val freshHit = !forceRefresh && cached != null && parsed != null && !parsed.languageLookupPending && (now - cached.fetchedAtMs) <= metaCacheTtlMs
             MetaSnap(cached, parsed, freshHit, if (freshHit) emptyList() else getInstalledAddonsDirect())
         }
         val startSession = snap.session
@@ -1247,6 +1247,7 @@ class DefaultVelvetDataClient private constructor(
         val parsed = snap.value.parsed
         if (snap.value.freshHit) { reportFresh(true); return@withContext parsed }
 
+        var hasPendingLowerPriority = false
         val primaryCommitted = CompletableDeferred<Boolean>()
         val fresh = try {
             addonClient.fetchMetaParallel(
@@ -1254,6 +1255,7 @@ class DefaultVelvetDataClient private constructor(
                 type = type,
                 id = id,
                 lateScope = backgroundScope,
+                onLateStart = { hasPendingLowerPriority = true },
                 onLateMeta = { lateMerged ->
                     if (!primaryCommitted.await()) return@fetchMetaParallel
                     val updatedMeta = runActor {
@@ -1264,13 +1266,35 @@ class DefaultVelvetDataClient private constructor(
                             runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
                         } ?: return@runActor null
                         val mergedLate = latestParsed.mergeLanguageMetadata(lateMerged)
-                        if (mergedLate == latestParsed) return@runActor null
+                        val resolvedLate = if (mergedLate.originalLanguage != null && mergedLate.languageLookupPending) {
+                            mergedLate.copy(languageLookupPending = false)
+                        } else {
+                            mergedLate
+                        }
+                        if (resolvedLate == latestParsed) return@runActor null
                         database.metaCacheDao().upsert(
-                            latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), mergedLate)),
+                            latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), resolvedLate)),
                         )
-                        mergedLate
+                        resolvedLate
                     }
-                    if (updatedMeta != null) metaUpdates.tryEmit(updatedMeta)
+                    if (updatedMeta != null) metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, updatedMeta))
+                },
+                onLateComplete = {
+                    if (!primaryCommitted.await()) return@fetchMetaParallel
+                    runActor {
+                        val current = readStremioSessionInActor()
+                        if (current.isUnreadable || current.key != startSession.key) return@runActor
+                        val latestRow = database.metaCacheDao().get(cacheKey)
+                        val latestParsed = latestRow?.let {
+                            runCatching { json.decodeFromString(MetaItem.serializer(), it.metaJson) }.getOrNull()
+                        } ?: return@runActor
+                        if (latestParsed.languageLookupPending) {
+                            val cleared = latestParsed.copy(languageLookupPending = false)
+                            database.metaCacheDao().upsert(
+                                latestRow.copy(metaJson = json.encodeToString(MetaItem.serializer(), cleared)),
+                            )
+                        }
+                    }
                 },
             )
         } catch (t: Throwable) {
@@ -1289,6 +1313,10 @@ class DefaultVelvetDataClient private constructor(
                     val mergeWithLatest = !forceRefresh && latestRow != null && latestParsed != null && (now - latestRow.fetchedAtMs) <= metaCacheTtlMs
                     if (mergeWithLatest) {
                         stored = latestParsed!!.mergeLanguageMetadata(stored)
+                    }
+                    val stillPending = hasPendingLowerPriority && stored.originalLanguage == null
+                    if (stored.languageLookupPending != stillPending) {
+                        stored = stored.copy(languageLookupPending = stillPending)
                     }
                     val basePrev = latestParsed ?: parsed
                     val memTrakt = traktRatingsMemoryCache[normalizedKey]?.takeIf { (now - it.first) <= ratingsCacheTtlMs }
