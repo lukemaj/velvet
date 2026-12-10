@@ -205,13 +205,14 @@ fi
 TELEMETRY_SUMMARY_LINE="$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" SUMMARY "$FIXTURE_ID" | tail -n 1 || true)"
 HDR_SYS_SUMMARY="$(grep -E 'initCommonSignalInfo|currentHdrMode|videoType|commitInfoChange.*oriInFmt|eHdrType|add dolby' "$TMP_LOG" 2>/dev/null | head -n 12 || true)"
 
-TELEMETRY_OK=1
+TELEMETRY_OK=0
 if [[ "$BENCH_DONE_SEEN" -eq 1 ]]; then
+  TELEMETRY_OK=1
   if [[ -z "$TELEMETRY_SUMMARY_LINE" ]]; then
     echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: SUMMARY log line missing" >&2
     TELEMETRY_OK=0
   fi
-  if [[ "$TELEMETRY_FETCH_OK" -ne 1 || -z "$TELEMETRY_JSON" ]] || ! printf '%s\n' "$TELEMETRY_JSON" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and d.get("fixtureId") == sys.argv[1]' "$FIXTURE_ID" 2>/dev/null; then
+  if [[ "$TELEMETRY_FETCH_OK" -ne 1 || -z "$TELEMETRY_JSON" ]] || ! printf '%s\n' "$TELEMETRY_JSON" | python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get("fixtureId") == sys.argv[1] else 1)' "$FIXTURE_ID" 2>/dev/null; then
     echo "TELEMETRY_MISSING fixture=${FIXTURE_ID}: redacted telemetry JSON missing, truncated, invalid, or fixtureId mismatch" >&2
     TELEMETRY_OK=0
   fi
@@ -237,14 +238,23 @@ echo "${MEDIA_METRICS_SUMMARY:-}"
 
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
-  if [[ "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
+  if [[ "$BENCH_DONE_SEEN" -eq 1 && "$TELEMETRY_OK" -eq 1 && -n "$TELEMETRY_JSON" ]]; then
     printf '%s\n' "$TELEMETRY_JSON" > "${OUT_DIR}/${FIXTURE_ID}_telemetry.json"
   fi
   # Local-only diagnostic copy of the app's own (redacted) telemetry lines.
   grep "VelvetTelemetry" "$TMP_LOG" > "${OUT_DIR}/${FIXTURE_ID}_velvet.log" 2>/dev/null || true
 fi
 
-adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+if [[ "$PKG" == "com.velvet.tv" ]]; then
+  CLEANUP_FOCUS="$(adb -s "$TV_ADB" shell 'dumpsys window | grep -E "mCurrentFocus"' 2>/dev/null || true)"
+  if echo "$CLEANUP_FOCUS" | grep -qE 'com\.velvet\.tv/com\.velvet\.tv\.app\.BenchmarkActivity'; then
+    adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+  else
+    echo "SKIP_FORCE_STOP pkg=${PKG}: BenchmarkActivity is no longer focused; preserving viewer session." >&2
+  fi
+else
+  adb -s "$TV_ADB" shell am force-stop "$PKG" || true
+fi
 if [[ "$CONTAMINATED" -eq 1 ]]; then
   echo "RUN_CONTAMINATED fixture=${FIXTURE_ID}: record and repeat this run." >&2
   exit 3

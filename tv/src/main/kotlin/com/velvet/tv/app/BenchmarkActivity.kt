@@ -120,6 +120,8 @@ class BenchmarkActivity : ComponentActivity() {
         sessionScope = scope
         activeFixtureId = bench.fixtureId
         activeTelemetryEnabled = bench.telemetryEnabled
+        // Remove any prior run's report for this fixture id so an incomplete retry can never dump stale evidence.
+        runCatching { File(File(applicationContext.filesDir, "telemetry"), "${bench.fixtureId}.json").delete() }
         val deps = PlaybackDeps(
             context = applicationContext,
             resumeRows = { TemporaryResumeRows() },

@@ -89,7 +89,15 @@ class BenchScriptSafetyTest {
         assertEquals(idleBenchOut, 0, idleBenchCode)
     }
 
-    private fun runBenchStubAdb(dumpBehavior: String): String = """
+    private fun runBenchStubAdb(
+        dumpBehavior: String,
+        telemetryLog: String = """
+              echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): WINDOW_CLOSED fixture=sample_f"
+              echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): SUMMARY fixture=sample_f cues=0 cuesWindow=0 cuesAfterSeek=0"
+              echo "12-10 12:00:03.000 I/VelvetTelemetry( 1): BENCH_COMPLETE fixture=sample_f"
+        """.trimIndent(),
+        postLaunchFocus: String = "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity",
+    ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
         case "${'$'}1" in
@@ -97,9 +105,7 @@ class BenchScriptSafetyTest {
           logcat)
             if [[ "${'$'}2" == "-c" ]]; then exit 0; fi
             if [[ "$*" == *"VelvetTelemetry:I"* ]]; then
-              echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): WINDOW_CLOSED fixture=sample_f"
-              echo "12-10 12:00:02.000 I/VelvetTelemetry( 1): SUMMARY fixture=sample_f cues=0 cuesWindow=0 cuesAfterSeek=0"
-              echo "12-10 12:00:03.000 I/VelvetTelemetry( 1): BENCH_COMPLETE fixture=sample_f"
+              $telemetryLog
             fi
             sleep 30
             ;;
@@ -107,11 +113,18 @@ class BenchScriptSafetyTest {
             shift
             REMOTE_CMD="${'$'}*"
             case "${'$'}REMOTE_CMD" in
-              *"dumpsys window"*) echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/.MainActivity}" ;;
+              *"dumpsys window"*)
+                if [[ -f "${'$'}TEST_TMP/launched" ]]; then
+                  echo "  mCurrentFocus=Window{2 u0 $postLaunchFocus}"
+                else
+                  echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/.MainActivity}"
+                fi
+                ;;
               *"dumpsys power"*) echo "  mWakefulness=Asleep" ;;
               *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
               *"dumpsys media_session"*) echo "" ;;
               *"'am' 'start'"*|*"am start"*)
+                touch "${'$'}TEST_TMP/launched"
                 # Execute through POSIX sh like adbd does, capturing the stream_url value verbatim.
                 sh -c '
                   am() {
@@ -124,6 +137,11 @@ class BenchScriptSafetyTest {
                   }
                   eval "${'$'}1"
                 ' _ "${'$'}REMOTE_CMD"
+                ;;
+              *"am force-stop"*)
+                if [[ -f "${'$'}TEST_TMP/launched" ]]; then
+                  echo "${'$'}REMOTE_CMD" >> "${'$'}TEST_TMP/post_launch_force_stops.txt"
+                fi
                 ;;
               *"dumpsys activity"*"--velvet-telemetry"*)
                 $dumpBehavior
@@ -162,6 +180,7 @@ class BenchScriptSafetyTest {
         val savedJson = File(outDirGood, "sample_f_telemetry.json")
         assertTrue("validated JSON should be saved", savedJson.isFile)
         assertTrue(savedJson.readText().contains(""""fixtureId": "sample_f""""))
+        assertTrue("BenchmarkActivity focus should allow cleanup force-stop", File(goodTmp, "post_launch_force_stops.txt").isFile)
 
         val truncatedDump = """
             echo "VELVET_TELEMETRY_JSON_BEGIN"
@@ -185,5 +204,51 @@ class BenchScriptSafetyTest {
         assertNotEquals("truncated dump must fail", 0, badCode)
         assertTrue(badOut, badOut.contains("TELEMETRY_MISSING"))
         assertFalse("invalid JSON must not be saved", File(outDirBad, "sample_f_telemetry.json").exists())
+
+        // PYTHONOPTIMIZE=1 must still reject mismatched fixtureId (no reliance on Python assert).
+        val wrongFixtureDump = """
+            echo "VELVET_TELEMETRY_JSON_BEGIN"
+            echo '{"fixtureId": "other_fixture", "freezeCount": 0}'
+            echo "VELVET_TELEMETRY_JSON_END"
+        """.trimIndent()
+        val outDirOpt = Files.createTempDirectory("velvet-out-opt").toFile().apply { deleteOnExit() }
+        val (optCode, optOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(wrongFixtureDump),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirOpt.path,
+                "PYTHONOPTIMIZE" to "1",
+            ),
+        )
+        assertNotEquals("mismatched fixture under PYTHONOPTIMIZE=1 must fail", 0, optCode)
+        assertTrue(optOut, optOut.contains("TELEMETRY_MISSING"))
+        assertFalse("mismatched JSON must not be saved", File(outDirOpt, "sample_f_telemetry.json").exists())
+
+        // Incomplete run (PLAYER_ERROR) must not save stale report, and viewer takeover must skip force-stop.
+        val errorLog = """echo "12-10 12:00:01.000 I/VelvetTelemetry( 1): PLAYER_ERROR fixture=sample_f""""
+        val outDirErr = Files.createTempDirectory("velvet-out-err").toFile().apply { deleteOnExit() }
+        val (errCode, errOut, errTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, telemetryLog = errorLog, postLaunchFocus = "com.velvet.tv/com.velvet.tv.app.MainActivity"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirErr.path,
+            ),
+        )
+        assertNotEquals("PLAYER_ERROR must fail", 0, errCode)
+        assertFalse("incomplete run must not save telemetry JSON", File(outDirErr, "sample_f_telemetry.json").exists())
+        assertTrue(errOut, errOut.contains("SKIP_FORCE_STOP"))
+        assertFalse("viewer MainActivity takeover must not be force-stopped", File(errTmp, "post_launch_force_stops.txt").exists())
     }
 }
