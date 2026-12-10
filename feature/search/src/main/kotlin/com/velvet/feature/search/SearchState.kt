@@ -1,18 +1,10 @@
 package com.velvet.feature.search
 
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.VelvetData
-import com.velvet.ui.KeyTarget
-import com.velvet.ui.RemoteKey
-import com.velvet.ui.TABS_ZONE
-import com.velvet.ui.Tab
-import com.velvet.ui.Zone
-import com.velvet.ui.ZoneFocus
-import com.velvet.ui.tabsZone
+import com.velvet.ui.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,7 +25,6 @@ enum class KeyMode(val keys: String, val switchLabel: String) {
     Symbols("1234567890-'&:.!", "abc"),
 }
 
-/** What one position on the keyboard line does. */
 sealed interface KeyboardKey {
     data object Mic : KeyboardKey
     data class Character(val char: Char) : KeyboardKey
@@ -42,16 +33,12 @@ sealed interface KeyboardKey {
     data object Backspace : KeyboardKey
 }
 
-/** The one-line keyboard, left to right. The mic leads when voice input exists. */
 fun keyboardLine(mode: KeyMode, micAvailable: Boolean): List<KeyboardKey> = buildList {
     if (micAvailable) add(KeyboardKey.Mic)
     mode.keys.forEach { add(KeyboardKey.Character(it)) }
-    add(KeyboardKey.SwitchMode)
-    add(KeyboardKey.Space)
-    add(KeyboardKey.Backspace)
+    add(KeyboardKey.SwitchMode); add(KeyboardKey.Space); add(KeyboardKey.Backspace)
 }
 
-/** The query after a key. Space never leads and never doubles. */
 fun applyKey(query: String, key: KeyboardKey): String = when (key) {
     is KeyboardKey.Character -> query + key.char
     KeyboardKey.Space -> if (query.isNotEmpty() && !query.endsWith(' ')) "$query " else query
@@ -59,7 +46,6 @@ fun applyKey(query: String, key: KeyboardKey): String = when (key) {
     KeyboardKey.Mic, KeyboardKey.SwitchMode -> query
 }
 
-/** Search as state: the query, the keyboard line, results as they arrive. */
 class SearchState(
     private val data: VelvetData,
     private val nav: SearchNavigator,
@@ -76,7 +62,6 @@ class SearchState(
     var results by mutableStateOf<SearchResults?>(null)
         private set
 
-    /** Set by the screen: starts voice input and reports the transcript, or null. */
     var startVoice: ((onResult: (String?) -> Unit) -> Unit)? = null
     var cancelVoice: (() -> Unit)? = null
 
@@ -89,11 +74,9 @@ class SearchState(
         listOf(
             tabsZone(Tab.Search, below = KEYBOARD) { if (it != Tab.Search) nav.openTab(it) },
             Zone(
-                KEYBOARD, count = { line.size },
-                // Start on the first letter, not the mic.
-                enter = { if (micAvailable) 1 else 0 },
+                KEYBOARD, count = { line.size }, enter = { if (micAvailable) 1 else 0 },
                 neighbors = { when (it) { RemoteKey.Up -> listOf(TABS_ZONE); RemoteKey.Down -> listOf(TOP, MORE); else -> emptyList() } },
-                onAct = { i -> press(line[i]) },
+                onAct = { press(line[it]) },
             ),
             Zone(
                 TOP, count = { results?.top?.size ?: 0 },
@@ -109,21 +92,19 @@ class SearchState(
         start = KEYBOARD,
     )
 
-    init {
-        runSearch()
-    }
+    init { runSearch() }
 
-    /** Called once the screen knows whether the device can recognise speech. */
     fun micAvailability(available: Boolean) {
         if (available == micAvailable) return
         val onKeyboard = focus.zoneId == KEYBOARD
         val shift = if (available) 1 else -1
         val index = focus.selected(KEYBOARD)
         micAvailable = available
-        // Keep focus on the same key when the mic joins or leaves the line.
         if (focus.hasVisited(KEYBOARD)) {
             val target = (index + shift).coerceAtLeast(0)
-            if (onKeyboard) focus.focus(KEYBOARD, target) else { val z = focus.zoneId; val i = focus.index; focus.focus(KEYBOARD, target); focus.focus(z, i) }
+            if (onKeyboard) focus.focus(KEYBOARD, target) else {
+                val z = focus.zoneId; val i = focus.index; focus.focus(KEYBOARD, target); focus.focus(z, i)
+            }
         }
     }
 
@@ -132,7 +113,6 @@ class SearchState(
             KeyboardKey.Mic -> listen()
             KeyboardKey.SwitchMode -> {
                 mode = if (mode == KeyMode.Letters) KeyMode.Symbols else KeyMode.Letters
-                // Stay on the switch key; the line changed length under it.
                 focus.focus(KEYBOARD, line.indexOf(KeyboardKey.SwitchMode))
             }
             else -> updateQuery(applyKey(query, key))
@@ -149,64 +129,34 @@ class SearchState(
         searchJob?.cancel()
         val q = query
         searchJob = scope.launch {
-            // Typing fast asks once, for the last query, instead of once per letter.
             if (q.isNotBlank()) delay(SEARCH_DEBOUNCE_MS)
             val found = if (q.isBlank()) data.search.trending() else data.search.search(q)
             results = found
-            focus.forget(TOP)
-            focus.forget(MORE)
+            focus.forget(TOP); focus.forget(MORE)
             reconcileResultsFocus(found)
-            topState.scrollToItem(0)
-            moreState.scrollToItem(0)
+            topState.scrollToItem(0); moreState.scrollToItem(0)
         }
     }
 
-    /**
-     * When new results replace the old ones while focus sits in a results row,
-     * move focus to a valid card in the new results (or back to the keyboard if empty)
-     * so focus never points past the end or stays hidden in an emptied MORE row.
-     */
-    private fun reconcileResultsFocus(found: SearchResults) {
-        when (focus.zoneId) {
-            TOP -> when {
-                found.top.isNotEmpty() -> focus.focus(TOP, 0)
-                found.more.isNotEmpty() -> focus.focus(MORE, 0)
-                else -> focus.focus(KEYBOARD)
-            }
-            MORE -> when {
-                found.more.isNotEmpty() -> focus.focus(MORE, 0)
-                found.top.isNotEmpty() -> focus.focus(TOP, 0)
-                else -> focus.focus(KEYBOARD)
-            }
-        }
+    private fun reconcileResultsFocus(found: SearchResults) = when (focus.zoneId) {
+        TOP -> when { found.top.isNotEmpty() -> focus.focus(TOP, 0); found.more.isNotEmpty() -> focus.focus(MORE, 0); else -> focus.focus(KEYBOARD) }
+        MORE -> when { found.more.isNotEmpty() -> focus.focus(MORE, 0); found.top.isNotEmpty() -> focus.focus(TOP, 0); else -> focus.focus(KEYBOARD) }
+        else -> false
     }
 
     private fun listen() {
         val start = startVoice ?: return
         if (listening) return
         listening = true
-        start { transcript ->
-            listening = false
-            if (!transcript.isNullOrBlank()) updateQuery(transcript.trim())
-        }
+        start { transcript -> listening = false; if (!transcript.isNullOrBlank()) updateQuery(transcript.trim()) }
     }
 
-    /** Holding OK on backspace keeps deleting. */
     override val okRepeats: Boolean get() = focus.zoneId == KEYBOARD && line.getOrNull(focus.index) == KeyboardKey.Backspace
-
-    /** The mic key failed for good on this device: take it off the line. */
-    fun voiceUnavailable() {
-        listening = false
-        micAvailability(false)
-    }
+    fun voiceUnavailable() { listening = false; micAvailability(false) }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {
-            if (listening) {
-                cancelVoice?.invoke()
-                listening = false
-                return true
-            }
+            if (listening) { cancelVoice?.invoke(); listening = false; return true }
             return false
         }
         return focus.handle(key)

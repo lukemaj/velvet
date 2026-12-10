@@ -12,74 +12,36 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
 import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
-import com.velvet.core.model.tracks.AudioMemory
-import com.velvet.core.model.tracks.SubtitleMemory
-import com.velvet.core.model.tracks.TitleTrackMemory
-import com.velvet.core.model.tracks.TrackPreferences
+import com.velvet.core.model.tracks.*
 import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.core.storage.TrackPreferencesStorage
 import com.velvet.core.storage.data.SubtitleOffsetStore
 import com.velvet.core.storage.data.TitleTrackMemoryStore
 import com.velvet.core.stremio.skip.SkipSegmentRepository
 import com.velvet.fake.GeneratedArtFetcher
-import com.velvet.feature.api.InMemorySubtitleOffsetRepository
-import com.velvet.feature.api.InMemoryTrackMemoryRepository
-import com.velvet.feature.api.SkipSegmentLoader
-import com.velvet.feature.api.SourcePicks
-import com.velvet.feature.api.SourcePick
-import com.velvet.feature.api.SubtitleOffsetRepository
-import com.velvet.feature.api.TrackMemoryRepository
-import com.velvet.feature.api.TrackPreferencesRepository
-import com.velvet.tv.app.data.ResumeStorage
-import com.velvet.tv.app.data.ResumeTables
-import com.velvet.tv.app.data.TemporaryResumeRows
-import com.velvet.tv.app.data.AccountOwner
-import com.velvet.tv.app.data.RealData
-import com.velvet.tv.app.data.toUiSkipSegment
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
+import com.velvet.feature.api.*
+import com.velvet.tv.app.data.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.OkHttpClient
 
-/**
- * What lives as long as the process: one data client, one adapter over it and
- * one resume store. An activity that is recreated gets the same instances, so
- * there is never a second database connection or a second sync running.
- */
 class AppGraph(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
-    /** For short clean-up work that must finish after a screen has gone. */
     val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val httpClient: OkHttpClient by lazy { OkHttpClient() }
+
     private val resume: ResumeStorage by lazy {
         ResumeStorage(context).also { storage -> background.launch { runCatching { storage.cleanAll() } } }
     }
 
-    /**
-     * The resume table for a player engine about to start. It keeps positions only
-     * (no source address, header or resolved URL), and only for the account
-     * session it is handed out in.
-     */
     fun resumeRowsForEngine(): PlaybackResumeDao = resumeTables.forEngine()
 
-    /** In demo mode there is no account: positions are kept for as long as the app runs, and never stored. */
     val demoResumeRows: PlaybackResumeDao = TemporaryResumeRows()
     private val resumeTables: ResumeTables by lazy { ResumeTables(resume.rows, open = { real.localStoresOpen }, session = { real.sessionNumber }) }
     val client: DefaultVelvetDataClient by lazy {
-        DefaultVelvetDataClient.create(
-            context = context,
-            defaultTraktClientId = BuildConfig.TRAKT_CLIENT_ID,
-            mdbListApiKey = BuildConfig.MDBLIST_API_KEY,
-        )
+        DefaultVelvetDataClient.create(context, defaultTraktClientId = BuildConfig.TRAKT_CLIENT_ID, mdbListApiKey = BuildConfig.MDBLIST_API_KEY)
     }
     private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val watchNext = WatchNextPublisher(context)
@@ -87,34 +49,16 @@ class AppGraph(context: Context) {
     val trackPreferences: TrackPreferencesRepository by lazy {
         object : TrackPreferencesRepository {
             override val preferences: StateFlow<TrackPreferences> get() = trackPreferencesStorage.preferences
-            override fun update(transform: (TrackPreferences) -> TrackPreferences): TrackPreferences =
-                trackPreferencesStorage.update(transform)
+            override fun update(transform: (TrackPreferences) -> TrackPreferences): TrackPreferences = trackPreferencesStorage.update(transform)
         }
     }
-    private val trackMemory: GuardedTrackMemoryRepository by lazy {
-        GuardedTrackMemoryRepository(
-            stored = client.titleTrackMemoryStore,
-            open = { real.localStoresOpen },
-            session = { real.sessionNumber },
-        )
-    }
-    private val subtitleOffsets: GuardedSubtitleOffsetRepository by lazy {
-        GuardedSubtitleOffsetRepository(
-            stored = client.subtitleOffsetStore,
-            open = { real.localStoresOpen },
-            session = { real.sessionNumber },
-        )
-    }
-    private val skipSegmentRepository by lazy {
-        SkipSegmentRepository.withPublicSources(OkHttpClient(), kitsuMalCache = client.kitsuMalCacheStore)
-    }
+    private val trackMemory by lazy { GuardedTrackMemoryRepository(client.titleTrackMemoryStore, open = { real.localStoresOpen }, session = { real.sessionNumber }) }
+    private val subtitleOffsets by lazy { GuardedSubtitleOffsetRepository(client.subtitleOffsetStore, open = { real.localStoresOpen }, session = { real.sessionNumber }) }
+    private val skipSegmentRepository by lazy { SkipSegmentRepository.withPublicSources(httpClient, kitsuMalCache = client.kitsuMalCacheStore) }
     private val skipSegments = SkipSegmentLoader.withProtected { query ->
         withContext(Dispatchers.IO) {
             val loaded = skipSegmentRepository.load(query)
-            com.velvet.feature.api.LoadedSkipSegments(
-                segments = loaded.segments.mapNotNull { it.toUiSkipSegment(query.durationMs) },
-                protectedIntervals = loaded.protectedIntervals,
-            )
+            LoadedSkipSegments(loaded.segments.mapNotNull { it.toUiSkipSegment(query.durationMs) }, loaded.protectedIntervals)
         }
     }
     val real: RealData by lazy {
@@ -133,21 +77,10 @@ class AppGraph(context: Context) {
             trackMemory = trackMemory,
             subtitleOffsets = subtitleOffsets,
             skipSegments = skipSegments,
-        ).also { real ->
-            // The launcher's Watch Next row follows the account: emptied while none is known,
-            // and brought up to date when it has synced and whenever playback pauses or ends.
-            // The latest list always wins; an older one still being written is abandoned.
-            scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } }
-        }
+        ).also { real -> scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } } }
     }
 }
 
-/**
- * The wipe at an account boundary: every resume position, every remembered
- * source choice and every Watch Next card of this app, whoever they belonged
- * to. True only when all three are gone; then, and only then, the TV may be
- * recorded as holding the next owner's data.
- */
 suspend fun wipeLocalData(
     picks: StoredSourcePicks,
     tables: ResumeTables,
@@ -158,196 +91,97 @@ suspend fun wipeLocalData(
     trackMemoryWipe: (suspend () -> Unit)? = null,
     subtitleOffsetWipe: (suspend () -> Unit)? = null,
 ): Boolean {
-    val picksGone = picks.clear()
-    val positionsGone = runCatching { tables.wipe { resume.deleteAll() } }.isSuccess
-    val cardsGone = watchNext.clear()
-    val memoryGone = when {
-        trackMemoryWipe != null -> runCatching { trackMemoryWipe() }.isSuccess
-        trackMemory != null -> runCatching { trackMemory.clear() }.isSuccess
+    suspend fun wipeOptional(custom: (suspend () -> Unit)?, fallback: (suspend () -> Unit)?): Boolean = when {
+        custom != null -> runCatching { custom() }.isSuccess
+        fallback != null -> runCatching { fallback() }.isSuccess
         else -> true
     }
-    val offsetsGone = when {
-        subtitleOffsetWipe != null -> runCatching { subtitleOffsetWipe() }.isSuccess
-        subtitleOffsets != null -> runCatching { subtitleOffsets.clear() }.isSuccess
-        else -> true
-    }
-    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone
+    return picks.clear() &&
+        runCatching { tables.wipe { resume.deleteAll() } }.isSuccess &&
+        watchNext.clear() &&
+        wipeOptional(trackMemoryWipe, trackMemory?.let { { it.clear() } }) &&
+        wipeOptional(subtitleOffsetWipe, subtitleOffsets?.let { { it.clear() } })
 }
 
-/**
- * Per-title track memory guarded by the account boundary.
- *
- * Every read and write is bound to the account session that initiated it and serialized against
- * [wipe] through [gate]: a pending write that wakes up after sign-out or an account switch is
- * dropped rather than leaking into the next account's store.
- */
+/** Serializes session-bound reads/writes against [wipe], dropping stale ops after sign-out or switch. */
+internal class SessionGuardedStore<S, T>(
+    private val stored: S,
+    private val createTemporary: () -> T,
+    private val open: () -> Boolean,
+    private val session: () -> Int,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private var temporary = createTemporary()
+    private var temporarySession = Int.MIN_VALUE
+    private val gate = Mutex()
+
+    @Synchronized
+    private fun unsaved(): T {
+        val now = session()
+        if (now != temporarySession) { temporary = createTemporary(); temporarySession = now }
+        return temporary
+    }
+
+    fun capture(): Pair<Int, Boolean> = session() to open()
+    suspend fun wipe(deleteStored: suspend () -> Unit) = withContext(io) { gate.withLock { deleteStored() } }
+
+    suspend fun <R> run(
+        boundSession: Int,
+        allowStored: Boolean,
+        fallback: R,
+        onStored: suspend S.() -> R,
+        onTemporary: suspend T.() -> R,
+    ): R = withContext(io) {
+        gate.withLock {
+            if (session() != boundSession) return@withLock fallback
+            if (allowStored && open()) stored.onStored() else unsaved().onTemporary()
+        }
+    }
+}
+
 internal class GuardedTrackMemoryRepository(
     private val stored: TitleTrackMemoryStore,
-    private val open: () -> Boolean,
-    private val session: () -> Int,
-    private val io: CoroutineDispatcher = Dispatchers.IO,
+    open: () -> Boolean,
+    session: () -> Int,
+    io: CoroutineDispatcher = Dispatchers.IO,
 ) : TrackMemoryRepository {
-    private var temporary = InMemoryTrackMemoryRepository()
-    private var temporarySession = Int.MIN_VALUE
-    private val gate = Mutex()
+    private val guard = SessionGuardedStore(stored, ::InMemoryTrackMemoryRepository, open, session, io)
 
-    @Synchronized
-    private fun unsaved(): InMemoryTrackMemoryRepository {
-        val now = session()
-        if (now != temporarySession) {
-            temporary = InMemoryTrackMemoryRepository()
-            temporarySession = now
-        }
-        return temporary
-    }
+    override fun scoped(): TrackMemoryRepository = guard.capture().let { (s, allow) -> Bound(s, allow) }
+    suspend fun wipe(deleteStored: suspend () -> Unit = { stored.clear() }) = guard.wipe(deleteStored)
+    override suspend fun get(titleId: String): TitleTrackMemory? = scoped().get(titleId)
+    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) = scoped().rememberAudio(titleId, memory)
+    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) = scoped().rememberSubtitle(titleId, memory)
 
-    override fun scoped(): TrackMemoryRepository = Bound(handedOutIn = session(), allowStored = open())
-
-    /** Deletes the stored track memory under [gate] so in-flight writes cannot interleave with the wipe. */
-    suspend fun wipe(deleteStored: suspend () -> Unit = { stored.clear() }) = withContext(io) {
-        gate.withLock { deleteStored() }
-    }
-
-    override suspend fun get(titleId: String): TitleTrackMemory? {
-        val startedIn = session()
-        return readForSession(titleId, startedIn, allowStored = open())
-    }
-
-    override suspend fun rememberAudio(titleId: String, memory: AudioMemory) {
-        val startedIn = session()
-        writeAudioForSession(titleId, memory, startedIn, allowStored = open())
-    }
-
-    override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) {
-        val startedIn = session()
-        writeSubtitleForSession(titleId, memory, startedIn, allowStored = open())
-    }
-
-    private suspend fun readForSession(titleId: String, boundSession: Int, allowStored: Boolean): TitleTrackMemory? =
-        withContext(io) {
-            gate.withLock {
-                if (session() != boundSession) return@withLock null
-                if (allowStored && open()) stored.get(titleId) else unsaved().get(titleId)
-            }
-        }
-
-    private suspend fun writeAudioForSession(titleId: String, memory: AudioMemory, boundSession: Int, allowStored: Boolean) {
-        withContext(io) {
-            gate.withLock {
-                if (session() != boundSession) return@withLock
-                if (allowStored && open()) stored.rememberAudio(titleId, memory) else unsaved().rememberAudio(titleId, memory)
-            }
-        }
-    }
-
-    private suspend fun writeSubtitleForSession(titleId: String, memory: SubtitleMemory, boundSession: Int, allowStored: Boolean) {
-        withContext(io) {
-            gate.withLock {
-                if (session() != boundSession) return@withLock
-                if (allowStored && open()) stored.rememberSubtitle(titleId, memory) else unsaved().rememberSubtitle(titleId, memory)
-            }
-        }
-    }
-
-    private inner class Bound(
-        private val handedOutIn: Int,
-        private val allowStored: Boolean,
-    ) : TrackMemoryRepository {
-        override suspend fun get(titleId: String): TitleTrackMemory? =
-            readForSession(titleId, handedOutIn, allowStored)
-
+    private inner class Bound(private val s: Int, private val allow: Boolean) : TrackMemoryRepository {
+        override suspend fun get(titleId: String) = guard.run(s, allow, null, { get(titleId) }, { get(titleId) })
         override suspend fun rememberAudio(titleId: String, memory: AudioMemory) =
-            writeAudioForSession(titleId, memory, handedOutIn, allowStored)
-
+            guard.run(s, allow, Unit, { rememberAudio(titleId, memory) }, { rememberAudio(titleId, memory) })
         override suspend fun rememberSubtitle(titleId: String, memory: SubtitleMemory) =
-            writeSubtitleForSession(titleId, memory, handedOutIn, allowStored)
+            guard.run(s, allow, Unit, { rememberSubtitle(titleId, memory) }, { rememberSubtitle(titleId, memory) })
     }
 }
 
-/**
- * Per-(title, video, source, track) subtitle offset store guarded by the account boundary.
- *
- * Every write is bound to the account session that initiated it and serialized against [wipe]
- * through [gate]: a pending write that wakes up after sign-out or an account switch is dropped
- * rather than leaking into the next account's store.
- */
 internal class GuardedSubtitleOffsetRepository(
     private val stored: SubtitleOffsetStore,
-    private val open: () -> Boolean,
-    private val session: () -> Int,
-    private val io: CoroutineDispatcher = Dispatchers.IO,
+    open: () -> Boolean,
+    session: () -> Int,
+    io: CoroutineDispatcher = Dispatchers.IO,
 ) : SubtitleOffsetRepository {
-    private var temporary = InMemorySubtitleOffsetRepository()
-    private var temporarySession = Int.MIN_VALUE
-    private val gate = Mutex()
+    private val guard = SessionGuardedStore(stored, ::InMemorySubtitleOffsetRepository, open, session, io)
 
-    @Synchronized
-    private fun unsaved(): InMemorySubtitleOffsetRepository {
-        val now = session()
-        if (now != temporarySession) {
-            temporary = InMemorySubtitleOffsetRepository()
-            temporarySession = now
-        }
-        return temporary
-    }
+    override fun scoped(): SubtitleOffsetRepository = guard.capture().let { (s, allow) -> Bound(s, allow) }
+    suspend fun wipe(deleteStored: suspend () -> Unit = { stored.clear() }) = guard.wipe(deleteStored)
+    override suspend fun get(key: SubtitleOffsetKey): Long = scoped().get(key)
+    override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) = scoped().set(key, offsetMs)
 
-    override fun scoped(): SubtitleOffsetRepository = Bound(handedOutIn = session(), allowStored = open())
-
-    /** Deletes the stored offsets under [gate] so in-flight writes cannot interleave with the wipe. */
-    suspend fun wipe(deleteStored: suspend () -> Unit = { stored.clear() }) = withContext(io) {
-        gate.withLock { deleteStored() }
-    }
-
-    override suspend fun get(key: SubtitleOffsetKey): Long {
-        val startedIn = session()
-        return readForSession(key, startedIn, allowStored = open())
-    }
-
-    override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) {
-        val startedIn = session()
-        writeForSession(key, offsetMs, startedIn, allowStored = open())
-    }
-
-    private suspend fun readForSession(key: SubtitleOffsetKey, boundSession: Int, allowStored: Boolean): Long =
-        withContext(io) {
-            gate.withLock {
-                if (session() != boundSession) return@withLock 0L
-                if (allowStored && open()) stored.get(key) else unsaved().get(key)
-            }
-        }
-
-    private suspend fun writeForSession(key: SubtitleOffsetKey, offsetMs: Long, boundSession: Int, allowStored: Boolean) {
-        withContext(io) {
-            gate.withLock {
-                if (session() != boundSession) return@withLock
-                if (allowStored && open()) stored.set(key, offsetMs) else unsaved().set(key, offsetMs)
-            }
-        }
-    }
-
-    private inner class Bound(
-        private val handedOutIn: Int,
-        private val allowStored: Boolean,
-    ) : SubtitleOffsetRepository {
-        override suspend fun get(key: SubtitleOffsetKey): Long =
-            readForSession(key, handedOutIn, allowStored)
-
+    private inner class Bound(private val s: Int, private val allow: Boolean) : SubtitleOffsetRepository {
+        override suspend fun get(key: SubtitleOffsetKey) = guard.run(s, allow, 0L, { get(key) }, { get(key) })
         override suspend fun set(key: SubtitleOffsetKey, offsetMs: Long) =
-            writeForSession(key, offsetMs, handedOutIn, allowStored)
+            guard.run(s, allow, Unit, { set(key, offsetMs) }, { set(key, offsetMs) })
     }
 }
 
-/**
- * Whose stored data this TV holds, kept across restarts. See [AccountOwner].
- * Read and written off the main thread.
- *
- * What it reports is what is known to be on disk. Android puts an edit into
- * memory before it tries the disk, so after a write that failed the
- * preferences themselves would still read back the new value, and a retry
- * would take a step for done that a restart knows nothing of. So the value is
- * kept here and changed only when the write was confirmed; the preferences
- * are read once, at start, when they hold what the disk holds.
- */
 class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
     constructor(context: Context) : this(context.getSharedPreferences("account_owner", Context.MODE_PRIVATE))
 
@@ -362,31 +196,17 @@ class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
     }
 
     override val scope: String? get() = onDisk
-
     override val wipeViewer: AccountOwner.WipeViewer get() = onDiskWipeViewer
 
     override fun record(holder: String?): Boolean {
-        val nextWipeViewer: AccountOwner.WipeViewer
-        val persistedViewer: String?
-        if (holder == AccountOwner.WIPE_DUE) {
-            nextWipeViewer = if (onDisk == AccountOwner.WIPE_DUE) onDiskWipeViewer else AccountOwner.WipeViewer.None
-            persistedViewer = when (nextWipeViewer) {
-                AccountOwner.WipeViewer.None -> ""
-                is AccountOwner.WipeViewer.Known -> nextWipeViewer.scope
-                AccountOwner.WipeViewer.Unknown -> null
-            }
-        } else {
-            nextWipeViewer = AccountOwner.WipeViewer.None
-            persistedViewer = null
+        val nextViewer = if (holder == AccountOwner.WIPE_DUE && onDisk == AccountOwner.WIPE_DUE) onDiskWipeViewer else AccountOwner.WipeViewer.None
+        val persistedViewer = if (holder != AccountOwner.WIPE_DUE) null else when (nextViewer) {
+            AccountOwner.WipeViewer.None -> ""
+            is AccountOwner.WipeViewer.Known -> nextViewer.scope
+            AccountOwner.WipeViewer.Unknown -> null
         }
-        val written = prefs.edit()
-            .putString(KEY, holder)
-            .putString(KEY_WIPE_VIEWER, persistedViewer)
-            .commit()
-        if (written) {
-            onDisk = holder
-            onDiskWipeViewer = nextWipeViewer
-        }
+        val written = prefs.edit().putString(KEY, holder).putString(KEY_WIPE_VIEWER, persistedViewer).commit()
+        if (written) { onDisk = holder; onDiskWipeViewer = nextViewer }
         return written
     }
 
@@ -403,16 +223,6 @@ class StoredAccountOwner(private val prefs: SharedPreferences) : AccountOwner {
     }
 }
 
-/**
- * The viewer's manual source choices, kept in app-private storage so they
- * survive a restart: one short entry per title. They belong to the account
- * signed in and go at every account boundary. An entry holds two short hashes
- * and labels, never an address.
- *
- * While the stored ones may not be used ([open] is false: nobody is known to
- * be signed in, or a wipe is outstanding) choices are kept in memory only,
- * apart from the stored ones, for the length of one account session.
- */
 class StoredSourcePicks(context: Context, private val open: () -> Boolean, private val session: () -> Int) : SourcePicks {
     private val prefs = context.getSharedPreferences("source_picks", Context.MODE_PRIVATE)
     private val temporary = HashMap<String, SourcePick>()
@@ -420,13 +230,9 @@ class StoredSourcePicks(context: Context, private val open: () -> Boolean, priva
     private val remembered = MutableStateFlow(0)
     override val changes: StateFlow<Int> = remembered
 
-    // The in-memory choices of the session now running; an earlier session's are dropped on the way.
     private fun unsaved(): HashMap<String, SourcePick> {
         val now = session()
-        if (now != temporaryIsOf) {
-            temporary.clear()
-            temporaryIsOf = now
-        }
+        if (now != temporaryIsOf) { temporary.clear(); temporaryIsOf = now }
         return temporary
     }
 
@@ -439,14 +245,11 @@ class StoredSourcePicks(context: Context, private val open: () -> Boolean, priva
         remembered.update { it + 1 }
     }
 
-    /** Forgets every stored choice. True once that is on disk. */
     fun clear(): Boolean = prefs.edit().clear().commit()
 }
 
-/** A pick as one stored line: the exact stream's fingerprint, a tab, the group. */
 fun encodePick(pick: SourcePick): String = "${pick.exact.orEmpty()}\t${pick.group}"
 
-/** Null for nothing stored and for an entry from before picks named the exact stream. */
 fun decodePick(stored: String?): SourcePick? {
     val cut = stored?.indexOf('\t') ?: return null
     if (cut < 0) return null
@@ -456,12 +259,6 @@ fun decodePick(stored: String?): SourcePick? {
 class VelvetApp : Application(), SingletonImageLoader.Factory {
     val graph: AppGraph by lazy { AppGraph(applicationContext) }
 
-    /**
-     * One image loader for the app. Its memory cache is capped at 32 MB, or
-     * 24 MB on a low-RAM TV: a Home screen holds about 12 MB of artwork, so the
-     * cap leaves room for the next screen without letting artwork grow with use.
-     * Bitmaps are hardware bitmaps, decoded at the size they are drawn.
-     */
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val lowRam = (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isLowRamDevice
         val capBytes = (if (lowRam) IMAGE_CACHE_LOW_RAM_MB else IMAGE_CACHE_MB) * 1024L * 1024L
@@ -470,7 +267,7 @@ class VelvetApp : Application(), SingletonImageLoader.Factory {
             .allowHardware(true)
             .components {
                 add(GeneratedArtFetcher.Factory())
-                add(OkHttpNetworkFetcherFactory())
+                add(OkHttpNetworkFetcherFactory(callFactory = { graph.httpClient }))
             }
             .build()
     }
