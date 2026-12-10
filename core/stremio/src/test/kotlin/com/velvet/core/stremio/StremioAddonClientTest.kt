@@ -430,6 +430,44 @@ class StremioAddonClientTest {
             assertEquals("fixture-a", mismatched!!.id)
             assertNull("mismatched lower-priority id must not inject explicit language", mismatched.originalLanguage)
             assertEquals("ja", mismatched.countryLanguage)
+
+            // Same addon-local ID with DIFFERENT normalized media type (movie vs series) must NOT merge.
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"fixture-c","type":"movie","name":"Fixture Movie","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-c","type":"series","name":"Fixture Series","language":"French"}}"""),
+            )
+            val mismatchedType = client.fetchMetaParallel(listOf(primaryAddon, secondaryAddon), "movie", "fixture-c")
+            assertNotNull(mismatchedType)
+            assertNull("series response must not inject explicit language into movie with same id", mismatchedType!!.originalLanguage)
+            assertEquals("ja", mismatchedType.countryLanguage)
+
+            // Same ID with show/series alias DOES merge.
+            val seriesPrimaryAddon = AddonDescriptor(
+                transportUrl = primary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.series.primary", version = "1.0.0", name = "Series Primary", types = listOf("series"), resources = listOf(ManifestResource("meta"))),
+            )
+            val showSecondaryAddon = AddonDescriptor(
+                transportUrl = secondary.url("/manifest.json").toString(),
+                manifest = AddonManifest(id = "meta.show.secondary", version = "1.0.0", name = "Show Secondary", types = listOf("show"), resources = listOf(ManifestResource("meta"))),
+            )
+            primary.enqueue(
+                MockResponse()
+                    .setBodyDelay(250L, TimeUnit.MILLISECONDS)
+                    .setBody("""{"meta":{"id":"fixture-d","type":"series","name":"Fixture Series","country":"Japan"}}"""),
+            )
+            secondary.enqueue(
+                MockResponse()
+                    .setBody("""{"meta":{"id":"fixture-d","type":"show","name":"Fixture Show","language":"French"}}"""),
+            )
+            val aliasedSeries = client.fetchMetaParallel(listOf(seriesPrimaryAddon, showSecondaryAddon), "series", "fixture-d")
+            assertNotNull(aliasedSeries)
+            assertEquals("Fixture Series", aliasedSeries!!.name)
+            assertEquals("show/series alias must merge explicit language", "fr", aliasedSeries.originalLanguage)
         } finally {
             primary.shutdown(); secondary.shutdown()
         }

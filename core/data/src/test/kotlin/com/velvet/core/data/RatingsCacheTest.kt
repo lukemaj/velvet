@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.AddonDescriptor
 import com.velvet.core.model.AddonManifest
 import com.velvet.core.model.ManifestResource
+import com.velvet.core.model.MetaItem
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.storage.data.InstalledAddonEntity
 import com.velvet.core.storage.data.SecretCipher
@@ -16,6 +17,10 @@ import com.velvet.core.stremio.StremioAccountClient
 import com.velvet.core.stremio.StremioAddonClient
 import com.velvet.core.stremio.TraktClient
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
@@ -213,5 +218,63 @@ class RatingsCacheTest {
         val rating = client.meta.getTraktRating("movie", "tt1234567")
         assertEquals(8.5, rating!!.rating, 0.0001)
         assertEquals("user-trakt-id", traktServer.takeRequest().getHeader("trakt-api-key"))
+    }
+
+    @Test
+    fun overlappingMetaLookupsPreserveExplicitLanguageInRoomAcrossRestart() = runBlocking {
+        installMetaAddon()
+        val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+
+        // Two overlapping uncached meta lookups for the same title: both miss Room before either writes,
+        // first finishes with explicit French, second finishes later with only country="Japan".
+        // Room must retain explicit "fr" after restart.
+        val bothInFlight = java.util.concurrent.CountDownLatch(2)
+        val allowSecond = java.util.concurrent.CountDownLatch(1)
+        val callCount = java.util.concurrent.atomic.AtomicInteger(0)
+        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val n = callCount.incrementAndGet()
+                bothInFlight.countDown()
+                check(bothInFlight.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    "Expected both overlapping meta requests in flight"
+                }
+                return if (n == 1) {
+                    MockResponse().setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Overlap Fixture","language":"French"}}""")
+                } else {
+                    check(allowSecond.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        "Timed out waiting to release second meta response"
+                    }
+                    MockResponse().setBody("""{"meta":{"id":"tt9999051","type":"movie","name":"Overlap Fixture","country":"Japan"}}""")
+                }
+            }
+        }
+
+        val firstDone = CompletableDeferred<MetaItem?>()
+        val secondDone = CompletableDeferred<MetaItem?>()
+        val firstJob = async(Dispatchers.IO) {
+            val res = client.meta.getMeta("movie", "tt9999051")
+            if (!firstDone.complete(res)) secondDone.complete(res)
+            res
+        }
+        val secondJob = async(Dispatchers.IO) {
+            val res = client.meta.getMeta("movie", "tt9999051")
+            if (!firstDone.complete(res)) secondDone.complete(res)
+            res
+        }
+
+        val first = firstDone.await()
+        assertEquals("fr", first?.originalLanguage)
+        allowSecond.countDown()
+        val second = secondDone.await()
+        firstJob.await()
+        secondJob.await()
+        assertEquals("overlapping lookup must merge with fresh Room row and preserve fr", "fr", second?.originalLanguage)
+        assertEquals("both overlapping HTTP lookups ran", 2, callCount.get())
+
+        // Fresh client reading the same Room DB (no more network calls) must read "fr", not "ja".
+        val restarted = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        val fromRoom = restarted.meta.getMeta("movie", "tt9999051")
+        assertEquals("Room row must retain explicit fr after restart", "fr", fromRoom?.originalLanguage)
+        assertEquals("restarted client served from fresh Room cache without extra HTTP call", 2, callCount.get())
     }
 }

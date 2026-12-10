@@ -584,6 +584,7 @@ class RatingsFreshnessTest {
         runCurrent()
         assertEquals("fr", firstDetails.await()?.title?.originalLanguage)
         assertEquals("fr", secondRatings.await()?.originalLanguage)
+        assertEquals("both overlapping meta() calls must have executed", 2, metaCall)
         assertEquals("overlapping country-only meta must not overwrite explicit fr", "fr", overlap.real.data.titles.cachedOriginalLanguage(titleId))
         assertEquals("fr", overlap.real.data.titles.details(titleId)?.title?.originalLanguage)
         assertEquals("fr", overlap.real.data.titles.playback(titleId, null, null)?.title?.originalLanguage)
