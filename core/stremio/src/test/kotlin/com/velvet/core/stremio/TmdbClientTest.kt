@@ -30,14 +30,14 @@ class TmdbClientTest {
         {
           "id": 9001,
           "cast": [
-            { "name": "Tobias Brandt", "character": "Harbour Master", "profile_path": null, "order": 1 },
-            { "name": "Ines Vey", "character": "The Surveyor", "profile_path": "/p1.jpg", "order": 0 },
+            { "id": 2, "name": "Tobias Brandt", "character": "Harbour Master", "profile_path": null, "order": 1 },
+            { "id": 1, "name": "Ines Vey", "character": "The Surveyor", "profile_path": "/p1.jpg", "order": 0 },
             { "name": "", "character": "Nobody", "order": 2 }
           ],
           "crew": [ { "name": "Crew Person", "job": "Director" } ],
           "guest_stars": [
-            { "name": "Mara Solano", "character": "Ferry Captain", "profile_path": "/g1.jpg", "order": 0 },
-            { "name": "Ines Vey", "character": "Also listed as guest", "order": 1 }
+            { "id": 3, "name": "Mara Solano", "character": "Ferry Captain", "profile_path": "/g1.jpg", "order": 0 },
+            { "id": 1, "name": "Ines Vey", "character": "Also listed as guest", "order": 1 }
           ]
         }
     """.trimIndent()
@@ -105,6 +105,29 @@ class TmdbClientTest {
         server.enqueue(json("""{ "movie_results": [ { "id": 5 } ] }"""))
         server.enqueue(json("not json"))
         assertNull("garbled credits", client.fetchCast("k", "movie", "tt0000080", null, null))
+    }
+
+    @Test
+    fun guestStarsSurviveALongRegularCastAndNamesakesStayDistinctByTmdbId() {
+        val regulars = (0 until 45).joinToString(",") { """{ "id": ${1000 + it}, "name": "Regular $it", "order": $it }""" }
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(
+            """
+            {
+              "cast": [ $regulars, { "id": 7, "name": "Sam Ortiz", "character": "Lighthouse Keeper", "order": 99 } ],
+              "guest_stars": [
+                { "id": 8, "name": "Sam Ortiz", "character": "Ferry Pilot", "order": 0 },
+                { "id": 1003, "name": "Regular 3", "character": "Same person as a regular", "order": 1 }
+              ]
+            }
+            """.trimIndent(),
+        ).let { it as kotlinx.serialization.json.JsonObject }
+
+        val cast = client.parseCredits(root)
+
+        assertEquals(TmdbClient.MAX_PEOPLE, cast.size)
+        assertEquals("the guest namesake (a different TMDB id) is kept", listOf(TmdbCastMember("Sam Ortiz", "Ferry Pilot", guest = true)), cast.filter { it.guest })
+        assertEquals("a guest who is also a regular appears once", 1, cast.count { it.name == "Regular 3" })
+        assertEquals("Regular 0", cast.first().name)
     }
 
     @Test

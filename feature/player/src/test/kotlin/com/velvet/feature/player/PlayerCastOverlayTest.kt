@@ -206,6 +206,25 @@ class PlayerCastOverlayTest {
     }
 
     @Test
+    fun seekKeysAndLeavingThePlayerCloseTheOverlay() = runTest {
+        val engine = Engine(); val rec = Recorder()
+        val state = player(credited, engine, rec)
+        runCurrent()
+        state.focusOption(CAST_OPTION)
+        state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.FastForward)
+        assertFalse("fast-forward closes the overlay", state.castOpen)
+        assertEquals("and focus is back on the HUD", OPTIONS to CAST_OPTION, state.focus.zoneId to state.focus.index)
+
+        state.onRemoteKey(RemoteKey.Enter)
+        assertTrue(state.castOpen)
+        state.onStop()
+        assertFalse("leaving the player closes the overlay", state.castOpen)
+        assertNull("and releases the focus trap", state.focus.trap)
+        state.release()
+    }
+
+    @Test
     fun noCastMetadataHidesTheCastAction() = runTest {
         for (cast in listOf(null, CastInfo.NamesOnly(emptyList()), CastInfo.Credited(emptyList()))) {
             val engine = Engine(); val rec = Recorder()

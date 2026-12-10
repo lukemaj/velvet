@@ -1165,7 +1165,8 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun getTmdbCast(type: String, id: String, season: Int?, episode: Int?): List<TmdbCastMember>? = withContext(Dispatchers.IO) {
             val apiKey = credentialsStore.getTmdbApiKey() ?: return@withContext null
-            val cacheKey = "${WatchlistKey.normalizeType(type)}|${id.trim()}|$season|$episode"
+            // Keyed by the API key too, so a lookup finishing after the key changed cannot answer for the new key.
+            val cacheKey = "${apiKey.hashCode()}|${WatchlistKey.normalizeType(type)}|${id.trim()}|$season|$episode"
             tmdbCastMemoryCache[cacheKey]?.let { return@withContext it }
             tmdbClient.fetchCast(apiKey, type, id, season, episode)?.also { if (tmdbCastMemoryCache.size < TMDB_CAST_CACHE_MAX) tmdbCastMemoryCache[cacheKey] = it }
         }
@@ -2563,10 +2564,15 @@ class DefaultVelvetDataClient private constructor(
 
         override suspend fun getRemoteServerConfig(): RemoteServerConfig? = runActor { credentialsStore.getRemoteServerConfig() }
         override suspend fun setRemoteServerConfig(config: RemoteServerConfig) { runActor { credentialsStore.saveRemoteServerConfig(config); notifyAccountChangedInActor() } }
-        override suspend fun setTmdbApiKey(key: String?) {
-            val clean = key?.trim().orEmpty()
+        override suspend fun setTmdbApiKey(key: String) {
+            val clean = key.trim()
+            require(clean.isNotEmpty()) { "A blank TMDB key is not saved" }
+            runActor { credentialsStore.saveTmdbApiKey(clean); tmdbCastMemoryCache.clear(); notifyAccountChangedInActor() }
+        }
+
+        override suspend fun clearTmdbApiKey() {
             runActor {
-                if (clean.isEmpty()) check(credentialsStore.clearTmdbApiKey()) { "The TMDB key could not be removed" } else credentialsStore.saveTmdbApiKey(clean)
+                check(credentialsStore.clearTmdbApiKey()) { "The TMDB key could not be removed" }
                 tmdbCastMemoryCache.clear(); notifyAccountChangedInActor()
             }
         }

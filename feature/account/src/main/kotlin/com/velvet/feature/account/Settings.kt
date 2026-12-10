@@ -141,6 +141,7 @@ class SettingsState(
         val repo = account ?: return
         nav.openTextEntry(
             TextEntrySpec("TMDB key", "An API key or read access token from themoviedb.org/settings/api. Velvet ships no shared key.", kind = TextEntrySpec.Kind.Password) { key ->
+                if (key.isBlank()) return@TextEntrySpec nav.message("No key entered. The saved TMDB key is unchanged")
                 scope.launch {
                     val saved = runCatching { repo.setTmdbApiKey(key) }.isSuccess
                     nav.message(if (saved) "TMDB key saved" else "The TMDB key could not be saved")
@@ -155,7 +156,7 @@ class SettingsState(
                 0 -> enterTmdbKey()
                 1 -> account?.let { repo ->
                     scope.launch {
-                        val removed = runCatching { repo.setTmdbApiKey(null) }.isSuccess
+                        val removed = runCatching { repo.clearTmdbApiKey() }.isSuccess
                         nav.message(if (removed) "TMDB key removed" else "The TMDB key could not be removed")
                     }
                 }

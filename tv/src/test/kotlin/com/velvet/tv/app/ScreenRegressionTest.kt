@@ -128,10 +128,10 @@ class ScreenRegressionTest {
             }
             val state = SettingsState(account, nav, scope)
             withActivity(content = { SettingsScreen(state) }) {
-                compose.waitUntil(3_000L) { state.rows.size == 10 }
+                compose.waitUntil(3_000L) { state.rows.any { it.label == "Trakt lists on Home" } }
                 compose.waitForIdle()
-                assertEquals(10, state.rows.size)
-                repeat(9) { state.onRemoteKey(RemoteKey.Down) }
+                assertEquals("About and licenses", state.rows.last().label)
+                repeat(state.rows.lastIndex) { state.onRemoteKey(RemoteKey.Down) }
                 compose.mainClock.advanceTimeBy(1_000L)
                 compose.waitForIdle()
 

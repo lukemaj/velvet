@@ -73,9 +73,20 @@ class TmdbCastTest {
         assertEquals("cached per episode", cast, client.meta.getTmdbCast("series", "tt7654321", 1, 2))
         assertEquals(2, tmdbServer.requestCount)
 
-        client.account.setTmdbApiKey(null)
+        client.account.setTmdbApiKey("eyJreplacement.token")
+        tmdbServer.enqueue(MockResponse().setBody("""{ "tv_results": [ { "id": 4242 } ] }"""))
+        tmdbServer.enqueue(MockResponse().setBody("""{ "cast": [ { "name": "Arlo Hale" } ] }"""))
+        assertEquals("a new key never reuses the old key's answer", listOf(TmdbCastMember("Arlo Hale")), client.meta.getTmdbCast("series", "tt7654321", 1, 2))
+        assertEquals("Bearer eyJreplacement.token", tmdbServer.takeRequest().getHeader("Authorization"))
+        tmdbServer.takeRequest()
+
+        val blank = runCatching { client.account.setTmdbApiKey("   ") }
+        assertTrue("a blank key is refused", blank.exceptionOrNull() is IllegalArgumentException)
+        assertTrue("and the saved key stays", client.account.observeAccountState().first().tmdbKeyConfigured)
+
+        client.account.clearTmdbApiKey()
         assertFalse(client.account.observeAccountState().first().tmdbKeyConfigured)
-        assertNull("removed key stops TMDB use, cache included", client.meta.getTmdbCast("series", "tt7654321", 1, 2))
-        assertEquals(2, tmdbServer.requestCount)
+        assertNull("removed key stops TMDB use", client.meta.getTmdbCast("series", "tt7654321", 1, 2))
+        assertEquals(4, tmdbServer.requestCount)
     }
 }

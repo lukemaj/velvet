@@ -69,20 +69,25 @@ class TmdbClient(
         return runCatching { json.parseToJsonElement(resp.body).jsonObject }.getOrNull()
     }
 
+    /**
+     * Regular cast in billing order, then the episode's guest stars. Guests keep up to half of
+     * [MAX_PEOPLE] so a long regular cast never pushes them out. A person is one TMDB `id`: a guest who
+     * is also listed as a regular appears once, as a regular; different people who share a name stay.
+     */
     internal fun parseCredits(root: JsonObject): List<TmdbCastMember> {
-        fun people(key: String, guest: Boolean): List<Pair<Int, TmdbCastMember>> =
+        val seen = HashSet<String>()
+        fun people(key: String, guest: Boolean): List<TmdbCastMember> =
             root.arr(key).orEmpty().mapIndexedNotNull { i, el ->
                 val o = el as? JsonObject ?: return@mapIndexedNotNull null
                 val name = o.strictStr("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
                 val character = o.strictStr("character")?.trim()?.takeIf { it.isNotEmpty() }
                 val photo = o.strictStr("profile_path")?.trim()?.takeIf { it.startsWith("/") && it.length > 1 }
-                (o.int("order") ?: i) to TmdbCastMember(name, character, photo, guest)
-            }.sortedBy { it.first }
-        val seen = HashSet<String>()
-        return (people("cast", guest = false) + people("guest_stars", guest = true))
-            .map { it.second }
-            .filter { seen.add(it.name.lowercase()) }
-            .take(MAX_PEOPLE)
+                val identity = o.long("id")?.let { "id:$it" } ?: "name:${name.lowercase()}|${character.orEmpty().lowercase()}"
+                Triple(o.int("order") ?: i, identity, TmdbCastMember(name, character, photo, guest))
+            }.sortedBy { it.first }.filter { seen.add(it.second) }.map { it.third }
+        val regulars = people("cast", guest = false)
+        val guests = people("guest_stars", guest = true).take(MAX_PEOPLE / 2)
+        return regulars.take(MAX_PEOPLE - guests.size) + guests
     }
 
     companion object {

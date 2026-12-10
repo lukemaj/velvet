@@ -347,8 +347,10 @@ interface AccountRepository {
     suspend fun pollTraktDeviceAuth(deviceCode: String): TraktDevicePollResult
     /** Throws [CredentialsNotPersistedException] (still connected) when the token removal cannot be persisted. */
     suspend fun disconnectTrakt()
-    /** Saves the viewer's own TMDB key, or removes it when [key] is null or blank. */
-    suspend fun setTmdbApiKey(key: String?)
+    /** Saves the viewer's own TMDB key, trimmed. Throws [IllegalArgumentException] for a blank key and keeps the saved one. */
+    suspend fun setTmdbApiKey(key: String)
+    /** Removes the saved TMDB key; cast falls back to addon names. */
+    suspend fun clearTmdbApiKey()
     suspend fun getRemoteServerConfig(): RemoteServerConfig?
     suspend fun setRemoteServerConfig(config: RemoteServerConfig)
     suspend fun probeRemoteServer(config: RemoteServerConfig): ServerHealth
