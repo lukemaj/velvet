@@ -500,11 +500,10 @@ class RealData(
                             mdbListRatings = combined.mdbListRatings ?: prev?.mdbListRatings,
                         )
                         metas[key.titleId] = storedMeta
-                        val clearPreviewCountry = late?.second == true
                         previews[key.titleId] = storedMeta.toPreview().copy(
                             originalLanguage = prev?.originalLanguage,
-                            countryLanguage = if (clearPreviewCountry) null else prev?.countryLanguage,
-                            countryMetadataPresent = if (clearPreviewCountry) false else (prev?.countryMetadataPresent ?: false),
+                            countryLanguage = prev?.countryLanguage,
+                            countryMetadataPresent = prev?.countryMetadataPresent ?: false,
                         )
                         result = storedMeta
                         committed = true
@@ -836,16 +835,6 @@ class RealData(
                             metas[titleId] = merged
                             changed = true
                         }
-                        if (update.authoritativeRefresh) {
-                            val prev = previews[titleId]
-                            if (prev != null && (prev.countryLanguage != null || prev.countryMetadataPresent)) {
-                                previews[titleId] = prev.copy(
-                                    countryLanguage = null,
-                                    countryMetadataPresent = false,
-                                )
-                                changed = true
-                            }
-                        }
                     } else if ((metaActiveCounts[titleId] ?: 0) > 0) {
                         val prior = lateMetaEvidence[titleId]
                         val nextPair = when {
@@ -863,12 +852,6 @@ class RealData(
                             traktVotes = updated.traktVotes ?: prev?.traktVotes,
                             mdbListRatings = updated.mdbListRatings ?: prev?.mdbListRatings,
                         )
-                        if (update.authoritativeRefresh && prev != null && (prev.countryLanguage != null || prev.countryMetadataPresent)) {
-                            previews[titleId] = prev.copy(
-                                countryLanguage = null,
-                                countryMetadataPresent = false,
-                            )
-                        }
                         changed = true
                     }
                 }

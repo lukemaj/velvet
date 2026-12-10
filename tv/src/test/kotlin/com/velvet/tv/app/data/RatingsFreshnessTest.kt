@@ -1048,30 +1048,16 @@ class RatingsFreshnessTest {
         assertEquals("ja", inFlightPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
         inFlightPlayer.release()
 
-        // Case 5: Addon previously returned ambiguous country ("Japan, USA") in both preview and full meta.
-        // An authoritative refresh correcting country to "Japan" must replace obsolete country evidence in RealData
-        // (transitioning Unknown -> Inferred("ja")) and switch playback audio live from English to Japanese.
+        // Case 5: Addon previously returned ambiguous country ("Japan, USA") in full meta.
+        // An authoritative refresh correcting country to "Japan" must replace obsolete full-meta country evidence
+        // in RealData (transitioning Unknown -> Inferred("ja")) and switch playback audio live from English to Japanese.
         val fixtureCountryFix = adapter(backgroundScope, dispatcher)
-        fixtureCountryFix.searchAnswer = listOf(
-            com.velvet.core.model.MetaPreview(
-                id = "tt9000001",
-                type = "movie",
-                name = "Orbital Horizon",
-                originalLanguage = null,
-                countryLanguage = null,
-                countryMetadataPresent = true,
-            ),
-        )
         fixtureCountryFix.metaTransform = {
             it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true)
         }
         fixtureCountryFix.mdbListRatingsProvider = { _, _ -> null }
         runCurrent()
 
-        // Populate both previews[titleId] and metas[titleId] with obsolete ambiguous country ("Japan, USA").
-        val countryFixSearch = async { fixtureCountryFix.real.data.search.search("Orbital").collect { } }
-        runCurrent()
-        countryFixSearch.cancel()
         val detailsBeforeCountryFix = fixtureCountryFix.real.data.titles.details(cachedTitleId)
         assertEquals(null, detailsBeforeCountryFix?.title?.originalLanguage)
         assertEquals(
@@ -1281,5 +1267,116 @@ class RatingsFreshnessTest {
             withdrawPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language,
         )
         withdrawPlayer.release()
+
+        // Case 7: Independent catalog preview reports Japan while full-meta addon reports conflicting "Japan, USA"
+        // (Unknown, English audio), then full-meta addon withdraws its country field -> catalog's Japan must stay
+        // intact in previews[titleId] so RealData transitions Unknown -> Inferred("ja") and playback switches to ja.
+        val fixtureCatalogKept = adapter(backgroundScope, dispatcher)
+        fixtureCatalogKept.searchAnswer = listOf(
+            com.velvet.core.model.MetaPreview(
+                id = "tt9000001",
+                type = "movie",
+                name = "Orbital Horizon",
+                originalLanguage = null,
+                countryLanguage = "ja",
+                countryMetadataPresent = true,
+            ),
+        )
+        fixtureCatalogKept.metaTransform = {
+            it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = true)
+        }
+        fixtureCatalogKept.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+
+        val catSearch = async { fixtureCatalogKept.real.data.search.search("Orbital").collect { } }
+        runCurrent()
+        catSearch.cancel()
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            fixtureCatalogKept.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+
+        val detailsCatalogConflict = fixtureCatalogKept.real.data.titles.details(cachedTitleId)
+        assertNull(detailsCatalogConflict?.title?.originalLanguage)
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            fixtureCatalogKept.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+
+        val catBase = fixtureCatalogKept.real.data
+        val catData = com.velvet.feature.api.VelvetData(
+            home = catBase.home,
+            watchState = catBase.watchState,
+            titles = object : com.velvet.feature.api.TitleRepository by catBase.titles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): com.velvet.feature.api.PlaybackItem =
+                    coldItem.copy(
+                        title = com.velvet.feature.api.Title(
+                            cachedTitleId,
+                            "Orbital Horizon",
+                            com.velvet.feature.api.TitleKind.Movie,
+                            originalLanguage = catBase.titles.cachedOriginalLanguage(cachedTitleId),
+                            originalLanguageInferred = catBase.titles.cachedOriginalLanguageState(cachedTitleId) is com.velvet.feature.api.OriginalLanguage.Inferred,
+                        ),
+                    )
+            },
+            search = catBase.search,
+            playback = catBase.playback,
+            sourcePicks = catBase.sourcePicks,
+            trackPreferences = catBase.trackPreferences,
+            trackMemory = catBase.trackMemory,
+            subtitleOffsets = catBase.subtitleOffsets,
+            skipSegments = catBase.skipSegments,
+        )
+        val catPlayer = com.velvet.feature.player.PlayerState(
+            titleId = cachedTitleId,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = catData,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = catData.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("en", catPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+
+        // Full-meta addon withdraws its conflicting country field -> independent catalog Japan takes over.
+        fixtureCatalogKept.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = null,
+                    countryMetadataPresent = false,
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            "Withdrawing full-meta country must preserve independent catalog Japan fallback",
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            fixtureCatalogKept.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+        assertEquals(
+            "Withdrawing full-meta country must switch playback audio live to catalog Japan",
+            "ja",
+            catPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        catPlayer.release()
     }
 }
