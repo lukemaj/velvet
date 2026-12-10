@@ -379,6 +379,45 @@ class StremioAddonClientTest {
         assertEquals("/subtitles/show/tt1234567:1:1.json", slowServer.takeRequest().path)
     }
 
+    @Test
+    fun fetchMetaParallel_returnsFirstHitInPriorityOrderAndCancelsHungLowerPriorityAddon() = kotlinx.coroutines.runBlocking {
+        val releaseHung = java.util.concurrent.CountDownLatch(1)
+        try {
+            fastServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse()
+                        .setBodyDelay(40, TimeUnit.MILLISECONDS)
+                        .setBody("""{"meta":{"id":"tt5555555","type":"movie","name":"Priority Hit"}}""")
+            }
+            slowServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    releaseHung.await(10, TimeUnit.SECONDS)
+                    return MockResponse().setBody("""{"meta":{"id":"tt5555555","type":"movie","name":"Hung Lower Priority"}}""")
+                }
+            }
+            failingServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setResponseCode(404)
+            }
+            fun metaAddon(id: String, server: MockWebServer) = AddonDescriptor(
+                transportUrl = server.url("/manifest.json").toString(),
+                manifest = AddonManifest(id, "1.0.0", id, types = listOf("movie"), resources = listOf(ManifestResource("meta"))),
+            )
+            // Higher-priority failing addon (404) -> fast addon -> hung 8s addon: must return fast addon in <500ms.
+            val startMs = System.nanoTime()
+            val result = client.fetchMetaParallel(
+                addons = listOf(metaAddon("fail", failingServer), metaAddon("fast", fastServer), metaAddon("hung", slowServer)),
+                type = "movie",
+                id = "tt5555555",
+                perAddonTimeoutMs = 8_000L,
+            )
+            val elapsedMs = (System.nanoTime() - startMs) / 1_000_000L
+            assertEquals("Priority Hit", result?.name)
+            assertTrue("Expected fast cancel (<500ms), took ${elapsedMs}ms", elapsedMs < 500L)
+        } finally {
+            releaseHung.countDown()
+        }
+    }
+
     private fun subtitleAddon(id: String, url: String) = AddonDescriptor(
         transportUrl = url,
         manifest = AddonManifest(

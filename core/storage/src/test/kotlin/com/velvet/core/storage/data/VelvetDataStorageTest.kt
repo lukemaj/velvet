@@ -182,4 +182,58 @@ class VelvetDataStorageTest {
             // Expected fail-closed behavior.
         }
     }
+
+    @Test
+    fun androidKeystoreSecretCipherCachesKeyAndStoreCachesDecryptedReadsWithInvalidation() {
+        val keyLoads = java.util.concurrent.atomic.AtomicInteger(0)
+        val generated = javax.crypto.spec.SecretKeySpec(ByteArray(32) { (it + 1).toByte() }, "AES")
+        val cachingCipher = AndroidKeystoreSecretCipher(alias = "test_cached_alias") {
+            keyLoads.incrementAndGet()
+            generated
+        }
+        val ct = cachingCipher.encrypt("secret_payload")
+        repeat(25) {
+            assertEquals("secret_payload", cachingCipher.decrypt(ct))
+        }
+        assertEquals("Keystore key loader must run once across N encrypt/decrypt calls", 1, keyLoads.get())
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefsName = "velvet_read_cache_${System.nanoTime()}"
+        val decryptCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val countingCipher = object : SecretCipher {
+            override fun encrypt(plaintext: String): String = cachingCipher.encrypt(plaintext)
+            override fun decrypt(ciphertext: String): String? {
+                decryptCalls.incrementAndGet()
+                return cachingCipher.decrypt(ciphertext)
+            }
+        }
+        val store = SecureCredentialsStore(context, cipher = countingCipher, prefsName = prefsName)
+        store.saveStremioSession("auth_1", StremioUser(id = "u1"))
+        repeat(20) {
+            assertEquals("u1", store.getStremioUser()?.id)
+            assertEquals("auth_1", store.getStremioAuthKey())
+        }
+        assertEquals("Decrypted session values must be cached after first read", 2, decryptCalls.get())
+
+        // Write invalidates cache; next read decrypts the new value once.
+        store.saveStremioSession("auth_2", StremioUser(id = "u2"))
+        repeat(10) {
+            assertEquals("u2", store.getStremioUser()?.id)
+            assertEquals("auth_2", store.getStremioAuthKey())
+        }
+        assertEquals(4, decryptCalls.get())
+
+        // Corrupting ciphertext directly invalidates cache and returns Unreadable without caching failure.
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val validUserEnc = prefs.getString("stremio_user_enc", null)!!
+        prefs.edit().putString("stremio_user_enc", countingCipher.encrypt("{corrupt")).commit()
+        assertTrue(store.readStremioUserResult() is SecretReadResult.Unreadable)
+        prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
+        assertEquals("u2", store.getStremioUser()?.id)
+
+        // Clear invalidates cache.
+        assertTrue(store.clearStremioSession())
+        assertEquals(SecretReadResult.Missing, store.readStremioUserResult())
+        assertEquals(SecretReadResult.Missing, store.readStremioAuthKeyResult())
+    }
 }

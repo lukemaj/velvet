@@ -3,24 +3,12 @@ package com.velvet.core.model
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class ManifestCatalogExtra(
-    val name: String,
-    val isRequired: Boolean = false,
-    val options: List<String> = emptyList(),
-    val optionsLimit: Int = 1,
-)
+data class ManifestCatalogExtra(val name: String, val isRequired: Boolean = false, val options: List<String> = emptyList(), val optionsLimit: Int = 1)
 
 @Serializable
-data class ManifestCatalog(
-    val type: String,
-    val id: String,
-    val name: String? = null,
-    val extra: List<ManifestCatalogExtra> = emptyList(),
-) {
+data class ManifestCatalog(val type: String, val id: String, val name: String? = null, val extra: List<ManifestCatalogExtra> = emptyList()) {
     fun supportsSearch(): Boolean = extra.any { it.name == "search" }
-
     fun requiresSearch(): Boolean = extra.any { it.name == "search" && it.isRequired }
-
     fun supportsExtra(extraKeys: Set<String>): Boolean {
         val required = extra.filter { it.isRequired }.map { it.name }.toSet()
         if (!extraKeys.containsAll(required)) return false
@@ -29,20 +17,8 @@ data class ManifestCatalog(
     }
 }
 
-@Serializable
-data class ManifestResource(
-    val name: String,
-    val types: List<String>? = null,
-    val idPrefixes: List<String>? = null,
-)
-
-@Serializable
-data class ManifestBehaviorHints(
-    val adult: Boolean = false,
-    val p2p: Boolean = false,
-    val configurable: Boolean = false,
-    val configurationRequired: Boolean = false,
-)
+@Serializable data class ManifestResource(val name: String, val types: List<String>? = null, val idPrefixes: List<String>? = null)
+@Serializable data class ManifestBehaviorHints(val adult: Boolean = false, val p2p: Boolean = false, val configurable: Boolean = false, val configurationRequired: Boolean = false)
 
 @Serializable
 data class AddonManifest(
@@ -59,24 +35,16 @@ data class AddonManifest(
     val behaviorHints: ManifestBehaviorHints = ManifestBehaviorHints(),
 ) {
     fun supportsResource(resourceName: String, type: String, id: String? = null): Boolean {
-        if (resourceName == "catalog") {
-            return catalogs.any { it.type == type && (id == null || it.id == id) }
-        }
+        if (resourceName == "catalog") return catalogs.any { it.type == type && (id == null || it.id == id) }
         val resource = resources.firstOrNull { it.name == resourceName } ?: return false
-        val supportedTypes = resource.types ?: types
-        if (type !in supportedTypes) return false
+        if (type !in (resource.types ?: types)) return false
         if (id == null) return true
         val prefixes = resource.idPrefixes ?: idPrefixes ?: return true
-        if (prefixes.isEmpty()) return true
-        return prefixes.any { prefix -> id.startsWith(prefix) }
+        return prefixes.isEmpty() || prefixes.any { id.startsWith(it) }
     }
 }
 
-@Serializable
-data class AddonFlags(
-    val official: Boolean = false,
-    val protected: Boolean = false,
-)
+@Serializable data class AddonFlags(val official: Boolean = false, val protected: Boolean = false)
 
 @Serializable
 data class AddonDescriptor(
@@ -85,48 +53,24 @@ data class AddonDescriptor(
     val manifest: AddonManifest,
     val flags: AddonFlags = AddonFlags(),
 ) {
-    fun baseUrl(): String {
-        val trimmed = transportUrl.trim().trimEnd('/')
-        return if (trimmed.endsWith("/manifest.json", ignoreCase = true)) {
-            trimmed.dropLast("/manifest.json".length)
-        } else {
-            trimmed
-        }
-    }
-
-    override fun toString(): String =
-        "AddonDescriptor(id=${manifest.id}, name=${manifest.name}, transportUrl=${TelemetryRedactor.redactUrl(transportUrl)})"
+    fun baseUrl(): String = transportUrl.trim().trimEnd('/').let { if (it.endsWith("/manifest.json", ignoreCase = true)) it.dropLast("/manifest.json".length) else it }
+    override fun toString(): String = "AddonDescriptor(id=${manifest.id}, name=${manifest.name}, transportUrl=${TelemetryRedactor.redactUrl(transportUrl)})"
 }
 
-@Serializable
-data class TraktRating(
-    val rating: Double,
-    val votes: Int,
-    /** Epoch ms when this rating was originally fetched from Trakt, when known. */
-    val fetchedAtMs: Long? = null,
-)
+@Serializable data class TraktRating(val rating: Double, val votes: Int, val fetchedAtMs: Long? = null)
 
 @Serializable
 data class MdbListRatings(
-    /** Trakt community score out of 10 (e.g. 8.7), used when no direct Trakt client ID is configured. */
     val trakt: Double? = null,
-    /** Trakt community vote count reported by MDBList, if present. */
     val traktVotes: Int? = null,
-    /** Rotten Tomatoes critics Tomatometer percentage (0..100). */
     val rtCritics: Int? = null,
-    /** Rotten Tomatoes audience Popcornmeter percentage (0..100). */
     val rtAudience: Int? = null,
-    /** IMDb score out of 10 (e.g. 8.4). */
     val imdb: Double? = null,
-    /** Metacritic Metascore (0..100). */
     val metacritic: Int? = null,
-    /** Epoch ms when these ratings were originally fetched from MDBList, when known. */
     val fetchedAtMs: Long? = null,
-    /** Normalized original/spoken language (ISO 639-1, e.g. `"ja"`, `"de"`), when MDBList reports one. */
     val originalLanguage: String? = null,
 ) {
-    val isEmpty: Boolean
-        get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null
+    val isEmpty: Boolean get() = trakt == null && rtCritics == null && rtAudience == null && imdb == null && metacritic == null && originalLanguage == null
 }
 
 @Serializable
@@ -147,8 +91,7 @@ data class MetaPreview(
     val originalLanguage: String? = null,
     val genres: List<String> = emptyList(),
 ) {
-    override fun toString(): String =
-        "MetaPreview(id=${TelemetryRedactor.hashToken(id)}, type=$type, posterShape=$posterShape)"
+    override fun toString(): String = "MetaPreview(id=${TelemetryRedactor.hashToken(id)}, type=$type, posterShape=$posterShape)"
 }
 
 @Serializable
@@ -161,15 +104,10 @@ data class VideoEpisode(
     val thumbnail: String? = null,
     val overview: String? = null,
 ) {
-    override fun toString(): String =
-        "VideoEpisode(id=${TelemetryRedactor.hashToken(id)}, s=$season, e=$episode)"
+    override fun toString(): String = "VideoEpisode(id=${TelemetryRedactor.hashToken(id)}, s=$season, e=$episode)"
 }
 
-@Serializable
-data class MetaBehaviorHints(
-    val defaultVideoId: String? = null,
-    val hasScheduledVideos: Boolean = false,
-)
+@Serializable data class MetaBehaviorHints(val defaultVideoId: String? = null, val hasScheduledVideos: Boolean = false)
 
 @Serializable
 data class MetaItem(
@@ -199,25 +137,10 @@ data class MetaItem(
     val behaviorHints: MetaBehaviorHints = MetaBehaviorHints(),
 ) {
     fun toPreview(): MetaPreview = MetaPreview(
-        id = id,
-        type = type,
-        name = name,
-        poster = poster,
-        posterShape = posterShape,
-        background = background,
-        logo = logo,
-        description = description,
-        releaseInfo = releaseInfo,
-        imdbRating = imdbRating,
-        traktRating = traktRating,
-        traktVotes = traktVotes,
-        mdbListRatings = mdbListRatings,
-        originalLanguage = originalLanguage,
-        genres = genres,
+        id, type, name, poster, posterShape, background, logo, description, releaseInfo,
+        imdbRating, traktRating, traktVotes, mdbListRatings, originalLanguage, genres,
     )
-
-    override fun toString(): String =
-        "MetaItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, videoCount=${videos.size})"
+    override fun toString(): String = "MetaItem(id=${TelemetryRedactor.hashToken(id)}, type=$type, videoCount=${videos.size})"
 }
 
 @Serializable
@@ -231,8 +154,7 @@ data class StreamBehaviorHints(
     val countryWhitelist: List<String> = emptyList(),
 ) {
     override fun toString(): String =
-        "StreamBehaviorHints(notWebReady=$notWebReady, bingeGroupPresent=${bingeGroup != null}, " +
-            "proxyHeaderCount=${proxyHeadersRequest.size}, videoSize=$videoSize)"
+        "StreamBehaviorHints(notWebReady=$notWebReady, bingeGroupPresent=${bingeGroup != null}, proxyHeaderCount=${proxyHeadersRequest.size}, videoSize=$videoSize)"
 }
 
 @Serializable
@@ -245,8 +167,7 @@ data class AddonStream(
     val subtitles: List<ExternalSubtitle> = emptyList(),
     val behaviorHints: StreamBehaviorHints = StreamBehaviorHints(),
 ) {
-    override fun toString(): String =
-        "AddonStream(addonId=$addonId, source=$source, subtitleCount=${subtitles.size}, behaviorHints=$behaviorHints)"
+    override fun toString(): String = "AddonStream(addonId=$addonId, source=$source, subtitleCount=${subtitles.size}, behaviorHints=$behaviorHints)"
 }
 
 @Serializable
@@ -260,8 +181,7 @@ data class CatalogRef(
     val supportsSearch: Boolean = false,
     val genres: List<String> = emptyList(),
 ) {
-    override fun toString(): String =
-        "CatalogRef(addonId=$addonId, type=$type, catalogId=$catalogId, transportUrl=${TelemetryRedactor.redactUrl(transportUrl)})"
+    override fun toString(): String = "CatalogRef(addonId=$addonId, type=$type, catalogId=$catalogId, transportUrl=${TelemetryRedactor.redactUrl(transportUrl)})"
 }
 
 @Serializable

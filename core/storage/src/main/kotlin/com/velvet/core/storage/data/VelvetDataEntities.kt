@@ -5,37 +5,15 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "installed_addons")
-data class InstalledAddonEntity(
-    @PrimaryKey val transportUrl: String,
-    val addonId: String,
-    val orderIndex: Int,
-    val descriptorJson: String,
-    val updatedAtMs: Long,
-)
+data class InstalledAddonEntity(@PrimaryKey val transportUrl: String, val addonId: String, val orderIndex: Int, val descriptorJson: String, val updatedAtMs: Long)
 
 @Entity(tableName = "catalog_cache")
-data class CatalogCacheEntity(
-    @PrimaryKey val cacheKey: String,
-    val addonId: String,
-    val type: String,
-    val catalogId: String,
-    val itemsJson: String,
-    val fetchedAtMs: Long,
-)
+data class CatalogCacheEntity(@PrimaryKey val cacheKey: String, val addonId: String, val type: String, val catalogId: String, val itemsJson: String, val fetchedAtMs: Long)
 
 @Entity(tableName = "meta_cache")
-data class MetaCacheEntity(
-    @PrimaryKey val cacheKey: String,
-    val type: String,
-    val id: String,
-    val metaJson: String,
-    val fetchedAtMs: Long,
-)
+data class MetaCacheEntity(@PrimaryKey val cacheKey: String, val type: String, val id: String, val metaJson: String, val fetchedAtMs: Long)
 
-@Entity(
-    tableName = "library_items",
-    indices = [Index(value = ["mtimeEpochMs"]), Index(value = ["removed", "timeOffsetMs"])],
-)
+@Entity(tableName = "library_items", indices = [Index(value = ["mtimeEpochMs"]), Index(value = ["removed", "timeOffsetMs"])])
 data class LibraryItemEntity(
     @PrimaryKey val id: String,
     val type: String,
@@ -77,10 +55,7 @@ data class PersonalListEntity(
     val enabledOnHome: Boolean,
 )
 
-@Entity(
-    tableName = "personal_list_items",
-    indices = [Index(value = ["listId", "rank"])],
-)
+@Entity(tableName = "personal_list_items", indices = [Index(value = ["listId", "rank"])])
 data class PersonalListItemEntity(
     @PrimaryKey val compositeKey: String,
     val listId: String,
@@ -91,13 +66,7 @@ data class PersonalListItemEntity(
     val itemJson: String,
 )
 
-@Entity(
-    tableName = "offline_mutations",
-    indices = [
-        Index(value = ["accountScope", "mutationType", "dedupeKey"]),
-        Index(value = ["createdAtMs"]),
-    ],
-)
+@Entity(tableName = "offline_mutations", indices = [Index(value = ["accountScope", "mutationType", "dedupeKey"]), Index(value = ["createdAtMs"])])
 data class OfflineMutationEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val accountScope: String,
@@ -110,40 +79,19 @@ data class OfflineMutationEntity(
 )
 
 @Entity(tableName = "completed_scrobbles")
-data class CompletedScrobbleEntity(
-    @PrimaryKey val idempotencyKey: String,
-    val completedAtMs: Long,
-)
+data class CompletedScrobbleEntity(@PrimaryKey val idempotencyKey: String, val completedAtMs: Long)
 
-@Entity(
-    tableName = "consumed_trakt_history",
-    indices = [Index(value = ["accountScope"])],
-)
-data class ConsumedTraktHistoryEntity(
-    @PrimaryKey val historyKey: String,
-    val accountScope: String,
-    val playId: String,
-    val consumedAtMs: Long,
-)
+@Entity(tableName = "consumed_trakt_history", indices = [Index(value = ["accountScope"])])
+data class ConsumedTraktHistoryEntity(@PrimaryKey val historyKey: String, val accountScope: String, val playId: String, val consumedAtMs: Long)
 
 @Entity(tableName = "sync_metadata")
-data class SyncMetadataEntity(
-    @PrimaryKey val key: String,
-    val value: String,
-    val updatedAtMs: Long,
-)
+data class SyncMetadataEntity(@PrimaryKey val key: String, val value: String, val updatedAtMs: Long)
 
 object OfflineMutationTypes {
     const val TRAKT_SCROBBLE = "TRAKT_SCROBBLE"
     const val TRAKT_WATCHLIST_ADD = "TRAKT_WATCHLIST_ADD"
     const val TRAKT_WATCHLIST_REMOVE = "TRAKT_WATCHLIST_REMOVE"
     const val DEFERRED_WATCHLIST_TOGGLE = "DEFERRED_WATCHLIST_TOGGLE"
-
-    val TRAKT_TYPES = listOf(
-        TRAKT_SCROBBLE,
-        TRAKT_WATCHLIST_ADD,
-        TRAKT_WATCHLIST_REMOVE,
-        DEFERRED_WATCHLIST_TOGGLE,
-    )
+    val TRAKT_TYPES = listOf(TRAKT_SCROBBLE, TRAKT_WATCHLIST_ADD, TRAKT_WATCHLIST_REMOVE, DEFERRED_WATCHLIST_TOGGLE)
     val TRAKT_WATCHLIST_TYPES = listOf(TRAKT_WATCHLIST_ADD, TRAKT_WATCHLIST_REMOVE)
 }

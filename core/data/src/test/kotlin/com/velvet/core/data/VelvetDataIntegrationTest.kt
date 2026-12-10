@@ -9,6 +9,7 @@ import com.velvet.core.model.AddonManifest
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.LibraryItemState
 import com.velvet.core.model.ManifestCatalog
+import com.velvet.core.model.ManifestCatalogExtra
 import com.velvet.core.model.ManifestResource
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.MetaPreview
@@ -22,8 +23,10 @@ import com.velvet.core.model.TraktMediaType
 import com.velvet.core.model.TraktScrobbleAction
 import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.model.TraktToken
+import com.velvet.core.model.TraktWatchlistMutation
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
+import com.velvet.core.model.WatchlistKey
 import com.velvet.core.model.WatchlistSource
 import com.velvet.core.storage.data.InstalledAddonEntity
 import com.velvet.core.storage.data.LibraryItemEntity
@@ -41,6 +44,10 @@ import com.velvet.core.stremio.StremioAddonClient
 import com.velvet.core.stremio.TraktApiException
 import com.velvet.core.stremio.TraktClient
 import com.velvet.core.stremio.TraktDevicePollResult
+import com.velvet.core.stremio.TraktRequestSession
+import com.velvet.core.stremio.TraktSessionContext
+import com.velvet.core.stremio.TraktSessionInterceptor
+import com.velvet.core.stremio.TraktSessionInvalidatedException
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Collections
@@ -87,6 +94,7 @@ import org.robolectric.RobolectricTestRunner
 private class IntegrationTestCipher : SecretCipher {
     private val key = SecretKeySpec(ByteArray(32).also { SecureRandom().nextBytes(it) }, "AES")
     val failDecrypt = AtomicBoolean(false)
+    @Volatile var onDecrypt: ((String) -> Unit)? = null
 
     override fun encrypt(plaintext: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -98,13 +106,15 @@ private class IntegrationTestCipher : SecretCipher {
 
     override fun decrypt(ciphertext: String): String? {
         if (failDecrypt.get()) return null
-        return runCatching {
+        val plain = runCatching {
             val all = Base64.decode(ciphertext, Base64.NO_WRAP)
             val ivLen = all[0].toInt() and 0xFF
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, all.copyOfRange(1, 1 + ivLen)))
             String(cipher.doFinal(all.copyOfRange(1 + ivLen, all.size)), Charsets.UTF_8)
-        }.getOrNull()
+        }.getOrNull() ?: return null
+        onDecrypt?.invoke(plain)
+        return plain
     }
 }
 
@@ -179,6 +189,7 @@ private class DiskBackedTestPrefs : android.content.SharedPreferences {
     private val memory = LinkedHashMap<String, Any?>()
     private val disk = LinkedHashMap<String, Any?>()
     val failDiskWrites = AtomicBoolean(false)
+    @Volatile var onAfterMemoryCommit: ((Set<String>) -> Unit)? = null
 
     @Synchronized fun restart() {
         memory.clear()
@@ -211,16 +222,24 @@ private class DiskBackedTestPrefs : android.content.SharedPreferences {
         override fun putBoolean(key: String?, value: Boolean) = put(key, value)
         override fun remove(key: String?) = apply { removes.add(key!!); puts.remove(key) }
         override fun clear() = apply { clearAll = true }
-        override fun commit(): Boolean = synchronized(this@DiskBackedTestPrefs) {
-            fun applyTo(target: MutableMap<String, Any?>) {
-                if (clearAll) target.clear()
-                removes.forEach { target.remove(it) }
-                puts.forEach { (k, v) -> if (v == null) target.remove(k) else target[k] = v }
+        override fun commit(): Boolean {
+            val removedKeys = synchronized(this@DiskBackedTestPrefs) {
+                fun applyTo(target: MutableMap<String, Any?>) {
+                    if (clearAll) target.clear()
+                    removes.forEach { target.remove(it) }
+                    puts.forEach { (k, v) -> if (v == null) target.remove(k) else target[k] = v }
+                }
+                applyTo(memory)
+                removes.toSet()
             }
-            applyTo(memory)
-            if (failDiskWrites.get()) return@synchronized false
-            applyTo(disk)
-            true
+            onAfterMemoryCommit?.invoke(removedKeys)
+            return synchronized(this@DiskBackedTestPrefs) {
+                if (failDiskWrites.get()) return@synchronized false
+                if (clearAll) disk.clear()
+                removes.forEach { disk.remove(it) }
+                puts.forEach { (k, v) -> if (v == null) disk.remove(k) else disk[k] = v }
+                true
+            }
         }
         override fun apply() {
             commit()
@@ -293,20 +312,31 @@ class VelvetDataIntegrationTest {
         assertTrue(TraktClient.defaultHttpClient().callTimeoutMillis > 0)
         assertTrue(StremioAddonClient.defaultHttpClient().callTimeoutMillis > 0)
 
-        // closeActor() completes queued callers with CancellationException rather than hanging.
-        val barrierEntered = CountDownLatch(1)
-        val barrierRelease = CountDownLatch(1)
-        val holder = launch(Dispatchers.IO) { client.holdActorForTesting(barrierEntered, barrierRelease) }
-        assertTrue(barrierEntered.await(5, TimeUnit.SECONDS))
+        // closeActor() in flight completes queued callers with CancellationException rather than hanging.
+        credsStore.saveRemoteServerConfig(RemoteServerConfig.parse("http://198.51.100.10:11470").getOrThrow())
+        val inActorEntered = CountDownLatch(1)
+        val releaseActor = CountDownLatch(1)
+        val armed = AtomicBoolean(true)
+        cipher.onDecrypt = { plain ->
+            if (plain.contains("198.51.100.10") && armed.compareAndSet(true, false)) {
+                inActorEntered.countDown()
+                releaseActor.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val holder = launch(Dispatchers.IO) { runCatching { client.account.getRemoteServerConfig() } }
+        assertTrue(inActorEntered.await(5, TimeUnit.SECONDS))
         val queuedCaller = async(Dispatchers.IO) {
             runCatching { client.account.getRemoteServerConfig() }
         }
         Thread.sleep(60)
         client.closeActor()
-        barrierRelease.countDown()
+        releaseActor.countDown()
         holder.join()
-        val res = withTimeout(5_000L) { queuedCaller.await() }
-        assertTrue(res.exceptionOrNull() is CancellationException)
+        cipher.onDecrypt = null
+        val queuedRes = withTimeout(5_000L) { queuedCaller.await() }
+        assertTrue("Queued caller during in-flight closeActor must fail with CancellationException", queuedRes.exceptionOrNull() is CancellationException)
+        val postCloseRes = withTimeout(5_000L) { runCatching { client.account.getRemoteServerConfig() } }
+        assertTrue("Post-close caller must fail with CancellationException", postCloseRes.exceptionOrNull() is CancellationException)
     }
 
     // --- Round 5 Coordinator Decision: Table-driven online-only Stremio library writes & offline failure ---
@@ -936,29 +966,35 @@ class VelvetDataIntegrationTest {
     fun cancellationAtStopClaimBoundary_propagatesAndUnblocksWaiter(): Unit = runBlocking {
         credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
         credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val calls = AtomicInteger(0)
         traktServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
-                request.path == "/scrobble/stop" -> MockResponse().setBody("""{"id":7401,"action":"scrobble","progress":95.0}""")
+                request.path == "/scrobble/stop" -> {
+                    if (calls.incrementAndGet() == 1) {
+                        firstEntered.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        MockResponse().setBody("""{"id":7401,"action":"scrobble","progress":95.0}""")
+                    }
+                }
                 request.path?.startsWith("/sync/history") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
                 else -> MockResponse().setResponseCode(404)
             }
         }
         val req = TraktScrobbleRequest(TraktScrobbleAction.STOP, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt7400001"), progressPercent = 95.0, sessionId = "claim-stop", occurredAtEpochMs = clock.get())
 
-        val barrierEntered = CountDownLatch(1)
-        val barrierRelease = CountDownLatch(1)
-        val holder = launch(Dispatchers.IO) { client.holdActorForTesting(barrierEntered, barrierRelease) }
-        assertTrue(barrierEntered.await(5, TimeUnit.SECONDS))
-
-        val cancelledCaller = async(Dispatchers.IO) { runCatching { client.scrobble.scrobble(req) } }
-        Thread.sleep(60) // Claim command is now queued in commandChannel right behind barrier!
-        cancelledCaller.cancel() // Cancel BEFORE barrier releases (at the actor claim boundary)!
-        Thread.sleep(30)
-        barrierRelease.countDown()
-        holder.join()
+        val first = launch(Dispatchers.IO) { client.scrobble.scrobble(req) }
+        assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
+        val cancelledCaller = async(Dispatchers.IO) { client.scrobble.scrobble(req) }
+        Thread.sleep(60)
+        cancelledCaller.cancel()
+        releaseFirst.countDown()
+        first.join()
         assertTrue(cancelledCaller.isCancelled)
 
-        // Waiter MUST complete promptly (NOT hang on a leaked inFlightScrobbles gate!).
         val waiterRes = withTimeout(5_000L) { client.scrobble.scrobble(req) }
         assertTrue(waiterRes is ScrobbleExecutionResult.Sent)
     }
@@ -998,34 +1034,40 @@ class VelvetDataIntegrationTest {
         assertTrue(caller1.isCancelled)
 
         val waiterRes = withTimeout(5_000L) { waiter.await() }
-        assertTrue(waiterRes is ScrobbleExecutionResult.Sent)
+        val rows = db.offlineMutationDao().getAllPending()
+        assertTrue("Expected Sent, got $waiterRes (calls=${calls.get()}, reqCount=${traktServer.requestCount}, rows=$rows)", waiterRes is ScrobbleExecutionResult.Sent)
     }
 
     @Test
     fun cancellationAtLibraryWriteClaimBoundary_propagatesAndUnblocksWaiter(): Unit = runBlocking {
         credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val putEntered = CountDownLatch(1)
+        val releasePut = CountDownLatch(1)
+        val puts = AtomicInteger(0)
         stremioServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
-                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                "/api/datastorePut" -> {
+                    if (puts.incrementAndGet() == 1) {
+                        putEntered.countDown()
+                        releasePut.await(5, TimeUnit.SECONDS)
+                    }
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
                 else -> MockResponse().setResponseCode(404)
             }
         }
         val movie = MetaPreview("tt7400003", "movie", "Claim Push Movie")
 
-        val barrierEntered = CountDownLatch(1)
-        val barrierRelease = CountDownLatch(1)
-        val holder = launch(Dispatchers.IO) { client.holdActorForTesting(barrierEntered, barrierRelease) }
-        assertTrue(barrierEntered.await(5, TimeUnit.SECONDS))
-
+        val first = launch(Dispatchers.IO) { client.library.recordPlaybackProgress(movie, 5_000L, 100_000L, isSeek = true) }
+        assertTrue(putEntered.await(5, TimeUnit.SECONDS))
         val cancelledCaller = async(Dispatchers.IO) {
             client.library.recordPlaybackProgress(movie, 10_000L, 100_000L, isSeek = true)
         }
         Thread.sleep(60)
         cancelledCaller.cancel()
-        Thread.sleep(30)
-        barrierRelease.countDown()
-        holder.join()
+        releasePut.countDown()
+        first.join()
         assertTrue(cancelledCaller.isCancelled)
 
         val waiterRes = withTimeout(5_000L) {
@@ -1078,9 +1120,14 @@ class VelvetDataIntegrationTest {
     fun cancellationAtTraktRefreshClaimBoundary_propagatesAndUnblocksWaiter(): Unit = runBlocking {
         credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
         credsStore.saveTraktSession("alice", TraktToken("expired", "ref_old", expiresInSec = 10L, createdAtEpochSec = 1_000L))
+        credsStore.saveRemoteServerConfig(RemoteServerConfig.parse("http://198.51.100.11:11470").getOrThrow())
+        val oauthCalls = AtomicInteger(0)
         traktServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
-                request.path == "/oauth/token" -> MockResponse().setBody("""{"access_token":"tok_new","refresh_token":"ref_new","expires_in":7776000,"created_at":1760000000}""")
+                request.path == "/oauth/token" -> {
+                    oauthCalls.incrementAndGet()
+                    MockResponse().setBody("""{"access_token":"tok_new","refresh_token":"ref_new","expires_in":7776000,"created_at":1760000000}""")
+                }
                 request.path == "/sync/last_activities" -> MockResponse().setBody("""{}""")
                 request.path?.startsWith("/sync/watchlist") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
                 request.path?.startsWith("/users/me/lists") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
@@ -1088,20 +1135,59 @@ class VelvetDataIntegrationTest {
             }
         }
 
+        // Hold the actor immediately AFTER cancelledLeader finishes its single origin snapshot in scrobble(START),
+        // right as it enters requireValidTraktSession's NonCancellable claim step, then cancel the leader before
+        // releasing the actor so the NonCancellable block genuinely claims inFlightTraktRefresh and cancellation
+        // strikes post-claim at ensureActive() before /oauth/token.
+        val originInActor = CountDownLatch(1)
+        val holderQueued = CountDownLatch(1)
         val barrierEntered = CountDownLatch(1)
         val barrierRelease = CountDownLatch(1)
-        val holder = launch(Dispatchers.IO) { client.holdActorForTesting(barrierEntered, barrierRelease) }
-        assertTrue(barrierEntered.await(5, TimeUnit.SECONDS))
-
-        val cancelledLeader = async(Dispatchers.IO) { client.requireValidTraktSessionForTesting() }
-        Thread.sleep(60)
-        cancelledLeader.cancel()
-        Thread.sleep(30)
-        barrierRelease.countDown()
-        holder.join()
-        assertTrue(cancelledLeader.isCancelled)
+        val armedStart = AtomicBoolean(true)
+        val armedBarrier = AtomicBoolean(true)
+        cipher.onDecrypt = { plain ->
+            when {
+                plain.contains("ref_old") && armedStart.compareAndSet(true, false) -> {
+                    originInActor.countDown()
+                    holderQueued.await(5, TimeUnit.SECONDS)
+                }
+                plain.contains("198.51.100.11") && armedBarrier.compareAndSet(true, false) -> {
+                    barrierEntered.countDown()
+                    barrierRelease.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+        try {
+            val startReq = TraktScrobbleRequest(
+                mediaType = TraktMediaType.MOVIE,
+                ids = TraktMediaIds(imdb = "tt_claim_cancel"),
+                progressPercent = 5.0,
+                action = TraktScrobbleAction.START,
+                sessionId = "sess_claim_cancel",
+                occurredAtEpochMs = clock.get(),
+            )
+            val cancelledLeader = async(Dispatchers.IO) { client.scrobble.scrobble(startReq) }
+            assertTrue(originInActor.await(5, TimeUnit.SECONDS))
+            val holder = launch(Dispatchers.IO) { client.account.getRemoteServerConfig() }
+            Thread.sleep(50)
+            holderQueued.countDown()
+            assertTrue(barrierEntered.await(5, TimeUnit.SECONDS))
+            // cancelledLeader has finished its only pre-refresh runActor and is now queued on
+            // requireValidTraktSession's NonCancellable claim step right behind holder.
+            Thread.sleep(60)
+            cancelledLeader.cancel()
+            Thread.sleep(30)
+            barrierRelease.countDown()
+            holder.join()
+            cancelledLeader.join()
+            assertTrue(cancelledLeader.isCancelled)
+            assertEquals("Cancelled leader at post-claim boundary must not send /oauth/token", 0, oauthCalls.get())
+        } finally {
+            cipher.onDecrypt = null
+        }
 
         withTimeout(5_000L) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertEquals(1, oauthCalls.get())
         assertEquals("tok_new", credsStore.getTraktToken()?.accessToken)
     }
 
@@ -1137,8 +1223,9 @@ class VelvetDataIntegrationTest {
         leader.join()
         assertTrue(leader.isCancelled)
 
-        withTimeout(5_000L) { waiter.await() }
-        assertTrue(credsStore.getTraktToken()!!.accessToken.startsWith("tok_ref_"))
+        val syncRes = withTimeout(5_000L) { waiter.await() }
+        val token = credsStore.getTraktToken()
+        assertTrue("Expected tok_ref_*, got token=$token syncRes=$syncRes calls=${calls.get()} reqCount=${traktServer.requestCount}", token!!.accessToken.startsWith("tok_ref_"))
     }
 
     // --- Retained verified Round 2, 3, and 4 probes ---
@@ -3079,63 +3166,95 @@ class VelvetDataIntegrationTest {
             }
         }
 
-        // Fix #4 (GPT probe): Pause waiting toggle for tt_r9_evict; concurrent flush gets not_found;
-        // then complete 260 OTHER toggles (> old 256 cap); waiting toggle MUST still return UnmatchedOnTrakt!
-        val beforeSendPaused = CountDownLatch(1)
-        val releaseBeforeSend = CountDownLatch(1)
-        val pauseEvictToggle = AtomicBoolean(true)
-        val racedClient = DefaultVelvetDataClient.createForTesting(
-            database = db,
-            credentialsStore = credsStore,
-            addonClient = StremioAddonClient(),
-            accountClient = StremioAccountClient(
-                apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
-                linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
-            ),
-            traktClient = TraktClient(
-                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-            ),
-            clockMs = { clock.get() },
-            progressSyncIntervalMs = 30_000L,
-            onBeforeDirectTraktWatchlistSend = {
-                if (pauseEvictToggle.compareAndSet(true, false)) {
-                    beforeSendPaused.countDown()
-                    releaseBeforeSend.await(15, TimeUnit.SECONDS)
+        // Fix #4 (GPT probe): Hold queueMutex with a blocker toggle, queue flushJob ahead of evictJob
+        // (FIFO on queueMutex) + 260 filler rows behind tt_r9_evict, then release the blocker.
+        // flushJob steals tt_r9_evict (gets not_found) AND completes 260 other items (> old 256 cap)
+        // BEFORE evictJob wakes up; evictJob MUST still return UnmatchedOnTrakt!
+        val blockerPaused = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val baseTrakt = traktServer.dispatcher
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val peek = request.body.clone().readUtf8()
+                if (request.path == "/sync/watchlist" && peek.contains("tt_r9_blocker")) {
+                    blockerPaused.countDown()
+                    releaseBlocker.await(15, TimeUnit.SECONDS)
+                    return MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
                 }
-            },
-        )
-        try {
-            val evictJob = async(Dispatchers.IO) {
-                racedClient.watchlist.toggleWatchlist(MetaPreview("tt_r9_evict", "movie", "Eviction Probe"), add = true)
+                return baseTrakt.dispatch(request)
             }
-            assertTrue(beforeSendPaused.await(5, TimeUnit.SECONDS))
-            val flushNotFound = racedClient.account.flushOfflineQueue()
-            assertEquals(1, flushNotFound.skippedByGuard)
-            assertEquals(0, db.offlineMutationDao().getPendingCount())
-
-            // Run 260 distinct watchlist toggles to completion while evictJob is still waiting!
-            for (i in 1..260) {
-                assertEquals(
-                    WatchlistToggleResult.Synced,
-                    racedClient.watchlist.toggleWatchlist(MetaPreview("tt_r9_fill_$i", "movie", "Filler $i"), add = true),
-                )
-            }
-
-            releaseBeforeSend.countDown()
-            assertEquals(
-                "Active toggle not_found outcome must NEVER be evicted by 260 other completions",
-                WatchlistToggleResult.UnmatchedOnTrakt("tt_r9_evict"),
-                evictJob.await(),
-            )
-        } finally {
-            racedClient.closeActor()
         }
 
-        // Claude NOTE: flushOfflineQueue must count a row already sent by a concurrent toggle as alreadyHandled, NOT succeeded!
+        val blockerJob = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r9_blocker", "movie", "Queue Blocker"), add = true)
+        }
+        assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+
+        // FIFO #1 on queueMutex: flushOfflineQueue()
+        val competingFlush = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        Thread.sleep(50)
+
+        // FIFO #2 on queueMutex: evictJob enqueues tt_r9_evict + retains its row waiter, then waits behind competingFlush.
+        val evictJob = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r9_evict", "movie", "Eviction Probe"), add = true)
+        }
+        withTimeout(5_000L) {
+            val evictKey = WatchlistKey.of("movie", "tt_r9_evict").storageKey
+            while (db.offlineMutationDao().getAllPending().none { it.dedupeKey == evictKey }) {
+                kotlinx.coroutines.delay(5)
+            }
+        }
+        Thread.sleep(50)
+
+        // Enqueue 260 distinct filler rows behind tt_r9_evict so competingFlush completes all 260 before evictJob resumes.
+        for (i in 1..260) {
+            val fillerPayload = json.encodeToString(
+                TraktWatchlistMutation.serializer(),
+                TraktWatchlistMutation(
+                    add = true,
+                    itemId = "tt_r9_fill_$i",
+                    type = "movie",
+                    ids = TraktMediaIds(imdb = "tt_r9_fill_$i"),
+                    createdAtEpochMs = clock.get() + i,
+                    title = "Filler $i",
+                    stremioUserId = "u1",
+                    stremioOwnerKnown = true,
+                ),
+            )
+            db.offlineMutationDao().insert(
+                OfflineMutationEntity(
+                    accountScope = "trakt:alice",
+                    mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
+                    dedupeKey = WatchlistKey.of("movie", "tt_r9_fill_$i").storageKey,
+                    payloadJson = fillerPayload,
+                    createdAtMs = clock.get() + i,
+                ),
+            )
+        }
+
+        releaseBlocker.countDown()
+        assertEquals(WatchlistToggleResult.Synced, blockerJob.await())
+        val flushNotFound = competingFlush.await()
+        assertEquals(260, flushNotFound.succeeded)
+        assertEquals(1, flushNotFound.skippedByGuard)
+        assertEquals(0, flushNotFound.failed)
+        assertEquals(
+            "Active toggle not_found outcome must NEVER be evicted by 260 other completions",
+            WatchlistToggleResult.UnmatchedOnTrakt("tt_r9_evict"),
+            evictJob.await(),
+        )
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", "tt_r9_evict").first())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+        // Claude NOTE: flushOfflineQueue must count a row already replaced/handled by a concurrent toggle as alreadyHandled = 1, NOT succeeded!
         failTraktAll.set(true)
         assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(MetaPreview("tt_r9_note_first", "movie", "First"), add = true))
         assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(MetaPreview("tt_r9_note_second", "movie", "Second"), add = true))
+        val secondOldRowId = db.offlineMutationDao().findByDedupeKey(
+            "trakt:alice",
+            OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
+            WatchlistKey.of("movie", "tt_r9_note_second").storageKey,
+        )!!.id
         assertEquals(2, db.offlineMutationDao().getPendingCount())
 
         failTraktAll.set(false)
@@ -3143,18 +3262,24 @@ class VelvetDataIntegrationTest {
         val flushJob = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
         assertTrue(firstItemPaused.await(5, TimeUnit.SECONDS))
 
-        // While flushJob is paused sending first item, concurrent toggle handles second item!
-        assertEquals(
-            WatchlistToggleResult.Synced,
-            client.watchlist.toggleWatchlist(MetaPreview("tt_r9_note_second", "movie", "Second"), add = true),
-        )
+        val concurrentToggle = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r9_note_second", "movie", "Second"), add = true)
+        }
+        // Wait until concurrentToggle's Step 1 has replaced secondOldRowId in Room before releasing the first item.
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findById(secondOldRowId) != null) {
+                kotlinx.coroutines.delay(5)
+            }
+        }
         releaseFirstItem.countDown()
         val flushResult = flushJob.await()
+        assertEquals(WatchlistToggleResult.Synced, concurrentToggle.await())
         assertEquals(1, flushResult.succeeded)
         assertEquals("Row handled by concurrent toggle must be counted as alreadyHandled", 1, flushResult.alreadyHandled)
         assertEquals(0, flushResult.failed)
         assertEquals(0, flushResult.droppedAsStale)
         assertEquals(0, flushResult.skippedByGuard)
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
     }
 
     // --- Round 7 Should Fix #5: removeFromLibrary when remote row is absent deletes stale local active row ---
@@ -3247,66 +3372,79 @@ class VelvetDataIntegrationTest {
         assertEquals(WatchlistToggleResult.SessionChanged, job6a.await())
         assertEquals(0, db.offlineMutationDao().getPendingCount())
 
-        // 6b & Round 8 Fix #2: Create a test client that pauses right between Room commit (Stremio saved +
-        // Trakt row enqueued) and direct Trakt send so concurrent flushOfflineQueue() sends the row first.
+        // 6b & Round 8 Fix #2: Competing flushOfflineQueue() sends the toggle's row first (via FIFO queueMutex
+        // ordering behind a paused blocker toggle) and propagates both 200 OK -> Synced and not_found -> UnmatchedOnTrakt.
         credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
-        var beforeSendPaused = CountDownLatch(1)
-        var releaseBeforeSend = CountDownLatch(1)
-        val racedClient = DefaultVelvetDataClient.createForTesting(
-            database = db,
-            credentialsStore = credsStore,
-            addonClient = StremioAddonClient(),
-            accountClient = StremioAccountClient(
-                apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
-                linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
-            ),
-            traktClient = TraktClient(
-                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-            ),
-            clockMs = { clock.get() },
-            progressSyncIntervalMs = 30_000L,
-            onBeforeDirectTraktWatchlistSend = {
-                beforeSendPaused.countDown()
-                releaseBeforeSend.await(5, TimeUnit.SECONDS)
-            },
-        )
-        try {
-            // 6b: Concurrent flush succeeds -> toggleWatchlist returns Synced!
-            mode.set(2)
-            val job6b = async(Dispatchers.IO) {
-                racedClient.watchlist.toggleWatchlist(MetaPreview("tt_r7_6b", "movie", "Concurrent Flush OK"), add = true)
+        var blockerPaused = CountDownLatch(1)
+        var releaseBlocker = CountDownLatch(1)
+        val baseTrakt2 = traktServer.dispatcher
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val peek = request.body.clone().readUtf8()
+                if (request.path == "/sync/watchlist" && peek.contains("tt_r7_blocker")) {
+                    blockerPaused.countDown()
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                }
+                return baseTrakt2.dispatch(request)
             }
-            assertTrue(beforeSendPaused.await(5, TimeUnit.SECONDS))
-            val flushOk = racedClient.account.flushOfflineQueue()
-            assertEquals(1, flushOk.succeeded)
-            assertEquals(0, db.offlineMutationDao().getPendingCount())
-            releaseBeforeSend.countDown()
-            assertEquals(WatchlistToggleResult.Synced, job6b.await())
-
-            // Round 8 Fix #2: Concurrent flush gets Trakt not_found and deletes the row ->
-            // toggleWatchlist MUST return UnmatchedOnTrakt(item.id), NOT Synced!
-            beforeSendPaused = CountDownLatch(1)
-            releaseBeforeSend = CountDownLatch(1)
-            mode.set(3)
-            val jobUnmatched = async(Dispatchers.IO) {
-                racedClient.watchlist.toggleWatchlist(MetaPreview("tt_r8_unmatched", "movie", "Concurrent Flush Unmatched"), add = true)
-            }
-            assertTrue(beforeSendPaused.await(5, TimeUnit.SECONDS))
-            val flushUnmatched = racedClient.account.flushOfflineQueue()
-            assertEquals(0, flushUnmatched.succeeded)
-            assertEquals(1, flushUnmatched.skippedByGuard)
-            assertEquals(0, db.offlineMutationDao().getPendingCount())
-            assertFalse("Unmatched add must remove local watchlist_items row", racedClient.watchlist.observeIsOnWatchlist("movie", "tt_r8_unmatched").first())
-            releaseBeforeSend.countDown()
-            assertEquals(
-                "Concurrent flush not_found must propagate UnmatchedOnTrakt to toggleWatchlist",
-                WatchlistToggleResult.UnmatchedOnTrakt("tt_r8_unmatched"),
-                jobUnmatched.await(),
-            )
-        } finally {
-            racedClient.closeActor()
         }
+
+        // 6b: Competing flush succeeds -> flush.succeeded == 1 and toggleWatchlist returns Synced!
+        mode.set(2)
+        val blocker6b = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r7_blocker_6b", "movie", "Blocker 6b"), add = true)
+        }
+        assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+        val flush6bJob = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        Thread.sleep(50)
+        val job6b = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r7_6b", "movie", "Concurrent Flush OK"), add = true)
+        }
+        withTimeout(5_000L) {
+            val key6b = WatchlistKey.of("movie", "tt_r7_6b").storageKey
+            while (db.offlineMutationDao().getAllPending().none { it.dedupeKey == key6b }) {
+                kotlinx.coroutines.delay(5)
+            }
+        }
+        Thread.sleep(50)
+        releaseBlocker.countDown()
+        assertEquals(WatchlistToggleResult.Synced, blocker6b.await())
+        val flush6b = flush6bJob.await()
+        assertEquals(1, flush6b.succeeded)
+        assertEquals(0, flush6b.skippedByGuard)
+        assertEquals(WatchlistToggleResult.Synced, job6b.await())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+
+        // Round 8 Fix #2: Competing flush gets Trakt not_found -> flush.skippedByGuard == 1,
+        // local watchlist row is removed, and toggleWatchlist returns UnmatchedOnTrakt (NOT Synced!).
+        blockerPaused = CountDownLatch(1)
+        releaseBlocker = CountDownLatch(1)
+        mode.set(3)
+        val blocker8 = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r7_blocker_8", "movie", "Blocker 8"), add = true)
+        }
+        assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+        val flushUnmatchedJob = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        Thread.sleep(50)
+        val jobUnmatched = async(Dispatchers.IO) {
+            client.watchlist.toggleWatchlist(MetaPreview("tt_r8_unmatched", "movie", "Concurrent Flush Unmatched"), add = true)
+        }
+        withTimeout(5_000L) {
+            val keyUnmatched = WatchlistKey.of("movie", "tt_r8_unmatched").storageKey
+            while (db.offlineMutationDao().getAllPending().none { it.dedupeKey == keyUnmatched }) {
+                kotlinx.coroutines.delay(5)
+            }
+        }
+        Thread.sleep(50)
+        releaseBlocker.countDown()
+        assertEquals(WatchlistToggleResult.Synced, blocker8.await())
+        val flushUnmatched = flushUnmatchedJob.await()
+        assertEquals(0, flushUnmatched.succeeded)
+        assertEquals(1, flushUnmatched.skippedByGuard)
+        assertEquals(WatchlistToggleResult.UnmatchedOnTrakt("tt_r8_unmatched"), jobUnmatched.await())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        assertFalse("Unmatched add must remove local watchlist_items row", client.watchlist.observeIsOnWatchlist("movie", "tt_r8_unmatched").first())
     }
 
     // --- Round 6 Fix #2: toggleWatchlist explicit Offline / SessionChanged / QueuedOffline ---
@@ -5844,9 +5982,9 @@ class VelvetDataIntegrationTest {
             )
             return InstalledAddonEntity(addon.transportUrl, id, 0, json.encodeToString(AddonDescriptor.serializer(), addon), clock.get())
         }
-        val switchOnce = AtomicBoolean(true)
-        lateinit var hooked: DefaultVelvetDataClient
-        hooked = DefaultVelvetDataClient.createForTesting(
+        val switchOnce = AtomicBoolean(false)
+        val baseStremio = stremioServer.dispatcher
+        val hooked = DefaultVelvetDataClient.createForTesting(
             database = db,
             credentialsStore = credsStore,
             accountClient = StremioAccountClient(
@@ -5855,15 +5993,20 @@ class VelvetDataIntegrationTest {
             ),
             clockMs = { clock.get() },
             progressSyncIntervalMs = 30_000L,
-            // Runs after the write decided it needs episode metadata, before an addon is chosen.
-            onEpisodeOrderFetchDecidedForTesting = {
-                if (switchOnce.compareAndSet(true, false)) {
-                    hooked.account.signOutStremio()
-                    credsStore.saveStremioSession("auth_b", StremioUser(id = "user_b"))
-                    db.installedAddonDao().insertAll(listOf(addonEntity(metaB, "meta.b")))
-                }
-            },
         )
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val res = baseStremio.dispatch(request)
+                if (request.path == "/api/datastoreGet" && switchOnce.compareAndSet(true, false)) {
+                    runBlocking {
+                        hooked.account.signOutStremio()
+                        credsStore.saveStremioSession("auth_b", StremioUser(id = "user_b"))
+                        db.installedAddonDao().insertAll(listOf(addonEntity(metaB, "meta.b")))
+                    }
+                }
+                return res
+            }
+        }
         try {
             credsStore.saveStremioSession("auth_a", StremioUser(id = "user_a"))
             db.installedAddonDao().insertAll(listOf(addonEntity(metaA, "meta.a")))
@@ -5872,8 +6015,9 @@ class VelvetDataIntegrationTest {
             assertEquals(LibraryWriteResult.Saved, hooked.library.recordPlaybackProgress(play, 0L, 100_000L))
             db.metaCacheDao().deleteAll()
             clock.addAndGet(80_000L)
+            switchOnce.set(true)
             assertEquals(LibraryWriteResult.SessionChanged, hooked.library.recordPlaybackProgress(play, 80_000L, 100_000L))
-            assertFalse("The hook must have run", switchOnce.get())
+            assertFalse("The switch during datastoreGet must have run", switchOnce.get())
             assertEquals("A's title must never reach B's addon", 0, metaB.requestCount)
             assertNull(db.metaCacheDao().get("series|${show.id}"))
             assertTrue(remote.rows("auth_b").isEmpty())
@@ -7071,11 +7215,20 @@ class VelvetDataIntegrationTest {
 
         val stremioPutAuthKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
         val traktPosts = java.util.concurrent.atomic.AtomicInteger(0)
+        val getEntered = CountDownLatch(1)
+        val releaseGet = CountDownLatch(1)
+        val pauseNextGet = AtomicBoolean(false)
         stremioServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                 "/api/login" -> MockResponse().setBody("""{"result":{"authKey":"auth_u2","user":{"_id":"u2","email":"u2@example.invalid"}}}""")
                 "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
-                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastoreGet" -> {
+                    if (pauseNextGet.compareAndSet(true, false)) {
+                        getEntered.countDown()
+                        releaseGet.await(5, TimeUnit.SECONDS)
+                    }
+                    MockResponse().setBody("""{"result":[]}""")
+                }
                 "/api/datastorePut" -> {
                     stremioPutAuthKeys.add(request.body.readUtf8())
                     MockResponse().setBody("""{"result":{"success":true}}""")
@@ -7093,34 +7246,32 @@ class VelvetDataIntegrationTest {
             }
         }
 
-        lateinit var owned: DefaultVelvetDataClient
-        val switchedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
-        owned = DefaultVelvetDataClient.createForTesting(
+        val owned = DefaultVelvetDataClient.createForTesting(
             database = db,
             credentialsStore = store,
             addonClient = StremioAddonClient(),
             accountClient = StremioAccountClient(apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/')),
             traktClient = TraktClient(apiBaseUrl = traktServer.url("/").toString().trimEnd('/')),
             clockMs = { clock.get() },
-            onBeforeDeferredToggleExecution = {
-                // Deterministically interleave explicit sign-in as u2 right between owner check and execution!
-                if (switchedOnce.compareAndSet(false, true)) {
-                    assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
-                }
-            },
         )
         try {
             val movie = MetaPreview("tt_r3_pin", "movie", "Pinned Session Movie")
             assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie, add = true))
 
-            // Recover u1 so replayDeferredWatchlistToggle passes initial owner check as u1, then hook switches to u2.
+            // Recover u1, pause deferred replay inside Stremio datastoreGet, then sign in as u2 before PUT.
             prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
-            val flush = owned.account.flushOfflineQueue()
+            pauseNextGet.set(true)
+            val flushJob = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(getEntered.await(5, TimeUnit.SECONDS))
+            assertEquals("u2", owned.account.signInStremioWithPassword("u2@example.invalid", "pw").id)
+            releaseGet.countDown()
+            val flush = flushJob.await()
             assertTrue("u2 credentials must NEVER be used to write u1's deferred toggle", stremioPutAuthKeys.isEmpty())
             assertEquals("Trakt must not receive u1's deferred toggle under u2", 0, traktPosts.get())
             assertEquals(0, flush.succeeded)
             assertEquals(1, flush.droppedAsStale)
         } finally {
+            releaseGet.countDown()
             owned.closeActor()
         }
     }
@@ -7277,41 +7428,39 @@ class VelvetDataIntegrationTest {
             assertTrue("newer opposite toggle must win over older in-flight add", owned.watchlist.observeWatchlist().first().isEmpty())
             assertEquals("final Trakt operation must be T2's remove", listOf("add", "remove"), traktOps.toList())
 
-            // Case B: T1 finishes Stremio PUT & Room commit, then pauses right before direct Trakt send while
-            // credentials glitch unreadable and T2 queues a deferred remove. T1 sends add, T2's deferred remove
-            // survives strictly after it, and recovery flush sends remove last!
+            // Case B: T1 finishes Stremio PUT & enters Trakt add, then pauses in Trakt HTTP while credentials
+            // glitch unreadable and T2 queues a deferred remove. T1 finishes add, T2's deferred remove survives
+            // strictly after it, and recovery flush sends remove last!
             traktOps.clear()
-            val t1BeforeTrakt = java.util.concurrent.CountDownLatch(1)
+            val t1InTrakt = java.util.concurrent.CountDownLatch(1)
             val releaseT1Trakt = java.util.concurrent.CountDownLatch(1)
-            val pausedClient = DefaultVelvetDataClient.createForTesting(
-                database = db,
-                credentialsStore = store,
-                addonClient = StremioAddonClient(),
-                accountClient = StremioAccountClient(apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/')),
-                traktClient = TraktClient(apiBaseUrl = traktServer.url("/").toString().trimEnd('/')),
-                clockMs = { clock.get() },
-                onBeforeDirectTraktWatchlistSend = {
-                    t1BeforeTrakt.countDown()
-                    releaseT1Trakt.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                },
-            )
+            val pauseNextTraktAdd = java.util.concurrent.atomic.AtomicBoolean(true)
+            val prevTrakt = traktServer.dispatcher
+            traktServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path == "/sync/watchlist" && pauseNextTraktAdd.compareAndSet(true, false)) {
+                        t1InTrakt.countDown()
+                        releaseT1Trakt.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return prevTrakt.dispatch(request)
+                }
+            }
             try {
                 val movie2 = MetaPreview("tt_r3_race2", "movie", "Race Movie 2")
-                val addJob = async(Dispatchers.IO) { pausedClient.watchlist.toggleWatchlist(movie2, add = true) }
-                assertTrue(t1BeforeTrakt.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                val addJob = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(movie2, add = true) }
+                assertTrue(t1InTrakt.await(5, java.util.concurrent.TimeUnit.SECONDS))
                 prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
-                assertEquals(WatchlistToggleResult.QueuedOffline, pausedClient.watchlist.toggleWatchlist(movie2, add = false))
+                assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(movie2, add = false))
                 releaseT1Trakt.countDown()
                 addJob.await()
 
                 prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
-                val flush2 = pausedClient.account.flushOfflineQueue()
+                val flush2 = owned.account.flushOfflineQueue()
                 assertTrue(flush2.succeeded >= 1)
-                assertTrue("deferred remove queued after T1 PUT must clear watchlist", pausedClient.watchlist.observeWatchlist().first().isEmpty())
+                assertTrue("deferred remove queued after T1 PUT must clear watchlist", owned.watchlist.observeWatchlist().first().isEmpty())
                 assertEquals("add must precede deferred remove", listOf("add", "remove"), traktOps.toList())
             } finally {
                 releaseT1Trakt.countDown()
-                pausedClient.closeActor()
             }
         } finally {
             releaseFirstPut.countDown()
@@ -7554,12 +7703,20 @@ class VelvetDataIntegrationTest {
         val traktAddFails = java.util.concurrent.atomic.AtomicBoolean(false)
         val traktOps = java.util.Collections.synchronizedList(mutableListOf<String>())
 
+        val pauseNextPut = java.util.concurrent.atomic.AtomicBoolean(false)
+        var putEntered = java.util.concurrent.CountDownLatch(1)
+        var releasePut = java.util.concurrent.CountDownLatch(1)
+
         stremioServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val peek = request.body.clone().readUtf8()
                 val blockedId = failGetForId.get()
                 if (request.path == "/api/datastoreGet" && blockedId != null && peek.contains("\"$blockedId\"")) {
                     return MockResponse().setResponseCode(503)
+                }
+                if (request.path == "/api/datastorePut" && pauseNextPut.compareAndSet(true, false)) {
+                    putEntered.countDown()
+                    releasePut.await(5, java.util.concurrent.TimeUnit.SECONDS)
                 }
                 return baseStremioDispatcher.dispatch(request)
             }
@@ -7588,11 +7745,6 @@ class VelvetDataIntegrationTest {
             }
         }
 
-        val hookActive = java.util.concurrent.atomic.AtomicBoolean(false)
-        val claimSeq = java.util.concurrent.atomic.AtomicInteger(0)
-        var bothClaimed = java.util.concurrent.CountDownLatch(2)
-        var releaseSecondClaimer = java.util.concurrent.CountDownLatch(1)
-
         val owned = DefaultVelvetDataClient.createForTesting(
             database = db,
             credentialsStore = store,
@@ -7600,31 +7752,18 @@ class VelvetDataIntegrationTest {
             accountClient = StremioAccountClient(apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/')),
             traktClient = TraktClient(apiBaseUrl = traktServer.url("/").toString().trimEnd('/')),
             clockMs = { clock.get() },
-            onBeforeDeferredToggleExecution = {
-                if (hookActive.get()) {
-                    val seq = claimSeq.incrementAndGet()
-                    bothClaimed.countDown()
-                    assertTrue("both callers must claim deferred row before promotion", bothClaimed.await(5, java.util.concurrent.TimeUnit.SECONDS))
-                    if (seq == 2) {
-                        releaseSecondClaimer.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                    }
-                }
-            },
         )
         try {
-            // --- Part A: Two concurrent flushOfflineQueue() calls both claim deferred REMOVE before promotion ---
+            // --- Part A: Two concurrent flushOfflineQueue() calls while deferred REMOVE promotes and hits 503 ---
             val imdb1 = MetaPreview("tt5550001", "movie", "Claim Race Movie 1")
             val tmdb1 = MetaPreview("tmdb:5550001", "movie", "Claim Race Movie 1")
             val ids1 = TraktMediaIds(imdb = "tt5550001", tmdb = 5550001)
             assertEquals(WatchlistToggleResult.Synced, owned.watchlist.toggleWatchlist(imdb1, add = true, explicitIds = ids1))
             traktOps.clear()
 
-            // Queue deferred REMOVE (id=1) while Stremio is unreadable.
             prefs.edit().putString("stremio_user_enc", cipher.encrypt("{corrupt")).commit()
             assertEquals(WatchlistToggleResult.QueuedOffline, owned.watchlist.toggleWatchlist(imdb1, add = false))
 
-            // Recover Stremio; fail GET for tt5550001 temporarily so deferred REMOVE stays DEFERRED while
-            // newer ADD for tmdb:5550001 queues strictly AFTER it (id=2).
             prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
             failGetForId.set(imdb1.id)
             traktAddFails.set(true)
@@ -7633,34 +7772,30 @@ class VelvetDataIntegrationTest {
             traktAddFails.set(false)
             traktRemoveFails.set(true)
 
-            // Both Flush 1 and Flush 2 claim deferred REMOVE (id=1) BEFORE Flush 1 promotes it in-place and hits 503.
-            hookActive.set(true)
+            pauseNextPut.set(true)
             val flush1 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(putEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
             val flush2 = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
-            assertTrue(bothClaimed.await(5, java.util.concurrent.TimeUnit.SECONDS))
-            // Wait for Flush 1 (seq==1) to promote id=1 in-place and fail Trakt 503, then release Flush 2 (seq==2).
+            kotlinx.coroutines.delay(50)
+            releasePut.countDown()
             flush1.await()
-            releaseSecondClaimer.countDown()
             flush2.await()
-            hookActive.set(false)
 
             assertTrue(
                 "Flush 2 must NOT send newer ADD ahead of promoted-but-still-pending REMOVE; saw $traktOps",
                 traktOps.isEmpty(),
             )
 
-            // Trakt recovers: Flush 3 MUST send REMOVE first, then ADD second so final remote state is ADDED!
             traktRemoveFails.set(false)
             val flush3 = owned.account.flushOfflineQueue()
             assertEquals(2, flush3.succeeded)
             assertEquals(0, flush3.failed)
             assertEquals(listOf("remove", "add"), traktOps.toList())
 
-            // --- Part B: Direct toggleWatchlist (sendQueuedWatchlistIntentsInOrder) vs Flush 1 claiming before promotion ---
+            // --- Part B: Direct toggleWatchlist vs Flush 1 while deferred REMOVE promotes and hits 503 ---
             traktOps.clear()
-            claimSeq.set(0)
-            bothClaimed = java.util.concurrent.CountDownLatch(2)
-            releaseSecondClaimer = java.util.concurrent.CountDownLatch(1)
+            putEntered = java.util.concurrent.CountDownLatch(1)
+            releasePut = java.util.concurrent.CountDownLatch(1)
 
             val imdb2 = MetaPreview("tt5550002", "movie", "Claim Race Movie 2")
             val tmdb2 = MetaPreview("tmdb:5550002", "movie", "Claim Race Movie 2")
@@ -7673,24 +7808,15 @@ class VelvetDataIntegrationTest {
 
             prefs.edit().putString("stremio_user_enc", validUserEnc).commit()
             traktRemoveFails.set(true)
-            hookActive.set(true)
+            pauseNextPut.set(true)
 
             val flushJob = async(Dispatchers.IO) { owned.account.flushOfflineQueue() }
+            assertTrue(putEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
             val directAddJob = async(Dispatchers.IO) { owned.watchlist.toggleWatchlist(tmdb2, add = true, explicitIds = ids2) }
-            assertTrue(bothClaimed.await(5, java.util.concurrent.TimeUnit.SECONDS))
-            // Whichever coroutine got seq==1 finishes promoting id and hitting 503; wait briefly then release seq==2.
-            val firstDone = kotlinx.coroutines.selects.select<String> {
-                flushJob.onAwait { "flush" }
-                directAddJob.onAwait { "direct" }
-            }
-            releaseSecondClaimer.countDown()
-            val directResult = if (firstDone == "direct") {
-                flushJob.await()
-                directAddJob.await()
-            } else {
-                directAddJob.await()
-            }
-            hookActive.set(false)
+            kotlinx.coroutines.delay(50)
+            releasePut.countDown()
+            flushJob.await()
+            val directResult = directAddJob.await()
 
             assertEquals("direct add must stay QueuedOffline behind promoted-but-pending REMOVE", WatchlistToggleResult.QueuedOffline, directResult)
             assertTrue("direct add must NOT overtake promoted REMOVE; saw $traktOps", traktOps.isEmpty())
@@ -7700,7 +7826,7 @@ class VelvetDataIntegrationTest {
             assertEquals(2, finalFlush.succeeded)
             assertEquals(listOf("remove", "add"), traktOps.toList())
         } finally {
-            releaseSecondClaimer.countDown()
+            releasePut.countDown()
             owned.closeActor()
         }
     }
@@ -8916,5 +9042,1157 @@ class VelvetDataIntegrationTest {
         } finally {
             coldClient.closeActor()
         }
+    }
+
+    @Test
+    fun laneB_startAndPauseScrobbleSuspendedAcrossViewerSwitch_dropsWithZeroPosts() = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                "/api/login" -> MockResponse().setBody("""{"result":{"authKey":"auth_u2","user":{"_id":"u2"}}}""")
+                "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        for (action in listOf(TraktScrobbleAction.START, TraktScrobbleAction.PAUSE)) {
+            credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+            credsStore.saveTraktSession("alice", TraktToken("expired_$action", "ref_$action", expiresInSec = 10L, createdAtEpochSec = 1_000L))
+            val refreshEntered = CountDownLatch(1)
+            val releaseRefresh = CountDownLatch(1)
+            val scrobblePosts = AtomicInteger(0)
+            traktServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when {
+                    request.path == "/oauth/token" -> {
+                        refreshEntered.countDown()
+                        releaseRefresh.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody("""{"access_token":"fresh_$action","refresh_token":"ref2_$action","expires_in":7776000,"created_at":1760000000}""")
+                    }
+                    request.path?.startsWith("/scrobble/") == true -> {
+                        scrobblePosts.incrementAndGet()
+                        MockResponse().setBody("""{"id":9901,"action":"${action.name.lowercase()}","progress":25.0}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            val req = TraktScrobbleRequest(action, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt9910001"), progressPercent = 25.0, sessionId = "s_$action", occurredAtEpochMs = clock.get())
+            val pending = async(Dispatchers.IO) { client.scrobble.scrobble(req) }
+            assertTrue(refreshEntered.await(5, TimeUnit.SECONDS))
+            client.account.signOutStremio()
+            client.account.signInStremioWithPassword("u2@example.invalid", "pw")
+            releaseRefresh.countDown()
+            val res = withTimeout(5_000L) { pending.await() }
+            assertEquals(ScrobbleExecutionResult.Skipped("stremio_account_changed"), res)
+            assertEquals("No /scrobble/${action.name.lowercase()} POST allowed after viewer switch", 0, scrobblePosts.get())
+        }
+    }
+
+    @Test
+    fun laneB_unifiedIntentQueue_coalescesLatestPerAccountTitleAndOverlaysUiBeforeOnlineReplay() = runTest {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val traktOnline = AtomicBoolean(false)
+        val addPosts = AtomicInteger(0)
+        val removePosts = AtomicInteger(0)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> if (!traktOnline.get()) MockResponse().setResponseCode(503) else {
+                    addPosts.incrementAndGet()
+                    MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                }
+                "/sync/watchlist/remove" -> if (!traktOnline.get()) MockResponse().setResponseCode(503) else {
+                    removePosts.incrementAndGet()
+                    MockResponse().setBody("""{"deleted":{"movies":1,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val movie = MetaPreview("tt9920001", "movie", "Intent Coalesce Film")
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(movie, add = true))
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(movie, add = false))
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(movie, add = true))
+
+        // Only ONE latest intent row remains for (account, title, watchlist), and UI overlays it even if Room cache is cleared.
+        val pending = db.offlineMutationDao().getPendingForAccount("trakt:alice")
+        assertEquals(1, pending.size)
+        assertEquals(OfflineMutationTypes.TRAKT_WATCHLIST_ADD, pending.single().mutationType)
+        db.watchlistDao().deleteAll()
+        assertTrue("UI must overlay pending ADD intent onto empty Room watchlist cache", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+
+        // Coming back online flushes exactly ONE ADD request and clears the queue.
+        traktOnline.set(true)
+        val flush = client.account.flushOfflineQueue()
+        assertEquals(1, flush.succeeded)
+        assertEquals(0, flush.failed)
+        assertEquals(1, addPosts.get())
+        assertEquals(0, removePosts.get())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+    }
+
+    // --- Review Round 1 Blocker Regression Tests (each fails on revert to 736351a) ---
+
+    @Test
+    fun review1_blocker1_removedBookmarkNeverReappearsWhenDeferredFlushWaitsForTitleLock(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+        // Warm Trakt readCache so only Stremio becomes unreadable after re-saving Stremio + failDecrypt=true.
+        assertNotNull(credsStore.getTraktCredentials())
+        assertNotNull(credsStore.getTraktToken())
+        assertNotNull(credsStore.getTraktAccountId())
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        cipher.failDecrypt.set(true)
+
+        val movie = MetaPreview("tt_r1_b1", "movie", "Deferred Add Cancelled By Remove")
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(movie, add = true))
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+        assertEquals(OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, db.offlineMutationDao().getAllPending().single().mutationType)
+
+        // Restore Stremio readability; pause remove inside /api/datastoreGet while flush reads the deferred row
+        // and blocks waiting on libraryMutex(movie.id).
+        cipher.failDecrypt.set(false)
+        val getPaused = CountDownLatch(1)
+        val releaseGet = CountDownLatch(1)
+        val stremioPuts = AtomicInteger(0)
+        val traktPosts = AtomicInteger(0)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> {
+                    getPaused.countDown()
+                    releaseGet.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"result":[]}""")
+                }
+                "/api/datastorePut" -> {
+                    stremioPuts.incrementAndGet()
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                traktPosts.incrementAndGet()
+                return MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+            }
+        }
+
+        val removeJob = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = false) }
+        assertTrue(getPaused.await(5, TimeUnit.SECONDS))
+        val flushJob = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        // Let flushOfflineQueue read the deferred row and block on libraryMutex(movie.id).
+        Thread.sleep(80)
+        releaseGet.countDown()
+
+        assertEquals(WatchlistToggleResult.Synced, removeJob.await())
+        val flushRes = flushJob.await()
+        assertEquals(0, flushRes.succeeded)
+        assertEquals(0, flushRes.failed)
+        assertEquals(1, flushRes.alreadyHandled)
+        assertEquals("Cancelled deferred add must send ZERO Stremio PUTs", 0, stremioPuts.get())
+        assertEquals("Cancelled deferred add must send ZERO Trakt POSTs", 0, traktPosts.get())
+        assertFalse("Removed bookmark must not reappear on watchlist", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+        assertNull("Removed bookmark must not reappear in Stremio library", client.library.observeItem(movie.id).first())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+    }
+
+    @Test
+    fun review1_blocker2_cancelledSecondPlayStopWaitingOnQueueLockPreservesDurableRow(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val stopAPaused = CountDownLatch(1)
+        val releaseStopA = CountDownLatch(1)
+        val postedImdbs = Collections.synchronizedList(mutableListOf<String>())
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/scrobble/stop" -> {
+                        if (body.contains("tt_r1_b2_a")) {
+                            postedImdbs.add("tt_r1_b2_a")
+                            stopAPaused.countDown()
+                            releaseStopA.await(5, TimeUnit.SECONDS)
+                        } else if (body.contains("tt_r1_b2_b")) {
+                            postedImdbs.add("tt_r1_b2_b")
+                        }
+                        MockResponse().setBody("""{"id":9001,"action":"scrobble","progress":95.0}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val reqA = TraktScrobbleRequest(
+            mediaType = TraktMediaType.MOVIE,
+            ids = TraktMediaIds(imdb = "tt_r1_b2_a"),
+            progressPercent = 95.0,
+            action = TraktScrobbleAction.STOP,
+            sessionId = "sess_b2_a",
+            occurredAtEpochMs = clock.get(),
+        )
+        val reqB = TraktScrobbleRequest(
+            mediaType = TraktMediaType.MOVIE,
+            ids = TraktMediaIds(imdb = "tt_r1_b2_b"),
+            progressPercent = 96.0,
+            action = TraktScrobbleAction.STOP,
+            sessionId = "sess_b2_b",
+            occurredAtEpochMs = clock.get() + 1_000L,
+        )
+
+        val stopA = async(Dispatchers.IO) { client.scrobble.scrobble(reqA) }
+        assertTrue(stopAPaused.await(5, TimeUnit.SECONDS))
+
+        val stopB = launch(Dispatchers.IO) { client.scrobble.scrobble(reqB) }
+        // Wait briefly for stopB to persist its durable row before waiting on queueMutex (fails on revert if not persisted).
+        val deadline = System.currentTimeMillis() + 500L
+        while (System.currentTimeMillis() < deadline &&
+            db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_SCROBBLE, reqB.idempotencyKey) == null
+        ) {
+            kotlinx.coroutines.delay(10)
+        }
+        stopB.cancelAndJoin()
+        releaseStopA.countDown()
+        assertTrue(stopA.await() is ScrobbleExecutionResult.Sent)
+
+        assertNotNull(
+            "Cancelling a STOP while another request holds queueMutex must retain its durable row",
+            db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_SCROBBLE, reqB.idempotencyKey),
+        )
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+        val flush = client.account.flushOfflineQueue()
+        assertEquals(1, flush.succeeded)
+        assertEquals(0, flush.failed)
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        assertTrue("Queued STOP for title B must be sent on flush", postedImdbs.contains("tt_r1_b2_b"))
+    }
+
+    @Test
+    fun review1_blocker3_markWatchedStartingWithUnreadableCredentialsNeverWritesToNextAccount(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        val getPaused = CountDownLatch(1)
+        val releaseGet = CountDownLatch(1)
+        val firstGet = AtomicBoolean(true)
+        val putAuthKeys = Collections.synchronizedList(mutableListOf<String>())
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/api/login" -> MockResponse().setBody("""{"result":{"authKey":"auth_u2","user":{"_id":"u2","email":"u2@example.com"}}}""")
+                    "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[]}}""")
+                    "/api/datastoreGet" -> {
+                        if (firstGet.compareAndSet(true, false)) {
+                            getPaused.countDown()
+                            releaseGet.await(5, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setBody("""{"result":[]}""")
+                    }
+                    "/api/datastorePut" -> {
+                        Regex(""""authKey"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1)?.let { putAuthKeys.add(it) }
+                        MockResponse().setBody("""{"result":{"success":true}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val movie = MetaPreview("tt_r1_b3", "movie", "Unreadable Origin Movie")
+        val holder = async(Dispatchers.IO) { client.library.markWatched(movie, watched = false) }
+        assertTrue(getPaused.await(5, TimeUnit.SECONDS))
+
+        // Invalidate Stremio readCache and make credentials unreadable while holder holds libraryMutex(movie.id).
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        cipher.failDecrypt.set(true)
+
+        val unreadableWrite = async(Dispatchers.IO) { client.library.markWatched(movie, watched = true) }
+        Thread.sleep(80)
+        // Restore decrypt and switch to u2 WHILE holder STILL holds libraryMutex(movie.id), then release holder.
+        cipher.failDecrypt.set(false)
+        client.account.signInStremioWithPassword("u2@example.com", "pass")
+        releaseGet.countDown()
+        holder.await()
+
+        assertEquals(LibraryWriteResult.NotSaved("credentials_unreadable"), unreadableWrite.await())
+        assertFalse("Unreadable-origin write must NEVER PUT to u2's Stremio account", putAuthKeys.contains("auth_u2"))
+    }
+
+    @Test
+    fun review1_blocker4_searchAndMetaNeverDispatchFirstViewerQueryToNextViewerAddon(): Unit = runBlocking {
+        val addon1Requests = AtomicInteger(0)
+        val addon2Requests = AtomicInteger(0)
+        val addon1Server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    addon1Requests.incrementAndGet()
+                    return MockResponse().setBody("""{"metas":[]}""")
+                }
+            }
+            start()
+        }
+        val addon2Server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    addon2Requests.incrementAndGet()
+                    return MockResponse().setBody("""{"metas":[{"id":"tt_v2","type":"movie","name":"V2"}],"meta":{"id":"tt_v1_secret","type":"movie","name":"Leaked"}}""")
+                }
+            }
+            start()
+        }
+        try {
+            val addon1Url = addon1Server.url("/manifest.json").toString()
+            val addon2Url = addon2Server.url("/manifest.json").toString()
+            val addon1 = AddonDescriptor(
+                transportUrl = addon1Url,
+                manifest = AddonManifest(
+                    id = "com.test.v1",
+                    version = "1.0.0",
+                    name = "Viewer1Addon",
+                    resources = listOf(ManifestResource("catalog"), ManifestResource("meta")),
+                    types = listOf("movie"),
+                    catalogs = listOf(ManifestCatalog(type = "movie", id = "top", extra = listOf(ManifestCatalogExtra("search")))),
+                ),
+            )
+            val addon2Json = """{"transportUrl":"$addon2Url","manifest":{"id":"com.test.v2","version":"1.0.0","name":"Viewer2Addon","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"type":"movie","id":"top","extra":[{"name":"search"}]}]}}"""
+
+            stremioServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/api/login" -> MockResponse().setBody("""{"result":{"authKey":"auth_u2","user":{"_id":"u2","email":"u2@example.com"}}}""")
+                    "/api/addonCollectionGet" -> MockResponse().setBody("""{"result":{"addons":[$addon2Json]}}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            // Seed u1 with addon1, complete startup validation once, then test BOTH search() and getMeta()
+            // across a live off-actor u1 -> u2 switch mid-read.
+            credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+            client.account.getRemoteServerConfig()
+            for (op in listOf("search", "meta")) {
+                credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+                db.installedAddonDao().replaceAll(
+                    listOf(
+                        InstalledAddonEntity(
+                            transportUrl = addon1Url,
+                            addonId = addon1.manifest.id,
+                            orderIndex = 0,
+                            descriptorJson = json.encodeToString(AddonDescriptor.serializer(), addon1),
+                            updatedAtMs = clock.get(),
+                        ),
+                    ),
+                )
+                db.metaCacheDao().deleteAll()
+                addon2Requests.set(0)
+
+                val readerPaused = CountDownLatch(1)
+                val releaseReader = CountDownLatch(1)
+                val armed = AtomicBoolean(true)
+                cipher.onDecrypt = { plain ->
+                    if (plain == "auth_u1" && armed.compareAndSet(true, false)) {
+                        readerPaused.countDown()
+                        releaseReader.await(5, TimeUnit.SECONDS)
+                    }
+                }
+
+                val job = async(Dispatchers.IO) {
+                    if (op == "search") client.search.search("viewer1_secret_query").items.isEmpty()
+                    else client.meta.getMeta("movie", "tt_v1_secret") == null
+                }
+                assertTrue("Expected reader to hit decrypt for $op", readerPaused.await(5, TimeUnit.SECONDS))
+                cipher.onDecrypt = null
+                // Switch to u2 (whose installed_addons only contains addon2) while viewer 1's reader is paused.
+                client.account.signInStremioWithPassword("u2@example.com", "pass")
+                releaseReader.countDown()
+
+                assertTrue("Stale $op must return empty/null", job.await())
+                assertEquals("Viewer 1's $op must NEVER dispatch to viewer 2's addon", 0, addon2Requests.get())
+            }
+        } finally {
+            cipher.onDecrypt = null
+            addon1Server.shutdown()
+            addon2Server.shutdown()
+        }
+    }
+
+    @Test
+    fun review1_blocker5_signedOutReadDuringSignOutNeverReturnsPriorViewerCacheOrRepopulatesClearedCache(): Unit = runBlocking {
+        val diskPrefs = DiskBackedTestPrefs()
+        val localCipher = IntegrationTestCipher()
+        val localStore = SecureCredentialsStore(
+            context = context,
+            cipher = localCipher,
+            prefsName = "blocker5_prefs_${System.nanoTime()}",
+            openPreferences = { _, _ -> diskPrefs },
+        )
+        val localDb = VelvetDataDatabase.createInMemory(context)
+        val u1AddonRequests = AtomicInteger(0)
+        val u1AddonServer = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    u1AddonRequests.incrementAndGet()
+                    return MockResponse().setBody("""{"meta":{"id":"tt_v1_miss","type":"movie","name":"Repopulated"}}""")
+                }
+            }
+            start()
+        }
+        val localClient = DefaultVelvetDataClient.createForTesting(
+            database = localDb,
+            credentialsStore = localStore,
+            addonClient = StremioAddonClient(),
+            accountClient = StremioAccountClient(
+                apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
+                linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
+            ),
+            traktClient = TraktClient(
+                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            ),
+            clockMs = { clock.get() },
+            progressSyncIntervalMs = 30_000L,
+        )
+        try {
+            stremioServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/api/logout" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            localStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+            val addon1Url = u1AddonServer.url("/manifest.json").toString()
+            val addon1 = AddonDescriptor(
+                transportUrl = addon1Url,
+                manifest = AddonManifest(
+                    id = "com.test.u1",
+                    version = "1.0.0",
+                    name = "U1Addon",
+                    resources = listOf(ManifestResource("meta")),
+                    types = listOf("movie"),
+                ),
+            )
+            localDb.installedAddonDao().replaceAll(
+                listOf(
+                    InstalledAddonEntity(
+                        transportUrl = addon1Url,
+                        addonId = addon1.manifest.id,
+                        orderIndex = 0,
+                        descriptorJson = json.encodeToString(AddonDescriptor.serializer(), addon1),
+                        updatedAtMs = clock.get(),
+                    ),
+                ),
+            )
+            localDb.metaCacheDao().upsert(
+                MetaCacheEntity(
+                    cacheKey = "movie|tt_v1_cached",
+                    type = "movie",
+                    id = "tt_v1_cached",
+                    metaJson = json.encodeToString(MetaItem.serializer(), MetaItem("tt_v1_cached", "movie", "Prior Viewer Secret")),
+                    fetchedAtMs = clock.get(),
+                ),
+            )
+            // Complete startup validation as u1 first.
+            assertEquals("Prior Viewer Secret", localClient.meta.getMeta("movie", "tt_v1_cached")?.name)
+
+            // Pause signOutStremio() right after prefs memory is cleared (credsStore reads SignedOut)
+            // and BEFORE clearStremioLocalDataInActor() wipes Room tables.
+            val signOutClearedPrefs = CountDownLatch(1)
+            val releaseSignOut = CountDownLatch(1)
+            val armed = AtomicBoolean(true)
+            diskPrefs.onAfterMemoryCommit = { removed ->
+                if (removed.isNotEmpty() && armed.compareAndSet(true, false)) {
+                    signOutClearedPrefs.countDown()
+                    releaseSignOut.await(5, TimeUnit.SECONDS)
+                }
+            }
+
+            val signOutJob = async(Dispatchers.IO) { localClient.account.signOutStremio() }
+            assertTrue(signOutClearedPrefs.await(5, TimeUnit.SECONDS))
+
+            // Concurrent signed-out readers hit both a cached title and a cache-miss title during the sign-out window.
+            val cachedRead = async(Dispatchers.IO) { localClient.meta.getMeta("movie", "tt_v1_cached") }
+            val missRead = async(Dispatchers.IO) { localClient.meta.getMeta("movie", "tt_v1_miss") }
+            Thread.sleep(80)
+            releaseSignOut.countDown()
+
+            signOutJob.await()
+            assertNull("Signed-out read during signOut must never return prior viewer's cached metadata", cachedRead.await())
+            assertNull("Signed-out miss during signOut must never fetch prior viewer's addon", missRead.await())
+            assertEquals("Signed-out miss during signOut must dispatch ZERO requests to prior viewer's addon", 0, u1AddonRequests.get())
+            assertNull("Cleared meta cache must never be repopulated under signed-out generation", localDb.metaCacheDao().get("movie|tt_v1_miss"))
+            assertNull("Cleared meta cache must stay empty", localDb.metaCacheDao().get("movie|tt_v1_cached"))
+        } finally {
+            diskPrefs.onAfterMemoryCommit = null
+            localClient.closeActor()
+            localDb.close()
+            u1AddonServer.shutdown()
+        }
+    }
+
+    @Test
+    fun review1_blocker6_repeatRemoveDuringStremioPutWhileTrakt423RestoresBookmarkReturnsRejected(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val movie = MetaPreview("tt_r1_b6", "movie", "Repeat Remove 423 Film")
+        val traktRemovePaused = CountDownLatch(1)
+        val releaseTraktRemove = CountDownLatch(1)
+        val repeatPutPaused = CountDownLatch(1)
+        val releaseRepeatPut = CountDownLatch(1)
+        val putCalls = AtomicInteger(0)
+
+        val remoteActiveJson = """{"_id":"${movie.id}","name":"${movie.name}","type":"movie","removed":false,"temp":false,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"2026-01-01T00:00:00.000Z","state":{"timeOffset":0,"duration":0,"timesWatched":0,"flaggedWatched":0}}"""
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody(if (putCalls.get() == 0) """{"result":[]}""" else """{"result":[$remoteActiveJson]}""")
+                "/api/datastorePut" -> {
+                    // Put #1 = initial add, Put #2 = caller 1 remove, Put #3 = caller 2 repeat remove!
+                    if (putCalls.incrementAndGet() == 3) {
+                        repeatPutPaused.countDown()
+                        releaseRepeatPut.await(5, TimeUnit.SECONDS)
+                    }
+                    MockResponse().setBody("""{"result":{"success":true}}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                "/sync/watchlist/remove" -> {
+                    traktRemovePaused.countDown()
+                    releaseTraktRemove.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(423)
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        // Seed item on watchlist + library.
+        assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(movie, add = true))
+        assertTrue(client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+
+        // Caller 1 removes: updates Stremio + local Room, enqueues TRAKT_WATCHLIST_REMOVE, pauses in Trakt POST.
+        val caller1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = false) }
+        assertTrue(traktRemovePaused.await(5, TimeUnit.SECONDS))
+
+        // Caller 2 starts repeat remove: local bookmark is absent, pauses in Stremio PUT (#3).
+        val caller2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = false) }
+        assertTrue(repeatPutPaused.await(5, TimeUnit.SECONDS))
+
+        // While caller 2 is in Stremio PUT, release caller 1's Trakt remove with HTTP 423 -> restores bookmark & deletes row.
+        releaseTraktRemove.countDown()
+        assertEquals(WatchlistToggleResult.RejectedByTrakt(movie.id, "http_423"), caller1.await())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        assertTrue("HTTP 423 must restore bookmark", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+
+        // Now release caller 2's Stremio PUT: caller 2 MUST report RejectedByTrakt("http_423"), NEVER Synced!
+        releaseRepeatPut.countDown()
+        assertEquals(
+            "Repeat remove must report RejectedByTrakt when pending remove received HTTP 423 during Stremio PUT",
+            WatchlistToggleResult.RejectedByTrakt(movie.id, "http_423"),
+            caller2.await(),
+        )
+        assertTrue("Bookmark must remain restored", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+    }
+
+    @Test
+    fun review2_blocker_overlappingWatchlistAddsWith503NeverReportSyncedWhileRetryPending(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val movie = MetaPreview("tt_r2_b1", "movie", "Overlapping 503 Add")
+        val firstTraktPaused = CountDownLatch(1)
+        val releaseFirstTrakt = CountDownLatch(1)
+        val traktOnline = AtomicBoolean(false)
+        val traktCalls = AtomicInteger(0)
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/watchlist" -> {
+                    val call = traktCalls.incrementAndGet()
+                    if (call == 1) {
+                        firstTraktPaused.countDown()
+                        releaseFirstTrakt.await(5, TimeUnit.SECONDS)
+                    }
+                    if (!traktOnline.get()) {
+                        MockResponse().setResponseCode(503)
+                    } else {
+                        MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        // Caller 1 commits row 1 and pauses inside Trakt POST /sync/watchlist (holding queueMutex).
+        val caller1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = true) }
+        assertTrue(firstTraktPaused.await(5, TimeUnit.SECONDS))
+        val key = WatchlistKey.of("movie", movie.id).storageKey
+        val firstRowId = db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, key)!!.id
+
+        // Caller 2 overlaps on the same title: replaces row 1 with row 2 in offline_mutations, then waits on queueMutex.
+        val caller2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = true) }
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findById(firstRowId) != null) {
+                kotlinx.coroutines.delay(5)
+            }
+        }
+        Thread.sleep(50)
+
+        // Release caller 1: BOTH caller 1 and caller 2 receive HTTP 503. Neither may report Synced!
+        releaseFirstTrakt.countDown()
+        val r1 = caller1.await()
+        val r2 = caller2.await()
+        assertEquals("Caller 1 whose row was superseded while 503 failed must NOT report Synced", WatchlistToggleResult.QueuedOffline, r1)
+        assertEquals("Caller 2 receiving 503 must report QueuedOffline", WatchlistToggleResult.QueuedOffline, r2)
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+        // Once Trakt recovers, flushOfflineQueue confirms the single pending intent and clears the queue.
+        traktOnline.set(true)
+        val flush = client.account.flushOfflineQueue()
+        assertEquals(1, flush.succeeded)
+        assertEquals(0, flush.failed)
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+    }
+
+    @Test
+    fun review3_blocker_overlappingWatchlistAddsWithPermanent4xxNeverReportSynced(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        for (status in listOf(423, 404, 409, 422)) {
+            val movie = MetaPreview("tt_r3_perm_$status", "movie", "Permanent $status Add")
+            val blockerId = "tt_r3_blk_$status"
+            val blockerPaused = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            val movieRequests = AtomicInteger(0)
+
+            traktServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = request.body.readUtf8()
+                    return when (request.path) {
+                        "/sync/watchlist" -> when {
+                            body.contains(blockerId) -> {
+                                blockerPaused.countDown()
+                                releaseBlocker.await(5, TimeUnit.SECONDS)
+                                MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                            }
+                            body.contains(movie.id) -> {
+                                movieRequests.incrementAndGet()
+                                MockResponse().setResponseCode(status)
+                            }
+                            else -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+
+            // Blocker holds queueMutex; competingFlush is FIFO #1, caller1 is FIFO #2 (row 1), caller2 is FIFO #3 (replaces row 1 with row 2).
+            val blockerJob = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(MetaPreview(blockerId, "movie", "Blocker"), add = true) }
+            assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+
+            val competingFlush = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+            Thread.sleep(40)
+
+            val key = WatchlistKey.of("movie", movie.id).storageKey
+            val caller1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = true) }
+            val row1Id = withTimeout(5_000L) {
+                while (true) {
+                    db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, key)?.let { return@withTimeout it.id }
+                    kotlinx.coroutines.delay(5)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                0L
+            }
+            Thread.sleep(40)
+
+            val caller2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(movie, add = true) }
+            withTimeout(5_000L) {
+                while (db.offlineMutationDao().findById(row1Id) != null) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            Thread.sleep(40)
+
+            // Release blocker: competingFlush sends the ONLY Trakt request (row 2) -> HTTP status -> drops row & removes bookmark.
+            releaseBlocker.countDown()
+            assertEquals(WatchlistToggleResult.Synced, blockerJob.await())
+            val flushRes = competingFlush.await()
+            assertEquals("Expected 1 rejected row for HTTP $status", 1, flushRes.rejected)
+            assertEquals("Trakt must receive exactly 1 request for ${movie.id}", 1, movieRequests.get())
+
+            val expected = WatchlistToggleResult.RejectedByTrakt(movie.id, "http_$status")
+            assertEquals("Superseded caller 1 must report $expected (NEVER Synced) on HTTP $status", expected, caller1.await())
+            assertEquals("Caller 2 must report $expected on HTTP $status", expected, caller2.await())
+            assertFalse("Bookmark must be absent after HTTP $status", client.watchlist.observeIsOnWatchlist("movie", movie.id).first())
+            assertEquals(0, db.offlineMutationDao().getPendingCount())
+        }
+    }
+
+    @Test
+    fun review3_disconnectDuringStop409AndSyncLastActivitiesNeverSendsFollowUpWithOldToken(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        // Subcase A: Disconnect while POST /scrobble/stop awaits HTTP 409 with watched_at -> ZERO /sync/history GETs.
+        val stopPaused = CountDownLatch(1)
+        val releaseStop = CountDownLatch(1)
+        val historyGets = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/scrobble/stop" -> {
+                    stopPaused.countDown()
+                    releaseStop.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(409).setBody("""{"watched_at":"2026-10-10T10:00:00.000Z","expires_at":"2026-10-11T10:00:00.000Z"}""")
+                }
+                request.path?.startsWith("/sync/history") == true -> {
+                    historyGets.incrementAndGet()
+                    MockResponse().setBody("[]")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val stopReq = TraktScrobbleRequest(
+            action = TraktScrobbleAction.STOP,
+            mediaType = TraktMediaType.MOVIE,
+            ids = TraktMediaIds(imdb = "tt_r3_409_disc"),
+            progressPercent = 95.0,
+            sessionId = "sess_r3_409_disc",
+            occurredAtEpochMs = clock.get(),
+        )
+        val stopJob = async(Dispatchers.IO) { client.scrobble.scrobble(stopReq) }
+        assertTrue(stopPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseStop.countDown()
+        val stopRes = stopJob.await()
+        assertEquals("Disconnect during 409 STOP must prevent follow-up /sync/history GET with old token", 0, historyGets.get())
+        assertEquals(ScrobbleExecutionResult.Skipped("account_scope_mismatch"), stopRes)
+
+        // Subcase B: Disconnect while GET /sync/last_activities is in flight -> ZERO follow-up watchlist/lists GETs.
+        credsStore.saveTraktSession("alice", TraktToken("tok_b", "ref_b", 7_776_000L, clock.get() / 1000L))
+        val activitiesPaused = CountDownLatch(1)
+        val releaseActivities = CountDownLatch(1)
+        val followUpGets = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/sync/last_activities" -> {
+                    activitiesPaused.countDown()
+                    releaseActivities.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"movies":{"watchlisted_at":"2026-10-10T10:00:00.000Z"}}""")
+                }
+                request.path?.startsWith("/sync/watchlist") == true || request.path?.startsWith("/users/me/lists") == true -> {
+                    followUpGets.incrementAndGet()
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val syncJob = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(activitiesPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseActivities.countDown()
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob.await())
+        assertEquals("Disconnect during /sync/last_activities must prevent follow-up watchlist/lists GETs with old token", 0, followUpGets.get())
+
+        // Subcase C: Disconnect while GET /sync/watchlist is in flight -> ZERO follow-up /users/me/lists GETs.
+        credsStore.saveTraktSession("alice", TraktToken("tok_c", "ref_c", 7_776_000L, clock.get() / 1000L))
+        val watchlistPaused = CountDownLatch(1)
+        val releaseWatchlist = CountDownLatch(1)
+        val listsGets = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/sync/last_activities" -> MockResponse().setBody("""{}""")
+                request.path?.startsWith("/sync/watchlist") == true -> {
+                    watchlistPaused.countDown()
+                    releaseWatchlist.await(5, TimeUnit.SECONDS)
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                }
+                request.path?.startsWith("/users/me/lists") == true -> {
+                    listsGets.incrementAndGet()
+                    MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val syncJob2 = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(watchlistPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseWatchlist.countDown()
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob2.await())
+        assertEquals("Disconnect during /sync/watchlist must prevent follow-up /users/me/lists GETs with old token", 0, listsGets.get())
+    }
+
+    @Test
+    fun review4_disconnectDuringPaginatedTraktPageOneNeverSendsPageTwoWithClearedToken(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_page_1", "ref_p", 7_776_000L, clock.get() / 1000L))
+
+        val page1Paused = CountDownLatch(1)
+        val releasePage1 = CountDownLatch(1)
+        val page2Requests = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.path == "/sync/last_activities" -> MockResponse().setBody("""{"movies":{"watchlisted_at":"2026-10-10T10:00:00.000Z"}}""")
+                request.path?.startsWith("/sync/watchlist") == true && request.path?.contains("page=1") == true -> {
+                    page1Paused.countDown()
+                    releasePage1.await(5, TimeUnit.SECONDS)
+                    MockResponse()
+                        .setHeader("X-Pagination-Page-Count", "2")
+                        .setBody("""[{"type":"movie","listed_at":"2026-10-10T10:00:00.000Z","movie":{"title":"Page One","year":2025,"ids":{"imdb":"tt9940001"}}}]""")
+                }
+                request.path?.startsWith("/sync/watchlist") == true && request.path?.contains("page=2") == true -> {
+                    page2Requests.incrementAndGet()
+                    MockResponse().setHeader("X-Pagination-Page-Count", "2").setBody("[]")
+                }
+                request.path?.startsWith("/users/me/lists") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val syncJob = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(page1Paused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releasePage1.countDown()
+
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob.await())
+        assertEquals("Disconnect during paginated page 1 must NEVER dispatch page 2 with cleared token", 0, page2Requests.get())
+        assertTrue(client.watchlist.observeWatchlist().first().isEmpty())
+    }
+
+    @Test
+    fun review4_traktSessionInterceptor_abortsAnyRequestWithStaleSessionAndAttachesLiveBearerHeader(): Unit = runBlocking {
+        val receivedAuthHeaders = Collections.synchronizedList(mutableListOf<String?>())
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                receivedAuthHeaders.add(request.getHeader("Authorization"))
+                return when {
+                    request.path == "/sync/last_activities" -> MockResponse().setBody("""{}""")
+                    request.path?.startsWith("/sync/watchlist") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                    request.path?.startsWith("/sync/history") == true -> MockResponse().setHeader("X-Pagination-Page-Count", "1").setBody("[]")
+                    request.path?.startsWith("/scrobble/") == true -> MockResponse().setBody("""{"id":1,"action":"start","progress":10.0}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_live_verified")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val staleCtx = TraktSessionContext(TraktRequestSession("1:alice"))
+
+        // Matching session: interceptor attaches live token from resolver (not stale header) and proceeds.
+        kotlinx.coroutines.withContext(staleCtx) {
+            guarded.getLastActivities(creds, "tok_stale_ignored")
+        }
+        assertEquals(listOf("Bearer tok_live_verified"), receivedAuthHeaders.toList())
+        assertFalse("Request tag must not embed secret token", TraktRequestSession("1:alice").toString().contains("tok_"))
+
+        // Session switched or cleared: interceptor aborts EVERY Trakt endpoint with zero network requests.
+        for ((nextSession, nextToken) in listOf("2:bob" to "tok_bob", null to null)) {
+            activeSession.set(nextSession)
+            activeToken.set(nextToken)
+            val beforeCount = receivedAuthHeaders.size
+            val calls: List<suspend () -> Unit> = listOf(
+                { guarded.getLastActivities(creds, "tok_stale_ignored") },
+                { guarded.getWatchlist(creds, "tok_stale_ignored") },
+                { guarded.addToWatchlist(creds, "tok_stale_ignored", TraktWatchlistMutation(true, "tt1234567", "movie", TraktMediaIds(imdb = "tt1234567"), clock.get())) },
+                { guarded.scrobble(creds, "tok_stale_ignored", TraktScrobbleRequest(TraktScrobbleAction.START, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt1234567"), progressPercent = 10.0, sessionId = "s1", occurredAtEpochMs = clock.get())) },
+                { guarded.getHistory(creds, "tok_stale_ignored") },
+            )
+            for (call in calls) {
+                val caught = runCatching { kotlinx.coroutines.withContext(staleCtx) { call() } }.exceptionOrNull()
+                assertTrue("Expected TraktSessionInvalidatedException for session=$nextSession, got $caught", caught is TraktSessionInvalidatedException)
+            }
+            assertEquals("Stale session=$nextSession must produce ZERO network requests", beforeCount, receivedAuthHeaders.size)
+        }
+    }
+
+    @Test
+    fun review5_refreshTokenAbortedByGuardWhenSessionClearedAndResponseDiscardedAfterDisconnect(): Unit = runBlocking {
+        // Part A: TraktClient.refreshToken carries TraktRequestSession(attachBearer = false) and goes through TraktSessionInterceptor.
+        val oauthCalls = AtomicInteger(0)
+        val oauthAuthHeaders = Collections.synchronizedList(mutableListOf<String?>())
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/oauth/token" -> {
+                    oauthCalls.incrementAndGet()
+                    oauthAuthHeaders.add(request.getHeader("Authorization"))
+                    MockResponse().setBody("""{"access_token":"tok_refreshed","refresh_token":"ref_new","expires_in":7776000,"created_at":1760000000}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_expired_still_active")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val refreshCtx = TraktSessionContext(TraktRequestSession("1:alice", attachBearer = false))
+
+        // Active session with expired access token is allowed to refresh (without Bearer header).
+        val fresh = kotlinx.coroutines.withContext(refreshCtx) { guarded.refreshToken(creds, "ref_old") }
+        assertEquals("tok_refreshed", fresh.accessToken)
+        assertEquals(1, oauthCalls.get())
+        assertEquals(listOf<String?>(null), oauthAuthHeaders.toList())
+
+        // Once session is cleared or switched, refreshToken is aborted BEFORE sending /oauth/token.
+        for ((nextSession, nextToken) in listOf(null to null, "2:bob" to "tok_bob")) {
+            activeSession.set(nextSession)
+            activeToken.set(nextToken)
+            val err = runCatching { kotlinx.coroutines.withContext(refreshCtx) { guarded.refreshToken(creds, "ref_old") } }.exceptionOrNull()
+            assertTrue("Expected TraktSessionInvalidatedException on refresh for session=$nextSession, got $err", err is TraktSessionInvalidatedException)
+        }
+        assertEquals("Cleared/switched refresh must dispatch ZERO additional /oauth/token calls", 1, oauthCalls.get())
+
+        // Part B: End-to-end DefaultVelvetDataClient refresh response arriving after disconnect is discarded (never stored).
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(creds)
+        credsStore.saveTraktSession("alice", TraktToken("tok_exp", "ref_live", expiresInSec = 10L, createdAtEpochSec = 1_000L))
+        val refreshPaused = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/oauth/token" -> {
+                    refreshPaused.countDown()
+                    releaseRefresh.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"access_token":"tok_late_discard","refresh_token":"ref_late","expires_in":7776000,"created_at":1760000000}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val syncJob = async(Dispatchers.IO) { client.watchlist.syncWatchlistAndLists(forceRefresh = true) }
+        assertTrue(refreshPaused.await(5, TimeUnit.SECONDS))
+        client.account.disconnectTrakt()
+        releaseRefresh.countDown()
+        assertEquals(WatchlistSyncOutcome(0, 0), syncJob.await())
+        assertNull("Refresh response arriving after disconnect must NEVER be stored", credsStore.getTraktToken())
+    }
+
+    @Test
+    fun review5_sameOriginHttpRedirectNeverResendsClearedBearerToken(): Unit = runBlocking {
+        // Part A: Guarded TraktClient disables HTTP redirects (307 never follows up with Bearer header).
+        val redirectedCalls = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/last_activities" -> MockResponse().setResponseCode(307).setHeader("Location", "/sync/last_activities_target")
+                "/sync/last_activities_target" -> {
+                    redirectedCalls.incrementAndGet()
+                    MockResponse().setBody("""{}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val activeSession = AtomicReference<String?>("1:alice")
+        val activeToken = AtomicReference<String?>("tok_live")
+        val guarded = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ).withSessionGuard { expectedId ->
+            if (expectedId == activeSession.get()) activeToken.get() else null
+        }
+        val creds = TraktClientCredentials("cid", "csec")
+        val err307 = runCatching {
+            kotlinx.coroutines.withContext(TraktSessionContext(TraktRequestSession("1:alice"))) {
+                guarded.getLastActivities(creds, "tok_live")
+            }
+        }.exceptionOrNull()
+        assertTrue("307 redirect on guarded TraktClient must fail as http_307, got $err307", err307 is TraktApiException && err307.httpStatus == 307)
+        assertEquals("Guarded TraktClient must never follow 307 redirect", 0, redirectedCalls.get())
+
+        // Part B: Even with followRedirects(true), TraktSessionInterceptor as a network interceptor aborts
+        // a same-origin 307 follow-up if the session was cleared between the first exchange and the follow-up.
+        val firstExchangeHit = CountDownLatch(1)
+        val releaseFirstExchange = CountDownLatch(1)
+        val followUpTargetHits = AtomicInteger(0)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/redirect-start" -> {
+                    firstExchangeHit.countDown()
+                    releaseFirstExchange.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(307).setHeader("Location", "/redirect-target")
+                }
+                "/redirect-target" -> {
+                    followUpTargetHits.incrementAndGet()
+                    MockResponse().setBody("""{"ok":true}""")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val rawClient = okhttp3.OkHttpClient.Builder()
+            .followRedirects(true)
+            .addNetworkInterceptor(TraktSessionInterceptor { expectedId -> if (expectedId == activeSession.get()) activeToken.get() else null })
+            .build()
+        val req = okhttp3.Request.Builder()
+            .url(traktServer.url("/redirect-start"))
+            .tag(TraktRequestSession::class.java, TraktRequestSession("1:alice"))
+            .get()
+            .build()
+        val callJob = async(Dispatchers.IO) { runCatching { rawClient.newCall(req).execute().use { it.code } } }
+        assertTrue(firstExchangeHit.await(5, TimeUnit.SECONDS))
+        activeSession.set(null)
+        activeToken.set(null)
+        releaseFirstExchange.countDown()
+        val res = callJob.await()
+        assertTrue("Network interceptor must abort 307 follow-up after session clear, got $res", res.exceptionOrNull() is TraktSessionInvalidatedException)
+        assertEquals("Same-origin 307 follow-up must NEVER hit target with cleared token", 0, followUpTargetHits.get())
+    }
+
+    @Test
+    fun review6_outcomeCap1100Completions_pinsActiveWaiterAndNeverReturnsSyncedAfterEviction(): Unit = runBlocking {
+        credsStore.saveStremioSession("auth_u1", StremioUser(id = "u1"))
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("alice", TraktToken("tok_a", "ref_a", 7_776_000L, clock.get() / 1000L))
+
+        val blockerPaused = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val traktOffline = AtomicBoolean(false)
+        stremioServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = request.body.readUtf8()
+                return when (request.path) {
+                    "/sync/watchlist" -> when {
+                        traktOffline.get() -> MockResponse().setResponseCode(503)
+                        body.contains("tt_cap_blk") -> {
+                            blockerPaused.countDown()
+                            releaseBlocker.await(30, TimeUnit.SECONDS)
+                            MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                        }
+                        body.contains("tt_cap_target") -> MockResponse().setResponseCode(423)
+                        else -> MockResponse().setBody("""{"added":{"movies":1,"shows":0},"existing":{"movies":0,"shows":0},"not_found":{"movies":[],"shows":[]}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // Hold queueMutex via blocker; competingFlush is FIFO #1; caller1/caller2 (tt_cap_target) and
+        // callerDropped (tt_cap_dropped) queue behind it while 1,100 distinct filler keys cross the 1,024 cap.
+        val blockerJob = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(MetaPreview("tt_cap_blk", "movie", "Cap Blocker"), add = true) }
+        assertTrue(blockerPaused.await(5, TimeUnit.SECONDS))
+
+        val competingFlush = async(Dispatchers.IO) { client.account.flushOfflineQueue() }
+        Thread.sleep(40)
+
+        val targetMovie = MetaPreview("tt_cap_target", "movie", "Cap Pinned Target")
+        val targetKey = WatchlistKey.of("movie", targetMovie.id).storageKey
+        val caller1 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        val row1Id = withTimeout(5_000L) {
+            while (true) {
+                db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, targetKey)?.let { return@withTimeout it.id }
+                kotlinx.coroutines.delay(5)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0L
+        }
+        Thread.sleep(40)
+        val caller2 = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(targetMovie, add = true) }
+        withTimeout(5_000L) {
+            while (db.offlineMutationDao().findById(row1Id) != null) kotlinx.coroutines.delay(5)
+        }
+        Thread.sleep(40)
+
+        // Enqueue callerDropped and delete its row directly so no server outcome exists for tt_cap_dropped.
+        val droppedMovie = MetaPreview("tt_cap_dropped", "movie", "Dropped No Outcome")
+        val droppedKey = WatchlistKey.of("movie", droppedMovie.id).storageKey
+        val callerDropped = async(Dispatchers.IO) { client.watchlist.toggleWatchlist(droppedMovie, add = true) }
+        val droppedRowId = withTimeout(5_000L) {
+            while (true) {
+                db.offlineMutationDao().findByDedupeKey("trakt:alice", OfflineMutationTypes.TRAKT_WATCHLIST_ADD, droppedKey)?.let { return@withTimeout it.id }
+                kotlinx.coroutines.delay(5)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            0L
+        }
+        Thread.sleep(40)
+        db.offlineMutationDao().deleteById(droppedRowId)
+
+        // Seed 1,100 distinct filler keys (> 1,024 cap) behind targetMovie's replacement row.
+        for (i in 1..1100) {
+            val payload = json.encodeToString(
+                TraktWatchlistMutation.serializer(),
+                TraktWatchlistMutation(true, "tt_cap_fill_$i", "movie", TraktMediaIds(imdb = "tt_cap_fill_$i"), clock.get() + i, "Filler $i", stremioUserId = "u1", stremioOwnerKnown = true),
+            )
+            db.offlineMutationDao().insert(
+                OfflineMutationEntity(
+                    accountScope = "trakt:alice",
+                    mutationType = OfflineMutationTypes.TRAKT_WATCHLIST_ADD,
+                    dedupeKey = WatchlistKey.of("movie", "tt_cap_fill_$i").storageKey,
+                    payloadJson = payload,
+                    createdAtMs = clock.get() + i,
+                ),
+            )
+        }
+
+        releaseBlocker.countDown()
+        assertEquals(WatchlistToggleResult.Synced, blockerJob.await())
+        val flushRes = competingFlush.await()
+        assertEquals(1100, flushRes.succeeded)
+        assertEquals(1, flushRes.rejected)
+
+        // (a) Active waiter's outcome for tt_cap_target MUST NOT be evicted by 1,100 distinct completions (fails under naive FIFO eviction!).
+        val expected423 = WatchlistToggleResult.RejectedByTrakt(targetMovie.id, "http_423")
+        assertEquals("Superseded caller 1 must retain exact http_423 outcome across 1,100 completions", expected423, caller1.await())
+        assertEquals("Caller 2 must retain exact http_423 outcome across 1,100 completions", expected423, caller2.await())
+        assertFalse(client.watchlist.observeIsOnWatchlist("movie", targetMovie.id).first())
+
+        // (b) Missing/evicted outcome MUST NEVER report Synced (reports intent_dropped failure instead).
+        assertEquals(
+            "Missing outcome after eviction/drop must NEVER report Synced",
+            WatchlistToggleResult.RejectedByTrakt(droppedMovie.id, "intent_dropped"),
+            callerDropped.await(),
+        )
+        // And a subsequent offline toggle on a previously evicted filler key returns QueuedOffline (never stale Synced).
+        traktOffline.set(true)
+        assertEquals(
+            "Offline toggle on a previously evicted key must return QueuedOffline, never stale Synced",
+            WatchlistToggleResult.QueuedOffline,
+            client.watchlist.toggleWatchlist(MetaPreview("tt_cap_fill_1", "movie", "Filler 1"), add = true),
+        )
     }
 }
