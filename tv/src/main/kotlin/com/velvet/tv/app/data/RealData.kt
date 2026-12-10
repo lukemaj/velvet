@@ -814,6 +814,14 @@ class RealData(
                         if (prior == null || merged != prior) {
                             lateMetaEvidence[titleId] = merged
                         }
+                    } else {
+                        val prev = previews[titleId]
+                        metas[titleId] = updated.copy(
+                            traktRating = updated.traktRating ?: prev?.traktRating,
+                            traktVotes = updated.traktVotes ?: prev?.traktVotes,
+                            mdbListRatings = updated.mdbListRatings ?: prev?.mdbListRatings,
+                        )
+                        changed = true
                     }
                 }
                 if (changed) originalLanguageVersion.update { v -> v + 1 }

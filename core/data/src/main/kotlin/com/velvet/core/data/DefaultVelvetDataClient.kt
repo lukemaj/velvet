@@ -1362,6 +1362,7 @@ class DefaultVelvetDataClient private constructor(
         if (fresh != null) {
             val normalizedKey = "${WatchlistKey.normalizeType(type)}|${id.trim()}"
             var stored: MetaItem = fresh
+            var languageEvidenceChanged = false
             val ok = try {
                 runActor {
                     val current = readStremioSessionInActor()
@@ -1399,6 +1400,13 @@ class DefaultVelvetDataClient private constructor(
                     val persistedAt = if (overlappedWithFreshMeta) maxOf(now, latestRow!!.fetchedAtMs) else now
                     database.metaCacheDao().upsert(MetaCacheEntity(cacheKey, type, id, json.encodeToString(MetaItem.serializer(), stored), persistedAt))
                     lastMetaWriteSeq[cacheKey] = metaWriteSeqCounter.incrementAndGet()
+                    languageEvidenceChanged = if (latestParsed == null) {
+                        stored.originalLanguage != null || stored.countryLanguage != null || stored.countryMetadataPresent
+                    } else {
+                        stored.originalLanguage != latestParsed.originalLanguage ||
+                            stored.countryLanguage != latestParsed.countryLanguage ||
+                            stored.countryMetadataPresent != latestParsed.countryMetadataPresent
+                    }
                     if (thisPending) {
                         pendingLateMetaCounts[pendingKey] = (pendingLateMetaCounts[pendingKey] ?: 0) + 1
                         countedPending = true
@@ -1413,6 +1421,7 @@ class DefaultVelvetDataClient private constructor(
                 throw t
             }
             primaryCommitted.complete(ok)
+            if (ok && languageEvidenceChanged) metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, stored))
             reportFresh(ok)
             return@withContext if (ok) stored else null
         }

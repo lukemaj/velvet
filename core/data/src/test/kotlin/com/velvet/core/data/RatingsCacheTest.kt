@@ -57,11 +57,12 @@ class RatingsCacheTest {
     private fun buildClient(
         defaultTraktClientId: String = "",
         mdbListApiKey: String = "",
+        accountClient: StremioAccountClient = StremioAccountClient(),
     ): DefaultVelvetDataClient = DefaultVelvetDataClient.createForTesting(
         database = db,
         credentialsStore = creds,
         addonClient = StremioAddonClient(),
-        accountClient = StremioAccountClient(),
+        accountClient = accountClient,
         traktClient = TraktClient(
             apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
             authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
@@ -339,7 +340,9 @@ class RatingsCacheTest {
             val client = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
             val lateEmission = CompletableDeferred<MetaUpdate>()
             val collector = launch(Dispatchers.IO) {
-                client.meta.observeMetaUpdates().collect { lateEmission.complete(it) }
+                client.meta.observeMetaUpdates().collect {
+                    if (it.item.originalLanguage != null) lateEmission.complete(it)
+                }
             }
             try {
                 // Primary returns promptly with country fallback while secondary is still blocked.
@@ -445,7 +448,9 @@ class RatingsCacheTest {
             val secondClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
             val lateAfterRestart = CompletableDeferred<MetaUpdate>()
             val collector = launch(Dispatchers.IO) {
-                secondClient.meta.observeMetaUpdates().collect { lateAfterRestart.complete(it) }
+                secondClient.meta.observeMetaUpdates().collect {
+                    if (it.item.originalLanguage != null) lateAfterRestart.complete(it)
+                }
             }
             try {
                 val afterRestart = secondClient.meta.getMeta("movie", "tt9999053")
@@ -649,7 +654,9 @@ class RatingsCacheTest {
             val restarted = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
             val lateRecovered = CompletableDeferred<MetaUpdate>()
             val collector = launch(Dispatchers.IO) {
-                restarted.meta.observeMetaUpdates().collect { lateRecovered.complete(it) }
+                restarted.meta.observeMetaUpdates().collect {
+                    if (it.item.originalLanguage != null) lateRecovered.complete(it)
+                }
             }
             try {
                 val afterRestart = restarted.meta.getMeta("movie", "tt9999055")
@@ -777,7 +784,9 @@ class RatingsCacheTest {
             val recoveredClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
             val lateRecoveredAfterFail = CompletableDeferred<MetaUpdate>()
             val failRecoveryCollector = launch(Dispatchers.IO) {
-                recoveredClient.meta.observeMetaUpdates().collect { lateRecoveredAfterFail.complete(it) }
+                recoveredClient.meta.observeMetaUpdates().collect {
+                    if (it.item.originalLanguage != null) lateRecoveredAfterFail.complete(it)
+                }
             }
             try {
                 val afterRestart = recoveredClient.meta.getMeta("movie", "tt9999058")
@@ -823,7 +832,7 @@ class RatingsCacheTest {
             val aLateWritten = CompletableDeferred<MetaUpdate>()
             val aLateCollector = launch(Dispatchers.IO) {
                 lateOverlapClient.meta.observeMetaUpdates().collect {
-                    if (it.item.id == "tt9999059") aLateWritten.complete(it)
+                    if (it.item.id == "tt9999059" && it.item.originalLanguage != null) aLateWritten.complete(it)
                 }
             }
             try {
@@ -867,6 +876,77 @@ class RatingsCacheTest {
             allowFirstSecondary.countDown()
             blockSecondSecondary.countDown()
             secondaryServer.shutdown()
+        }
+    }
+
+    @Test
+    fun seriesProgressRefreshEmitsMetaUpdateWhenEpisodeListRefetchAddsOriginalLanguage() = runBlocking {
+        val stremioServer = MockWebServer().apply { start() }
+        try {
+            stremioServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when (request.path) {
+                    "/api/datastoreGet" -> MockResponse().setBody("""{"result":[]}""")
+                    "/api/datastorePut" -> MockResponse().setBody("""{"result":{"success":true}}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            installMetaAddon()
+            creds.saveStremioSession("auth_ep_refresh", com.velvet.core.model.StremioUser(id = "user-ep"))
+
+            // Cached series meta has no episode list and no language (playback started in English).
+            val cachedSeries = MetaItem(
+                id = "tt9999060",
+                type = "series",
+                name = "Episode Refresh Fixture",
+                videos = emptyList(),
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = false,
+            )
+            db.metaCacheDao().upsert(
+                com.velvet.core.storage.data.MetaCacheEntity(
+                    cacheKey = "series|tt9999060",
+                    type = "series",
+                    id = "tt9999060",
+                    metaJson = json.encodeToString(MetaItem.serializer(), cachedSeries),
+                    fetchedAtMs = clock.get(),
+                ),
+            )
+            // Primary addon refresh returns episode list AND explicit Japanese original language.
+            addonServer.enqueue(
+                MockResponse().setBody(
+                    """{"meta":{"id":"tt9999060","type":"series","name":"Episode Refresh Fixture","language":"Japanese","videos":[{"id":"tt9999060:1:1","season":1,"episode":1},{"id":"tt9999060:1:2","season":1,"episode":2}]}}""",
+                ),
+            )
+
+            val client = buildClient(
+                accountClient = StremioAccountClient(
+                    apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
+                    linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
+                ),
+            )
+            val emittedUpdate = CompletableDeferred<MetaUpdate>()
+            val collector = launch(Dispatchers.IO) {
+                client.meta.observeMetaUpdates().collect {
+                    if (it.item.id == "tt9999060") emittedUpdate.complete(it)
+                }
+            }
+            try {
+                val preview = cachedSeries.toPreview()
+                val handle = client.library.openPlaySession(preview, "tt9999060:1:1", isNewPlay = true)
+                // Advance progress across watched threshold so fetchEpisodeOrderIfNeeded runs EpisodeOrderNeed.REFRESH.
+                client.library.recordPlaybackProgress(handle, positionMs = 0L, durationMs = 1_000_000L, isSeek = false)
+                client.library.recordPlaybackProgress(handle, positionMs = 900_000L, durationMs = 1_000_000L, isSeek = false)
+
+                val update = withTimeout(5_000L) { emittedUpdate.await() }
+                assertEquals("user-ep", update.accountUserId)
+                assertEquals("Episode-list primary refresh must emit explicit ja to observers", "ja", update.item.originalLanguage)
+            } finally {
+                collector.cancel()
+                client.closeActor()
+            }
+        } finally {
+            stremioServer.shutdown()
         }
     }
 }

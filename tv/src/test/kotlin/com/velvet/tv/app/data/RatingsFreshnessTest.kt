@@ -723,4 +723,123 @@ class RatingsFreshnessTest {
         assertEquals("Orbital Horizon [Account B]", fixtureSwitch.real.data.titles.details(titleId)?.title?.name)
         assertEquals("de", fixtureSwitch.real.data.titles.details(titleId)?.title?.originalLanguage)
     }
+
+    @Test
+    fun primaryMetaRefreshDuringSeriesPlaybackSwitchesAudioLiveFromEnglishToJapanese() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fixture = adapter(backgroundScope, dispatcher)
+        val seriesTitleId = "series:tt9999060"
+        fixture.metaTransform = { it.copy(originalLanguage = null, countryLanguage = null, countryMetadataPresent = false) }
+        fixture.mdbListRatingsProvider = { _, _ -> null }
+        runCurrent()
+
+        val enAudio = com.velvet.core.model.tracks.LiveAudioTrack(
+            ref = com.velvet.core.model.tracks.TrackRef(0, 0),
+            candidate = com.velvet.core.model.tracks.AudioTrackCandidate(
+                ref = com.velvet.core.model.tracks.TrackRef(0, 0),
+                language = "en",
+                label = "English",
+                isDefault = true,
+                output = com.velvet.core.model.tracks.AudioOutput.DECODED,
+                channelCount = 2,
+                codec = "audio/mp4a-latm",
+            ),
+            selected = false,
+        )
+        val jaAudio = com.velvet.core.model.tracks.LiveAudioTrack(
+            ref = com.velvet.core.model.tracks.TrackRef(1, 0),
+            candidate = com.velvet.core.model.tracks.AudioTrackCandidate(
+                ref = com.velvet.core.model.tracks.TrackRef(1, 0),
+                language = "ja",
+                label = "Japanese",
+                output = com.velvet.core.model.tracks.AudioOutput.DECODED,
+                channelCount = 2,
+                codec = "audio/mp4a-latm",
+            ),
+            selected = false,
+        )
+        val dualTracks = com.velvet.core.model.tracks.PlayerTracks(audio = listOf(enAudio, jaAudio), text = emptyList())
+        val coldItem = com.velvet.feature.api.PlaybackItem(
+            title = com.velvet.feature.api.Title(seriesTitleId, "Episode Refresh Fixture", com.velvet.feature.api.TitleKind.Series, originalLanguage = null),
+            episode = com.velvet.feature.api.Episode(1, 1, "Episode 1"),
+            durationMs = 1_440_000L,
+            startPositionMs = 0L,
+            sources = listOf(com.velvet.feature.api.SourceOption("s0", "1080p", "", "AAC 2.0", 500_000_000L, "FixtureAddon")),
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            skipSegments = emptyList(),
+            videoId = "tt9999060:1:1",
+            imdbId = "tt9999060",
+            previewTracks = dualTracks,
+        )
+        val nav = object : com.velvet.feature.player.PlayerNavigator {
+            override fun close(screen: com.velvet.ui.KeyTarget) = Unit
+            override fun message(text: String) = Unit
+            override fun playNext(titleId: String, season: Int, episode: Int, sourceIndex: Int) = Unit
+            override fun notAvailable(what: String) = Unit
+        }
+        val baseData = fixture.real.data
+        val wrappedData = com.velvet.feature.api.VelvetData(
+            home = baseData.home,
+            watchState = baseData.watchState,
+            titles = object : com.velvet.feature.api.TitleRepository by baseData.titles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): com.velvet.feature.api.PlaybackItem = coldItem
+            },
+            search = baseData.search,
+            playback = baseData.playback,
+            sourcePicks = baseData.sourcePicks,
+            trackPreferences = baseData.trackPreferences,
+            trackMemory = baseData.trackMemory,
+            subtitleOffsets = baseData.subtitleOffsets,
+            skipSegments = baseData.skipSegments,
+        )
+        val playerState = com.velvet.feature.player.PlayerState(
+            titleId = seriesTitleId,
+            season = 1,
+            episode = 1,
+            initialSourceIndex = 0,
+            data = wrappedData,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = wrappedData.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("Playback starts in English when original language is unknown", "en", playerState.engine!!.tracks.audio.first { it.selected }.candidate.language)
+
+        // Primary series meta refresh (e.g., from episode-list refresh during playback progress) delivers explicit "ja"
+        // even when RealData.metas had no cached entry yet -> RealData emits Explicit("ja") and PlayerState switches live.
+        fixture.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9999060",
+                    type = "series",
+                    name = "Episode Refresh Fixture",
+                    originalLanguage = "ja",
+                ),
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            "Player must switch audio live from English to Japanese on primary refresh",
+            "ja",
+            playerState.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Explicit("ja"),
+            fixture.real.data.titles.cachedOriginalLanguageState(seriesTitleId),
+        )
+        playerState.release()
+    }
 }
