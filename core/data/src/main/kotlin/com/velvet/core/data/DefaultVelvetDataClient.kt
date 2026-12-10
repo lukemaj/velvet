@@ -1131,12 +1131,19 @@ class DefaultVelvetDataClient private constructor(
 
             try {
                 val fetched = addonClient.fetchCatalog(ownedAddon, ref.type, ref.catalogId, extra, clockMs = clockMs)
-                val fetchedAt = clockMs()
-                val items = fetched.map { it.withCatalogFreshness(fetchedAt, fromCache = false, fallbackSourceKey = sourceKey) }
+                val fetchedAt = fetched.firstOrNull()?.languageSources?.values?.firstOrNull()?.fetchedAtMs
+                    ?.takeIf { it > 0L } ?: clockMs()
+                val items = fetched.map { item ->
+                    if (item.languageSources.isEmpty()) item.withCatalogFreshness(fetchedAt, fromCache = false, fallbackSourceKey = sourceKey)
+                    else item
+                }
                 val encoded = json.encodeToString(ListSerializer(MetaPreview.serializer()), items)
                 val ok = runActor {
                     if (readStremioSessionInActor().key != startSession.key) return@runActor false
-                    database.catalogCacheDao().upsert(CatalogCacheEntity(cacheKey, ref.addonId, ref.type, ref.catalogId, encoded, fetchedAt))
+                    val existingRow = database.catalogCacheDao().get(cacheKey)
+                    if (existingRow == null || fetchedAt >= existingRow.fetchedAtMs) {
+                        database.catalogCacheDao().upsert(CatalogCacheEntity(cacheKey, ref.addonId, ref.type, ref.catalogId, encoded, fetchedAt))
+                    }
                     true
                 }
                 if (ok) CatalogPage(ref, items, items.size >= 20, false, fetchedAt) else CatalogPage(ref, emptyList(), false, false, fetchedAt)

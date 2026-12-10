@@ -82,12 +82,20 @@ data class CatalogLanguageEvidence(
     val countryLanguage: String? = null,
     val fetchedAtMs: Long = 0L,
     val fromCache: Boolean = false,
+    val fetchSeq: Long = 0L,
 ) {
     fun isNotOlderThan(prior: CatalogLanguageEvidence): Boolean =
         when {
             fetchedAtMs != prior.fetchedAtMs -> fetchedAtMs > prior.fetchedAtMs
-            else -> !fromCache || prior.fromCache
+            fromCache != prior.fromCache -> !fromCache
+            fetchSeq != 0L && prior.fetchSeq != 0L -> fetchSeq >= prior.fetchSeq
+            else -> true
         }
+
+    companion object {
+        private val seqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+        fun nextFetchSeq(): Long = seqCounter.incrementAndGet()
+    }
 }
 
 @Serializable

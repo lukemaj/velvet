@@ -1364,6 +1364,98 @@ class RatingsCacheTest {
                 // Merging Batch 2's re-emitted Alpha entry into the t=2000 correction must keep "ja".
                 val afterBatch2 = stateAfterCorrection.mergeLanguageMetadata(reemittedAlpha)
                 assertEquals("Older re-emitted incremental search entry must not erase newer ja correction", "ja", afterBatch2.countryLanguage)
+
+                // Case 2: Same-millisecond tie — Alpha 1 ("Japan, USA"), Alpha 2 ("Japan"), and Beta all occur
+                // at clock=5000. Batch 2 re-emitting Alpha 1 must not erase Alpha 2's "ja" thanks to fetchSeq.
+                val sameMsBatch1 = CompletableDeferred<List<MetaPreview>>()
+                val sameMsBatch2 = CompletableDeferred<List<MetaPreview>>()
+                val sameMsBetaRequested = java.util.concurrent.CountDownLatch(1)
+                val sameMsReleaseBeta = java.util.concurrent.CountDownLatch(1)
+                val sameMsAlphaCalls = java.util.concurrent.atomic.AtomicInteger(0)
+                addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                    override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                        val n = sameMsAlphaCalls.incrementAndGet()
+                        return if (n == 1) {
+                            MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Same Ms Fixture","country":"Japan, USA"}]}""")
+                        } else {
+                            MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Same Ms Fixture","country":"Japan"}]}""")
+                        }
+                    }
+                }
+                betaServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                    override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                        sameMsBetaRequested.countDown()
+                        sameMsReleaseBeta.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        return MockResponse().setBody("""{"metas":[{"id":"tt9999068","type":"movie","name":"Unrelated Same Ms","country":"France"}]}""")
+                    }
+                }
+                clock.set(5_000L)
+                val sameMsSearchJob = launch(Dispatchers.IO) {
+                    var count = 0
+                    client.search.observeSearch("Same").collect { snapshot ->
+                        count += 1
+                        if (count == 1) sameMsBatch1.complete(snapshot)
+                        else if (count == 2) sameMsBatch2.complete(snapshot)
+                    }
+                }
+                try {
+                    val s1 = withTimeout(5_000L) { sameMsBatch1.await() }.single { it.id == "tt9999067" }
+                    assertEquals(true, sameMsBetaRequested.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                    val correctedSameMs = client.catalogs.loadCatalogPage(alphaRef, forceRefresh = true).items.single { it.id == "tt9999067" }
+                    assertEquals("ja", correctedSameMs.countryLanguage)
+                    val mergedSameMs = s1.mergeLanguageMetadata(correctedSameMs)
+                    assertEquals("ja", mergedSameMs.countryLanguage)
+
+                    sameMsReleaseBeta.countDown()
+                    val s2 = withTimeout(5_000L) { sameMsBatch2.await() }.single { it.id == "tt9999067" }
+                    val afterSameMsBatch2 = mergedSameMs.mergeLanguageMetadata(s2)
+                    assertEquals(
+                        "Re-emitted older Alpha response in same millisecond must not erase newer ja correction",
+                        "ja",
+                        afterSameMsBatch2.countryLanguage,
+                    )
+                } finally {
+                    sameMsReleaseBeta.countDown()
+                    sameMsSearchJob.cancel()
+                }
+
+                // Case 3: Overlapping loadCatalogPage where clock advances after fetchCatalog returns
+                // (Home fetched at 10_000, Search fetched corrected ja at 20_000, clock is 30_000 when
+                // loadCatalogPage resumes): loadCatalogPage must keep fetchCatalog's 10_000 timestamp.
+                val clockReads = java.util.concurrent.atomic.AtomicInteger(0)
+                val overlappingClock = AtomicLong(10_000L)
+                val overlapClient = DefaultVelvetDataClient.createForTesting(
+                    database = db,
+                    credentialsStore = creds,
+                    addonClient = StremioAddonClient(),
+                    clockMs = {
+                        // loadCatalogPage calls clockMs() once at entry (10_000), fetchCatalog calls it once on HTTP finish (10_000),
+                        // then any later read sees 30_000.
+                        if (clockReads.incrementAndGet() <= 2) overlappingClock.get() else 30_000L
+                    },
+                )
+                try {
+                    addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                        override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                            MockResponse().setBody("""{"metas":[{"id":"tt9999067","type":"movie","name":"Overlap Home","country":"Japan, USA"}]}""")
+                    }
+                    val homePage = overlapClient.catalogs.loadCatalogPage(alphaRef, forceRefresh = true)
+                    val homeItem = homePage.items.single { it.id == "tt9999067" }
+                    assertEquals(10_000L, homePage.fetchedAtEpochMs)
+                    assertEquals(
+                        "loadCatalogPage must retain fetchCatalog's original 10_000 timestamp rather than overwriting with 30_000",
+                        10_000L,
+                        homeItem.languageSources[alphaKey]?.fetchedAtMs,
+                    )
+                    val searchAt20k = correctedAlpha.withCatalogFreshness(fetchedAtMs = 20_000L, fromCache = false)
+                    assertEquals(
+                        "Merging older resumed Home page (10_000) into newer Search (20_000) must keep ja",
+                        "ja",
+                        searchAt20k.mergeLanguageMetadata(homeItem).countryLanguage,
+                    )
+                } finally {
+                    overlapClient.closeActor()
+                }
             } finally {
                 searchJob.cancel()
                 client.closeActor()

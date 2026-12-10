@@ -44,7 +44,8 @@ class StremioAddonClient(
         val sourceKey = MetaPreview.catalogSourceKey(addon.manifest.id, addon.transportUrl, type, catalogId)
         val obj = getJsonObject(buildResourceUrl(addon.baseUrl(), "catalog", type, catalogId, extra), timeoutMs)
         val fetchedAtMs = clockMs()
-        return obj.arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs) } }.orEmpty()
+        val fetchSeq = CatalogLanguageEvidence.nextFetchSeq()
+        return obj.arr("metas")?.mapNotNull { (it as? JsonObject)?.let { item -> parseMetaPreview(item, sourceKey, fetchedAtMs, fetchSeq) } }.orEmpty()
     }
 
     suspend fun fetchMeta(
@@ -472,7 +473,7 @@ class StremioAddonClient(
         return ManifestCatalog(type = type, id = id, name = obj.str("name"), extra = extras)
     }
 
-    private fun parseMetaPreview(obj: JsonObject, sourceKey: String, fetchedAtMs: Long): MetaPreview? {
+    private fun parseMetaPreview(obj: JsonObject, sourceKey: String, fetchedAtMs: Long, fetchSeq: Long): MetaPreview? {
         val id = obj.str("id") ?: return null
         val type = obj.str("type") ?: return null
         val explicitLang = obj.explicitOriginalLanguage()
@@ -495,6 +496,7 @@ class StremioAddonClient(
                     countryLanguage = countryLanguage,
                     fetchedAtMs = fetchedAtMs,
                     fromCache = false,
+                    fetchSeq = fetchSeq,
                 ),
             ),
         )
