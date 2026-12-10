@@ -14,10 +14,6 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.em
 
-/**
- * Text in design pixels. [color] is read when drawing, so a colour that
- * animates with focus repaints the text without recomposing it.
- */
 @Composable
 fun VText(
     text: String,
@@ -33,48 +29,28 @@ fun VText(
 ) {
     val style = remember(size, weight, family, lineHeight, letterSpacingEm, tabularNumbers) {
         TextStyle(
-            fontSize = size.pxSp,
-            fontWeight = FontWeight(weight),
-            fontFamily = family,
-            lineHeight = (size * lineHeight).pxSp,
-            letterSpacing = letterSpacingEm.em,
+            fontSize = size.pxSp, fontWeight = FontWeight(weight), fontFamily = family,
+            lineHeight = (size * lineHeight).pxSp, letterSpacing = letterSpacingEm.em,
             fontFeatureSettings = if (tabularNumbers) "tnum" else null,
             platformStyle = PlatformTextStyle(includeFontPadding = false),
             lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
         )
     }
-    BasicText(
-        text = text, modifier = modifier, style = style, color = color,
-        maxLines = maxLines, overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
-    )
+    BasicText(text, modifier, style = style, color = color, maxLines = maxLines, overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis)
 }
 
 @Composable
 fun VText(
-    text: String,
-    size: Int,
-    modifier: Modifier = Modifier,
-    weight: Int = 400,
-    color: Color,
-    family: FontFamily = VelvetFonts.Inter,
-    lineHeight: Float = 1.21f,
-    letterSpacingEm: Float = 0f,
-    maxLines: Int = Int.MAX_VALUE,
-    tabularNumbers: Boolean = false,
+    text: String, size: Int, modifier: Modifier = Modifier, weight: Int = 400, color: Color,
+    family: FontFamily = VelvetFonts.Inter, lineHeight: Float = 1.21f, letterSpacingEm: Float = 0f,
+    maxLines: Int = Int.MAX_VALUE, tabularNumbers: Boolean = false,
 ) = VText(text, size.toFloat(), modifier, weight, remember(color) { ColorProducer { color } }, family, lineHeight, letterSpacingEm, maxLines, tabularNumbers)
 
 @Composable
 fun VText(
-    text: String,
-    size: Int,
-    modifier: Modifier = Modifier,
-    weight: Int = 400,
-    color: ColorProducer = White,
-    family: FontFamily = VelvetFonts.Inter,
-    lineHeight: Float = 1.21f,
-    letterSpacingEm: Float = 0f,
-    maxLines: Int = Int.MAX_VALUE,
-    tabularNumbers: Boolean = false,
+    text: String, size: Int, modifier: Modifier = Modifier, weight: Int = 400, color: ColorProducer = White,
+    family: FontFamily = VelvetFonts.Inter, lineHeight: Float = 1.21f, letterSpacingEm: Float = 0f,
+    maxLines: Int = Int.MAX_VALUE, tabularNumbers: Boolean = false,
 ) = VText(text, size.toFloat(), modifier, weight, color, family, lineHeight, letterSpacingEm, maxLines, tabularNumbers)
 
 val White = ColorProducer { Color.White }

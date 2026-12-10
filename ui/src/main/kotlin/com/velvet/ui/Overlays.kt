@@ -1,29 +1,11 @@
 package com.velvet.ui
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -44,19 +26,8 @@ const val MENU_ZONE = "menu"
 private const val MENU_VISIBLE = 7
 
 class MenuItem(val label: String, val detail: String? = null, val tag: String? = null, val enabled: Boolean = true)
-
-/** An open pop-up list. The owner keeps one in state while the menu shows. */
-/**
- * [selected] is the item that is in force now and carries the tick. [focused]
- * is where focus starts, which is the same item unless the owner points the
- * viewer at another one.
- */
 class MenuModel(val title: String, val items: List<MenuItem>, val selected: Int, val focused: Int = selected, val onPick: (Int) -> Unit)
 
-/**
- * A pop-up list as state: opening traps focus in the menu, closing gives it
- * back to where it was.
- */
 class MenuHost(private val focus: () -> ZoneFocus) {
     var menu by mutableStateOf<MenuModel?>(null)
         private set
@@ -69,7 +40,7 @@ class MenuHost(private val focus: () -> ZoneFocus) {
         if (item == null || !item.enabled) return@Zone
         val pick = current.onPick
         close()
-        pick.invoke(i)
+        pick(i)
     })
 
     val isOpen: Boolean get() = menu != null
@@ -93,10 +64,8 @@ class MenuHost(private val focus: () -> ZoneFocus) {
     }
 }
 
-/** Draws [host]'s menu, in the sheet's material. Place it with [modifier]. */
 @Composable
 fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier = Modifier) {
-    // Keep the last model through the exit animation.
     var shown by remember { mutableStateOf<MenuModel?>(null) }
     host.menu?.let { shown = it }
     AnimatedVisibility(
@@ -117,46 +86,35 @@ fun PopupMenu(host: MenuHost, focus: ZoneFocus, width: Int, modifier: Modifier =
                 .padding(start = 14.px, end = 14.px, top = 26.px, bottom = 14.px),
         ) {
             VText(model.title, 28, Modifier.padding(start = 20.px, end = 20.px, bottom = 12.px), weight = 700)
-            // A long list (every source an addon found) scrolls inside the menu.
             val listState = remember(model) { LazyListState((model.focused - MENU_VISIBLE / 2).coerceAtLeast(0)) }
             ColumnScroll(focus, MENU_ZONE, listState, pitch = 84, visible = MENU_VISIBLE)
-            LazyColumn(
-                Modifier.height((84 * minOf(model.items.size, MENU_VISIBLE)).px), state = listState, userScrollEnabled = false,
-            ) {
-              items(model.items.size) { i ->
-                val item = model.items[i]
-                val focused by focus.focusedState(MENU_ZONE, i)
-                ListRow(
-                    focused, minHeight = 84, corner = 20, scale = 1.03f, paddingH = 20,
-                    modifier = Modifier.height(84.px).zoneItem(
-                        focus, MENU_ZONE, i, listOfNotNull(item.label, item.detail).joinToString(", "), if (i == model.selected) "Selected" else null,
-                    ),
-                ) { ink, dim, p ->
-                    val labelColor = if (item.enabled) ink else dim
-                    Box(Modifier.width(30.px)) {
-                        if (i == model.selected) VelvetIcon(VIcon.Check, 28, stroke = 3f, tint = labelColor)
+            LazyColumn(Modifier.height((84 * minOf(model.items.size, MENU_VISIBLE)).px), state = listState, userScrollEnabled = false) {
+                items(model.items.size) { i ->
+                    val item = model.items[i]
+                    val focused by focus.focusedState(MENU_ZONE, i)
+                    ListRow(
+                        focused, minHeight = 84, corner = 20, scale = 1.03f, paddingH = 20,
+                        modifier = Modifier.height(84.px).zoneItem(
+                            focus, MENU_ZONE, i, listOfNotNull(item.label, item.detail).joinToString(", "), if (i == model.selected) "Selected" else null,
+                        ),
+                    ) { ink, dim, p ->
+                        val labelColor = if (item.enabled) ink else dim
+                        Box(Modifier.width(30.px)) { if (i == model.selected) VelvetIcon(VIcon.Check, 28, stroke = 3f, tint = labelColor) }
+                        Column(Modifier.weight(1f).padding(start = 16.px)) {
+                            VText(item.label, 26, weight = 700, color = labelColor, maxLines = 1)
+                            if (item.detail != null) VText(item.detail, 21, Modifier.padding(top = 2.px), color = dim, maxLines = 1)
+                        }
+                        if (item.tag != null) AmberTag(item.tag, 20, p)
                     }
-                    Column(Modifier.weight(1f).padding(start = 16.px)) {
-                        VText(item.label, 26, weight = 700, color = labelColor, maxLines = 1)
-                        if (item.detail != null) VText(item.detail, 21, Modifier.padding(top = 2.px), color = dim, maxLines = 1)
-                    }
-                    if (item.tag != null) AmberTag(item.tag, 20, p)
                 }
-              }
             }
         }
     }
 }
 
-/** A list row that turns white on focus. [content] gets ink, dim ink and the focus progress. */
 @Composable
 fun ListRow(
-    focused: Boolean,
-    minHeight: Int,
-    corner: Int,
-    scale: Float,
-    paddingH: Int,
-    modifier: Modifier = Modifier,
+    focused: Boolean, minHeight: Int, corner: Int, scale: Float, paddingH: Int, modifier: Modifier = Modifier,
     content: @Composable RowScope.(ink: ColorProducer, dim: ColorProducer, progress: () -> Float) -> Unit,
 ) {
     val p by focusProgress(focused)
@@ -181,7 +139,6 @@ fun ListRow(
     )
 }
 
-/** The amber "PCM 7.1" marker; darkens on a white (focused) row. */
 @Composable
 fun AmberTag(label: String, textSize: Int, progress: () -> Float, modifier: Modifier = Modifier) {
     val color = remember { ColorProducer { lerp(VelvetColors.Amber, VelvetColors.AmberOnWhite, progress()) } }
@@ -193,12 +150,9 @@ fun AmberTag(label: String, textSize: Int, progress: () -> Float, modifier: Modi
                 drawRoundRect(color(), Offset(w / 2, w / 2), Size(size.width - w, size.height - w), CornerRadius(r, r), style = Stroke(w))
             }
             .padding(horizontal = 10.px, vertical = 5.px),
-    ) {
-        VText(label, textSize, weight = 700, color = color, letterSpacingEm = 0.03f, maxLines = 1)
-    }
+    ) { VText(label, textSize, weight = 700, color = color, letterSpacingEm = 0.03f, maxLines = 1) }
 }
 
-/** A short message at the bottom of the screen. */
 class ToastState(private val scope: CoroutineScope) {
     var message by mutableStateOf("")
         private set
@@ -207,13 +161,8 @@ class ToastState(private val scope: CoroutineScope) {
     private var job: Job? = null
 
     fun show(text: String) {
-        message = text
-        visible = true
-        job?.cancel()
-        job = scope.launch {
-            delay(1700)
-            visible = false
-        }
+        message = text; visible = true; job?.cancel()
+        job = scope.launch { delay(1700); visible = false }
     }
 }
 
@@ -227,16 +176,10 @@ fun Toast(state: ToastState, modifier: Modifier = Modifier) {
         ) {
             Row(
                 Modifier
-                    .drawBehind {
-                        val r = size.height / 2
-                        drawRoundRect(Color(44, 44, 50, 247), cornerRadius = CornerRadius(r, r))
-                        insetLine(r)
-                    }
+                    .drawBehind { val r = size.height / 2; drawRoundRect(Color(44, 44, 50, 247), cornerRadius = CornerRadius(r, r)); insetLine(r) }
                     .padding(horizontal = 30.px, vertical = 16.px),
                 horizontalArrangement = Arrangement.Center,
-            ) {
-                VText(state.message, 24, weight = 600, maxLines = 1)
-            }
+            ) { VText(state.message, 24, weight = 600, maxLines = 1) }
         }
     }
 }

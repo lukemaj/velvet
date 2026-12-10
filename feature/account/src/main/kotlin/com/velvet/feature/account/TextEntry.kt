@@ -1,20 +1,10 @@
 package com.velvet.feature.account
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
@@ -24,36 +14,19 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.VisualTransformation
-import com.velvet.ui.KeyTarget
-import com.velvet.ui.RemoteKey
-import com.velvet.ui.VText
-import com.velvet.ui.VelvetColors
-import com.velvet.ui.VelvetFonts
-import com.velvet.ui.px
-import com.velvet.ui.pxSp
+import androidx.compose.ui.text.input.*
+import com.velvet.ui.*
 
-/**
- * One line of typed text, entered with the TV's own keyboard. This is the one
- * screen where the system takes the remote: its keyboard brings voice typing
- * and phone pairing that a home-made one would not.
- */
 class TextEntryState(val spec: TextEntrySpec, private val nav: AccountNavigator) : KeyTarget {
     var value by mutableStateOf(TextFieldValue(spec.initial, TextRange(spec.initial.length)))
 
     fun submit() {
-        // A password or secret is taken exactly as typed: a space in it is part of it.
         val text = if (spec.kind == TextEntrySpec.Kind.Password) value.text else value.text.trim()
         if (text.isEmpty()) return
         nav.close(this)
         spec.onDone(text)
     }
 
-    // Back leaves; every other key belongs to the text field and the keyboard.
     override fun onRemoteKey(key: RemoteKey): Boolean = false
 }
 

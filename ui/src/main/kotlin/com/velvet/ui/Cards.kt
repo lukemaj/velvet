@@ -1,5 +1,6 @@
 package com.velvet.ui
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -27,7 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -43,11 +44,8 @@ import com.velvet.feature.api.WatchProgress
 import com.velvet.feature.api.formatRemaining
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 
-/**
- * A row of equal cards. The focused card stays at the row's left edge and the
- * row slides under it, stopping when its last card reaches the right margin.
- */
 @Composable
 fun <T> CardRow(
     items: List<T>,
@@ -56,12 +54,11 @@ fun <T> CardRow(
     state: LazyListState,
     itemWidth: Int,
     key: (T) -> Any,
-    /** The card's name for assistive services. */
     label: (T) -> String,
     modifier: Modifier = Modifier,
     gap: Int = 28,
-    /** Secondary state for assistive services (episode, time left, progress, year/kind). */
     stateDescription: (T) -> String? = { null },
+    afterShift: Int = 0,
     card: @Composable (item: T, index: Int, focused: Boolean, after: Boolean) -> Unit,
 ) {
     RowScroll(focus, zone, state, itemWidth + gap)
@@ -74,13 +71,28 @@ fun <T> CardRow(
     ) {
         itemsIndexed(items, key = { _, item -> key(item) }) { index, item ->
             val focused by focus.focusedState(zone, index)
-            val after by remember(focus, zone, index) { derivedStateOf { focus.zoneId == zone && focus.index < index } }
-            Box(cardRowItemModifier(focus, zone, index, label(item), focused, stateDescription(item))) { card(item, index, focused, after) }
+            val baseMod = cardRowItemModifier(focus, zone, index, label(item), focused, stateDescription(item))
+            if (afterShift != 0) {
+                Box(baseMod.cardAfterShift(focus, zone, index, afterShift)) { card(item, index, focused, false) }
+            } else {
+                val after by remember(focus, zone, index) { derivedStateOf { focus.zoneId == zone && focus.index < index } }
+                Box(baseMod) { card(item, index, focused, after) }
+            }
         }
     }
 }
 
-/** Places [zIndex] on the LazyRow item container so a focused card's halo paints above its neighbours. */
+@Composable
+private fun Modifier.cardAfterShift(focus: ZoneFocus, zone: String, index: Int, shift: Int): Modifier {
+    val progress = remember(zone, index) { Animatable(if (focus.zoneId == zone && focus.index < index) 1f else 0f) }
+    LaunchedEffect(focus, zone, index) {
+        snapshotFlow { focus.zoneId == zone && focus.index < index }.distinctUntilChanged().collectLatest { shifted ->
+            progress.animateTo(if (shifted) 1f else 0f, Motion.focus())
+        }
+    }
+    return graphicsLayer { translationX = shift.px.toPx() * progress.value }
+}
+
 internal fun cardRowItemModifier(
     focus: ZoneFocus,
     zone: String,
@@ -93,59 +105,51 @@ internal fun cardRowItemModifier(
 @Composable
 private fun RowScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int) {
     val pitchPx = with(LocalDensity.current) { pitch.px.toPx() }
-    // The selection is watched from a coroutine, so moving along a row recomposes nothing here.
     LaunchedEffect(focus, zone, state, pitchPx) {
         snapshotFlow { focus.selected(zone) }.collectLatest { selected ->
-            val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
-            val delta = selected * pitchPx - current
+            val delta = selected * pitchPx - (state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset)
             if (delta != 0f) state.animateScrollBy(delta, Motion.page())
         }
     }
 }
 
-/**
- * Keeps the focused item of a column of equal rows in view: the list slides
- * so the focused row sits mid-window, and stops at either end.
- */
 @Composable
 fun ColumnScroll(focus: ZoneFocus, zone: String, state: LazyListState, pitch: Int, visible: Int) {
     val pitchPx = with(LocalDensity.current) { pitch.px.toPx() }
     LaunchedEffect(focus, zone, state, pitchPx, visible) {
         snapshotFlow { focus.selected(zone) }.collectLatest { selected ->
             val first = (selected - visible / 2).coerceAtLeast(0)
-            val current = state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset
-            val delta = first * pitchPx - current
+            val delta = first * pitchPx - (state.firstVisibleItemIndex * pitchPx + state.firstVisibleItemScrollOffset)
             if (delta != 0f) state.animateScrollBy(delta, Motion.page())
         }
     }
 }
 
-/** Shared lift of a card in a row: it grows, and the cards after it make room. */
 @Composable
 private fun Modifier.cardLift(focused: Boolean, after: Boolean, scale: Float, shift: Int, afterShift: Int, corner: Int): Modifier {
     val p by focusProgress(focused)
-    val a by animateFloatAsState(if (after) 1f else 0f, Motion.focus(), label = "after")
+    val a = animateFloatAsState(if (after) 1f else 0f, Motion.focus(), label = "after")
     return this
-        .zIndex(if (focused) 1f else 0f)
         .graphicsLayer {
             val s = 1f + (scale - 1f) * p
             scaleX = s
             scaleY = s
-            translationX = shift.px.toPx() * p + afterShift.px.toPx() * a
+            translationX = shift.px.toPx() * p + afterShift.px.toPx() * a.value
         }
         .focusHalo({ p }, corner.px, 4.px)
 }
 
-private fun Modifier.bottomScrim(fromFraction: Float, alpha: Float) = drawWithContent {
-    drawContent()
+private fun Modifier.bottomScrim(fromFraction: Float, alpha: Float) = drawWithCache {
     val top = size.height * fromFraction
-    drawRect(
-        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = alpha)), startY = top, endY = size.height),
-        topLeft = Offset(0f, top), size = Size(size.width, size.height - top),
-    )
+    val brush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = alpha)), startY = top, endY = size.height)
+    val topLeft = Offset(0f, top)
+    val rectSize = Size(size.width, size.height - top)
+    onDrawWithContent {
+        drawContent()
+        drawRect(brush, topLeft = topLeft, size = rectSize)
+    }
 }
 
-/** A 2:3 poster with the title's wordmark over a scrim. */
 @Composable
 fun PosterCard(title: Title, focused: Boolean, after: Boolean, modifier: Modifier = Modifier) {
     Box(modifier.size(190.px, 285.px).cardLift(focused, after, 1.1f, 6, 16, 16)) {
@@ -163,29 +167,17 @@ fun PosterCard(title: Title, focused: Boolean, after: Boolean, modifier: Modifie
     }
 }
 
-/** What a Continue Watching card says under the name: the episode, and what is left when that is known. */
 fun continueLine(p: WatchProgress): String = listOfNotNull(
     if (p.season != null && p.episode != null) "S${p.season} · E${p.episode}" else null,
     p.remainingMinutes?.let(::formatRemaining),
 ).joinToString(" · ")
 
-/**
- * Accessible state for a Continue Watching card: episode, remaining time, and percent watched.
- * Kept on [stateDescription] rather than `ProgressBarRangeInfo` so Android accessibility preserves
- * the card's `android.widget.Button` role while still announcing progress details.
- */
-fun continueStateDescription(p: WatchProgress): String? {
-    val parts = buildList {
-        val line = continueLine(p)
-        if (line.isNotEmpty()) add(line)
-        if (p.remainingMinutes != null) {
-            add("${(p.fraction.coerceIn(0f, 1f) * 100f).roundToInt()}% watched")
-        }
-    }
-    return parts.takeIf { it.isNotEmpty() }?.joinToString(", ")
-}
+fun continueStateDescription(p: WatchProgress): String? = buildList {
+    val line = continueLine(p)
+    if (line.isNotEmpty()) add(line)
+    if (p.remainingMinutes != null) add("${(p.fraction.coerceIn(0f, 1f) * 100f).roundToInt()}% watched")
+}.takeIf { it.isNotEmpty() }?.joinToString(", ")
 
-/** Continue Watching: a 16:9 card with the wordmark, what is left, and progress. */
 @Composable
 fun ContinueCard(item: ContinueItem, focused: Boolean, after: Boolean, modifier: Modifier = Modifier) {
     Box(modifier.size(400.px, 225.px).cardLift(focused, after, 1.11f, 4, 32, 20)) {
@@ -194,22 +186,14 @@ fun ContinueCard(item: ContinueItem, focused: Boolean, after: Boolean, modifier:
             Column(Modifier.align(Alignment.BottomStart).padding(start = 22.px, end = 22.px, bottom = 20.px)) {
                 TitleLogo(item.title, 32f, maxWidth = 300, maxLines = 2)
                 val p = item.progress
-                // A title whose length is not known has a place to resume and nothing to measure
-                // it against: no time left and no bar.
                 val line = continueLine(p)
-                if (line.isNotEmpty()) {
-                    VText(line, 22, Modifier.padding(top = 6.px, bottom = 12.px), weight = 500, color = VelvetColors.white(0.86f), maxLines = 1)
-                }
+                if (line.isNotEmpty()) VText(line, 22, Modifier.padding(top = 6.px, bottom = 12.px), weight = 500, color = VelvetColors.white(0.86f), maxLines = 1)
                 if (p.remainingMinutes != null) ProgressBar(p.fraction, Modifier.fillMaxWidth())
             }
         }
     }
 }
 
-/**
- * A 16:9 picture with text under it: an episode, a search result, a related
- * title. On focus the picture lifts with a white edge and the text steps down.
- */
 @Composable
 fun WideCard(
     image: String?,
@@ -223,13 +207,12 @@ fun WideCard(
 ) {
     val p by focusProgress(focused)
     val height = width * 9 / 16
-    Column(modifier.width(width.px).zIndex(if (focused) 1f else 0f)) {
+    Column(modifier.width(width.px)) {
         Box(
             Modifier
                 .size(width.px, height.px)
                 .lift({ p }, 1.08f)
                 .drawBehind {
-                    // The episode in progress keeps a quiet ring while unfocused.
                     if (restRing && p < 0.99f) {
                         val w = 3.px.toPx()
                         val r = corner.px.toPx() + w / 2

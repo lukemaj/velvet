@@ -635,4 +635,79 @@ class SourceRankingTest {
             ),
         )
     }
+
+    @Test
+    fun joinedDualAudioAndMultiAudioHeadersKeepExplicitLanguageTagsAndBeatUnmarked4k() {
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("Movie.2024.1080p.DualAudio.EN.JA.mkv"))
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("Movie.2024.1080p.MultiAudio.EN.JA.1080p.Subs.mkv"))
+        assertEquals(setOf("en"), parseSourceLanguages("Movie.2024.1080p.MultiAudio.EN.JA.Subs.mkv"))
+        assertEquals(setOf("en", "ja"), parseSourceLanguages("DualAudio: EN, JA | HardSub"))
+        assertEquals(setOf("fr", "en"), parseSourceLanguages("MultiAudio=FR/EN"))
+
+        val unmarked4k = SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = emptySet())
+        val dualAudio1080 = SourceOption(
+            "s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon",
+            languages = parseSourceLanguages("Film.1080p.DualAudio.EN.JA.mkv"),
+        )
+        assertEquals(1, chooseSource(listOf(unmarked4k, dualAudio1080), remembered = null, runtimeMs = 0L, originalLanguage = "ja"))
+    }
+
+    @Test
+    fun adjacentFlagRunsPairStrictlyFromRunStartWithoutCrossingBoundaries() {
+        // FR + UA must never pair R + U across the boundary into Russian.
+        val frUa = parseSourceLanguages("2160p \uD83C\uDDEB\uD83C\uDDF7\uD83C\uDDFA\uD83C\uDDE6") // 🇫🇷🇺🇦
+        assertEquals(setOf("fr", "uk"), frUa)
+
+        val frUa4k = SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = frUa)
+        val ru1080 = SourceOption(
+            "s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon",
+            languages = parseSourceLanguages("1080p \uD83C\uDDF7\uD83C\uDDFA"), // 🇷🇺
+        )
+        assertEquals(1, chooseSource(listOf(frUa4k, ru1080), remembered = null, runtimeMs = 0L, originalLanguage = "ru"))
+
+        // Adjacent multi-flag runs pair strictly in order; unmapped pairs are consumed whole and odd leftovers ignored.
+        assertEquals(setOf("en", "ru", "ja"), parseSourceLanguages("\uD83C\uDDEC\uD83C\uDDE7\uD83C\uDDF7\uD83C\uDDFA\uD83C\uDDEF\uD83C\uDDF5")) // 🇬🇧🇷🇺🇯🇵
+        assertEquals(setOf("ru"), parseSourceLanguages("\uD83C\uDDE8\uD83C\uDDE6\uD83C\uDDF7\uD83C\uDDFA")) // 🇨🇦🇷🇺
+        assertEquals(setOf("en", "ru"), parseSourceLanguages("\uD83C\uDDFA\uD83C\uDDF8\uD83C\uDDF7\uD83C\uDDFA")) // 🇺🇸🇷🇺 (no SR across boundary)
+        assertEquals(setOf("fr"), parseSourceLanguages("\uD83C\uDDEB\uD83C\uDDF7\uD83C\uDDFA")) // 🇫🇷 + odd indicator U ignored
+        assertEquals(setOf("es"), parseSourceLanguages("\uD83C\uDDE6\uD83C\uDDF7\uD83C\uDDFA")) // odd run starts with AR -> es, leftover U ignored
+    }
+
+    @Test
+    fun doubledSubtitleQualifiersRejectPrecedingLanguageInExplicitAudioLists() {
+        assertEquals(emptySet<String>(), parseSourceLanguages("Audio: EN.Hard.HardSub"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Audio: JA.Soft.SoftSub"))
+        assertEquals(emptySet<String>(), parseSourceLanguages("Audio: \uD83C\uDDEF\uD83C\uDDF5.Hard.HardSub"))
+    }
+
+    @Test
+    fun fullwidthDigitsPreserveWordBoundariesForSubtitlesAndAudioTags() {
+        val rusSub2 = parseSourceLanguages("2160p RUS SUB\uFF12")
+        assertEquals(emptySet<String>(), rusSub2)
+        val ruFlag1080 = parseSourceLanguages("1080p \uD83C\uDDF7\uD83C\uDDFA")
+        assertEquals(setOf("ru"), ruFlag1080)
+        assertEquals(
+            1,
+            chooseSource(
+                listOf(
+                    SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = rusSub2),
+                    SourceOption("s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon", languages = ruFlag1080),
+                ),
+                remembered = null, runtimeMs = 0L, originalLanguage = "ru",
+            ),
+        )
+
+        val rus51 = parseSourceLanguages("1080p RUS\uFF15.\uFF11")
+        assertEquals(setOf("ru"), rus51)
+        assertEquals(
+            1,
+            chooseSource(
+                listOf(
+                    SourceOption("s0", "4K", "HDR10", "E-AC-3 5.1", 12_000_000_000L, "Addon", languages = emptySet()),
+                    SourceOption("s1", "1080p", "", "AAC 2.0", 4_000_000_000L, "Addon", languages = rus51),
+                ),
+                remembered = null, runtimeMs = 0L, originalLanguage = "ru",
+            ),
+        )
+    }
 }

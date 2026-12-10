@@ -12,26 +12,14 @@ import kotlinx.serialization.json.Json
 
 private val json = Json { ignoreUnknownKeys = true }
 
-/**
- * A stored source with everything reusable taken out: no address, no request
- * headers, no tracker list. Text that is not a source at all becomes a
- * placeholder, so nothing unread is ever kept.
- */
 fun cleanSourceJson(stored: String): String {
     val source = runCatching { json.decodeFromString(StreamSource.serializer(), stored) }.getOrNull()
     val clean = source?.let(::withoutCredentials) ?: StreamSource.DirectHttp(url = "https://resume.invalid/")
     return json.encodeToString(StreamSource.serializer(), clean)
 }
 
-/** A resume row as the product app keeps it: where and how far, never how to fetch it. */
 fun PlaybackResumeEntity.clean(): PlaybackResumeEntity = copy(streamSourceJson = cleanSourceJson(streamSourceJson), lastResolvedUrl = null)
 
-/**
- * The resume table as the product app uses it. Every row is cleaned on its way
- * in and again on its way out, whoever writes it: the player engine writes
- * the source it is playing and the address it resolved, and neither reaches
- * the disk. Nothing depends on a later clean-up that a dying process could skip.
- */
 class CredentialFreeResumeDao(private val rows: PlaybackResumeDao) : PlaybackResumeDao {
     override suspend fun upsert(entity: PlaybackResumeEntity) = rows.upsert(entity.clean())
     override suspend fun getByContentKey(contentKey: String): PlaybackResumeEntity? = rows.getByContentKey(contentKey)?.clean()
@@ -39,14 +27,11 @@ class CredentialFreeResumeDao(private val rows: PlaybackResumeDao) : PlaybackRes
     override suspend fun deleteByContentKey(contentKey: String) = rows.deleteByContentKey(contentKey)
 }
 
-/** The resume table the player engines get, and the two whole-table jobs the app runs itself. */
 class ResumeStorage(private val database: VelvetDatabase) {
     constructor(context: Context) : this(VelvetDatabase.create(context))
 
-    /** The table with every row cleaned on its way in and out. */
     val rows: PlaybackResumeDao = CredentialFreeResumeDao(database.playbackResumeDao())
 
-    /** Rows written by an earlier build may still hold an address or headers. Run once at start. */
     suspend fun cleanAll() = withContext(Dispatchers.IO) {
         val found = ArrayList<Pair<String, String>>()
         database.query("SELECT contentKey, streamSourceJson FROM playback_resume", null).use { c ->
@@ -54,14 +39,10 @@ class ResumeStorage(private val database: VelvetDatabase) {
         }
         val writable = database.openHelper.writableDatabase
         for ((key, source) in found) {
-            writable.execSQL(
-                "UPDATE playback_resume SET streamSourceJson = ?, lastResolvedUrl = NULL WHERE contentKey = ?",
-                arrayOf<Any>(cleanSourceJson(source), key),
-            )
+            writable.execSQL("UPDATE playback_resume SET streamSourceJson = ?, lastResolvedUrl = NULL WHERE contentKey = ?", arrayOf<Any>(cleanSourceJson(source), key))
         }
     }
 
-    /** An account boundary: every position goes, whoever it belonged to. */
     suspend fun deleteAll() = withContext(Dispatchers.IO) {
         database.openHelper.writableDatabase.execSQL("DELETE FROM playback_resume")
     }

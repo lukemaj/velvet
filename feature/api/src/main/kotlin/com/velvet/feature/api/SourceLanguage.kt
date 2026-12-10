@@ -214,9 +214,21 @@ fun parseSourceLanguages(text: String): Set<String> {
     return found
 }
 
+private fun isRegionalIndicator(text: String, pos: Int): Boolean =
+    pos + 1 < text.length && text[pos] == '\uD83C' && text[pos + 1] in '\uDDE6'..'\uDDFF'
+
 private fun scanSegment(segment: String, into: MutableSet<String>, allowTwoLetter: Boolean) {
-    for ((flag, lang) in FLAG_TO_LANGUAGE) {
-        if (flag in segment) into += lang
+    var i = 0
+    while (i < segment.length) {
+        if (isRegionalIndicator(segment, i)) {
+            while (isRegionalIndicator(segment, i) && isRegionalIndicator(segment, i + 2)) {
+                FLAG_TO_LANGUAGE[segment.substring(i, i + 4)]?.let { into += it }
+                i += 4
+            }
+            if (isRegionalIndicator(segment, i)) i += 2
+        } else {
+            i++
+        }
     }
     for (match in BOUNDED_WORD.findAll(segment)) {
         val raw = match.groupValues[1]

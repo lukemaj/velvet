@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.10] - 2026-12-10
+
+### Changed
+
+- Lane D UI, data adapter, and SourceLanguage speed and simplification pass (#21)
+
 ## [0.4.9] - 2026-12-10
 
 ### Changed

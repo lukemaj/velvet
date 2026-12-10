@@ -58,6 +58,8 @@ class DetailsStateTest {
     private var episodeMinutes: Int? = null
     private var filmRatings = com.velvet.feature.api.TitleRatings()
     private var asyncRatings: (suspend (String) -> com.velvet.feature.api.TitleRatings?) = { null }
+    private var detailsGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    private var cachedResume: Pair<Int, Int>? = null
 
     private val data = VelvetData(
         home = object : HomeRepository {
@@ -75,9 +77,12 @@ class DetailsStateTest {
             }
         },
         titles = object : TitleRepository {
-            override suspend fun details(titleId: String) =
-                if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList())
+            override fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = if (titleId == series.id) cachedResume else null
+            override suspend fun details(titleId: String): TitleDetails {
+                detailsGate?.await()
+                return if (titleId == series.id) TitleDetails(series, seasonsListed, held.value.progress, emptyList())
                 else TitleDetails(film.copy(runtimeMinutes = filmMinutes, ratings = filmRatings), emptyList(), null, emptyList())
+            }
             override suspend fun episodes(titleId: String, season: Int): List<Episode> =
                 if (titleId == series.id) (1..3).map { Episode(season, it, "Episode $it", runtimeMinutes = episodeMinutes) } else emptyList()
             override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
@@ -395,5 +400,55 @@ class DetailsStateTest {
         runCurrent()
         assertEquals(listOf("Trakt 8.8", "IMDb 9.0"), state.details?.title?.ratings?.chips())
         assertEquals(0.6f, state.episodeProgress(2)?.fraction)
+    }
+
+    @Test
+    fun movieSourcesPrefetchInParallelWithDetailsWithoutDuplicateFetch() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        detailsGate = gate
+
+        val state = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+
+        assertEquals("movie sources start before details resolves", listOf<Pair<Int?, Int?>>(null to null), sourcesAskedFor)
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals("prefetched movie sources are reused without a second fetch", listOf<Pair<Int?, Int?>>(null to null), sourcesAskedFor)
+        assertEquals(offered, state.sources)
+        assertEquals(true, state.sourcesLoaded)
+    }
+
+    @Test
+    fun seriesWithCachedResumeEpisodePrefetchesSourcesInParallelAndReusesMatch() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        detailsGate = gate
+        cachedResume = 1 to 2
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 2, fraction = 0.3f, remainingMinutes = 30))
+
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals("series sources start early for cached resume episode", listOf<Pair<Int?, Int?>>(1 to 2), sourcesAskedFor)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("matching episode reuses prefetched sources", listOf<Pair<Int?, Int?>>(1 to 2), sourcesAskedFor)
+        assertEquals(true, state.sourcesLoaded)
+    }
+
+    @Test
+    fun seriesPrefetchMismatchCancelsAndRefetchesActualEpisode() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        detailsGate = gate
+        cachedResume = 1 to 2
+        held.value = TitleWatch(progress = WatchProgress(season = 1, episode = 3, fraction = 0.1f, remainingMinutes = 40))
+
+        val state = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(listOf<Pair<Int?, Int?>>(1 to 2), sourcesAskedFor)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf<Pair<Int?, Int?>>(1 to 2, 1 to 3), sourcesAskedFor)
+        assertEquals(1 to 3, state.current)
     }
 }
