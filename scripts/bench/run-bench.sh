@@ -51,7 +51,7 @@ shq() {
 }
 
 dumpsys_incomplete() {
-  printf '%s\n' "$1" | grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:'
+  grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:' <<<"$1"
 }
 
 # For com.velvet.tv, confirm BenchmarkActivity still owns the foreground before touching display, memory, or process state.
@@ -59,7 +59,7 @@ dumpsys_incomplete() {
 bench_owns_foreground() {
   [[ "$PKG" != "com.velvet.tv" ]] && return 0
   local raw focus
-  if ! raw="$(adb -s "$TV_ADB" shell dumpsys window 2>/dev/null)"; then
+  if ! raw="$(adb -s "$TV_ADB" shell dumpsys window 2>&1)"; then
     return 1
   fi
   if dumpsys_incomplete "$raw"; then
@@ -73,7 +73,7 @@ bench_owns_foreground() {
 # Capture raw dumpsys first so adb errors, timeouts, and large dumps can never trigger SIGPIPE or trust partial output.
 music_muted_state() {
   local raw out
-  if ! raw="$(adb -s "$TV_ADB" shell dumpsys audio 2>/dev/null)"; then
+  if ! raw="$(adb -s "$TV_ADB" shell dumpsys audio 2>&1)"; then
     return 0
   fi
   if dumpsys_incomplete "$raw"; then

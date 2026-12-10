@@ -14,11 +14,11 @@ adb connect "$TV_ADB" >/dev/null 2>&1 || true
 
 read_dumpsys() {
   local svc="$1" out
-  if ! out="$(adb -s "$TV_ADB" shell dumpsys "$svc" 2>/dev/null)"; then
+  if ! out="$(adb -s "$TV_ADB" shell dumpsys "$svc" 2>&1)"; then
     echo "BUSY: Failed to read ${svc} state from TV." >&2
     return 1
   fi
-  if printf '%s\n' "$out" | grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:'; then
+  if grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:' <<<"$out"; then
     echo "BUSY: Incomplete ${svc} dumpsys (timeout or missing service) from TV." >&2
     return 1
   fi

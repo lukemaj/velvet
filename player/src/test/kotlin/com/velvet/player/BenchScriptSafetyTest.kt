@@ -29,6 +29,11 @@ class BenchScriptSafetyTest {
         val pb = ProcessBuilder("/bin/bash", File(benchDir, scriptName).path)
             .redirectErrorStream(true)
         val mergedEnv = pb.environment()
+        // Isolate tests from any operator-exported benchmark variables (such as OUT_DIR or SOURCE_TYPE).
+        mergedEnv.clear()
+        listOf("HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER").forEach { key ->
+            System.getenv(key)?.let { mergedEnv[key] = it }
+        }
         mergedEnv["PATH"] = "${binDir.path}:${System.getenv("PATH")}"
         mergedEnv["TV_ADB"] = "stub:5555"
         mergedEnv["TEST_TMP"] = tmpDir.path
@@ -219,6 +224,24 @@ class BenchScriptSafetyTest {
         val (mediaTimeoutCode, mediaTimeoutOut, _) = runWithFakeAdb("check-tv-idle.sh", mediaSessionTimeout)
         assertEquals(mediaTimeoutOut, 1, mediaTimeoutCode)
         assertTrue(mediaTimeoutOut, mediaTimeoutOut.contains("Incomplete media_session dumpsys"))
+
+        val mediaServiceMissingStderr = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*)
+                echo "Can't find service: media_session" >&2
+                exit 0
+                ;;
+            esac
+        """.trimIndent()
+        val (mediaMissingCode, mediaMissingOut, _) = runWithFakeAdb("check-tv-idle.sh", mediaServiceMissingStderr)
+        assertEquals(mediaMissingOut, 1, mediaMissingCode)
+        assertTrue(mediaMissingOut, mediaMissingOut.contains("Incomplete media_session dumpsys"))
     }
 
     private fun runBenchStubAdb(
