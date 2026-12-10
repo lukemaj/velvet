@@ -1,20 +1,23 @@
 package com.velvet.player
 
+import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.BufferedSource
+import okio.ForwardingSource
 import okio.buffer
 
-/**
- * HTTP/1.1 keep-alive OkHttp Call.Factory that attaches optional per-stream request headers
- * (never logged) and tracks active calls so close/seek/switch can abort them cleanly.
- */
+/** HTTP/1.1 keep-alive OkHttp Call.Factory attaching per-stream headers and tracking active calls for abort. */
 class AbortableCallFactory(
     baseClient: OkHttpClient = sharedHttp11Client,
     @Volatile private var requestHeaders: Map<String, String> = emptyMap(),
@@ -23,7 +26,7 @@ class AbortableCallFactory(
     internal val clientForTest: OkHttpClient get() = client
     private val client: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
-        .apply { networkInterceptors.forEach { addNetworkInterceptor(it) } }
+        .apply { networkInterceptors.forEach(::addNetworkInterceptor) }
         .build()
 
     private val activeCalls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap())
@@ -33,125 +36,84 @@ class AbortableCallFactory(
     }
 
     override fun newCall(request: Request): Call {
-        val headersSnapshot = requestHeaders
-        val finalRequest = if (headersSnapshot.isEmpty()) {
-            request
-        } else {
-            val builder = request.newBuilder()
-            for ((name, value) in headersSnapshot) {
-                builder.header(name, value)
-            }
-            builder.build()
-        }
+        val headers = requestHeaders
+        val finalRequest = if (headers.isEmpty()) request else request.newBuilder().apply {
+            headers.forEach { (k, v) -> header(k, v) }
+        }.build()
         val delegate = client.newCall(finalRequest)
         activeCalls.add(delegate)
         return TrackedCall(delegate, activeCalls)
     }
 
-    /**
-     * Cancels every tracked call. Loader threads remove finished calls concurrently, so this walks
-     * the concurrent set with its own iterator (weakly consistent, never throws) and removes each
-     * call it cancels. A size-then-read copy such as `toList()` can see one element by size and
-     * none by iteration, and throw NoSuchElementException.
-     */
     fun abortAll() {
-        val calls = activeCalls.iterator()
-        while (calls.hasNext()) {
-            val call = calls.next()
-            calls.remove()
+        val it = activeCalls.iterator()
+        while (it.hasNext()) {
+            val call = it.next()
+            it.remove()
             runCatching { call.cancel() }
         }
     }
 
-    /**
-     * A call stays tracked until its response body is closed (the data source reads the body after
-     * execute() returns), so abortAll() also stops a transfer in progress. Clones are tracked too.
-     */
     private class TrackedCall(
         private val delegate: Call,
         private val activeCalls: MutableSet<Call>,
     ) : Call by delegate {
-        override fun execute(): okhttp3.Response {
-            val response = try {
-                delegate.execute()
-            } catch (t: Throwable) {
-                activeCalls.remove(delegate)
-                throw t
-            }
-            return untrackOnClose(response)
+        override fun execute(): Response = try {
+            untrackOnClose(delegate.execute())
+        } catch (t: Throwable) {
+            activeCalls.remove(delegate)
+            throw t
         }
 
-        override fun enqueue(responseCallback: okhttp3.Callback) {
+        override fun enqueue(responseCallback: Callback) {
             delegate.enqueue(
-                object : okhttp3.Callback {
-                    // The callback gets this tracked call, so a clone it makes is tracked too.
-                    override fun onFailure(call: Call, e: java.io.IOException) {
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
                         activeCalls.remove(delegate)
                         responseCallback.onFailure(this@TrackedCall, e)
                     }
 
-                    override fun onResponse(call: Call, response: okhttp3.Response) {
+                    override fun onResponse(call: Call, response: Response) {
                         responseCallback.onResponse(this@TrackedCall, untrackOnClose(response))
                     }
                 },
             )
         }
 
-        private fun untrackOnClose(response: okhttp3.Response): okhttp3.Response {
-            val body = response.body ?: run {
-                activeCalls.remove(delegate)
-                return response
-            }
-            // Untracked when the body closes, whether through the body or its byte stream/source.
-            val call = delegate // (inside ForwardingSource, `delegate` is the wrapped Source)
-            val source = object : okio.ForwardingSource(body.source()) {
+        private fun untrackOnClose(response: Response): Response {
+            val body = response.body ?: run { activeCalls.remove(delegate); return response }
+            val call = delegate
+            val source = object : ForwardingSource(body.source()) {
                 override fun close() {
-                    try {
-                        super.close()
-                    } finally {
-                        activeCalls.remove(call)
-                    }
+                    try { super.close() } finally { activeCalls.remove(call) }
                 }
             }.buffer()
-            val tracked = object : okhttp3.ResponseBody() {
+            val tracked = object : ResponseBody() {
                 override fun contentType() = body.contentType()
                 override fun contentLength() = body.contentLength()
-                override fun source(): okio.BufferedSource = source
+                override fun source(): BufferedSource = source
                 override fun close() {
-                    try {
-                        source.close()
-                    } finally {
-                        activeCalls.remove(delegate)
-                    }
+                    try { source.close() } finally { activeCalls.remove(call) }
                 }
             }
             return response.newBuilder().body(tracked).build()
         }
 
-        override fun cancel() {
-            activeCalls.remove(delegate)
-            delegate.cancel()
-        }
+        override fun cancel() { activeCalls.remove(delegate); delegate.cancel() }
 
-        override fun clone(): Call {
-            val copy = delegate.clone()
-            activeCalls.add(copy)
-            return TrackedCall(copy, activeCalls)
-        }
+        override fun clone(): Call = delegate.clone().also { activeCalls.add(it) }.let { TrackedCall(it, activeCalls) }
     }
 
     companion object {
-        /** Shared HTTP/1.1 client so rebuilt/switched players reuse one ConnectionPool and Dispatcher. */
         private val sharedHttp11Client: OkHttpClient by lazy { defaultHttp11Client() }
 
-        fun defaultHttp11Client(): OkHttpClient =
-            OkHttpClient.Builder()
-                .protocols(listOf(Protocol.HTTP_1_1))
-                .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .writeTimeout(15, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(true)
-                .build()
+        fun defaultHttp11Client(): OkHttpClient = OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
     }
 }

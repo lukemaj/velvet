@@ -107,4 +107,31 @@ class PlaybackSessionFlowsTest {
         val flow = ExpiredUrlRecoveryFlow(guard, { 16_000L }, { "fresh" }, { _, _ -> }, { _, _ -> false })
         assertFalse(flow.run(token))
     }
+
+    @Test
+    fun startFlowRunsResumeLookupAndUrlResolutionConcurrently() = runTest {
+        val guard = PlaybackSessionGuard()
+        val token = guard.begin()
+        val resumeStarted = CompletableDeferred<Unit>()
+        val resolveStarted = CompletableDeferred<Unit>()
+        val built = mutableListOf<Pair<String, Long?>>()
+
+        val ok = StartFlow(
+            guard = guard,
+            lookupResume = {
+                resumeStarted.complete(Unit)
+                resolveStarted.await()
+                42_000L
+            },
+            resolveUrl = {
+                resolveStarted.complete(Unit)
+                resumeStarted.await()
+                "https://stream.invalid/video.mkv"
+            },
+            build = { url, pos -> built += url to pos },
+        ).run(token)
+
+        assertTrue(ok)
+        assertEquals(listOf("https://stream.invalid/video.mkv" to 42_000L), built)
+    }
 }

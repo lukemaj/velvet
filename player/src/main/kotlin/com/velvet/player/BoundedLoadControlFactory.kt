@@ -21,30 +21,18 @@ data class LoadControlConfig(
     companion object {
         private const val DEFAULT_CAP_BYTES = 64 * 1024 * 1024L
 
-        fun defaultTargetBufferBytes(maxHeapBytes: Long = Runtime.getRuntime().maxMemory()): Int {
-            val thirtyFivePercent = (maxHeapBytes * 0.35).toLong()
-            return min(DEFAULT_CAP_BYTES, thirtyFivePercent)
-                .coerceAtLeast(8 * 1024 * 1024L)
-                .toInt()
-        }
+        fun defaultTargetBufferBytes(maxHeapBytes: Long = Runtime.getRuntime().maxMemory()): Int =
+            min(DEFAULT_CAP_BYTES, (maxHeapBytes * 0.35).toLong()).coerceAtLeast(8 * 1024 * 1024L).toInt()
     }
 }
 
 @OptIn(UnstableApi::class)
 object BoundedLoadControlFactory {
-    fun create(config: LoadControlConfig = LoadControlConfig()): LoadControl {
-        val allocator = DefaultAllocator(true, config.individualAllocationSize)
-        return DefaultLoadControl.Builder()
-            .setAllocator(allocator)
-            .setBufferDurationsMs(
-                config.minBufferMs,
-                config.maxBufferMs,
-                config.bufferForPlaybackMs,
-                config.bufferForPlaybackAfterRebufferMs,
-            )
-            .setBackBuffer(config.backBufferMs, false)
-            .setTargetBufferBytes(config.targetBufferBytes)
-            .setPrioritizeTimeOverSizeThresholds(config.prioritizeTimeOverSizeThresholds)
-            .build()
-    }
+    fun create(config: LoadControlConfig = LoadControlConfig()): LoadControl = DefaultLoadControl.Builder()
+        .setAllocator(DefaultAllocator(true, config.individualAllocationSize))
+        .setBufferDurationsMs(config.minBufferMs, config.maxBufferMs, config.bufferForPlaybackMs, config.bufferForPlaybackAfterRebufferMs)
+        .setBackBuffer(config.backBufferMs, false)
+        .setTargetBufferBytes(config.targetBufferBytes)
+        .setPrioritizeTimeOverSizeThresholds(config.prioritizeTimeOverSizeThresholds)
+        .build()
 }

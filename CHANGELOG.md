@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.8] - 2026-12-10
+
+### Changed
+
+- Bulk MKV Cues parser, parallel StartFlow, and :player simplification (#21)
+
 ## [0.4.7] - 2026-12-10
 
 ### Changed
