@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Add full-app M4 release gate telemetry launch and third-party notices
+- Make BulkMkvCuesParserTest and ContainerChaptersTest deterministic under load (#49)
 
 ## [0.5.0] - 2026-12-10
 
