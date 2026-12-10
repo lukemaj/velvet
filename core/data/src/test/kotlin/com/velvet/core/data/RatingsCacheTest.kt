@@ -1716,5 +1716,96 @@ class RatingsCacheTest {
         } finally {
             client.closeActor()
         }
+
+        // (e) Two-row alias case: mismatched legacy show|id row must not hide valid series|id row
+        // during offline ratings read OR online ratings write.
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "show|tt9999073",
+                type = "show",
+                id = "tt9999073",
+                metaJson = """{"id":"tt9999074","type":"show","name":"Mismatched Show","originalLanguage":"en"}""",
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "series|tt9999073",
+                type = "series",
+                id = "tt9999073",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999073",
+                        type = "series",
+                        name = "Valid Series With Ratings",
+                        countryMetadataPresent = true,
+                        mdbListRatings = com.velvet.core.model.MdbListRatings(originalLanguage = "ja"),
+                        mdbListFetchedAtMs = clock.get(),
+                    ),
+                ),
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        val offlineRatingsClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
+        try {
+            val cachedRating = offlineRatingsClient.meta.getMdbListRatings("show", "tt9999073")
+            assertEquals(
+                "Offline ratings read for show|id must fall through mismatched show row to valid series|id row",
+                "ja",
+                cachedRating?.originalLanguage,
+            )
+        } finally {
+            offlineRatingsClient.closeActor()
+        }
+
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "show|tt9999075",
+                type = "show",
+                id = "tt9999075",
+                metaJson = """{"id":"tt9999076","type":"show","name":"Mismatched Show 2","originalLanguage":"en"}""",
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "series|tt9999075",
+                type = "series",
+                id = "tt9999075",
+                metaJson = json.encodeToString(
+                    MetaItem.serializer(),
+                    MetaItem(
+                        id = "tt9999075",
+                        type = "series",
+                        name = "Valid Series Without Ratings",
+                        countryMetadataPresent = true,
+                    ),
+                ),
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        mdbServer.enqueue(
+            MockResponse().setBody("""{"title":"Fixture","spoken_language":"ja","ratings":[{"source":"imdb","value":8.4,"votes":1200}]}"""),
+        )
+        val onlineRatingsClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "mdb-test-key")
+        try {
+            val fetched = onlineRatingsClient.meta.getMdbListRatings("show", "tt9999075")
+            assertEquals("ja", fetched?.originalLanguage)
+
+            // Verify MDBList ratings persisted onto valid series|tt9999075 (not dropped because of mismatched show|tt9999075).
+            val persistedSeries = db.metaCacheDao().get("series|tt9999075")!!
+            val parsedSeries = json.decodeFromString(MetaItem.serializer(), persistedSeries.metaJson)
+            assertEquals(
+                "Online ratings write for show|id must persist into valid series|id row",
+                "ja",
+                parsedSeries.mdbListRatings?.originalLanguage,
+            )
+            // Mismatched show|tt9999075 row must remain untouched without mdbListRatings merged into it.
+            val untouchedShow = db.metaCacheDao().get("show|tt9999075")!!
+            assertNull(json.decodeFromString(MetaItem.serializer(), untouchedShow.metaJson).mdbListRatings)
+        } finally {
+            onlineRatingsClient.closeActor()
+        }
     }
 }
