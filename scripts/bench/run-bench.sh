@@ -50,39 +50,47 @@ shq() {
   printf "'%s'" "${1//$sq/$rep}"
 }
 
+dumpsys_incomplete() {
+  printf '%s\n' "$1" | grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:'
+}
+
 # For com.velvet.tv, confirm BenchmarkActivity still owns the foreground before touching display, memory, or process state.
-# Fail closed if adb fails even when partial mCurrentFocus output was printed.
+# Fail closed if adb fails or dumpsys reports a timeout/missing service even when partial mCurrentFocus output was printed.
 bench_owns_foreground() {
   [[ "$PKG" != "com.velvet.tv" ]] && return 0
   local raw focus
   if ! raw="$(adb -s "$TV_ADB" shell dumpsys window 2>/dev/null)"; then
     return 1
   fi
+  if dumpsys_incomplete "$raw"; then
+    return 1
+  fi
   focus="$(printf '%s\n' "$raw" | tr -d '\r' | LC_ALL=C awk '/mCurrentFocus=/ { if (!found) { print; found=1 } }')"
   echo "$focus" | grep -qE 'com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
 }
 
-# Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable or adb fails).
-# Consume the full dump in awk (no early exit) so adb/tr never hit SIGPIPE under pipefail on large dumps,
-# and discard any partial output if the pipeline returns non-zero.
+# Read Android's STREAM_MUSIC "Muted: true|false" state from dumpsys audio (empty if unreadable, timed out, or adb fails).
+# Capture raw dumpsys first so adb errors, timeouts, and large dumps can never trigger SIGPIPE or trust partial output.
 music_muted_state() {
-  local out
-  if ! out="$(
-    adb -s "$TV_ADB" shell 'dumpsys audio' 2>/dev/null | tr -d '\r' | LC_ALL=C awk '
-      /^- STREAM_MUSIC:/ { if (!found) in_music=1; next }
-      in_music && /^- / { in_music=0; next }
-      in_music && /^[[:space:]]*Muted:[[:space:]]*(true|false)[[:space:]]*$/ {
-        sub(/^[[:space:]]*Muted:[[:space:]]*/, "")
-        sub(/[[:space:]]*$/, "")
-        val=$0
-        found=1
-        in_music=0
-      }
-      END { if (found) print val }
-    '
-  )"; then
+  local raw out
+  if ! raw="$(adb -s "$TV_ADB" shell dumpsys audio 2>/dev/null)"; then
     return 0
   fi
+  if dumpsys_incomplete "$raw"; then
+    return 0
+  fi
+  out="$(printf '%s\n' "$raw" | tr -d '\r' | LC_ALL=C awk '
+    /^- STREAM_MUSIC:/ { if (!found) in_music=1; next }
+    in_music && /^- / { in_music=0; next }
+    in_music && /^[[:space:]]*Muted:[[:space:]]*(true|false)[[:space:]]*$/ {
+      sub(/^[[:space:]]*Muted:[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      val=$0
+      found=1
+      in_music=0
+    }
+    END { if (found) print val }
+  ')"
   printf '%s' "$out"
 }
 
@@ -108,9 +116,7 @@ ensure_tv_muted() {
   return 1
 }
 
-: "${TV_ADB:?TV_ADB is required}"
 : "${FIXTURE_ID:?FIXTURE_ID is required}"
-: "${SOURCE_TYPE:?SOURCE_TYPE is required}"
 
 # Validate FIXTURE_ID against TelemetryRedactor.sanitizeFixtureId without printing rejected input (may be private).
 if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
@@ -123,16 +129,19 @@ if [[ ! "$FIXTURE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
 fi
 
 # Invalidate any prior attempt's artifacts for this fixture immediately after FIXTURE_ID validation
-# so bad parameters, idle refusals, unreadable mute checks, or early ADB failures never leave stale evidence behind.
+# so missing required env vars, bad parameters, idle refusals, mute errors, or ADB failures never leave stale evidence behind.
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
   rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png" "${OUT_DIR}/${FIXTURE_ID}_velvet.log"
 fi
 
+: "${TV_ADB:?TV_ADB is required}"
+: "${SOURCE_TYPE:?SOURCE_TYPE is required}"
+
 WINDOW_SEC="${WINDOW_SEC:-90}"
 TAIL_SEC="${TAIL_SEC:-10}"
-if [[ ! "$WINDOW_SEC" =~ ^[0-9]+$ || ! "$TAIL_SEC" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: WINDOW_SEC and TAIL_SEC must be non-negative integers." >&2
+if [[ ! "$WINDOW_SEC" =~ ^(0|[1-9][0-9]*)$ || ! "$TAIL_SEC" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "ERROR: WINDOW_SEC and TAIL_SEC must be non-negative base-10 integers." >&2
   exit 2
 fi
 SUBTITLES_ENABLED="${SUBTITLES_ENABLED:-false}"

@@ -201,6 +201,24 @@ class BenchScriptSafetyTest {
         val (mediaErrCode, mediaErrOut, _) = runWithFakeAdb("check-tv-idle.sh", mediaSessionReadFails)
         assertEquals(mediaErrOut, 1, mediaErrCode)
         assertTrue(mediaErrOut, mediaErrOut.contains("Failed to read media_session"))
+
+        val mediaSessionTimeout = """
+            case "$*" in
+              *"dumpsys window"*)
+                echo "  mCurrentFocus=Window{1 u0 com.spocky.projengmenu/com.spocky.projengmenu.ui.home.MainActivity}"
+                echo "  mFocusedApp=ActivityRecord{2 u0 com.spocky.projengmenu/.ui.home.MainActivity t1}"
+                ;;
+              *"dumpsys power"*) echo "  mWakefulness=Awake" ;;
+              *"dumpsys hdmi_control"*) echo "  mActiveSource: (0x00, 0x0000)" ;;
+              *"dumpsys media_session"*)
+                echo "*** SERVICE 'media_session' DUMP TIMEOUT (10000ms) EXPIRED ***"
+                exit 0
+                ;;
+            esac
+        """.trimIndent()
+        val (mediaTimeoutCode, mediaTimeoutOut, _) = runWithFakeAdb("check-tv-idle.sh", mediaSessionTimeout)
+        assertEquals(mediaTimeoutOut, 1, mediaTimeoutCode)
+        assertTrue(mediaTimeoutOut, mediaTimeoutOut.contains("Incomplete media_session dumpsys"))
     }
 
     private fun runBenchStubAdb(
@@ -216,6 +234,7 @@ class BenchScriptSafetyTest {
         amStartFails: Boolean = false,
         audioMuteBehavior: String = "muted",
         postLaunchFocusFailsAfterMatch: Boolean = false,
+        postLaunchFocusTimeoutAfterMatch: Boolean = false,
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -251,6 +270,9 @@ class BenchScriptSafetyTest {
                   echo "  mCurrentFocus=Window{3 u0 com.velvet.tv/com.velvet.tv.app.MainActivity}"
                 elif [[ -f "${'$'}TEST_TMP/launched" ]]; then
                   echo "  mCurrentFocus=Window{2 u0 $postLaunchFocus}"
+                  if [[ "$postLaunchFocusTimeoutAfterMatch" == "true" ]]; then
+                    echo "*** SERVICE 'window' DUMP TIMEOUT (10000ms) EXPIRED ***"
+                  fi
                   if [[ "$postLaunchFocusFailsAfterMatch" == "true" ]]; then
                     exit 1
                   fi
@@ -286,6 +308,12 @@ class BenchScriptSafetyTest {
                     echo "- STREAM_MUSIC:"
                     echo "   Muted: false"
                     exit 1
+                    ;;
+                  partial_true_then_timeout)
+                    echo "- STREAM_MUSIC:"
+                    echo "   Muted: true"
+                    echo "*** SERVICE 'audio' DUMP TIMEOUT (10000ms) EXPIRED ***"
+                    exit 0
                     ;;
                   unmuted_then_muted)
                     echo "- STREAM_MUSIC:"
@@ -723,7 +751,7 @@ class BenchScriptSafetyTest {
 
         // Failing adb during dumpsys audio must reach the explicit unreadable error without launching or toggling mute,
         // even when adb printed partial Muted: true or Muted: false before exiting non-zero, and must clear prior OUT_DIR artifacts.
-        for (partialBehavior in listOf("adb_error", "partial_true_then_error", "partial_false_then_error")) {
+        for (partialBehavior in listOf("adb_error", "partial_true_then_error", "partial_false_then_error", "partial_true_then_timeout")) {
             val outDirPreflightFail = Files.createTempDirectory("velvet-out-preflight-$partialBehavior").toFile().apply { deleteOnExit() }
             File(outDirPreflightFail, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
             File(outDirPreflightFail, "sample_f_post_window.png").writeText("OLD_PNG")
@@ -771,6 +799,48 @@ class BenchScriptSafetyTest {
         assertFalse("partial focus read error must not sample meminfo", File(focusFailTmp, "meminfo_called.txt").exists())
         assertFalse("partial focus read error must not write telemetry JSON", File(outDirFocusFail, "sample_f_telemetry.json").exists())
         assertFalse("partial focus read error must not force-stop", File(focusFailTmp, "post_launch_force_stops.txt").exists())
+
+        // Android 14 dumpsys window timeout (exit 0 + DUMP TIMEOUT marker after matching focus) must also fail closed.
+        val outDirFocusTimeout = Files.createTempDirectory("velvet-out-focus-timeout").toFile().apply { deleteOnExit() }
+        val (focusTimeoutCode, focusTimeoutOut, focusTimeoutTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocusTimeoutAfterMatch = true),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirFocusTimeout.path,
+                "CAPTURE_POST_WINDOW_PNG" to "1",
+            ),
+        )
+        assertEquals(focusTimeoutOut, 4, focusTimeoutCode)
+        assertFalse("timed-out focus dump must not invoke screencap", File(focusTimeoutTmp, "screencap_called.txt").exists())
+        assertFalse("timed-out focus dump must not sample meminfo", File(focusTimeoutTmp, "meminfo_called.txt").exists())
+        assertFalse("timed-out focus dump must not write telemetry JSON", File(outDirFocusTimeout, "sample_f_telemetry.json").exists())
+        assertFalse("timed-out focus dump must not force-stop", File(focusTimeoutTmp, "post_launch_force_stops.txt").exists())
+
+        // Unset SOURCE_TYPE with valid FIXTURE_ID must clear prior OUT_DIR artifacts before failing.
+        val outDirNoSource = Files.createTempDirectory("velvet-out-no-source").toFile().apply { deleteOnExit() }
+        File(outDirNoSource, "sample_f_telemetry.json").writeText("""{"fixtureId":"sample_f"}""")
+        File(outDirNoSource, "sample_f_post_window.png").writeText("OLD_PNG")
+        File(outDirNoSource, "sample_f_velvet.log").writeText("OLD_LOG")
+        val (noSrcCode, _, noSrcTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = recordAdb,
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "OUT_DIR" to outDirNoSource.path,
+            ),
+        )
+        assertNotEquals("missing SOURCE_TYPE must exit non-zero", 0, noSrcCode)
+        assertFalse("missing SOURCE_TYPE must clear stale JSON", File(outDirNoSource, "sample_f_telemetry.json").exists())
+        assertFalse("missing SOURCE_TYPE must clear stale PNG", File(outDirNoSource, "sample_f_post_window.png").exists())
+        assertFalse("missing SOURCE_TYPE must clear stale log", File(outDirNoSource, "sample_f_velvet.log").exists())
+        assertFalse("missing SOURCE_TYPE must not invoke adb", File(noSrcTmp, "adb_called.txt").exists())
 
         // Invalid WINDOW_SEC must clear prior OUT_DIR artifacts for a valid FIXTURE_ID before exiting non-zero.
         val outDirBadWin = Files.createTempDirectory("velvet-out-bad-win").toFile().apply { deleteOnExit() }

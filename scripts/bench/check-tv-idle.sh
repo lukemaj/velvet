@@ -12,22 +12,23 @@ fi
 
 adb connect "$TV_ADB" >/dev/null 2>&1 || true
 
-if ! RAW_WINDOW="$(adb -s "$TV_ADB" shell dumpsys window 2>/dev/null)"; then
-  echo "BUSY: Failed to read window focus state from TV." >&2
-  exit 1
-fi
-if ! RAW_POWER="$(adb -s "$TV_ADB" shell dumpsys power 2>/dev/null)"; then
-  echo "BUSY: Failed to read power wakefulness state from TV." >&2
-  exit 1
-fi
-if ! RAW_HDMI="$(adb -s "$TV_ADB" shell dumpsys hdmi_control 2>/dev/null)"; then
-  echo "BUSY: Failed to read HDMI-CEC state from TV." >&2
-  exit 1
-fi
-if ! RAW_MEDIA="$(adb -s "$TV_ADB" shell dumpsys media_session 2>/dev/null)"; then
-  echo "BUSY: Failed to read media_session state from TV." >&2
-  exit 1
-fi
+read_dumpsys() {
+  local svc="$1" out
+  if ! out="$(adb -s "$TV_ADB" shell dumpsys "$svc" 2>/dev/null)"; then
+    echo "BUSY: Failed to read ${svc} state from TV." >&2
+    return 1
+  fi
+  if printf '%s\n' "$out" | grep -qE 'DUMP TIMEOUT|\*\*\* SERVICE .* EXPIRED \*\*\*|Can'\''t find service:'; then
+    echo "BUSY: Incomplete ${svc} dumpsys (timeout or missing service) from TV." >&2
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+RAW_WINDOW="$(read_dumpsys window)" || exit 1
+RAW_POWER="$(read_dumpsys power)" || exit 1
+RAW_HDMI="$(read_dumpsys hdmi_control)" || exit 1
+RAW_MEDIA="$(read_dumpsys media_session)" || exit 1
 
 FOCUS_OUT="$(printf '%s\n' "$RAW_WINDOW" | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' || true)"
 POWER_OUT="$(printf '%s\n' "$RAW_POWER" | tr -d '\r' | grep -E 'mWakefulness=' || true)"
