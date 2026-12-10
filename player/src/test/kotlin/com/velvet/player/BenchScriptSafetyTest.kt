@@ -290,6 +290,8 @@ class BenchScriptSafetyTest {
                 echo "PNG_STUB"
               fi
               touch "${'$'}TEST_TMP/screencap_called.txt"
+            elif [[ "${'$'}1" == "run-as" ]]; then
+              echo '{"fixtureId": "sample_f", "freezeCount": 0}'
             fi
             ;;
           shell)
@@ -1000,5 +1002,58 @@ class BenchScriptSafetyTest {
         assertFalse("debug takeover must not save PNG", File(outDirDebugTakeover, "sample_f_post_window.png").exists())
         assertFalse("debug takeover must not save telemetry JSON", File(outDirDebugTakeover, "sample_f_telemetry.json").exists())
         assertFalse("debug takeover must not force-stop", File(debugTakeoverTmp, "post_launch_force_stops.txt").exists())
+
+        // PKG=com.velvet.tv with viewer MainActivity override must be rejected before ADB (cannot spoof ownership).
+        val (badActCode, badActOut, badActTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = recordAdb,
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "ACTIVITY" to "com.velvet.tv/com.velvet.tv.app.MainActivity",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+            ),
+        )
+        assertEquals(badActOut, 2, badActCode)
+        assertFalse("disallowed ACTIVITY override must not invoke adb", File(badActTmp, "adb_called.txt").exists())
+
+        // Valid shorthand ACTIVITY=com.velvet.tv/.app.BenchmarkActivity normalizes and succeeds when Android prints full focus.
+        val outDirShorthand = Files.createTempDirectory("velvet-out-shorthand").toFile().also(tempDirs::add)
+        val (shortCode, shortOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocus = "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "ACTIVITY" to "com.velvet.tv/.app.BenchmarkActivity",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirShorthand.path,
+            ),
+        )
+        assertEquals(shortOut, 0, shortCode)
+        assertTrue("shorthand BenchmarkActivity should save telemetry JSON", File(outDirShorthand, "sample_f_telemetry.json").isFile)
+
+        // Successful com.velvet.tv.debug run keeps focus on com.velvet.tv.debug/com.velvet.tv.MainActivity and saves JSON.
+        val outDirDebugGood = Files.createTempDirectory("velvet-out-debug-good").toFile().also(tempDirs::add)
+        val (debugGoodCode, debugGoodOut, debugGoodTmp) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, postLaunchFocus = "com.velvet.tv.debug/com.velvet.tv.MainActivity"),
+            env = mapOf(
+                "PKG" to "com.velvet.tv.debug",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirDebugGood.path,
+            ),
+        )
+        assertEquals(debugGoodOut, 0, debugGoodCode)
+        assertTrue("debug harness pass should save telemetry JSON", File(outDirDebugGood, "sample_f_telemetry.json").isFile)
+        assertTrue("debug harness pass should allow cleanup force-stop", File(debugGoodTmp, "post_launch_force_stops.txt").isFile)
     }
 }

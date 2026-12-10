@@ -34,13 +34,32 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Log lines match this fixture id as an exact field (pass_a2_r1 never matches pass_a2_r10).
 seen() { [[ -n "$("$SCRIPT_DIR/fixture-lines.sh" "$TMP_LOG" "$1" "$FIXTURE_ID")" ]]; }
 PKG="${PKG:-com.velvet.tv.debug}"
-if [[ -z "${ACTIVITY:-}" ]]; then
-  if [[ "$PKG" == "com.velvet.tv" ]]; then
-    ACTIVITY="com.velvet.tv/com.velvet.tv.app.BenchmarkActivity"
-  else
-    ACTIVITY="${PKG}/com.velvet.tv.MainActivity"
-  fi
-fi
+RAW_ACTIVITY="${ACTIVITY:-}"
+case "$PKG" in
+  com.velvet.tv)
+    case "$RAW_ACTIVITY" in
+      ""|com.velvet.tv/com.velvet.tv.app.BenchmarkActivity|com.velvet.tv/.app.BenchmarkActivity)
+        ACTIVITY="com.velvet.tv/com.velvet.tv.app.BenchmarkActivity"
+        ;;
+      *)
+        ACTIVITY="__INVALID__"
+        ;;
+    esac
+    ;;
+  com.velvet.tv.debug)
+    case "$RAW_ACTIVITY" in
+      ""|com.velvet.tv.debug/com.velvet.tv.MainActivity|com.velvet.tv.debug/.MainActivity)
+        ACTIVITY="com.velvet.tv.debug/com.velvet.tv.MainActivity"
+        ;;
+      *)
+        ACTIVITY="__INVALID__"
+        ;;
+    esac
+    ;;
+  *)
+    ACTIVITY="__INVALID__"
+    ;;
+esac
 PKG_REGEX="${PKG//./\\.}"
 
 # Quote one argument safely for adb's remote /bin/sh command line (Bash 3.2+ safe; preserves ', &, ?, ;, spaces).
@@ -67,11 +86,10 @@ bench_owns_foreground() {
   focus="$(printf '%s\n' "$raw" | tr -d '\r' | LC_ALL=C awk '/mCurrentFocus=/ { if (!found) { print; found=1 } }')"
   if [[ "$ACTIVITY" == "com.velvet.tv/com.velvet.tv.app.BenchmarkActivity" ]]; then
     expected_re='com\.velvet\.tv/(com\.velvet\.tv)?\.app\.BenchmarkActivity([^[:alnum:]_.$]|$)'
-  elif [[ "$ACTIVITY" == "${PKG}/com.velvet.tv.MainActivity" ]]; then
-    expected_re="${PKG_REGEX}/(${PKG_REGEX}|com\\.velvet\\.tv)?\\.MainActivity([^[:alnum:]_.\$]|$)"
+  elif [[ "$ACTIVITY" == "com.velvet.tv.debug/com.velvet.tv.MainActivity" ]]; then
+    expected_re='com\.velvet\.tv\.debug/(com\.velvet\.tv\.debug|com\.velvet\.tv)?\.MainActivity([^[:alnum:]_.$]|$)'
   else
-    local esc_act="${ACTIVITY//./\\.}"
-    expected_re="${esc_act}([^[:alnum:]_.\$]|$)"
+    return 1
   fi
   echo "$focus" | grep -qE "$expected_re"
 }
@@ -146,6 +164,11 @@ fi
 if [[ -n "${OUT_DIR:-}" ]]; then
   mkdir -p "$OUT_DIR"
   rm -f "${OUT_DIR}/${FIXTURE_ID}_telemetry.json" "${OUT_DIR}/${FIXTURE_ID}_post_window.png" "${OUT_DIR}/${FIXTURE_ID}_velvet.log"
+fi
+
+if [[ "$ACTIVITY" == "__INVALID__" ]]; then
+  echo "ERROR: unsupported PKG/ACTIVITY benchmark target (allowed: com.velvet.tv/com.velvet.tv.app.BenchmarkActivity or com.velvet.tv.debug/com.velvet.tv.MainActivity)." >&2
+  exit 2
 fi
 
 : "${TV_ADB:?TV_ADB is required}"
