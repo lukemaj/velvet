@@ -28,11 +28,12 @@ data class PlaybackResumeRecord(
     val contentKey: String,
     val source: StreamSource,
     val positionMs: Long,
-    val durationMs: Long,
+    /** Measured duration in ms, or null when the viewer saved a position before duration was known. */
+    val durationMs: Long?,
     val updatedAtMs: Long,
     /**
      * Legacy, no longer written or read by the player: the stream URL always comes from the
-     * requested source. The Room column stays (no migration); new rows store null.
+     * requested source. The Room column stays; new rows store null.
      */
     val lastResolvedUrl: String? = null,
 )

@@ -113,6 +113,7 @@ dependencies {
 
     baselineProfile(project(":baselineprofile"))
 
+    testImplementation(testFixtures(project(":core:data")))
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)

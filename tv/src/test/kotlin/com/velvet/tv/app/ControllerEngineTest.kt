@@ -12,7 +12,9 @@ import android.view.SurfaceView
 import androidx.media3.common.Player
 import androidx.media3.ui.SubtitleView
 import androidx.test.core.app.ApplicationProvider
+import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StreamSource
+import com.velvet.core.storage.VelvetDatabase
 import com.velvet.feature.player.ControllerEngine
 import com.velvet.feature.player.PlaybackDeps
 import com.velvet.feature.player.SavedPosition
@@ -20,20 +22,34 @@ import com.velvet.feature.player.StreamController
 import com.velvet.player.PlaybackRequest
 import com.velvet.player.PlayerUiState
 import com.velvet.tv.app.data.TemporaryResumeRows
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /** When the real engine says a picture was shown, with the player underneath it stood in for. */
@@ -315,7 +331,7 @@ class ControllerEngineTest {
         val key = resumeKey("movie:fixture", stream, null)
         val engine = engine(player, startMs = 0L, catalogMs = 52 * minute)
         runCurrent()
-        assertEquals("nothing has been read from the stream yet", 0L, PlaybackResumeStore(rows).get(key)!!.durationMs)
+        assertNull("nothing has been read from the stream yet", PlaybackResumeStore(rows).get(key)!!.durationMs)
 
         // The stream is 65 minutes; it plays to the 44th, and the viewer leaves.
         player.built = true
@@ -344,7 +360,7 @@ class ControllerEngineTest {
         runCurrent()
         unmeasured.release()
         runCurrent()
-        assertEquals(0L, PlaybackResumeStore(rows).get(key)!!.durationMs)
+        assertNull(PlaybackResumeStore(rows).get(key)!!.durationMs)
     }
 
     @Test
@@ -620,5 +636,142 @@ class ControllerEngineTest {
         runCurrent()
         assertEquals(listOf(fromAddonA), stub.requests.single().externalSubtitles)
         created.release()
+    }
+
+    @Test
+    fun firstPlaySeekWhileTorrentIsResolvingSurvivesHomeAndReopensAtLastSeekWithRealControllerAndFileRoom() = runBlocking {
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        val torrent = StreamSource.RemoteTorrent(infoHash = hash, fileIdx = 0, sources = listOf("dht:$hash"))
+        val createStarted = CountDownLatch(1)
+        val releaseCreate = CountDownLatch(1)
+        val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path?.contains("/create") == true) {
+                        createStarted.countDown()
+                        releaseCreate.await(10, TimeUnit.SECONDS)
+                        return MockResponse().setResponseCode(200).setBody("""{"infoHash":"$hash"}""")
+                    }
+                    return MockResponse().setResponseCode(404)
+                }
+            }
+            start()
+        }
+        val serverCfg = RemoteServerConfig.requireValid(server.url("/").toString())
+        val dbName = VelvetDatabase.DB_NAME
+        context.deleteDatabase(dbName)
+        var db = VelvetDatabase.create(context)
+        val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val uiScope1 = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val uiScope2 = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val key = resumeKey("movie:first-play-torrent", torrent, serverCfg)
+            val deps1 = PlaybackDeps(context, resumeRows = { db.playbackResumeDao() }, serverConfig = { serverCfg }, background = bgScope)
+            val engine1 = ControllerEngine(
+                deps = deps1,
+                titleKey = "movie:first-play-torrent",
+                stream = torrent,
+                fallbackDurationMs = 52 * minute,
+                subtitlesEnabled = false,
+                scope = uiScope1,
+                start = EngineStart.Opening(SavedPosition(0L, 0L)),
+            )
+
+            val createDeadline = System.currentTimeMillis() + 5_000L
+            while (!createStarted.await(20, TimeUnit.MILLISECONDS) && System.currentTimeMillis() < createDeadline) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+            }
+            assertTrue("torrent /create request started", createStarted.count == 0L)
+            assertFalse("still resolving before first frame", engine1.hasPlayed)
+
+            // Viewer seeks to 20s, rewinds to 10s, then presses Home before first frame.
+            engine1.seekTo(20_000L)
+            engine1.seekTo(10_000L)
+            engine1.onStop()
+            releaseCreate.countDown()
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            var saved = PlaybackResumeStore(db.playbackResumeDao()).get(key)
+            while ((saved == null || saved.positionMs != 10_000L) && System.currentTimeMillis() < deadline) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(20)
+                saved = PlaybackResumeStore(db.playbackResumeDao()).get(key)
+            }
+            assertEquals("last explicit seek (10s) saved", 10_000L, saved?.positionMs)
+            assertNull("unknown duration saved as null", saved?.durationMs)
+            assertTrue("stamped with current time", (saved?.updatedAtMs ?: 0L) > 0L)
+
+            // Close and reopen file-backed Room, then reopen the title with the production controller.
+            db.close()
+            db = VelvetDatabase.create(context)
+            val deps2 = PlaybackDeps(context, resumeRows = { db.playbackResumeDao() }, serverConfig = { serverCfg }, background = bgScope)
+            val engine2 = ControllerEngine(
+                deps = deps2,
+                titleKey = "movie:first-play-torrent",
+                stream = torrent,
+                fallbackDurationMs = 52 * minute,
+                subtitlesEnabled = false,
+                scope = uiScope2,
+                start = EngineStart.Opening(SavedPosition(0L, 0L)),
+            )
+            var reopenedStart: Long? = null
+            val waitStartJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch { reopenedStart = engine2.awaitStart() }
+            val reopenDeadline = System.currentTimeMillis() + 5_000L
+            while (reopenedStart == null && System.currentTimeMillis() < reopenDeadline) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(20)
+            }
+            waitStartJob.cancel()
+            assertEquals("reopening starts at last explicit seek (10s)", 10_000L, reopenedStart)
+            assertEquals(10_000L, engine2.positionMs())
+            engine2.onStop()
+        } finally {
+            releaseCreate.countDown()
+            uiScope1.cancel()
+            uiScope2.cancel()
+            bgScope.cancel()
+            db.close()
+            context.deleteDatabase(dbName)
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun leavingBeforePlaybackWithoutSeekingStillSkipsTheWrite() = runTest(UnconfinedTestDispatcher()) {
+        val key = resumeKey("movie:fixture", stream, null)
+        // Existing stored row: leaving before first frame without seeking performs zero stop-time writes.
+        val prior = PlaybackResumeRecord(key, stream, positionMs = 44 * minute, durationMs = 65 * minute, updatedAtMs = 1_234L, lastResolvedUrl = null)
+        PlaybackResumeStore(rows).save(prior)
+        var upserts = 0
+        val countingRows = object : PlaybackResumeDao by rows {
+            override suspend fun upsert(entity: PlaybackResumeEntity) {
+                upserts++
+                rows.upsert(entity)
+            }
+        }
+        val engine = ControllerEngine(
+            PlaybackDeps(context, { countingRows }, { null }, background = backgroundScope),
+            "movie:fixture", stream, 52 * minute, false, backgroundScope, EngineStart.Opening(SavedPosition(0L, 0L)), { Stub() },
+        )
+        runCurrent()
+        val upsertsBeforeStop = upserts
+        engine.onStop()
+        runCurrent()
+        assertEquals("onStop without seek or first frame must not write", upsertsBeforeStop, upserts)
+        val after = PlaybackResumeStore(rows).get(key)!!
+        assertEquals(44 * minute, after.positionMs)
+        assertEquals(65 * minute, after.durationMs)
+        assertEquals(1_234L, after.updatedAtMs)
+
+        // First play with no prior row: stopping before init writes anything persists nothing.
+        rows.clear()
+        val pendingScope = TestScope(StandardTestDispatcher())
+        val early = ControllerEngine(
+            PlaybackDeps(context, { rows }, { null }, background = pendingScope),
+            "movie:fixture", stream, 52 * minute, false, pendingScope, EngineStart.Opening(SavedPosition(0L, 0L)), { Stub() },
+        )
+        early.onStop()
+        pendingScope.runCurrent()
+        assertNull("leaving before playback without seeking writes no resume row", PlaybackResumeStore(rows).get(key))
     }
 }

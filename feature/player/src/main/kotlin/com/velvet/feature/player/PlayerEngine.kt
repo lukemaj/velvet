@@ -248,6 +248,7 @@ class ControllerEngine(
     override val endsOnStop = true
 
     private var pendingSeekMs: Long? = null
+    private var viewerSought = false
     private var anchorPositionMs = start.positionMs
     private var anchorClockMs = SystemClock.elapsedRealtime()
     private var ready = false
@@ -259,8 +260,8 @@ class ControllerEngine(
     private val job: Job
     private val startTimeout: Job
 
-    private fun resumeRecord(posMs: Long, durMs: Long, updatedAtMs: Long) =
-        PlaybackResumeRecord(contentKey, withoutCredentials(stream), posMs, durMs, updatedAtMs, lastResolvedUrl = null)
+    private fun resumeRecord(posMs: Long, durMs: Long?, updatedAtMs: Long) =
+        PlaybackResumeRecord(contentKey, withoutCredentials(stream), posMs, durMs?.takeIf { it > 0L }, updatedAtMs, lastResolvedUrl = null)
 
     init {
         job = scope.launch {
@@ -268,7 +269,7 @@ class ControllerEngine(
                 is EngineStart.Continuing -> start.positionMs
                 is EngineStart.Opening -> {
                     val local = try { store.get(contentKey) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                    val mine = local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs) }
+                    val mine = local?.let { SavedPosition(it.positionMs, it.updatedAtMs, measuredMs = it.durationMs ?: 0L) }
                     val chosen = newerRecord(mine, start.saved)
                     startMeasuredMs = chosen?.measuredMs ?: 0L
                     startRecordAtMs = chosen?.updatedAtMs ?: 0L
@@ -278,7 +279,7 @@ class ControllerEngine(
             val jumpedTo = pendingSeekMs
             if (jumpedTo == null) anchorPositionMs = startAt
             val stamp = if (jumpedTo == null && start is EngineStart.Opening) startRecordAtMs else System.currentTimeMillis()
-            try { store.save(resumeRecord(jumpedTo ?: startAt, startMeasuredMs, stamp)) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+            try { store.save(resumeRecord(jumpedTo ?: startAt, startMeasuredMs.takeIf { it > 0L }, stamp)) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
             ensureActive()
             if (stopped) return@launch
             chosenStart.complete(startAt)
@@ -341,6 +342,7 @@ class ControllerEngine(
     }
 
     override fun seekTo(positionMs: Long) {
+        viewerSought = true
         anchorPositionMs = positionMs.coerceAtLeast(0L).let { if (reportedDurationMs > 0L) it.coerceAtMost(reportedDurationMs) else it }
         anchorClockMs = SystemClock.elapsedRealtime(); ended = false
         if (controller.hasPlayer) { pendingSeekMs = null; controller.seekTo(anchorPositionMs) } else pendingSeekMs = anchorPositionMs
@@ -359,9 +361,16 @@ class ControllerEngine(
         if (stopped) return
         stopped = true
         job.cancel(); chosenStart.cancel(); startTimeout.cancel(); picture.close()
-        if (hasPlayed) {
-            val record = resumeRecord(positionMs(), reportedDurationMs, System.currentTimeMillis())
-            deps.background.launch { runCatching { store.save(record) } }
+        if (hasPlayed || viewerSought) {
+            val pos = positionMs()
+            val knownDur = reportedDurationMs.takeIf { it > 0L } ?: startMeasuredMs.takeIf { it > 0L }
+            val stamp = System.currentTimeMillis()
+            deps.background.launch {
+                runCatching {
+                    val dur = knownDur ?: store.get(contentKey)?.durationMs?.takeIf { it > 0L }
+                    store.save(resumeRecord(pos, dur, stamp))
+                }
+            }
         }
         controller.release()
     }

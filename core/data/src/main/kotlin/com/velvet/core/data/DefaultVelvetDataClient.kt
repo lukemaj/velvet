@@ -93,7 +93,7 @@ class DefaultVelvetDataClient private constructor(
     private val queueMutex = Mutex()
     private val libraryLocks = ConcurrentHashMap<String, Mutex>()
     private val rowWaiters = mutableMapOf<Long, RowWaiter>()
-    private val activeWatchlistWaiterKeys = mutableMapOf<Pair<String, String>, Int>()
+    private val activeWatchlistWaiterPins = mutableMapOf<Pair<String, String>, MutableSet<WaiterPin>>()
     private data class WatchlistKeyOutcome(val rowId: Long, val result: TraktMutationSendResult)
     private val lastWatchlistOutcomes = LinkedHashMap<Pair<String, String>, WatchlistKeyOutcome>()
     private var inFlightTraktRefresh: Pair<TraktSessionKey, CompletableDeferred<TraktRefreshOutcome>>? = null
@@ -222,7 +222,11 @@ class DefaultVelvetDataClient private constructor(
         val createdAtEpochMs: Long,
     )
 
-    private data class RowWaiter(var refs: Int = 0, val deferred: CompletableDeferred<TraktMutationSendResult> = CompletableDeferred())
+    private class RowWaiter(val deferred: CompletableDeferred<TraktMutationSendResult> = CompletableDeferred()) {
+        val pins = mutableSetOf<WaiterPin>()
+    }
+
+    private class WaiterPin(val rowId: Long, val waiter: RowWaiter, val scopeKey: Pair<String, String>?)
 
     private sealed interface TraktRefreshOutcome {
         data class Succeeded(val session: TraktSessionState.Connected) : TraktRefreshOutcome
@@ -462,7 +466,7 @@ class DefaultVelvetDataClient private constructor(
         }
         watchlistMutationEpoch++; recentWatchlistIntents.clear(); lastWatchlistOutcomes.clear(); inFlightTraktRefresh = null
         rowWaiters.values.forEach { if (!it.deferred.isCompleted) it.deferred.complete(TraktMutationSendResult.SESSION_CHANGED) }
-        rowWaiters.clear(); activeWatchlistWaiterKeys.clear()
+        rowWaiters.clear(); activeWatchlistWaiterPins.clear()
     }
 
     // --- Entity / domain codecs ---
@@ -670,14 +674,25 @@ class DefaultVelvetDataClient private constructor(
 
     // --- Unified Intent Queue & Single Serialized Flusher ---
 
-    private fun retainRowWaiterInActor(rowId: Long, scopeKey: Pair<String, String>? = null): RowWaiter {
-        scopeKey?.let { activeWatchlistWaiterKeys[it] = (activeWatchlistWaiterKeys[it] ?: 0) + 1 }
-        return rowWaiters.getOrPut(rowId) { RowWaiter() }.apply { refs++ }
+    private fun retainRowWaiterInActor(rowId: Long, scopeKey: Pair<String, String>? = null): WaiterPin {
+        val waiter = rowWaiters.getOrPut(rowId) { RowWaiter() }
+        val pin = WaiterPin(rowId, waiter, scopeKey)
+        waiter.pins.add(pin)
+        if (scopeKey != null) activeWatchlistWaiterPins.getOrPut(scopeKey) { mutableSetOf() }.add(pin)
+        return pin
     }
-    private fun releaseRowWaiterInActor(rowId: Long, scopeKey: Pair<String, String>? = null) {
-        scopeKey?.let { val n = (activeWatchlistWaiterKeys[it] ?: 0) - 1; if (n <= 0) activeWatchlistWaiterKeys.remove(it) else activeWatchlistWaiterKeys[it] = n }
-        val waiter = rowWaiters[rowId] ?: return
-        if (--waiter.refs <= 0) rowWaiters.remove(rowId)
+    private fun releaseRowWaiterInActor(pin: WaiterPin) {
+        pin.scopeKey?.let { sk ->
+            activeWatchlistWaiterPins[sk]?.let { pins ->
+                pins.remove(pin)
+                if (pins.isEmpty()) activeWatchlistWaiterPins.remove(sk)
+            }
+        }
+        val liveWaiter = rowWaiters[pin.rowId]
+        if (liveWaiter === pin.waiter) {
+            liveWaiter.pins.remove(pin)
+            if (liveWaiter.pins.isEmpty()) rowWaiters.remove(pin.rowId)
+        }
     }
     private fun completeRowWaiterInActor(rowId: Long, result: TraktMutationSendResult) {
         rowWaiters[rowId]?.let { if (!it.deferred.isCompleted) it.deferred.complete(result) }
@@ -698,7 +713,7 @@ class DefaultVelvetDataClient private constructor(
         if (prev == null || rowId >= prev.rowId) {
             lastWatchlistOutcomes.remove(k)
             if (lastWatchlistOutcomes.size >= 1024) {
-                lastWatchlistOutcomes.keys.firstOrNull { it !in activeWatchlistWaiterKeys }?.let { lastWatchlistOutcomes.remove(it) }
+                lastWatchlistOutcomes.keys.firstOrNull { it !in activeWatchlistWaiterPins }?.let { lastWatchlistOutcomes.remove(it) }
             }
             lastWatchlistOutcomes[k] = WatchlistKeyOutcome(rowId, result)
         }
@@ -1710,7 +1725,7 @@ class DefaultVelvetDataClient private constructor(
             val origin = runActor { captureSessionInActor() }
             var enqueuedRowId: Long? = null
             var pendingRemoveRowId: Long? = null
-            var trackedWaiter: Pair<Long, RowWaiter>? = null
+            var trackedWaiter: WaiterPin? = null
             var traktCommitFailure: WatchlistToggleResult? = null
             var startTrakt: TraktSessionState.Connected? = null
             var activeStremioKey: StremioSessionKey? = null
@@ -1751,9 +1766,9 @@ class DefaultVelvetDataClient private constructor(
                         onRowReady = { rowId, isExistingPendingRemove ->
                             if (isExistingPendingRemove) pendingRemoveRowId = rowId else enqueuedRowId = rowId
                             val sk = startTrakt?.let { it.accountScope to key.storageKey }
-                            if (trackedWaiter?.first != rowId) {
-                                trackedWaiter?.let { (oldId, _) -> releaseRowWaiterInActor(oldId, sk) }
-                                trackedWaiter = rowId to retainRowWaiterInActor(rowId, sk)
+                            if (trackedWaiter?.rowId != rowId) {
+                                trackedWaiter?.let { releaseRowWaiterInActor(it) }
+                                trackedWaiter = retainRowWaiterInActor(rowId, sk)
                             }
                         },
                         onTraktCommitFailure = { traktCommitFailure = it },
@@ -1778,7 +1793,7 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                 }
-                val waiter = trackedWaiter?.second
+                val waiter = trackedWaiter?.waiter
 
                 // Step 2: Flush through the ONE serialized flusher (outside libraryMutex -> zero lock cycles).
                 // Derive result structurally from queue state + recorded per-key outcome: Synced ONLY when
@@ -1817,7 +1832,7 @@ class DefaultVelvetDataClient private constructor(
                 }
                 return mapToggleWatchlistResult(item.id, LibraryWriteResult.Saved, sendRes)
             } finally {
-                trackedWaiter?.let { (rowId, _) -> runActorNonCancellable { releaseRowWaiterInActor(rowId, startTrakt?.let { it.accountScope to key.storageKey }) } }
+                trackedWaiter?.let { pin -> runActorNonCancellable { releaseRowWaiterInActor(pin) } }
             }
         }
 

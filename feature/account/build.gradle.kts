@@ -38,6 +38,7 @@ dependencies {
     implementation(project(":core:data"))
     implementation(libs.androidx.activity.compose)
 
+    testImplementation(testFixtures(project(":core:data")))
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
