@@ -266,6 +266,7 @@ class BenchScriptSafetyTest {
         audioMuteBehavior: String = "muted",
         postLaunchFocusFailsAfterMatch: Boolean = false,
         postLaunchFocusTimeoutAfterMatch: Boolean = false,
+        interferenceLogLines: String = "",
     ): String = """
         # Strip leading -s <serial>
         if [[ "${'$'}1" == "-s" ]]; then shift 2; fi
@@ -277,6 +278,19 @@ class BenchScriptSafetyTest {
               $telemetryLog
             elif [[ "$interferenceLogcatExitsEarly" == "true" ]]; then
               exit 1
+            elif [[ -n "$interferenceLogLines" ]]; then
+              # Emulate Android logcat -e: apply regex to the message body (after ": ") only, not the tag.
+              expr=""
+              shift
+              while [[ "${'$'}#" -gt 0 ]]; do
+                if [[ "${'$'}1" == "-e" ]]; then expr="${'$'}2"; shift 2; else shift; fi
+              done
+              printf '%s\n' "$interferenceLogLines" | while IFS= read -r line; do
+                body="${'$'}{line#*: }"
+                if [[ -z "${'$'}expr" ]] || grep -qE "${'$'}expr" <<<"${'$'}body"; then
+                  printf '%s\n' "${'$'}line"
+                fi
+              done
             fi
             sleep 30
             ;;
@@ -1055,5 +1069,24 @@ class BenchScriptSafetyTest {
         assertEquals(debugGoodOut, 0, debugGoodCode)
         assertTrue("debug harness pass should save telemetry JSON", File(outDirDebugGood, "sample_f_telemetry.json").isFile)
         assertTrue("debug harness pass should allow cleanup force-stop", File(debugGoodTmp, "post_launch_force_stops.txt").isFile)
+
+        // Android logcat -e matches message bodies only (not tags): ART GC lines tagged com.velvet.tv must still be captured and counted.
+        val outDirGc = Files.createTempDirectory("velvet-out-gc").toFile().also(tempDirs::add)
+        val gcLine = "12-10 12:00:01.500 I/com.velvet.tv( 1234): Background concurrent copying GC freed 512KB AllocSpace bytes"
+        val (gcCode, gcOut, _) = runWithFakeAdb(
+            scriptName = "run-bench.sh",
+            fakeAdbScript = runBenchStubAdb(validDump, interferenceLogLines = gcLine),
+            env = mapOf(
+                "PKG" to "com.velvet.tv",
+                "FIXTURE_ID" to "sample_f",
+                "SOURCE_TYPE" to "direct_http",
+                "STREAM_URL" to trickyUrl,
+                "WINDOW_SEC" to "5",
+                "TAIL_SEC" to "1",
+                "OUT_DIR" to outDirGc.path,
+            ),
+        )
+        assertEquals(gcOut, 0, gcCode)
+        assertTrue(gcOut, gcOut.contains("velvet_gc=1"))
     }
 }

@@ -232,8 +232,8 @@ adb -s "$TV_ADB" logcat -c
 adb -s "$TV_ADB" logcat -v time VelvetTelemetry:I DolbyModule:D PictureManager2:D DispService:I THAL_Video:I '*:S' > "$TMP_LOG" 2>/dev/null &
 LOG_PID=$!
 
-# Stream interference and GC lines via single-process native logcat -e (cleanly killable, no pipeline hang).
-adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|velvet\.tv(\.debug)?.*GC|system_server.*GC' > "$TMP_INT_LOG" 2>/dev/null &
+# Stream interference and GC lines via single-process native logcat -e (matches message body only; check-interference.sh counts GC by tag).
+adb -s "$TV_ADB" logcat -v time -e 'screencap|captureDisplay|captureLayers|no present fence|(Background|Concurrent|Alloc|Explicit).*GC' > "$TMP_INT_LOG" 2>/dev/null &
 INT_PID=$!
 
 AM_ARGS=(am start -W -n "$ACTIVITY"
