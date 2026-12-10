@@ -1153,5 +1153,133 @@ class RatingsFreshnessTest {
             countryFixPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language,
         )
         countryFixPlayer.release()
+
+        // Case 6: With MDBList reporting Japan, addon first refreshes with ambiguous country ("Japan, USA")
+        // (Inferred("ja") -> Unknown) and then withdraws its country field (Unknown -> Inferred("ja")).
+        // The first refresh must not pollute previews[titleId] with the conflict, so playback switches ja -> en -> ja.
+        val fixtureWithdraw = adapter(backgroundScope, dispatcher)
+        fixtureWithdraw.metaTransform = {
+            it.copy(
+                originalLanguage = null,
+                countryLanguage = null,
+                countryMetadataPresent = false,
+                mdbListRatings = com.velvet.core.model.MdbListRatings(
+                    countryLanguage = "ja",
+                    countryMetadataPresent = true,
+                ),
+            )
+        }
+        fixtureWithdraw.mdbListRatingsProvider = { _, _ ->
+            com.velvet.core.model.MdbListRatings(
+                countryLanguage = "ja",
+                countryMetadataPresent = true,
+            )
+        }
+        runCurrent()
+
+        val detailsBeforeWithdraw = fixtureWithdraw.real.data.titles.details(cachedTitleId)
+        assertEquals("ja", detailsBeforeWithdraw?.title?.originalLanguage)
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            fixtureWithdraw.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+
+        val withdrawBase = fixtureWithdraw.real.data
+        val withdrawData = com.velvet.feature.api.VelvetData(
+            home = withdrawBase.home,
+            watchState = withdrawBase.watchState,
+            titles = object : com.velvet.feature.api.TitleRepository by withdrawBase.titles {
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): com.velvet.feature.api.PlaybackItem =
+                    coldItem.copy(
+                        title = com.velvet.feature.api.Title(
+                            cachedTitleId,
+                            "Orbital Horizon",
+                            com.velvet.feature.api.TitleKind.Movie,
+                            originalLanguage = withdrawBase.titles.cachedOriginalLanguage(cachedTitleId),
+                            originalLanguageInferred = withdrawBase.titles.cachedOriginalLanguageState(cachedTitleId) is com.velvet.feature.api.OriginalLanguage.Inferred,
+                        ),
+                    )
+            },
+            search = withdrawBase.search,
+            playback = withdrawBase.playback,
+            sourcePicks = withdrawBase.sourcePicks,
+            trackPreferences = withdrawBase.trackPreferences,
+            trackMemory = withdrawBase.trackMemory,
+            subtitleOffsets = withdrawBase.subtitleOffsets,
+            skipSegments = withdrawBase.skipSegments,
+        )
+        val withdrawPlayer = com.velvet.feature.player.PlayerState(
+            titleId = cachedTitleId,
+            season = null,
+            episode = null,
+            initialSourceIndex = 0,
+            data = withdrawData,
+            nav = nav,
+            scope = backgroundScope,
+            deps = null,
+            engines = { _, _, loadedItem, from, _, _ ->
+                com.velvet.feature.player.PreviewEngine(
+                    durationMs = loadedItem.durationMs,
+                    startPositionMs = from.positionMs,
+                    initialTracks = dualTracks,
+                    trackPreferences = withdrawData.trackPreferences.preferences.value,
+                    titleTrackMemory = null,
+                    originalLanguage = loadedItem.title.originalLanguage,
+                    clock = { 0L },
+                )
+            },
+        )
+        runCurrent()
+        assertEquals("ja", withdrawPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+
+        // Refresh 1: addon reports ambiguous country ("Japan, USA") -> Unknown, playback switches to en.
+        fixtureWithdraw.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = null,
+                    countryMetadataPresent = true,
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            com.velvet.feature.api.OriginalLanguage.Unknown,
+            fixtureWithdraw.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+        assertEquals("en", withdrawPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language)
+
+        // Refresh 2: addon withdraws its country field -> MDBList Japan takes over again -> Inferred("ja"), audio switches back to ja.
+        fixtureWithdraw.metaUpdates.emit(
+            com.velvet.core.data.MetaUpdate(
+                accountUserId = "user-a",
+                item = com.velvet.core.model.MetaItem(
+                    id = "tt9000001",
+                    type = "movie",
+                    name = "Orbital Horizon",
+                    originalLanguage = null,
+                    countryLanguage = null,
+                    countryMetadataPresent = false,
+                ),
+                authoritativeRefresh = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            "Withdrawing addon country must restore MDBList Inferred(ja) without stale preview conflict",
+            com.velvet.feature.api.OriginalLanguage.Inferred("ja"),
+            fixtureWithdraw.real.data.titles.cachedOriginalLanguageState(cachedTitleId),
+        )
+        assertEquals(
+            "Withdrawing addon country must switch playback audio back to Japanese",
+            "ja",
+            withdrawPlayer.engine!!.tracks.audio.first { it.selected }.candidate.language,
+        )
+        withdrawPlayer.release()
     }
 }
