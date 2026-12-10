@@ -60,7 +60,9 @@ interface TitleRepository {
 
 interface SearchRepository {
     suspend fun trending(): SearchResults
-    suspend fun search(query: String): SearchResults
+
+    /** Emits results as each addon answers, best matches first. Completes once every addon answered or timed out. */
+    fun search(query: String): Flow<SearchResults>
 }
 
 enum class PlaybackMoment { Started, Paused, Resumed, Progress, Stopped, Finished }

@@ -32,6 +32,7 @@ import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 
 /**
  * One play of one video, bound to the Stremio account session that was current when
@@ -295,6 +296,10 @@ interface SearchRepository {
         query: String,
         typeFilter: String? = null,
     ): AddonFanOutResult<MetaPreview>
+
+    /** Each time a catalog answers, emits everything found so far in installed-catalog order, so a slow addon never holds back a fast one. */
+    fun observeSearch(query: String, typeFilter: String? = null): Flow<List<MetaPreview>> =
+        flow { search(query, typeFilter).items.takeIf { it.isNotEmpty() }?.let { emit(it) } }
 }
 
 interface SubtitleRepository {

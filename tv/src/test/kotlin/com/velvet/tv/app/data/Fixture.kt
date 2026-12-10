@@ -37,6 +37,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -180,6 +181,12 @@ internal class Fixture(
     /** When set, a search that has already been sent waits here for its answer. */
     var searchGate: CompletableDeferred<Unit>? = null
 
+    /** When set, every search finds exactly these, in this order. */
+    var searchAnswer: List<MetaPreview>? = null
+
+    /** When set, every search answers with these snapshots one after another, as catalogs answering at different times do. */
+    var searchSnapshots: List<List<MetaPreview>>? = null
+
     /** When true the addons cannot describe any title, so a screen falls back on what a row or a search showed. */
     var noDetails = false
 
@@ -257,10 +264,13 @@ internal class Fixture(
         }
         override val search: com.velvet.core.data.SearchRepository = object : com.velvet.core.data.SearchRepository {
             override suspend fun search(query: String, typeFilter: String?): AddonFanOutResult<MetaPreview> {
-                val answer = fake.search.search(query, typeFilter)
+                val answer = searchAnswer?.let { AddonFanOutResult(it) } ?: fake.search.search(query, typeFilter)
                 searchGate?.await()
                 return answer
             }
+
+            override fun observeSearch(query: String, typeFilter: String?): Flow<List<MetaPreview>> =
+                searchSnapshots?.asFlow() ?: super.observeSearch(query, typeFilter)
         }
         override val streams: StreamRepository = object : StreamRepository by fake.streams {
             override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {

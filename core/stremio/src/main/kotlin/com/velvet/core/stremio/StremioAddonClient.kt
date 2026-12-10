@@ -168,6 +168,48 @@ class StremioAddonClient(
         }
     }
 
+    /**
+     * Searches every catalog that supports search at once. Each time a catalog answers, emits everything
+     * found so far in the order the catalogs are installed, without duplicates, so a slow or timed-out
+     * addon never holds back the others and the final order does not depend on which answered first.
+     */
+    fun searchCatalogsIncremental(
+        addons: List<AddonDescriptor>,
+        query: String,
+        typeFilter: String? = null,
+        perAddonTimeoutMs: Long = defaultTimeoutMs,
+    ): Flow<List<MetaPreview>> = channelFlow {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@channelFlow
+        val targets = addons.flatMap { addon ->
+            addon.manifest.catalogs.filter { it.supportsSearch() && (typeFilter == null || it.type == typeFilter) }.map { addon to it }
+        }
+        val answered = arrayOfNulls<List<MetaPreview>>(targets.size)
+        val lock = kotlinx.coroutines.sync.Mutex()
+        targets.forEachIndexed { position, (addon, catalog) ->
+            launch(Dispatchers.IO) {
+                val items = try {
+                    fetchCatalog(addon, catalog.type, catalog.id, mapOf("search" to trimmed), perAddonTimeoutMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (items.isEmpty()) return@launch
+                // Under one lock so snapshots go out in the order they were built: the last one is the fullest.
+                lock.lock()
+                try {
+                    answered[position] = items
+                    val seen = LinkedHashMap<String, MetaPreview>()
+                    for (batch in answered) batch?.forEach { seen.putIfAbsent("${it.type}:${it.id}", it) }
+                    send(seen.values.toList())
+                } finally {
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
     suspend fun searchCatalogsParallel(
         addons: List<AddonDescriptor>,
         query: String,

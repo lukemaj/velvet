@@ -162,7 +162,16 @@ data class PlaybackItem(
     val previewTracks: PlayerTracks? = null,
 )
 
-data class SearchResults(val query: String, val top: List<Title>, val more: List<Title>) {
+/**
+ * [matchedNames] are the names the addons matched the query with, best first. Cards may show another name the
+ * app already knew for a title, so keyboard completions and voice scoring read these instead of the cards.
+ */
+data class SearchResults(
+    val query: String,
+    val top: List<Title>,
+    val more: List<Title>,
+    val matchedNames: List<String> = (top + more).map { it.name },
+) {
     val isEmpty: Boolean get() = top.isEmpty() && more.isEmpty()
 }
 

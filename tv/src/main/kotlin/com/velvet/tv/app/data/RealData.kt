@@ -170,6 +170,18 @@ class RealData(
     private fun seen(preview: MetaPreview, startedIn: Int): Title =
         preview.toTitle().also { commit(startedIn) { previews.putIfAbsent(it.id, preview) } }
 
+    /**
+     * A search result as the screens already know it: a preview cached earlier (from a row, an earlier search
+     * answer or a meta and ratings fetch) wins over this one, so the card shows what its Details falls back on
+     * and a search never replaces what another screen or a fetch stored.
+     */
+    private fun shown(preview: MetaPreview, startedIn: Int): Title {
+        val title = preview.toTitle()
+        return synchronized(caches) {
+            if (startedIn != epoch) title else previews.putIfAbsent(title.id, preview)?.toTitle() ?: title
+        }
+    }
+
     private fun previewFor(titleId: String): MetaPreview? =
         ContentKey.parse(titleId)?.let { k -> previews[k.titleId] ?: MetaPreview(id = k.id, type = k.type, name = "") }
 
@@ -528,11 +540,24 @@ class RealData(
             return SearchResults("", items.take(4), items.drop(4).take(16))
         }
 
-        override suspend fun search(query: String): SearchResults {
+        override fun search(query: String): Flow<SearchResults> = flow {
             val startedIn = epoch
-            val found = withContext(io) { runCatching { client.search.search(query).items }.getOrNull().orEmpty() }.map { seen(it, startedIn) }.uniqueTitles()
-            return SearchResults(query, found.take(4), found.drop(4).take(24))
-        }
+            // The addons are asked at once; library and Continue Watching join the ranking as each is read.
+            fun read(items: suspend () -> List<StremioLibraryItem>) = flow { withTimeoutOrNull(SEARCH_PRIORS_WAIT_MS) { items() }?.let { emit(it) } }
+            val priors = merge(read { client.library.observeLibrary().first() }, read { client.library.observeContinueWatching().first() })
+                .runningFold(emptySet<String>()) { known, items -> known + items.map { ContentKey.of(it.type, it.id).titleId } }
+            val snapshots = client.search.observeSearch(query).catch { }.map<List<MetaPreview>, List<MetaPreview>?> { it }.onStart { emit(null) }
+            var answered = false
+            combine(snapshots, priors) { snapshot, known -> snapshot?.let { it to known } }.filterNotNull().collect { (snapshot, known) ->
+                // Rank by the names the addons matched; show each card as the app already knows that title.
+                val onCards = snapshot.map { shown(it, startedIn) }.uniqueTitles().associateBy { it.id }
+                val ranked = rankSearch(query, snapshot.map { it.toTitle() }.uniqueTitles(), known).take(28)
+                val cards = ranked.map { onCards[it.id] ?: it }
+                answered = true
+                emit(SearchResults(query, cards.take(4), cards.drop(4), ranked.map { it.name }))
+            }
+            if (!answered) emit(SearchResults(query, emptyList(), emptyList()))
+        }.distinctUntilChanged().flowOn(io)
     }
 
     suspend fun episodeFor(titleId: String, videoId: String): EpisodeRef? =
@@ -692,6 +717,7 @@ class RealData(
         const val SETTLE_ATTEMPTS = 3; const val SETTLE_RETRY_MS = 500L; const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
+        const val SEARCH_PRIORS_WAIT_MS = 500L
         const val TYPE_CONFLICT = "This title conflicts with another one in your library"
         const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
     }

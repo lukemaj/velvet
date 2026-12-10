@@ -1,10 +1,16 @@
 # Changelog
 
-## [0.5.0] - 2026-12-10
+## [0.6.0] - 2026-12-10
 
 ### Added
 
 - Add the pause cast overlay to the player: episode cast with guest stars from TMDB when you add your own TMDB key, names from your addons otherwise, and no Cast button when there is no cast (#7)
+
+## [0.5.0] - 2026-12-10
+
+### Added
+
+- Search uses the TV's own keyboard with title suggestions, shows each addon's results as they arrive, ranks name matches and your library first, and voice search shows what it hears and picks the hypothesis that names a real title
 
 ## [0.4.16] - 2026-12-10
 

@@ -58,13 +58,15 @@ class BaselineProfileGenerator {
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)
         press(KeyEvent.KEYCODE_BACK, 2, pauseMs = 700)
 
-        // Search: type on the line keyboard, walk the results.
+        // Search: open the TV keyboard on the query field, type, put the keyboard away, walk the results.
         press(KeyEvent.KEYCODE_BACK, pauseMs = 500)
         press(KeyEvent.KEYCODE_DPAD_UP, pauseMs = 400)
         press(KeyEvent.KEYCODE_DPAD_LEFT)
         press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 800)
-        press(KeyEvent.KEYCODE_DPAD_RIGHT, 8)
-        press(KeyEvent.KEYCODE_DPAD_CENTER, 2, pauseMs = 400)
+        press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 1_000)
+        device.executeShellCommand("input text lo")
+        Thread.sleep(1_000)
+        press(KeyEvent.KEYCODE_BACK, pauseMs = 500)
         press(KeyEvent.KEYCODE_DPAD_DOWN, 2)
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)
         press(KeyEvent.KEYCODE_BACK, pauseMs = 500)

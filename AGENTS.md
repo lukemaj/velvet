@@ -39,7 +39,7 @@ Run Gradle with OpenJDK 17 and Android SDK 35 (`compileSdk = 35`, `targetSdk = 3
 | `:fake` | Synthetic catalog and generated artwork behind `:feature:api`. Invented titles only. |
 | `:baselineprofile` | Baseline Profile generator for `:tv`. |
 
-Screens draw focus from `ZoneFocus` state and `MainActivity.dispatchKeyEvent` sends every remote key to the screen on top. Do not add Compose `focusable` or `FocusRequester` navigation to a screen: two focus systems on one screen disagree about where focus is. The exception is `TextEntryScreen`, which hands the remote to a text field and the TV's own keyboard; route every typed value through it.
+Screens draw focus from `ZoneFocus` state and `MainActivity.dispatchKeyEvent` sends every remote key to the screen on top. Do not add Compose `focusable` or `FocusRequester` navigation to a screen: two focus systems on one screen disagree about where focus is. Two places hand the remote to the TV's own keyboard: `TextEntryScreen` for every typed setting or credential, and Search's query field (`KeyboardField.kt`), which stays on the Search screen so results and keyboard completions update as the viewer types. Route every other typed value through `TextEntryScreen`.
 
 Keep Media3 pinned to the exact version matching `org.jellyfin.media3:media3-ffmpeg-decoder` (currently Media3 `1.9.0` with `1.9.0+1`). Keep `android:largeHeap="false"` unless a measured benchmark justifies an experiment.
 

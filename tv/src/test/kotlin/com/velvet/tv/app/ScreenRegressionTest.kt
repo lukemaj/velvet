@@ -185,7 +185,7 @@ class ScreenRegressionTest {
                 },
                 search = object : SearchRepository {
                     override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                    override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                    override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
                 },
             )
             val nav = object : DetailsNavigator {
@@ -384,7 +384,7 @@ class ScreenRegressionTest {
             },
             search = object : SearchRepository {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
             },
         )
         val nav = object : com.velvet.feature.home.HomeNavigator {
@@ -644,7 +644,7 @@ class ScreenRegressionTest {
             },
             search = object : SearchRepository {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
             },
         )
         val nav = object : com.velvet.feature.home.HomeNavigator {
@@ -769,7 +769,7 @@ class ScreenRegressionTest {
             },
             search = object : SearchRepository {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
             },
             skipSegments = { query ->
                 loadedQueries += query
@@ -886,7 +886,7 @@ class ScreenRegressionTest {
             },
             search = object : SearchRepository {
                 override suspend fun trending() = SearchResults("", emptyList(), emptyList())
-                override suspend fun search(query: String) = SearchResults(query, emptyList(), emptyList())
+                override fun search(query: String) = kotlinx.coroutines.flow.flowOf(SearchResults(query, emptyList(), emptyList()))
             },
         )
         val nav = object : PlayerNavigator {
