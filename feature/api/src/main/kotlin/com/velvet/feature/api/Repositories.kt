@@ -149,6 +149,27 @@ fun interface SkipSegmentLoader {
     }
 }
 
+/** The viewer's last searches on this TV, newest first; Search shows them as chips while its field is empty. */
+interface RecentSearches {
+    fun recent(): List<String>
+    fun remember(query: String)
+}
+
+const val RECENT_SEARCHES = 8
+
+/** [query] first, then the earlier ones without it (ignoring case), at most [RECENT_SEARCHES]. */
+fun withRecent(recent: List<String>, query: String): List<String> {
+    val q = query.trim().replace('\n', ' ')
+    if (q.isEmpty()) return recent
+    return (listOf(q) + recent.filterNot { it.equals(q, ignoreCase = true) }).take(RECENT_SEARCHES)
+}
+
+class InMemoryRecentSearches : RecentSearches {
+    private var list = emptyList<String>()
+    @Synchronized override fun recent(): List<String> = list
+    @Synchronized override fun remember(query: String) { list = withRecent(list, query) }
+}
+
 class VelvetData(
     val home: HomeRepository,
     val watchState: WatchStateRepository,
@@ -160,4 +181,5 @@ class VelvetData(
     val trackMemory: TrackMemoryRepository = InMemoryTrackMemoryRepository(),
     val subtitleOffsets: SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
     val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
+    val recentSearches: RecentSearches = InMemoryRecentSearches(),
 )

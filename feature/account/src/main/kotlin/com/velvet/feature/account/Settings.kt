@@ -191,7 +191,7 @@ internal const val SETTINGS_MENU_SCRIM_TEST_TAG = "settings_menu_scrim"
 
 @Composable
 fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) =
-    SettingsListLayout("Settings", state.rows, state.focus, state.listState, modifier, menu = state.menu, start = RAIL_CLEAR + 16) { SideRail(Tab.Settings, state.focus) }
+    SettingsListLayout("Settings", state.rows, state.focus, state.listState, modifier, menu = state.menu, start = RAIL_CLEAR) { SideRail(Tab.Settings, state.focus) }
 
 private val REPEATED_HTTP_SCHEME = Regex("^(?:https?://)(?=https?://)", RegexOption.IGNORE_CASE)
 private val LEADING_HTTP_SCHEME = Regex("^https?://", RegexOption.IGNORE_CASE)

@@ -58,6 +58,7 @@ import com.velvet.ui.PosterCard
 import com.velvet.ui.RatingChip
 import com.velvet.ui.TitleAction
 import com.velvet.ui.TitleLogo
+import com.velvet.ui.RAIL_CLEAR
 import com.velvet.ui.SideRail
 import com.velvet.ui.VIcon
 import com.velvet.ui.VText
@@ -156,7 +157,7 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
             if (rows.isEmpty() && state.featured.isEmpty()) {
                 VText(
                     if (state.loaded) "Nothing here yet" else "Loading…", 30,
-                    Modifier.padding(start = 80.px, top = 210.px), weight = 700, color = VelvetColors.Dim,
+                    Modifier.padding(start = RAIL_CLEAR.px, top = 210.px), weight = 700, color = VelvetColors.Dim,
                 )
             }
             for (i in activeStart..activeEnd) {
@@ -194,7 +195,7 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
             }
         }
         if (!state.hasHero) {
-            VText(state.tab.label, 48, Modifier.padding(start = 80.px, top = 96.px), weight = 700, letterSpacingEm = -0.02f, maxLines = 1)
+            VText(state.tab.label, 48, Modifier.padding(start = RAIL_CLEAR.px, top = 96.px), weight = 700, letterSpacingEm = -0.02f, maxLines = 1)
         }
         SideRail(state.tab, state.focus, Modifier.testTag(HOME_RAIL_TEST_TAG))
     }
@@ -279,7 +280,7 @@ private fun Hero(state: HomeState, watchState: WatchStateRepository) {
     val focus = state.focus
     val ratingChips = state.ratingsFor(title).chips()
     val hasRatings = ratingChips.isNotEmpty()
-    Box(Modifier.padding(start = 80.px).width(900.px).height(535.px), contentAlignment = Alignment.BottomStart) {
+    Box(Modifier.padding(start = RAIL_CLEAR.px).width(900.px).height(535.px), contentAlignment = Alignment.BottomStart) {
         Column {
             Column(Modifier.graphicsLayer { alpha = textAlpha.value; compositingStrategy = CompositingStrategy.Offscreen }) {
                 TitleLogo(title, logoSize(title), Modifier.testTag(HOME_HERO_LOGO_TEST_TAG), maxLines = if (title.name.length <= 12) 1 else 2)
@@ -379,7 +380,7 @@ private fun RowSection(
             .let { if (first) it.testTag(HOME_FIRST_ROW_TEST_TAG) else it },
     ) {
         val headed = row.heading.isNotEmpty()
-        if (headed) VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+        if (headed) VText(row.heading, 30, Modifier.padding(start = RAIL_CLEAR.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
         val zone = rowZone(row.id)
         when (row) {
             is HomeRow.ContinueWatching -> CardRow(
@@ -389,6 +390,7 @@ private fun RowSection(
                 afterShift = 32,
                 initiallyOffscreen = initiallyOffscreen,
                 prewarmAhead = prewarmAhead,
+                start = RAIL_CLEAR,
             ) { item, _, focused, after -> ContinueCard(item, focused, after) }
 
             is HomeRow.Posters -> CardRow(
@@ -397,6 +399,7 @@ private fun RowSection(
                 afterShift = 16,
                 initiallyOffscreen = initiallyOffscreen,
                 prewarmAhead = prewarmAhead,
+                start = RAIL_CLEAR,
             ) { item, _, focused, after -> PosterCard(item, focused, after) }
 
             is HomeRow.Grid -> error("HomeState lays a grid out as lines")

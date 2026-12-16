@@ -182,8 +182,8 @@ internal fun HomeRow.titleAt(i: Int): Title? = when (this) {
     is HomeRow.ContinueWatching -> items.getOrNull(i)?.title; is HomeRow.Posters -> items.getOrNull(i); is HomeRow.Grid -> items.getOrNull(i)
 }
 
-/** Posters that fit across the screen: 80 px margins, 190 px posters, 28 px gaps. */
-internal const val GRID_COLUMNS = 8
+/** Posters that fit across the screen: content from the rail's clearance, 190 px posters, 28 px gaps, an 80 px end margin. */
+internal const val GRID_COLUMNS = 7
 
 /** Splits each grid into lines of [columns] posters. The first line keeps the grid's id and heading; the rest have none. */
 internal fun layoutRows(rows: List<HomeRow>, columns: Int = GRID_COLUMNS): List<HomeRow> = rows.flatMap { row ->

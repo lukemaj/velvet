@@ -66,9 +66,9 @@ if [[ -n "$ACTIVE_SOURCE" ]]; then
   fi
 fi
 
-# If TV is asleep/dozing and nothing is playing, TV is idle.
-if [[ "$WAKEFULNESS" == "mWakefulness=Asleep" || "$WAKEFULNESS" == "mWakefulness=Dozing" ]]; then
-  echo "IDLE: TV is asleep/dozing with no active media playback."
+# Asleep, dozing or on the screensaver (Dreaming), with nothing playing and no HDMI active source (both checked above): idle.
+if [[ "$WAKEFULNESS" == "mWakefulness=Asleep" || "$WAKEFULNESS" == "mWakefulness=Dozing" || "$WAKEFULNESS" == "mWakefulness=Dreaming" ]]; then
+  echo "IDLE: TV is asleep, dozing or on the screensaver with no active media playback."
   exit 0
 fi
 
