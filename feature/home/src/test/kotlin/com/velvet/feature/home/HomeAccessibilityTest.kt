@@ -204,16 +204,16 @@ class HomeAccessibilityTest {
             assertTrue("focused ActionButton gains checked=true", watchlistAfterRight.checked)
             assertEquals("focused ActionButton stays one merged node", 0, watchlistAfterRight.childCount)
 
-            // 5. Move remote Up to TopBar (enters on active tab "Home"), then Right to "Movies":
+            // 5. Back opens the side rail (on the active tab "Home"), then Down to "Movies":
             composeRule.runOnIdle {
-                state.onRemoteKey(RemoteKey.Up)
-                state.onRemoteKey(RemoteKey.Right)
+                state.onRemoteKey(RemoteKey.Back)
+                state.onRemoteKey(RemoteKey.Down)
             }
             composeRule.waitForIdle()
             val afterTabMove = dumpAccessibilityNodes(view)
             val moviesFocused = afterTabMove.single { it.contentDesc == "Movies" }
             val watchlistUnfocused = afterTabMove.single { it.contentDesc == "Add to Watchlist" }
-            assertFalse("Watchlist loses focus after moving to tabs", watchlistUnfocused.focused)
+            assertFalse("Watchlist loses focus after moving to the rail", watchlistUnfocused.focused)
             assertEquals("android.widget.Button", moviesFocused.className)
             assertTrue("Movies tab gains focused=true", moviesFocused.focused)
             assertTrue("Movies tab gains checked=true", moviesFocused.checked)

@@ -32,10 +32,10 @@ class AddonsState(account: AccountRepository, private val nav: AccountNavigator,
         private set
     val listState = LazyListState()
 
-    val focus = ZoneFocus(
+    val focus: ZoneFocus = ZoneFocus(
         listOf(
-            tabsZone(Tab.Addons, below = ROWS) { if (it != Tab.Addons) nav.openTab(it) },
-            Zone(ROWS, count = { addons.size }, columns = 1, neighbors = { if (it == RemoteKey.Up) listOf(TABS_ZONE) else emptyList() }),
+            railZone(Tab.Addons, { focus }, { ROWS }) { nav.openTab(it) },
+            Zone(ROWS, count = { addons.size }, columns = 1, neighbors = { if (it == RemoteKey.Left) listOf(TABS_ZONE) else emptyList() }),
         ),
         start = TABS_ZONE,
     )
@@ -50,15 +50,15 @@ class AddonsState(account: AccountRepository, private val nav: AccountNavigator,
         }
     }
 
-    override fun onRemoteKey(key: RemoteKey): Boolean = if (key == RemoteKey.Back) false else focus.handle(key)
+    override fun onRemoteKey(key: RemoteKey): Boolean = if (key == RemoteKey.Back) focus.backTowardsRail { false } else focus.handle(key)
 }
 
 @Composable
 fun AddonsScreen(state: AddonsState, modifier: Modifier = Modifier) = SettingsListLayout(
     title = if (state.addons.isEmpty()) "No addons on this account" else "Addons from your Stremio account",
     rows = state.addons.map { SettingRow(it.manifest.name, addonSummary(it), "") {} },
-    focus = state.focus, listState = state.listState, modifier = modifier,
-) { TopBar(Tab.Addons, state.focus) }
+    focus = state.focus, listState = state.listState, modifier = modifier, start = RAIL_CLEAR + 16,
+) { SideRail(Tab.Addons, state.focus) }
 
 class TraktConnectState(private val account: AccountRepository, private val nav: AccountNavigator, scope: CoroutineScope) : KeyTarget {
     var userCode by mutableStateOf<String?>(null)

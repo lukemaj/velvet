@@ -29,6 +29,9 @@ class ZoneFocus(zones: List<Zone>, start: String) {
         private set
     var index by mutableIntStateOf(0)
         private set
+    /** The zone focus was in before it moved to the current one. */
+    var cameFrom by mutableStateOf<String?>(null)
+        private set
     var trap: Set<String>? = null
 
     init { focus(start) }
@@ -53,6 +56,7 @@ class ZoneFocus(zones: List<Zone>, start: String) {
         val n = z.count()
         if (n <= 0) return false
         val clamped = (i ?: lastIndex[zone]?.takeIf { !z.fresh } ?: z.enter?.invoke() ?: 0).coerceIn(0, n - 1)
+        if (zone != zoneId) cameFrom = zoneId
         zoneId = zone; index = clamped; lastIndex[zone] = clamped
         z.onFocus?.invoke(clamped)
         return true

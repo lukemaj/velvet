@@ -97,22 +97,22 @@ class SearchState(
     /** The query whose results the keyboard's Search key asked to go to, until they arrive. */
     private var submitted: String? = null
 
-    val focus = ZoneFocus(
+    val focus: ZoneFocus = ZoneFocus(
         listOf(
-            tabsZone(Tab.Search, below = QUERY) { if (it != Tab.Search) nav.openTab(it) },
+            railZone(Tab.Search, { focus }, { QUERY }) { nav.openTab(it) },
             Zone(
                 QUERY, count = { fieldIndex + 1 }, enter = { fieldIndex },
-                neighbors = { when (it) { RemoteKey.Up -> listOf(TABS_ZONE); RemoteKey.Down -> listOf(TOP, MORE); else -> emptyList() } },
+                neighbors = { when (it) { RemoteKey.Down -> listOf(TOP, MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
                 onAct = { if (it < fieldIndex) listen() else openKeyboard?.invoke() },
             ),
             Zone(
                 TOP, count = { results?.top?.size ?: 0 },
-                neighbors = { when (it) { RemoteKey.Up -> listOf(QUERY); RemoteKey.Down -> listOf(MORE); else -> emptyList() } },
+                neighbors = { when (it) { RemoteKey.Up -> listOf(QUERY); RemoteKey.Down -> listOf(MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
                 onAct = { i -> results?.top?.getOrNull(i)?.let { nav.openDetails(it.id) } },
             ),
             Zone(
                 MORE, count = { results?.more?.size ?: 0 },
-                neighbors = { if (it == RemoteKey.Up) listOf(TOP, QUERY) else emptyList() },
+                neighbors = { when (it) { RemoteKey.Up -> listOf(TOP, QUERY); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
                 onAct = { i -> results?.more?.getOrNull(i)?.let { nav.openDetails(it.id) } },
             ),
         ),
@@ -212,6 +212,7 @@ class SearchState(
             when (row) {
                 is HomeRow.ContinueWatching -> row.items.map { it.title.name }
                 is HomeRow.Posters -> row.items.map { it.name }
+                is HomeRow.Grid -> row.items.map { it.name }
             }
         }
         biasLoad = scope.launch {
@@ -277,7 +278,7 @@ class SearchState(
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {
             if (listening) { cancelVoice?.invoke(); stopVoice(); return true }
-            return false
+            return focus.backTowardsRail { it == TOP || it == MORE }
         }
         return focus.handle(key)
     }

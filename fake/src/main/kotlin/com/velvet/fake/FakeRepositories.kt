@@ -31,6 +31,8 @@ class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
                 Section.Home -> {
                     add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
                     if (listed.isNotEmpty()) add(HomeRow.Posters("watchlist", "Watchlist", listed))
+                    add(HomeRow.Posters("recommended-movies", "Recommendations · Movies", movies.reversed()))
+                    add(HomeRow.Posters("recommended-series", "Recommendations · Series", FakeCatalog.newSeries.reversed()))
                     add(HomeRow.Posters("top-picks", "Top Picks for You", FakeCatalog.topPicks))
                     add(HomeRow.Posters("new-series", "New Series", FakeCatalog.newSeries))
                     add(HomeRow.Posters("thrillers", "Thrillers and Mysteries", FakeCatalog.thrillers))
@@ -46,7 +48,8 @@ class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
                 }
                 Section.Library -> {
                     add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
-                    if (listed.isNotEmpty()) add(HomeRow.Posters("watchlist", "Watchlist", listed))
+                    add(HomeRow.Grid("library:series", "Series", FakeCatalog.newSeries))
+                    add(HomeRow.Grid("library:movie", "Movies", movies))
                 }
             }
         }

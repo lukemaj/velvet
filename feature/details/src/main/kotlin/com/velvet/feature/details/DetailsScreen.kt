@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.zIndex
+import com.velvet.feature.api.CastInfo
 import com.velvet.feature.api.LogoStyle
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
@@ -24,6 +25,14 @@ internal const val DETAILS_HERO_TEST_TAG = "details_hero"
 internal const val DETAILS_RATINGS_TEST_TAG = "details_ratings"
 internal const val DETAILS_BUTTONS_TEST_TAG = "details_buttons"
 internal const val DETAILS_BOTTOM_ROW_TEST_TAG = "details_bottom_row"
+internal const val DETAILS_CAST_TEST_TAG = "details_cast"
+
+/** Where the row under the buttons starts, and how far down the cast row goes when that row is taken. */
+private const val BOTTOM_TOP = 706
+private const val MAIN_ROW_PITCH = 356
+private const val CAST_CARD_W = 150
+private const val CAST_PHOTO_H = 200
+private const val NAME_CARD_W = 300
 
 internal fun detailsLogoSize(title: Title): Float {
     val base = when {
@@ -49,8 +58,13 @@ fun DetailsScreen(state: DetailsState, watchState: WatchStateRepository, modifie
             contentScale = ContentScale.FillBounds,
             scrim = ArtScrim.Details(DETAILS_BACKDROP_HEIGHT_FRACTION),
         )
-        Hero(state, title, watchState)
-        BottomRow(state)
+        val onCast by remember(state) { derivedStateOf { state.focus.zoneId == CAST } }
+        val shift by animateFloatAsState(if (onCast && state.hasMainRow) MAIN_ROW_PITCH.toFloat() else 0f, Motion.page(), label = "page")
+        Box(Modifier.fillMaxSize().graphicsLayer { translationY = -shift.px.toPx() }) {
+            Hero(state, title, watchState)
+            BottomRow(state)
+            CastRow(state, top = BOTTOM_TOP + if (state.hasMainRow) MAIN_ROW_PITCH else 0)
+        }
         SourceSheet(state, title)
         PopupMenu(state.menu, state.focus, width = 420, Modifier.align(Alignment.BottomStart).padding(start = 80.px, bottom = 392.px))
     }
@@ -124,7 +138,7 @@ private fun Hero(state: DetailsState, title: Title, watchState: WatchStateReposi
 private fun BottomRow(state: DetailsState) {
     val details = state.details ?: return
     val focus = state.focus
-    Column(Modifier.offset(y = 706.px).testTag(DETAILS_BOTTOM_ROW_TEST_TAG)) {
+    Column(Modifier.offset(y = BOTTOM_TOP.px).testTag(DETAILS_BOTTOM_ROW_TEST_TAG)) {
         Row(Modifier.padding(start = 80.px).height(36.px).zIndex(1f), verticalAlignment = Alignment.CenterVertically) {
             if (state.isSeries) {
                 val seasonFocused by focus.focusedState(SEASON, 0)
@@ -192,6 +206,26 @@ private fun BottomRow(state: DetailsState) {
                     VText(t.name, 27, Modifier.padding(top = 4.px), weight = 700, maxLines = 1)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CastRow(state: DetailsState, top: Int) {
+    val cast = state.cast ?: return
+    val focus = state.focus
+    Column(Modifier.offset(y = top.px).testTag(DETAILS_CAST_TEST_TAG)) {
+        VText("Cast", 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+        when (cast) {
+            is CastInfo.Credited -> CardRow(
+                remember(cast) { cast.people.withIndex().toList() }, focus, CAST, state.castRowState, itemWidth = CAST_CARD_W,
+                key = { it.index }, label = { it.value.name }, modifier = Modifier.padding(top = 22.px),
+                stateDescription = { (_, p) -> listOfNotNull(p.character, "Guest star".takeIf { p.guestStar }).joinToString(", ").ifEmpty { null } },
+            ) { person, _, focused, _ -> CastCard(person.value, focused, width = CAST_CARD_W, photoHeight = CAST_PHOTO_H, roleLines = 1) }
+            is CastInfo.NamesOnly -> CardRow(
+                remember(cast) { cast.names.withIndex().toList() }, focus, CAST, state.castRowState, itemWidth = NAME_CARD_W,
+                key = { it.index }, label = { it.value }, modifier = Modifier.padding(top = 22.px), gap = 24,
+            ) { name, _, focused, _ -> CastNameCard(name.value, focused, width = NAME_CARD_W) }
         }
     }
 }

@@ -4,6 +4,7 @@ import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.core.data.episodeWatchedOrder
 import com.velvet.core.model.AddonStream
+import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.MdbListRatings
 import com.velvet.core.model.MetaItem
@@ -442,4 +443,30 @@ fun castInfo(tmdb: List<TmdbCastMember>?, metaNames: List<String>): CastInfo? {
     if (people.isNotEmpty()) return CastInfo.Credited(people)
     val names = metaNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     return if (names.isNotEmpty()) CastInfo.NamesOnly(names) else null
+}
+
+private fun CatalogRef.fromAddon(word: String) = addonId.contains(word, ignoreCase = true) || addonName.contains(word, ignoreCase = true)
+private fun CatalogRef.isTrakt(kind: String) = fromAddon("trakt") && catalogId.contains(kind, ignoreCase = true)
+
+/**
+ * The heading of an addon catalog's row in the Movies and Series sections, or null for no row.
+ * A Jellyfin addon's catalog is the viewer's own library, so it reads "Library". Trakt's watchlist and
+ * collection catalogs are hidden: the watchlist feeds the server's downloads, so its titles are already
+ * in Library, and the collection repeats it too.
+ */
+fun sectionCatalogHeading(ref: CatalogRef): String? = when {
+    ref.isTrakt("watchlist") || ref.isTrakt("collection") -> null
+    ref.fromAddon("jellyfin") || ref.name.startsWith("Jellyfin ", ignoreCase = true) -> "Library"
+    else -> ref.name
+}
+
+/** Home's addon catalogs, in order: Trakt Recommendations for movies, then for series, then the first [limit] others. */
+data class HomeCatalogs(val pinned: List<CatalogRef>, val rest: List<CatalogRef>)
+
+fun pickHomeCatalogs(refs: List<CatalogRef>, limit: Int): HomeCatalogs {
+    val shown = refs.filterNot { it.isTrakt("collection") }
+    val pinned = listOf("movie", "series").mapNotNull { type ->
+        shown.firstOrNull { it.isTrakt("recommendations") && WatchlistKey.normalizeType(it.type) == type }
+    }
+    return HomeCatalogs(pinned, (shown - pinned.toSet()).take(limit))
 }

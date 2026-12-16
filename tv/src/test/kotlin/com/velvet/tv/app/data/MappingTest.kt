@@ -954,4 +954,38 @@ class MappingTest {
             resolveLanguageFrom(meta = null, preview = null),
         )
     }
+
+    private fun catalog(addonId: String, addonName: String, type: String, id: String, name: String) =
+        com.velvet.core.model.CatalogRef(addonId, addonName, "https://addon.example/manifest.json", type, id, name)
+
+    private val traktMovieWatchlist = catalog("org.trakt.example", "Trakt Integration", "movie", "watchlist", "Trakt Watchlist")
+    private val traktSeriesCollection = catalog("org.trakt.example", "Trakt Integration", "series", "collection", "Trakt Collection")
+    private val traktMovieRecs = catalog("org.trakt.example", "Trakt Integration", "movie", "recommendations", "Trakt Recommendations")
+    private val traktSeriesRecs = catalog("org.trakt.example", "Trakt Integration", "series", "recommendations", "Trakt Recommendations")
+    private val traktHistory = catalog("org.trakt.example", "Trakt Integration", "movie", "history", "Trakt History")
+
+    @Test
+    fun sectionsCallAJellyfinCatalogLibraryAndHideTraktsWatchlistAndCollection() {
+        assertEquals("Library", sectionCatalogHeading(catalog("community.example-jellyfin.1", "Server bridge", "movie", "jfmovies", "Jellyfin Movies")))
+        assertEquals("Library", sectionCatalogHeading(catalog("some.bridge", "Jellyfin Bridge", "series", "shows", "Home shows")))
+        assertEquals("Library", sectionCatalogHeading(catalog("some.bridge", "Bridge", "series", "jfshows", "Jellyfin Shows")))
+        assertNull(sectionCatalogHeading(traktMovieWatchlist))
+        assertNull(sectionCatalogHeading(traktSeriesCollection))
+        assertEquals("Trakt History", sectionCatalogHeading(traktHistory))
+        // Only Trakt's watchlist goes: another addon's catalog of that name keeps its row.
+        assertEquals("Watchlist", sectionCatalogHeading(catalog("other.addon", "Other", "movie", "watchlist", "Watchlist")))
+        assertEquals("Popular", sectionCatalogHeading(catalog("com.linvo.cinemeta", "Cinemeta", "movie", "top", "Popular")))
+    }
+
+    @Test
+    fun homePutsTraktRecommendationsForMoviesThenSeriesFirstPastTheCapAndNeverTheCollection() {
+        val others = (1..12).map { catalog("catalogs.example", "Catalogs", "movie", "c$it", "Catalog $it") }
+        val refs = others.take(5) + traktSeriesCollection + traktHistory + others.drop(5) + traktSeriesRecs + traktMovieRecs
+        val picked = pickHomeCatalogs(refs, limit = 10)
+        assertEquals(listOf(traktMovieRecs, traktSeriesRecs), picked.pinned)
+        assertEquals(others.take(5) + traktHistory + others.drop(5).take(4), picked.rest)
+        assertFalse(traktSeriesCollection in picked.pinned + picked.rest)
+        // Without the recommendation catalogs nothing is pinned and the cap is unchanged.
+        assertEquals(HomeCatalogs(emptyList(), others.take(10)), pickHomeCatalogs(others, limit = 10))
+    }
 }

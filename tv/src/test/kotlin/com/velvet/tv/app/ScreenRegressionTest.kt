@@ -401,6 +401,8 @@ class ScreenRegressionTest {
 
                 // Refresh artwork URL for the exact same featured title ID.
                 featuredFlow.value = listOf(Title("movie:same", "Same Film", TitleKind.Movie, year = "2026", backdrop = artB))
+                // The write happens outside composition: deliver it, rather than rely on some other screen effect to.
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                 compose.mainClock.advanceTimeBy(500L)
                 compose.waitForIdle()
                 compose.waitUntil(3_000L) { artB in requestedUrls }

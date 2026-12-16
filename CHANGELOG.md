@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.0] - 2026-12-16
+
+### Added
+
+- Side navigation rail with Back to row start then rail, a Cast row on Details, Library as wrapping Series and Movies grids, clearer Movies/Series catalog rows, and Home pins Trakt Recommendations after Watchlist (#53)
+
 ## [0.6.2] - 2026-12-10
 
 ### Changed

@@ -26,8 +26,8 @@ fun SearchScreen(state: SearchState, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize()) {
         Results(state)
         Box(Modifier.fillMaxWidth().height((RESULTS_TOP - 30).px).drawBehind { drawRect(Color.Black) })
-        TopBar(Tab.Search, state.focus)
         Query(state)
+        SideRail(Tab.Search, state.focus)
     }
 }
 
@@ -79,7 +79,7 @@ private fun Mic(focused: Boolean, listening: Boolean, modifier: Modifier = Modif
 private fun Results(state: SearchState) {
     val results = state.results ?: return
     val focus = state.focus
-    val onMore by remember(focus) { derivedStateOf { focus.zoneId == MORE } }
+    val onMore by remember(focus) { derivedStateOf { focus.contentZone == MORE } }
     val slide by animateFloatAsState(if (onMore) 418f else 0f, Motion.page(), label = "rows")
     val topAlpha by animateFloatAsState(if (onMore) 0f else 1f, Motion.fade(), label = "top")
     Box(Modifier.fillMaxSize().graphicsLayer { translationY = -slide.px.toPx() }) {

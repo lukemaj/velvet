@@ -45,7 +45,7 @@ import org.robolectric.annotation.Config
 
 /**
  * 1080p Robolectric Compose render tests verifying that showing all five rating chips on the Home
- * hero never pushes [TitleLogo] into [TopBar] or pushes hero buttons into the first row, for both
+ * hero never pushes [TitleLogo] off the top of the screen or pushes hero buttons into the first row, for both
  * short titles (128f wordmark / logo) and long multi-line titles.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -71,7 +71,7 @@ class HomeScreenRenderTest {
             "Line three should be clamped so the hero never overflows."
 
     @Test
-    fun shortTitleWithRatingsStaysBelowTopBarAndAboveFirstRowAt1080p() {
+    fun shortTitleWithRatingsStaysOnScreenAndAboveFirstRowAt1080p() {
         val shortImageTitle = Title(
             id = "movie:short-img",
             name = "Dune",
@@ -90,7 +90,7 @@ class HomeScreenRenderTest {
     }
 
     @Test
-    fun shortTextFallbackTitleWithRatingsStaysBelowTopBarAt1080p() {
+    fun shortTextFallbackTitleWithRatingsStaysOnScreenAt1080p() {
         val shortTextTitle = Title(
             id = "movie:short-text",
             name = "The Matrix",
@@ -108,7 +108,7 @@ class HomeScreenRenderTest {
     }
 
     @Test
-    fun longTwoLineTitleWithRatingsStaysBelowTopBarAndAboveFirstRowAt1080p() {
+    fun longTwoLineTitleWithRatingsStaysOnScreenAndAboveFirstRowAt1080p() {
         val longTitle = Title(
             id = "movie:long-text",
             name = "The Lord of the Rings:\nThe Fellowship of the Ring",
@@ -126,7 +126,7 @@ class HomeScreenRenderTest {
     }
 
     @Test
-    fun seventeenCharTwoLineCondensedTitleWithRatingsStaysBelowTopBarAt1080p() {
+    fun seventeenCharTwoLineCondensedTitleWithRatingsStaysOnScreenAt1080p() {
         val seventeenCharCondensed = Title(
             id = "movie:medium-17",
             name = "Blade Runner\n2049",
@@ -144,7 +144,7 @@ class HomeScreenRenderTest {
     }
 
     @Test
-    fun twentySixCharTwoLineCondensedTitleWithRatingsStaysBelowTopBarAt1080p() {
+    fun twentySixCharTwoLineCondensedTitleWithRatingsStaysOnScreenAt1080p() {
         val twentySixCharCondensed = Title(
             id = "movie:medium-26",
             name = "The Fellowship\nof the Ring",
@@ -212,14 +212,13 @@ class HomeScreenRenderTest {
                 composeRule.onNodeWithText(chip).assertIsDisplayed()
             }
 
-            val topBar = composeRule.onNodeWithTag(HOME_TOP_BAR_TEST_TAG).getBoundsInRoot()
             val logo = composeRule.onNodeWithTag(HOME_HERO_LOGO_TEST_TAG).getBoundsInRoot()
             val buttons = composeRule.onNodeWithTag(HOME_HERO_BUTTONS_TEST_TAG).getBoundsInRoot()
             val firstRow = composeRule.onNodeWithTag(HOME_FIRST_ROW_TEST_TAG).getBoundsInRoot()
 
             assertTrue(
-                "$label: TitleLogo top (${logo.top}) must stay below TopBar bottom (${topBar.bottom})",
-                logo.top >= topBar.bottom,
+                "$label: TitleLogo top (${logo.top}) must stay on screen",
+                logo.top >= 0.px,
             )
             assertTrue(
                 "$label: Hero buttons bottom (${buttons.bottom}) must stay above first row top (${firstRow.top})",

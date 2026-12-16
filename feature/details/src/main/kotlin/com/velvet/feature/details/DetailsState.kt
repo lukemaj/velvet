@@ -20,6 +20,7 @@ internal const val BUTTONS = "btns"
 internal const val SEASON = "season"
 internal const val EPISODES = "eps"
 internal const val SHEET = "sheet"
+internal const val CAST = "cast"
 
 class DetailsState(
     private val titleId: String,
@@ -47,8 +48,14 @@ class DetailsState(
         private set
     var watch by mutableStateOf(TitleWatch())
         private set
+    /** Who is in the title, from metadata; null when there is nobody to show. */
+    var cast by mutableStateOf<CastInfo?>(null)
+        private set
 
     val rowState = CardRowState()
+    val castRowState = CardRowState()
+    /** The episodes row, or More Like This; the cast row goes under it when there is one. */
+    val hasMainRow: Boolean get() = isSeries || details?.related?.isNotEmpty() == true
     val sheetState = LazyListState()
     val isSeries: Boolean get() = details?.title?.kind == TitleKind.Series
     val resumes: Boolean get() = watch.progress != null
@@ -60,7 +67,7 @@ class DetailsState(
             menu.zone,
             Zone(
                 BUTTONS, count = { if (details == null) 0 else 4 },
-                neighbors = { if (it == RemoteKey.Down) listOf(SEASON, EPISODES) else emptyList() },
+                neighbors = { if (it == RemoteKey.Down) listOf(SEASON, EPISODES, CAST) else emptyList() },
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
@@ -84,12 +91,13 @@ class DetailsState(
             Zone(
                 EPISODES, count = { rowCount },
                 enter = { episodeInProgress()?.let { n -> episodes.indexOfFirst { it.number == n } }?.coerceAtLeast(0) ?: 0 },
-                neighbors = { if (it == RemoteKey.Up) listOf(SEASON, BUTTONS) else emptyList() },
+                neighbors = { when (it) { RemoteKey.Up -> listOf(SEASON, BUTTONS); RemoteKey.Down -> listOf(CAST); else -> emptyList() } },
                 onAct = { i ->
                     if (isSeries) episodes.getOrNull(i)?.let { nav.play(titleId, it.season, it.number, null) }
                     else details?.related?.getOrNull(i)?.let { nav.openDetails(it.id) }
                 },
             ),
+            Zone(CAST, count = { cast?.size ?: 0 }, neighbors = { if (it == RemoteKey.Up) listOf(EPISODES, SEASON, BUTTONS) else emptyList() }),
             Zone(SHEET, count = { if (sheetOpen) sources.size else 0 }, columns = 1, onAct = { i ->
                 sourceIndex = i; pickedHere = true
                 sources.getOrNull(i)?.let { data.sourcePicks.remember(titleId, it.pick) }
@@ -193,6 +201,10 @@ class DetailsState(
                     live != null -> applyOriginalLanguageState(live)
                     fetchedLang != null -> applyOriginalLanguageState(OriginalLanguage.Explicit(fetchedLang))
                 }
+            }
+            scope.launch {
+                cast = try { data.titles.cast(titleId, null, null) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+                    ?.takeIf { it.size > 0 }
             }
             scope.launch {
                 data.titles.observeOriginalLanguage(titleId).collect(::applyOriginalLanguageState)
