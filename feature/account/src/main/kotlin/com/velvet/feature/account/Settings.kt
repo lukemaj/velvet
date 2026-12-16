@@ -71,8 +71,8 @@ class SettingsState(
     val focus: ZoneFocus = ZoneFocus(
         listOf(
             menu.zone,
-            tabsZone(Tab.Settings, below = ROWS) { if (it != Tab.Settings) nav.openTab(it) },
-            Zone(ROWS, count = { rows.size }, columns = 1, neighbors = { if (it == RemoteKey.Up) listOf(TABS_ZONE) else emptyList() }, onAct = { rows.getOrNull(it)?.run?.invoke() }),
+            railZone(Tab.Settings, { focus }, { ROWS }) { nav.openTab(it) },
+            Zone(ROWS, count = { rows.size }, columns = 1, neighbors = { if (it == RemoteKey.Left) listOf(TABS_ZONE) else emptyList() }, onAct = { rows.getOrNull(it)?.run?.invoke() }),
         ),
         start = ROWS,
     )
@@ -174,7 +174,7 @@ class SettingsState(
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {
-            if (!menu.isOpen) return false
+            if (!menu.isOpen) return focus.backTowardsRail { false }
             menu.close(); return true
         }
         return focus.handle(key)
@@ -191,7 +191,7 @@ internal const val SETTINGS_MENU_SCRIM_TEST_TAG = "settings_menu_scrim"
 
 @Composable
 fun SettingsScreen(state: SettingsState, modifier: Modifier = Modifier) =
-    SettingsListLayout("Settings", state.rows, state.focus, state.listState, modifier, menu = state.menu) { TopBar(Tab.Settings, state.focus) }
+    SettingsListLayout("Settings", state.rows, state.focus, state.listState, modifier, menu = state.menu, start = RAIL_CLEAR + 16) { SideRail(Tab.Settings, state.focus) }
 
 private val REPEATED_HTTP_SCHEME = Regex("^(?:https?://)(?=https?://)", RegexOption.IGNORE_CASE)
 private val LEADING_HTTP_SCHEME = Regex("^https?://", RegexOption.IGNORE_CASE)

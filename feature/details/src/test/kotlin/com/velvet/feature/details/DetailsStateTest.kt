@@ -60,6 +60,7 @@ class DetailsStateTest {
     private var asyncRatings: (suspend (String) -> com.velvet.feature.api.TitleRatings?) = { null }
     private var detailsGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     private var cachedResume: Pair<Int, Int>? = null
+    private var castOf: (String) -> com.velvet.feature.api.CastInfo? = { null }
 
     private val data = VelvetData(
         home = object : HomeRepository {
@@ -92,6 +93,7 @@ class DetailsStateTest {
             override fun watch(titleId: String): Flow<TitleWatch> = held
             override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
             override suspend fun ratings(titleId: String): com.velvet.feature.api.TitleRatings? = asyncRatings(titleId)
+            override suspend fun cast(titleId: String, season: Int?, episode: Int?) = castOf(titleId)
         },
         search = object : SearchRepository {
             override suspend fun trending() = SearchResults("", emptyList(), emptyList())
@@ -508,5 +510,36 @@ class DetailsStateTest {
         runCurrent()
         assertEquals("refresh replacing explicit ja with Unknown clears Details language", null, state.details?.title?.originalLanguage)
         assertEquals(0, state.sourceIndex)
+    }
+
+    @Test
+    fun theCastRowSitsUnderTheButtonsOrUnderTheEpisodesAndOnlyWhenThereIsCast() = runTest {
+        castOf = { com.velvet.feature.api.CastInfo.NamesOnly(listOf("Ada Vale", "Rui Sato")) }
+        val movie = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(2, (movie.cast as com.velvet.feature.api.CastInfo.NamesOnly).names.size)
+        movie.onRemoteKey(RemoteKey.Down)
+        assertEquals("a film with nothing else below the buttons goes straight to its cast", CAST, movie.focus.zoneId)
+        movie.onRemoteKey(RemoteKey.Right)
+        assertEquals(1, movie.focus.index)
+        movie.onRemoteKey(RemoteKey.Up)
+        assertEquals(BUTTONS, movie.focus.zoneId)
+
+        val show = DetailsState(series.id, data, Plays(), backgroundScope)
+        runCurrent()
+        show.onRemoteKey(RemoteKey.Down)
+        show.onRemoteKey(RemoteKey.Down)
+        assertEquals(EPISODES, show.focus.zoneId)
+        show.onRemoteKey(RemoteKey.Down)
+        assertEquals("a series has its cast under the episodes", CAST, show.focus.zoneId)
+        show.onRemoteKey(RemoteKey.Up)
+        assertEquals(EPISODES, show.focus.zoneId)
+
+        castOf = { null }
+        val none = DetailsState(film.id, data, Plays(), backgroundScope)
+        runCurrent()
+        assertEquals(null, none.cast)
+        none.onRemoteKey(RemoteKey.Down)
+        assertEquals("no cast, no row to go down to", BUTTONS, none.focus.zoneId)
     }
 }

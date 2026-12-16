@@ -713,7 +713,7 @@ class AccountSessionTest {
         runCurrent()
 
         val withRows = shown.filter { it.isNotEmpty() }
-        assertTrue("Library has Continue Watching, the watchlist and the library rows", withRows.last().size >= 3)
+        assertTrue("Library has Continue Watching and the Series and Movies grids", withRows.last().size >= 3)
         // The screen puts focus on the first row of the first rows it is given. Rows arriving
         // one at a time would leave focus on whichever came first, with the others above it.
         assertEquals("the first rows shown are all of them, top row first", withRows.last(), withRows.first())
@@ -1061,10 +1061,10 @@ class AccountSessionTest {
         assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(shown.id, true))
         runCurrent()
         assertTrue(shown.id in watch.watchlist.value)
-        // ...and a library row that carries the addon's word is in the library's Series row.
+        // ...and a library row that carries the addon's word is in the library's Series grid.
         f.library.alsoInLibrary.value = listOf(StremioLibraryItem(id = "tt7700001", name = "Fixture Show", type = "show", mtimeEpochMs = 9L))
         runCurrent()
-        assertTrue(library.last().filterIsInstance<HomeRow.Posters>().single { it.id == "library:series" }.items.any { it.id == shown.id })
+        assertTrue(library.last().filterIsInstance<HomeRow.Grid>().single { it.id == "library:series" }.items.any { it.id == shown.id })
 
         // So the button, which adds when the id is not on the list, now removes.
         assertEquals(WriteOutcome.Saved, watch.setOnWatchlist(shown.id, shown.id !in watch.watchlist.value))

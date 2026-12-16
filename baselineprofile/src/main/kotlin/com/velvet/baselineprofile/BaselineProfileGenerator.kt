@@ -39,14 +39,16 @@ class BaselineProfileGenerator {
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 6)
         press(KeyEvent.KEYCODE_DPAD_UP, 3)
 
-        // Details: source sheet, season menu, episodes.
+        // Details: source sheet, season menu, episodes, cast.
         press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 800)
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
         press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 500)
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 500)
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 2)
+        // Down to More Like This and on to the cast, then back up to walk More Like This.
         press(KeyEvent.KEYCODE_DPAD_DOWN, 2)
+        press(KeyEvent.KEYCODE_DPAD_UP)
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)
 
         // Player: HUD, a menu, seek.
@@ -58,10 +60,10 @@ class BaselineProfileGenerator {
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)
         press(KeyEvent.KEYCODE_BACK, 2, pauseMs = 700)
 
-        // Search: open the TV keyboard on the query field, type, put the keyboard away, walk the results.
-        press(KeyEvent.KEYCODE_BACK, pauseMs = 500)
+        // Search through the side rail: Back to the row's start, Back opens the rail, Up to Search.
+        // Then open the TV keyboard on the query field, type, put the keyboard away, walk the results.
+        press(KeyEvent.KEYCODE_BACK, 2, pauseMs = 500)
         press(KeyEvent.KEYCODE_DPAD_UP, pauseMs = 400)
-        press(KeyEvent.KEYCODE_DPAD_LEFT)
         press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 800)
         press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 1_000)
         device.executeShellCommand("input text lo")
@@ -70,5 +72,13 @@ class BaselineProfileGenerator {
         press(KeyEvent.KEYCODE_DPAD_DOWN, 2)
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)
         press(KeyEvent.KEYCODE_BACK, pauseMs = 500)
+
+        // Library: Back opens the rail (focus is at the row's start), Down to Library, then down a grid column.
+        press(KeyEvent.KEYCODE_BACK, pauseMs = 400)
+        press(KeyEvent.KEYCODE_DPAD_DOWN, 4, pauseMs = 300)
+        press(KeyEvent.KEYCODE_DPAD_CENTER, pauseMs = 1_000)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)
+        press(KeyEvent.KEYCODE_DPAD_DOWN, 4)
+        press(KeyEvent.KEYCODE_DPAD_UP, 4)
     }
 }

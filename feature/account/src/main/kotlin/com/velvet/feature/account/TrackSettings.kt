@@ -272,11 +272,12 @@ internal fun SettingsListLayout(
     topPadding: Int = 190,
     titleSize: Int = 30,
     menuTopPadding: Int = 240,
+    start: Int = 60,
     overlay: @Composable () -> Unit = {},
 ) {
     Box(modifier.fillMaxSize().drawBehind { drawRect(Color.Black) }) {
         Column(
-            Modifier.padding(start = (60 - SETTINGS_LIST_HORIZONTAL_PADDING_PX).px, top = topPadding.px)
+            Modifier.padding(start = (start - SETTINGS_LIST_HORIZONTAL_PADDING_PX).px, top = topPadding.px)
                 .width((SETTINGS_LIST_ROW_WIDTH_PX + SETTINGS_LIST_HORIZONTAL_PADDING_PX * 2).px),
         ) {
             VText(

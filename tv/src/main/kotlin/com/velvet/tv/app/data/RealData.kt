@@ -265,9 +265,10 @@ class RealData(
         "movie" -> "Movies"; "series" -> "Series"; else -> type.replaceFirstChar { it.uppercase() }
     }
 
-    private fun catalogRows(limit: Int, withType: Boolean, startedIn: Int, pick: (CatalogRef) -> Boolean): Flow<List<HomeRow.Posters>> =
+    /** [select] picks and orders the account's catalogs that get a row; [heading] names each row. */
+    private fun catalogRows(startedIn: Int, select: (List<CatalogRef>) -> List<CatalogRef>, heading: (CatalogRef) -> String): Flow<List<HomeRow.Posters>> =
         client.catalogs.observeHomeCatalogs()
-            .map { refs -> refs.filter { it.catalogId !in FEED_CATALOGS && pick(it) }.take(limit) }
+            .map { refs -> select(refs.filter { it.catalogId !in FEED_CATALOGS }) }
             .distinctUntilChanged()
             .flatMapLatest { refs ->
                 channelFlow {
@@ -299,7 +300,7 @@ class RealData(
                                 if (items.isNotEmpty()) {
                                     val row = HomeRow.Posters(
                                         "${ref.addonId}|${ref.type}|${ref.catalogId}",
-                                        if (withType) "${ref.name} · ${typeLabel(ref.type)}" else ref.name,
+                                        heading(ref),
                                         items.map { seen(it, startedIn) }.uniqueTitles().take(ROW_ITEMS),
                                     )
                                     synchronized(slots) { slots[i] = row }
@@ -365,10 +366,11 @@ class RealData(
         }
     }
 
-    private fun libraryRow(type: String, heading: String): Flow<HomeRow?> = owned(null) { startedIn ->
+    /** Every library title of one type, newest first, as a grid so the whole library is in view. */
+    private fun libraryGrid(type: String, heading: String): Flow<HomeRow?> = owned(null) { startedIn ->
         client.library.observeLibrary().map { items ->
-            items.filter { it.isInLibrary && WatchlistKey.normalizeType(it.type) == type }.sortedByDescending { it.mtimeEpochMs }.take(ROW_ITEMS)
-                .takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Posters("library:$type", heading, list.map { seen(it.toPreview(), startedIn) }.uniqueTitles()) }
+            items.filter { it.isInLibrary && WatchlistKey.normalizeType(it.type) == type }.sortedByDescending { it.mtimeEpochMs }
+                .takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Grid("library:$type", heading, list.map { seen(it.toPreview(), startedIn) }.uniqueTitles()) }
         }
     }
 
@@ -382,25 +384,41 @@ class RealData(
     }
 
     private fun sectionCatalogs(type: String): Flow<List<HomeRow>> =
-        owned<List<HomeRow>>(emptyList()) { s -> catalogRows(12, false, s) { WatchlistKey.normalizeType(it.type) == type } }
+        owned<List<HomeRow>>(emptyList()) { s ->
+            catalogRows(s, { refs -> refs.filter { WatchlistKey.normalizeType(it.type) == type && sectionCatalogHeading(it) != null }.take(12) }) { ref ->
+                sectionCatalogHeading(ref) ?: ref.name
+            }
+        }
 
-    private val sessionCatalogs: Flow<Pair<Int, List<HomeRow.Posters>>> =
+    /** Home's catalog rows: the pinned Trakt Recommendations rows, and the rest (see [pickHomeCatalogs]). */
+    private val sessionCatalogs: Flow<Pair<Int, Pair<List<HomeRow.Posters>, List<HomeRow.Posters>>>> =
         session.filterNotNull().flatMapLatest { cur ->
-            val rows = if (!cur.signedIn) flowOf(emptyList()) else catalogRows(10, true, cur.number) { true }
-            rows.onStart { emit(emptyList()) }.map { cur.number to it }
+            val none = emptyList<HomeRow.Posters>() to emptyList<HomeRow.Posters>()
+            val rows = if (!cur.signedIn) flowOf(none) else {
+                val heading = { ref: CatalogRef -> "${ref.name} · ${typeLabel(ref.type)}" }
+                combine(
+                    catalogRows(cur.number, { pickHomeCatalogs(it, HOME_CATALOGS).pinned }, heading),
+                    catalogRows(cur.number, { pickHomeCatalogs(it, HOME_CATALOGS).rest }, heading),
+                ) { pinned, rest -> pinned to rest }
+            }
+            rows.onStart { emit(none) }.map { cur.number to it }
         }.shareIn(scope, SharingStarted.WhileSubscribed(5_000L, 0L), replay = 1)
 
+    private val pinnedHomeCatalogs: Flow<List<HomeRow.Posters>> =
+        sessionCatalogs.map { (number, rows) -> if (number == epoch) rows.first else emptyList() }
     private val homeCatalogs: Flow<List<HomeRow.Posters>> =
-        sessionCatalogs.map { (number, rows) -> if (number == epoch) rows else emptyList() }
+        sessionCatalogs.map { (number, rows) -> if (number == epoch) rows.second else emptyList() }
 
     private val home = object : HomeRepository {
         override val featured: Flow<List<Title>> = homeCatalogs.map { it.firstOrNull()?.items?.take(6).orEmpty() }.distinctUntilChanged()
         override fun rows(section: Section): Flow<List<HomeRow>> = when (section) {
-            Section.Home -> combine(continueRow, watchlistRow, personalListRows, homeCatalogs) { cw, wl, lists, catalogs -> listOfNotNull(cw, wl) + lists + catalogs }
+            Section.Home -> combine(continueRow, watchlistRow, pinnedHomeCatalogs, personalListRows, homeCatalogs) { cw, wl, pinned, lists, catalogs ->
+                listOfNotNull(cw, wl) + pinned + lists + catalogs
+            }
             Section.Movies -> sectionCatalogs("movie")
             Section.Series -> sectionCatalogs("series")
-            Section.Library -> combine(continueRow, watchlistRow, libraryRow("movie", "Movies"), libraryRow("series", "Series"), personalListRows) { cw, wl, m, s, lists ->
-                listOfNotNull(cw, wl, m, s) + lists
+            Section.Library -> combine(continueRow, libraryGrid("series", "Series"), libraryGrid("movie", "Movies"), personalListRows) { cw, s, m, lists ->
+                listOfNotNull(cw, s, m) + lists
             }
         }.flowOn(io)
     }
@@ -881,7 +899,7 @@ class RealData(
     }
 
     private companion object {
-        const val ROW_ITEMS = 40; val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
+        const val ROW_ITEMS = 40; const val HOME_CATALOGS = 10; val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
         const val WATCH_NEXT_ITEMS = 10; const val LIBRARY_WRITE_MS = 30_000L
         const val SUBTITLES_WAIT_MS = 4_000L; const val TRENDING_WAIT_MS = 8_000L
         const val CATALOG_COALESCE_MS = 40L; const val NO_ACCOUNT = "none"

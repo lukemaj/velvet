@@ -58,7 +58,7 @@ import com.velvet.ui.PosterCard
 import com.velvet.ui.RatingChip
 import com.velvet.ui.TitleAction
 import com.velvet.ui.TitleLogo
-import com.velvet.ui.TopBar
+import com.velvet.ui.SideRail
 import com.velvet.ui.VIcon
 import com.velvet.ui.VText
 import com.velvet.ui.VelvetColors
@@ -69,7 +69,7 @@ import com.velvet.ui.focusedState
 import com.velvet.ui.px
 import com.velvet.ui.zoneItem
 
-internal const val HOME_TOP_BAR_TEST_TAG = "home_top_bar"
+internal const val HOME_RAIL_TEST_TAG = "home_rail"
 internal const val HOME_HERO_LOGO_TEST_TAG = "home_hero_logo"
 internal const val HOME_HERO_RATINGS_TEST_TAG = "home_hero_ratings"
 internal const val HOME_HERO_BUTTONS_TEST_TAG = "home_hero_buttons"
@@ -193,7 +193,10 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
                 }
             }
         }
-        TopBar(state.tab, state.focus, Modifier.testTag(HOME_TOP_BAR_TEST_TAG))
+        if (!state.hasHero) {
+            VText(state.tab.label, 48, Modifier.padding(start = 80.px, top = 96.px), weight = 700, letterSpacingEm = -0.02f, maxLines = 1)
+        }
+        SideRail(state.tab, state.focus, Modifier.testTag(HOME_RAIL_TEST_TAG))
     }
 }
 
@@ -375,7 +378,8 @@ private fun RowSection(
             .a11yHidden(a11yHidden)
             .let { if (first) it.testTag(HOME_FIRST_ROW_TEST_TAG) else it },
     ) {
-        VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
+        val headed = row.heading.isNotEmpty()
+        if (headed) VText(row.heading, 30, Modifier.padding(start = 80.px).height(36.px).zIndex(1f), weight = 700, letterSpacingEm = -0.01f, maxLines = 1)
         val zone = rowZone(row.id)
         when (row) {
             is HomeRow.ContinueWatching -> CardRow(
@@ -389,11 +393,13 @@ private fun RowSection(
 
             is HomeRow.Posters -> CardRow(
                 row.items, state.focus, zone, state.rowState(row.id), itemWidth = 190, key = { it.id }, label = { it.name },
-                modifier = Modifier.padding(top = 22.px),
+                modifier = Modifier.padding(top = if (headed) 22.px else 0.px),
                 afterShift = 16,
                 initiallyOffscreen = initiallyOffscreen,
                 prewarmAhead = prewarmAhead,
             ) { item, _, focused, after -> PosterCard(item, focused, after) }
+
+            is HomeRow.Grid -> error("HomeState lays a grid out as lines")
         }
     }
 }

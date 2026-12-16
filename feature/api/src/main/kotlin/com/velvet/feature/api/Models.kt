@@ -108,6 +108,9 @@ sealed interface HomeRow {
 
     data class ContinueWatching(override val id: String, override val heading: String, val items: List<ContinueItem>) : HomeRow
     data class Posters(override val id: String, override val heading: String, val items: List<Title>) : HomeRow
+
+    /** Posters that wrap onto as many lines as they need, so the whole set is in view at a glance. */
+    data class Grid(override val id: String, override val heading: String, val items: List<Title>) : HomeRow
 }
 
 data class Episode(
