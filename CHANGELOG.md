@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.1] - 2026-12-16
+
+### Changed
+
+- Expanded side rail dims the page behind it with a dark left-edge scrim, so its names and the content under them stay readable (#53)
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

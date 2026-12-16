@@ -51,6 +51,9 @@ private const val RAIL_ITEM = 56
 /** Where content on a screen with the rail starts, clear of the rail's icons. */
 const val RAIL_CLEAR = 80
 
+/** How far the expanded rail's scrim reaches across the page. */
+private const val OPEN_SCRIM = 1400
+
 /** A rail on the left edge: icons at rest, a dark panel with names while it has focus. */
 @Composable
 fun SideRail(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
@@ -58,14 +61,24 @@ fun SideRail(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
     val openness by animateFloatAsState(if (open) 1f else 0f, Motion.focus(), label = "rail")
     Box(
         modifier
-            .fillMaxHeight()
-            .width(720.px)
+            .fillMaxSize()
             .drawBehind {
                 val p = openness
-                val rest = Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.55f), 0.1f to Color.Transparent)
-                val wide = Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.96f * p), 0.5f to Color.Black.copy(alpha = 0.85f * p), 1f to Color.Transparent)
-                if (p < 0.99f) drawRect(rest, alpha = 1f - p)
-                if (p > 0.01f) drawRect(wide)
+                if (p < 0.99f) {
+                    val rest = Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.55f), 1f to Color.Transparent, endX = RAIL_CLEAR.px.toPx())
+                    drawRect(rest, alpha = 1f - p)
+                }
+                if (p > 0.01f) {
+                    // Expanded: a dark scrim from the left edge, opaque behind the names, so the page under them dims.
+                    val open = Brush.horizontalGradient(
+                        0f to Color.Black.copy(alpha = 0.97f),
+                        0.35f to Color.Black.copy(alpha = 0.93f),
+                        0.65f to Color.Black.copy(alpha = 0.6f),
+                        1f to Color.Transparent,
+                        endX = OPEN_SCRIM.px.toPx(),
+                    )
+                    drawRect(open, alpha = p)
+                }
             },
     ) {
         Column(
