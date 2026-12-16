@@ -23,6 +23,10 @@ interface SearchNavigator {
 }
 
 internal const val QUERY = "query"
+internal const val CHIPS = "chips"
+/** The query zone: the field, then the mic to its right when voice search is available. */
+internal const val FIELD_INDEX = 0
+internal const val MIC_INDEX = 1
 internal const val TOP = "top"
 internal const val MORE = "more"
 private const val SEARCH_DEBOUNCE_MS = 250L
@@ -78,6 +82,18 @@ class SearchState(
         get() = results?.takeIf { query.isNotBlank() && it.query == query }
             ?.let { r -> r.matchedNames.distinct().take(SUGGESTION_COUNT) }.orEmpty()
 
+    /** The viewer's recent searches on this TV, newest first. */
+    var recents by mutableStateOf(data.recentSearches.recent())
+        private set
+
+    /**
+     * The chips under the field: recent searches while it is empty, title suggestions while typing. While a new
+     * search is still on its way the titles of the one before stay, so the chips do not blink at every letter.
+     */
+    val chips: List<String>
+        get() = if (query.isBlank()) recents
+        else results?.takeIf { it.query.isNotBlank() }?.matchedNames?.distinct()?.filterNot { it.equals(query, ignoreCase = true) }?.take(SUGGESTION_COUNT).orEmpty()
+
     var startVoice: ((bias: List<String>, events: VoiceEvents) -> Unit)? = null
     /** The next voice route after the recognizer broke; null when there is none. */
     var retryVoice: ((events: VoiceEvents) -> Unit)? = null
@@ -86,7 +102,6 @@ class SearchState(
     var openKeyboard: (() -> Unit)? = null
     var closeKeyboard: (() -> Unit)? = null
 
-    val fieldIndex: Int get() = if (micAvailable) 1 else 0
     val topState = CardRowState()
     val moreState = CardRowState()
     private var searchJob: Job? = null
@@ -101,19 +116,24 @@ class SearchState(
         listOf(
             railZone(Tab.Search, { focus }, { QUERY }) { nav.openTab(it) },
             Zone(
-                QUERY, count = { fieldIndex + 1 }, enter = { fieldIndex },
-                neighbors = { when (it) { RemoteKey.Down -> listOf(TOP, MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
-                onAct = { if (it < fieldIndex) listen() else openKeyboard?.invoke() },
+                QUERY, count = { if (micAvailable) 2 else 1 }, enter = { FIELD_INDEX },
+                neighbors = { when (it) { RemoteKey.Down -> listOf(CHIPS, TOP, MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
+                onAct = { if (it == MIC_INDEX) listen() else openKeyboard?.invoke() },
+            ),
+            Zone(
+                CHIPS, count = { chips.size }, fresh = true,
+                neighbors = { when (it) { RemoteKey.Up -> listOf(QUERY); RemoteKey.Down -> listOf(TOP, MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
+                onAct = { i -> chips.getOrNull(i)?.let(::pick) },
             ),
             Zone(
                 TOP, count = { results?.top?.size ?: 0 },
-                neighbors = { when (it) { RemoteKey.Up -> listOf(QUERY); RemoteKey.Down -> listOf(MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
-                onAct = { i -> results?.top?.getOrNull(i)?.let { nav.openDetails(it.id) } },
+                neighbors = { when (it) { RemoteKey.Up -> listOf(CHIPS, QUERY); RemoteKey.Down -> listOf(MORE); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
+                onAct = { i -> results?.top?.getOrNull(i)?.let { open(it.id) } },
             ),
             Zone(
                 MORE, count = { results?.more?.size ?: 0 },
-                neighbors = { when (it) { RemoteKey.Up -> listOf(TOP, QUERY); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
-                onAct = { i -> results?.more?.getOrNull(i)?.let { nav.openDetails(it.id) } },
+                neighbors = { when (it) { RemoteKey.Up -> listOf(TOP, CHIPS, QUERY); RemoteKey.Left -> listOf(TABS_ZONE); else -> emptyList() } },
+                onAct = { i -> results?.more?.getOrNull(i)?.let { open(it.id) } },
             ),
         ),
         start = QUERY,
@@ -124,16 +144,34 @@ class SearchState(
     fun micAvailability(available: Boolean) {
         if (available) loadBias()
         if (available == micAvailable) return
-        val onQuery = focus.zoneId == QUERY
-        val shift = if (available) 1 else -1
-        val index = focus.selected(QUERY)
         micAvailable = available
-        if (focus.hasVisited(QUERY)) {
-            val target = (index + shift).coerceAtLeast(0)
-            if (onQuery) focus.focus(QUERY, target) else {
-                val z = focus.zoneId; val i = focus.index; focus.focus(QUERY, target); focus.focus(z, i)
+        if (!available && focus.selected(QUERY) == MIC_INDEX) {
+            if (focus.zoneId == QUERY) focus.focus(QUERY, FIELD_INDEX) else {
+                val z = focus.zoneId; val i = focus.index; focus.focus(QUERY, FIELD_INDEX); focus.focus(z, i)
             }
         }
+    }
+
+    /** A chip: run that search, put the keyboard away and go to its results. */
+    fun pick(text: String) {
+        if (listening) { cancelVoice?.invoke(); stopVoice() }
+        pickJob?.cancel()
+        closeKeyboard?.invoke()
+        remember(text)
+        updateQuery(text)
+        val r = results
+        if (r != null && r.query == query && !r.isEmpty) { submitted = null; focusFirstResult(r) } else submitted = query
+    }
+
+    private fun open(titleId: String) {
+        remember(query)
+        nav.openDetails(titleId)
+    }
+
+    private fun remember(text: String) {
+        if (text.isBlank()) return
+        data.recentSearches.remember(text.trim())
+        recents = data.recentSearches.recent()
     }
 
     /** Text the TV keyboard typed into the query field, or a completion it picked. */
@@ -148,6 +186,7 @@ class SearchState(
     /** The keyboard's Search key: put the keyboard away and go to the results. */
     fun keyboardSearch() {
         closeKeyboard?.invoke()
+        remember(query)
         val r = results
         if (r != null && r.query == query && !r.isEmpty) { submitted = null; focusFirstResult(r) } else submitted = query
     }
@@ -173,6 +212,12 @@ class SearchState(
     }
 
     private suspend fun show(found: SearchResults, first: Boolean) {
+        showResults(found, first)
+        // The chips under the field went away (a picked chip's search found no titles to suggest): back to the field.
+        if (focus.zoneId == CHIPS && chips.isEmpty()) focus.focus(QUERY)
+    }
+
+    private suspend fun showResults(found: SearchResults, first: Boolean) {
         val keep = if (first) null else focusedTitle()
         results = found
         if (submitted != null && submitted == found.query && !found.isEmpty) {

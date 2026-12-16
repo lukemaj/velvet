@@ -47,6 +47,7 @@ class AppGraph(context: Context) {
         DefaultVelvetDataClient.create(context, defaultTraktClientId = BuildConfig.TRAKT_CLIENT_ID, mdbListApiKey = BuildConfig.MDBLIST_API_KEY)
     }
     private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
+    private val recentSearches = StoredRecentSearches(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val watchNext = WatchNextPublisher(context)
     private val trackPreferencesStorage by lazy { TrackPreferencesStorage(context) }
     val trackPreferences: TrackPreferencesRepository by lazy {
@@ -73,6 +74,7 @@ class AppGraph(context: Context) {
                     client.titleTrackMemoryStore, client.subtitleOffsetStore,
                     trackMemoryWipe = { trackMemory.wipe() },
                     subtitleOffsetWipe = { subtitleOffsets.wipe() },
+                    recentSearches = recentSearches,
                 )
             },
             owner = StoredAccountOwner(context),
@@ -80,6 +82,7 @@ class AppGraph(context: Context) {
             trackMemory = trackMemory,
             subtitleOffsets = subtitleOffsets,
             skipSegments = skipSegments,
+            recentSearches = recentSearches,
         ).also { real -> scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } } }
     }
 }
@@ -93,6 +96,7 @@ suspend fun wipeLocalData(
     subtitleOffsets: SubtitleOffsetStore? = null,
     trackMemoryWipe: (suspend () -> Unit)? = null,
     subtitleOffsetWipe: (suspend () -> Unit)? = null,
+    recentSearches: StoredRecentSearches? = null,
 ): Boolean {
     suspend fun wipeOptional(custom: (suspend () -> Unit)?, fallback: (suspend () -> Unit)?): Boolean = when {
         custom != null -> runCatching { custom() }.isSuccess
@@ -104,7 +108,8 @@ suspend fun wipeLocalData(
     val cardsGone = watchNext.clear()
     val memoryGone = wipeOptional(trackMemoryWipe, trackMemory?.let { { it.clear() } })
     val offsetsGone = wipeOptional(subtitleOffsetWipe, subtitleOffsets?.let { { it.clear() } })
-    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone
+    val searchesGone = recentSearches?.clear() ?: true
+    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone && searchesGone
 }
 
 /** Serializes session-bound reads/writes against [wipe], dropping stale ops after sign-out or switch. */
@@ -250,6 +255,33 @@ class StoredSourcePicks(context: Context, private val open: () -> Boolean, priva
     }
 
     fun clear(): Boolean = prefs.edit().clear().commit()
+}
+
+/** Recent searches in app-private storage while the account's local stores are open; until then only for this session. */
+class StoredRecentSearches(context: Context, private val open: () -> Boolean, private val session: () -> Int) : RecentSearches {
+    private val prefs = context.getSharedPreferences("recent_searches", Context.MODE_PRIVATE)
+    private var temporary = emptyList<String>()
+    private var temporaryIsOf = Int.MIN_VALUE
+
+    private fun unsaved(): List<String> {
+        val now = session()
+        if (now != temporaryIsOf) { temporary = emptyList(); temporaryIsOf = now }
+        return temporary
+    }
+
+    @Synchronized
+    override fun recent(): List<String> =
+        if (open()) prefs.getString(KEY, null)?.split('\n')?.filter { it.isNotBlank() }.orEmpty() else unsaved()
+
+    @Synchronized
+    override fun remember(query: String) {
+        val next = withRecent(recent(), query)
+        if (open()) prefs.edit().putString(KEY, next.joinToString("\n")).apply() else { unsaved(); temporary = next }
+    }
+
+    fun clear(): Boolean = prefs.edit().clear().commit()
+
+    private companion object { const val KEY = "queries" }
 }
 
 fun encodePick(pick: SourcePick): String = "${pick.exact.orEmpty()}\t${pick.group}"

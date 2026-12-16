@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.0] - 2026-12-16
+
+### Added
+
+- Side rail in Velvet's round button style with clear space before content; Search laid out above the TV keyboard with in-app title suggestions and recent searches (#57)
+
 ## [0.7.1] - 2026-12-16
 
 ### Changed

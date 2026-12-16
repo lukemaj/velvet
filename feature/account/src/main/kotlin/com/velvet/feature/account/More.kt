@@ -57,7 +57,7 @@ class AddonsState(account: AccountRepository, private val nav: AccountNavigator,
 fun AddonsScreen(state: AddonsState, modifier: Modifier = Modifier) = SettingsListLayout(
     title = if (state.addons.isEmpty()) "No addons on this account" else "Addons from your Stremio account",
     rows = state.addons.map { SettingRow(it.manifest.name, addonSummary(it), "") {} },
-    focus = state.focus, listState = state.listState, modifier = modifier, start = RAIL_CLEAR + 16,
+    focus = state.focus, listState = state.listState, modifier = modifier, start = RAIL_CLEAR,
 ) { SideRail(Tab.Addons, state.focus) }
 
 class TraktConnectState(private val account: AccountRepository, private val nav: AccountNavigator, scope: CoroutineScope) : KeyTarget {

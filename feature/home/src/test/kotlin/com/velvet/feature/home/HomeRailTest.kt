@@ -66,12 +66,12 @@ class HomeRailTest {
     private fun HomeState.press(vararg keys: RemoteKey) = keys.forEach { onRemoteKey(it) }
 
     @Test
-    fun aGridWrapsIntoLinesOfEightAndOnlyItsFirstLineHasAHeading() = runTest {
+    fun aGridWrapsIntoLinesOfSevenAndOnlyItsFirstLineHasAHeading() = runTest {
         val state = state(backgroundScope)
         runCurrent()
         assertEquals(listOf("continue", "library:series", "library:series#1", "library:movie"), state.rows.map { it.id })
         assertEquals(listOf("Continue Watching", "Series", "", "Movies"), state.rows.map { it.heading })
-        assertEquals(listOf(4, 8, 2, 3), state.rows.map { it.size })
+        assertEquals(listOf(4, 7, 3, 3), state.rows.map { it.size })
     }
 
     @Test
@@ -87,7 +87,7 @@ class HomeRailTest {
         state.press(RemoteKey.Up, RemoteKey.Up, RemoteKey.Right, RemoteKey.Right, RemoteKey.Right, RemoteKey.Right, RemoteKey.Right)
         assertEquals(rowZone("library:series") to 6, state.at())
         state.press(RemoteKey.Down)
-        assertEquals("a short line takes its last poster", rowZone("library:series#1") to 1, state.at())
+        assertEquals("a short line takes its last poster", rowZone("library:series#1") to 2, state.at())
     }
 
     @Test

@@ -107,7 +107,7 @@ class SearchVoiceTest {
         return state to rec
     }
 
-    private fun SearchState.pressMic() { focus.focus(QUERY, 0); onRemoteKey(RemoteKey.Enter) }
+    private fun SearchState.pressMic() { focus.focus(QUERY, MIC_INDEX); onRemoteKey(RemoteKey.Enter) }
 
     @Test
     fun listeningShowsOnlyOnceTheMicrophoneIsReady() = runTest {
@@ -230,7 +230,7 @@ class SearchVoiceTest {
         runCurrent()
         state.typed("x")
         advanceTimeBy(400L); runCurrent()
-        state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Right)
+        state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Right) // past the suggestion chips
         assertEquals(TOP to 1, state.focus.zoneId to state.focus.index)
         advanceTimeBy(10_000L); runCurrent()
         assertEquals(listOf("X", "A x", "B x"), state.results!!.top.map { it.name })

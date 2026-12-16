@@ -88,16 +88,16 @@ class CardRowState(initialIndex: Int = 0) {
     }
 }
 
-private fun visibleRowRange(offsetPx: Float, pitch: Int, count: Int): IntRange {
+private fun visibleRowRange(offsetPx: Float, pitch: Int, count: Int, pad: Int): IntRange {
     if (count <= 0) return IntRange.EMPTY
-    val first = floor((offsetPx - ROW_CONTENT_PAD).coerceAtLeast(0f) / pitch).toInt().coerceIn(0, count - 1)
-    val last = ceil((offsetPx + ROW_VIEWPORT_WIDTH - ROW_CONTENT_PAD) / pitch).toInt().coerceIn(first, count - 1)
+    val first = floor((offsetPx - pad).coerceAtLeast(0f) / pitch).toInt().coerceIn(0, count - 1)
+    val last = ceil((offsetPx + ROW_VIEWPORT_WIDTH - pad) / pitch).toInt().coerceIn(first, count - 1)
     return first..last
 }
 
-private fun bufferedRowRange(offsetPx: Float, pitch: Int, count: Int, ahead: Int = ROW_BUFFER_AHEAD): IntRange {
+private fun bufferedRowRange(offsetPx: Float, pitch: Int, count: Int, pad: Int, ahead: Int = ROW_BUFFER_AHEAD): IntRange {
     if (count <= 0) return IntRange.EMPTY
-    val vis = visibleRowRange(offsetPx, pitch, count)
+    val vis = visibleRowRange(offsetPx, pitch, count, pad)
     return (vis.first - ROW_BUFFER_BEHIND).coerceAtLeast(0)..(vis.last + ahead).coerceAtMost(count - 1)
 }
 
@@ -116,13 +116,14 @@ fun <T> CardRow(
     afterShift: Int = 0,
     initiallyOffscreen: Boolean = false,
     prewarmAhead: Int = ROW_BUFFER_AHEAD,
+    start: Int = ROW_CONTENT_PAD,
     card: @Composable (item: T, index: Int, focused: Boolean, after: Boolean) -> Unit,
 ) {
     val pitch = itemWidth + gap
-    val contentWidth = if (items.isEmpty()) 0 else ROW_CONTENT_PAD * 2 + items.size * pitch - gap
+    val contentWidth = if (items.isEmpty()) 0 else start + ROW_CONTENT_PAD + items.size * pitch - gap
     val maxScroll = (contentWidth - ROW_VIEWPORT_WIDTH).coerceAtLeast(0).toFloat()
 
-    LaunchedEffect(focus, zone, state, items.size, pitch, maxScroll) {
+    LaunchedEffect(focus, zone, state, items.size, pitch, maxScroll, start) {
         if (items.isEmpty()) {
             state.windowStart = 0
             state.windowEnd = -1
@@ -142,7 +143,7 @@ fun <T> CardRow(
                 state.targetScrollX = target
                 state.settledScrollX = target
                 state.settledIndex = selected
-                val vis = visibleRowRange(target, pitch, items.size)
+                val vis = visibleRowRange(target, pitch, items.size, start)
                 if (initiallyOffscreen) {
                     state.windowStart = vis.first
                     state.windowEnd = vis.first - 1
@@ -155,8 +156,8 @@ fun <T> CardRow(
                 // Keep only the current slide path plus bounded margins mounted so sustained key
                 // repeat slides the window and disposes off-screen cards instead of growing it;
                 // snap on long jumps (e.g. resuming episode 500 of 510).
-                val visTarget = visibleRowRange(target, pitch, items.size)
-                val visCurrent = visibleRowRange(state.scrollX.value, pitch, items.size)
+                val visTarget = visibleRowRange(target, pitch, items.size, start)
+                val visCurrent = visibleRowRange(state.scrollX.value, pitch, items.size, start)
                 val needStart = minOf(visCurrent.first, visTarget.first)
                 val needEnd = maxOf(visCurrent.last, visTarget.last)
                 val longJump = state.windowEnd < state.windowStart ||
@@ -185,9 +186,9 @@ fun <T> CardRow(
             }
             // Trickle buffer expansion and far-off disposal 1 card per idle frame with hysteresis
             // so normal stepped/burst moves inside the mounted window never trigger layout/a11y churn.
-            val vis = visibleRowRange(target, pitch, items.size)
+            val vis = visibleRowRange(target, pitch, items.size, start)
             val ahead = if (!state.prewarmed) prewarmAhead else ROW_BUFFER_AHEAD
-            val want = bufferedRowRange(target, pitch, items.size, ahead)
+            val want = bufferedRowRange(target, pitch, items.size, start, ahead)
             val finalStart = when {
                 state.windowStart > vis.first - ROW_EXPAND_MARGIN -> want.first
                 state.windowStart < (want.first - ROW_SHRINK_MARGIN).coerceAtLeast(0) -> want.first
@@ -221,31 +222,31 @@ fun <T> CardRow(
         val sel = Snapshot.withoutReadObservation { focus.selected(zone) }.coerceIn(0, items.lastIndex)
         (sel * pitch).toFloat().coerceIn(0f, maxScroll)
     }
-    val initialVis = remember(items.size, pitch, initialOffset) { visibleRowRange(initialOffset, pitch, items.size) }
-    val start: Int
-    val end: Int
+    val initialVis = remember(items.size, pitch, initialOffset, start) { visibleRowRange(initialOffset, pitch, items.size, start) }
+    val first: Int
+    val last: Int
     if (state.initialized) {
         if (state.windowEnd < state.windowStart) {
             Box(modifier.fillMaxWidth())
             return
         }
-        start = state.windowStart.coerceIn(0, items.lastIndex)
-        end = state.windowEnd.coerceIn(start, items.lastIndex)
+        first = state.windowStart.coerceIn(0, items.lastIndex)
+        last = state.windowEnd.coerceIn(first, items.lastIndex)
     } else if (initiallyOffscreen) {
         Box(modifier.fillMaxWidth())
         return
     } else {
-        start = initialVis.first
-        end = initialVis.last
+        first = initialVis.first
+        last = initialVis.last
     }
 
     val density = LocalDensity.current
-    val padPx = with(density) { ROW_CONTENT_PAD.px.roundToPx() }
+    val padPx = with(density) { start.px.roundToPx() }
     val pitchPx = with(density) { pitch.px.roundToPx() }
 
     Layout(
         content = {
-            for (index in start..end) {
+            for (index in first..last) {
                 val item = items[index]
                 key(key(item)) {
                     CardRowItem(
@@ -254,7 +255,7 @@ fun <T> CardRow(
                         focus = focus,
                         zone = zone,
                         state = state,
-                        itemX = ROW_CONTENT_PAD + index * pitch,
+                        itemX = start + index * pitch,
                         itemWidth = itemWidth,
                         pitch = pitch,
                         label = label(item),
@@ -282,10 +283,10 @@ fun <T> CardRow(
             placeables.add(p)
             if (p.height > maxH) maxH = p.height
         }
-        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else (padPx * 2 + items.size * pitchPx)
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else (padPx + with(density) { ROW_CONTENT_PAD.px.roundToPx() } + items.size * pitchPx)
         layout(width, maxH) {
             for (i in placeables.indices) {
-                placeables[i].place(padPx + (start + i) * pitchPx, 0)
+                placeables[i].place(padPx + (first + i) * pitchPx, 0)
             }
         }
     }

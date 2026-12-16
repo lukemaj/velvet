@@ -11,7 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.CornerRadius
 
 enum class Tab(val label: String, val icon: VIcon) {
     Search("Search", VIcon.Search), Home("Home", VIcon.Home), Movies("Movies", VIcon.Movies), Series("Series", VIcon.Series),
@@ -45,16 +45,21 @@ fun ZoneFocus.backTowardsRail(isRow: (String) -> Boolean): Boolean {
     return focus(TABS_ZONE)
 }
 
-private const val RAIL_ICON = 30
-private const val RAIL_ITEM = 56
+/** The rail's items match the round icon buttons on the hero and Details ([CircleButton]). */
+private const val RAIL_ITEM = 76
+private const val RAIL_ICON = 34
 
-/** Where content on a screen with the rail starts, clear of the rail's icons. */
-const val RAIL_CLEAR = 80
+/** The collapsed rail's column; its buttons sit in the middle of it. */
+const val RAIL_WIDTH = 170
+private const val RAIL_INSET = (RAIL_WIDTH - RAIL_ITEM) / 2
+
+/** Where content on a screen with the rail starts, with clear space after the rail's column. */
+const val RAIL_CLEAR = 240
 
 /** How far the expanded rail's scrim reaches across the page. */
 private const val OPEN_SCRIM = 1400
 
-/** A rail on the left edge: icons at rest, a dark panel with names while it has focus. */
+/** A rail on the left edge: round icon buttons at rest, a dark panel with names while it has focus. */
 @Composable
 fun SideRail(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
     val open by remember(focus) { derivedStateOf { focus.zoneId == TABS_ZONE } }
@@ -65,7 +70,13 @@ fun SideRail(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
             .drawBehind {
                 val p = openness
                 if (p < 0.99f) {
-                    val rest = Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.55f), 1f to Color.Transparent, endX = RAIL_CLEAR.px.toPx())
+                    // At rest: the rail's column stays dark, so cards scrolled under it do not compete with its buttons.
+                    val rest = Brush.horizontalGradient(
+                        0f to Color.Black.copy(alpha = 0.7f),
+                        RAIL_WIDTH.toFloat() / RAIL_CLEAR to Color.Black.copy(alpha = 0.5f),
+                        1f to Color.Transparent,
+                        endX = RAIL_CLEAR.px.toPx(),
+                    )
                     drawRect(rest, alpha = 1f - p)
                 }
                 if (p > 0.01f) {
@@ -82,24 +93,29 @@ fun SideRail(active: Tab, focus: ZoneFocus, modifier: Modifier = Modifier) {
             },
     ) {
         Column(
-            Modifier.align(Alignment.CenterStart).padding(start = 16.px),
-            verticalArrangement = Arrangement.spacedBy(10.px),
+            Modifier.align(Alignment.CenterStart).padding(start = RAIL_INSET.px),
+            verticalArrangement = Arrangement.spacedBy(14.px),
         ) {
             Tab.entries.forEachIndexed { i, tab ->
                 val focused by focus.focusedState(TABS_ZONE, i)
                 val current = tab == active
-                GlassButton(
-                    focused,
-                    Modifier
-                        .graphicsLayer { alpha = if (current || openness > 0.5f) 1f else 0.6f }
-                        .zoneItem(focus, TABS_ZONE, i, tab.label, if (current) "Selected" else null),
-                    height = RAIL_ITEM, scale = 1.05f, edged = false,
-                    rest = if (current && open) VelvetColors.white(0.16f) else Color.Transparent,
-                    padding = PaddingValues(start = ((RAIL_ITEM - RAIL_ICON) / 2).px, end = if (open) 30.px else ((RAIL_ITEM - RAIL_ICON) / 2).px),
-                    gap = 20,
-                ) { ink ->
-                    VelvetIcon(tab.icon, RAIL_ICON, stroke = 2f, tint = ink)
-                    if (open) VText(tab.label, 28, Modifier.widthIn(min = 180.px), weight = 600, color = ink, maxLines = 1)
+                Box(contentAlignment = Alignment.CenterStart) {
+                    // The current tab: a short white bar left of its button.
+                    if (current) Spacer(
+                        Modifier.offset(x = (-22).px).size(6.px, 30.px)
+                            .drawBehind { drawRoundRect(Color.White, cornerRadius = CornerRadius(size.width / 2f)) },
+                    )
+                    GlassButton(
+                        focused,
+                        Modifier.zoneItem(focus, TABS_ZONE, i, tab.label, if (current) "Selected" else null),
+                        height = RAIL_ITEM, scale = 1.08f,
+                        rest = if (current) VelvetColors.white(0.2f) else VelvetColors.Glass,
+                        padding = PaddingValues(start = ((RAIL_ITEM - RAIL_ICON) / 2).px, end = if (open) 34.px else ((RAIL_ITEM - RAIL_ICON) / 2).px),
+                        gap = 20,
+                    ) { ink ->
+                        VelvetIcon(tab.icon, RAIL_ICON, stroke = 2f, tint = ink)
+                        if (open) VText(tab.label, 28, Modifier.widthIn(min = 180.px), weight = 600, color = ink, maxLines = 1)
+                    }
                 }
             }
         }

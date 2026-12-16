@@ -31,6 +31,7 @@ class RealData(
     private val subtitleOffsets: SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
     private val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
     private val catalogCoalesceMs: Long = CATALOG_COALESCE_MS,
+    private val recentSearches: RecentSearches = InMemoryRecentSearches(),
 ) {
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
@@ -794,7 +795,7 @@ class RealData(
         if (r.moment == PlaybackMoment.Paused || ending) watchNextDue.tryEmit(queued.epoch)
     }
 
-    val data = VelvetData(home, watchState, titles, search, reporter, sourcePicks, trackPreferences, trackMemory, subtitleOffsets, skipSegments)
+    val data = VelvetData(home, watchState, titles, search, reporter, sourcePicks, trackPreferences, trackMemory, subtitleOffsets, skipSegments, recentSearches)
 
     init {
         scope.launch(io) {
