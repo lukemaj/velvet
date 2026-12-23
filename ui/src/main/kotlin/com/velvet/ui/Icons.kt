@@ -44,6 +44,7 @@ enum class VIcon(vararg val parts: IconPart) {
     Home(IconPart("M4 10.5L12 4l8 6.5V20h-5.5v-5.5h-5V20H4z")),
     Movies(IconPart("M4 6h16v12H4zM4 9.5h16M4 14.5h16M8 6v3.5M12 6v3.5M16 6v3.5M8 14.5V18M12 14.5V18M16 14.5V18")),
     Series(IconPart("M3.5 7h17v11h-17zM8 3.5l4 3.5 4-3.5M8 21h8")),
+    Lists(IconPart("M3 5h1M8 5h13M3 12h1M8 12h13M3 19h1M8 19h13")),
     Library(IconPart("M5 4v16M9.5 4v16M14 4.5l4.5 15.2")),
     Addons(IconPart("M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z")),
     Skip(IconPart("M5 5v14l9-7z", filled = true), IconPart("M5 5v14l9-7z"), IconPart("M17.5 5v14", strokeWidth = 2.6f)),

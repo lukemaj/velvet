@@ -354,8 +354,10 @@ class RealData(
         }
     }
 
-    private val personalListRows: Flow<List<HomeRow>> = owned(emptyList()) { startedIn ->
-        client.watchlist.observeHomePersonalLists().flatMapLatest { lists ->
+    private val homePersonalListRows = personalListRows { client.watchlist.observeHomePersonalLists() }
+
+    private fun personalListRows(observe: () -> Flow<List<PersonalList>>): Flow<List<HomeRow>> = owned(emptyList()) { startedIn ->
+        observe().flatMapLatest { lists ->
             if (lists.isEmpty()) flowOf(emptyList())
             else combine(lists.map { list ->
                 client.watchlist.observePersonalListItems(list.id).map { items ->
@@ -413,12 +415,13 @@ class RealData(
     private val home = object : HomeRepository {
         override val featured: Flow<List<Title>> = homeCatalogs.map { it.firstOrNull()?.items?.take(6).orEmpty() }.distinctUntilChanged()
         override fun rows(section: Section): Flow<List<HomeRow>> = when (section) {
-            Section.Home -> combine(continueRow, watchlistRow, pinnedHomeCatalogs, personalListRows, homeCatalogs) { cw, wl, pinned, lists, catalogs ->
+            Section.Home -> combine(continueRow, watchlistRow, pinnedHomeCatalogs, homePersonalListRows, homeCatalogs) { cw, wl, pinned, lists, catalogs ->
                 listOfNotNull(cw, wl) + pinned + lists + catalogs
             }
             Section.Movies -> sectionCatalogs("movie")
             Section.Series -> sectionCatalogs("series")
-            Section.Library -> combine(continueRow, libraryGrid("series", "Series"), libraryGrid("movie", "Movies"), personalListRows) { cw, s, m, lists ->
+            Section.Lists -> personalListRows { client.watchlist.observePersonalLists() }
+            Section.Library -> combine(continueRow, libraryGrid("series", "Series"), libraryGrid("movie", "Movies"), homePersonalListRows) { cw, s, m, lists ->
                 listOfNotNull(cw, s, m) + lists
             }
         }.flowOn(io)

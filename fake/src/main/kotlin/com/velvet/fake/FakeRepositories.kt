@@ -46,6 +46,10 @@ class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
                     add(HomeRow.Posters("series", "Popular Series", FakeCatalog.newSeries))
                     add(HomeRow.Posters("series-drama", "Drama", FakeCatalog.newSeries.filter { "Drama" in it.genres }))
                 }
+                Section.Lists -> {
+                    add(HomeRow.Posters("list:weekend", "Weekend Picks", FakeCatalog.topPicks))
+                    add(HomeRow.Posters("list:mysteries", "Mystery Night", FakeCatalog.thrillers))
+                }
                 Section.Library -> {
                     add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
                     add(HomeRow.Grid("library:series", "Series", FakeCatalog.newSeries))

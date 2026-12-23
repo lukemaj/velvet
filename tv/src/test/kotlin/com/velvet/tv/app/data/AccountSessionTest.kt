@@ -564,6 +564,29 @@ class AccountSessionTest {
     }
 
     @Test
+    fun unpinningAListRemovesItFromHomeButKeepsItsPostersOnLists() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val f = Fixture(backgroundScope, dispatcher)
+        val home = mutableListOf<List<HomeRow>>()
+        val lists = mutableListOf<List<HomeRow>>()
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Home).collect { home += it } }
+        backgroundScope.launch(dispatcher) { f.real.data.home.rows(Section.Lists).collect { lists += it } }
+        runCurrent()
+        val pinned = home.last().single { it.id == "list:list_4k_ref" } as HomeRow.Posters
+        assertEquals("4K Reference Cinema", pinned.heading)
+        assertEquals(2, pinned.items.size)
+
+        f.real.traktLists.setPersonalListEnabledOnHome("list_4k_ref", false)
+        runCurrent()
+        assertTrue(home.last().none { it.id == pinned.id })
+        assertEquals(listOf(pinned), lists.last())
+
+        f.real.signOut()
+        runCurrent()
+        assertTrue(lists.last().isEmpty())
+    }
+
+    @Test
     fun theTraktListsScreenIsHandedNothingWhileNobodyIsLetIn() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val f = Fixture(backgroundScope, dispatcher)

@@ -163,6 +163,7 @@ class AppNavigator(
             Tab.Movies -> push { HomeState(data, this, it, Section.Movies) }
             Tab.Series -> push { HomeState(data, this, it, Section.Series) }
             Tab.Library -> push { HomeState(data, this, it, Section.Library) }
+            Tab.Lists -> push { HomeState(data, this, it, Section.Lists) }
             Tab.Addons -> push { AddonsState(accountRepo!!, this, it) }
             Tab.Settings -> push { SettingsState(accountRepo, this, it, data.trackPreferences) }
         }

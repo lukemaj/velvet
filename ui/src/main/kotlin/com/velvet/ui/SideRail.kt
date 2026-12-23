@@ -15,7 +15,7 @@ import androidx.compose.ui.geometry.CornerRadius
 
 enum class Tab(val label: String, val icon: VIcon) {
     Search("Search", VIcon.Search), Home("Home", VIcon.Home), Movies("Movies", VIcon.Movies), Series("Series", VIcon.Series),
-    Library("Library", VIcon.Library), Addons("Addons", VIcon.Addons), Settings("Settings", VIcon.Settings),
+    Library("Library", VIcon.Library), Lists("Lists", VIcon.Lists), Addons("Addons", VIcon.Addons), Settings("Settings", VIcon.Settings),
 }
 
 /** The side rail's zone. Every browsing screen has one; Left from the start of a row and Back reach it. */
