@@ -42,6 +42,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.velvet.feature.api.HomeRow
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
@@ -209,6 +212,12 @@ private fun HeroLayer(
     backdropOffscreen: Boolean,
     a11yHidden: () -> Boolean,
 ) {
+    if (!scrolled) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(state, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { state.rotateFeatured() }
+        }
+    }
     val heroAlpha = animateFloatAsState(if (scrolled) 0f else 1f, Motion.fade(), label = "hero")
     Box(Modifier.a11yHidden(a11yHidden)) {
         // Keep Backdrop opaque (BlendMode.Src) while on-screen; skip drawing once settled above y=0.

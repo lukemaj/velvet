@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.0] - 2026-12-23
+
+### Added
+
+- The side rail wraps between Search and Settings. Left from Play opens the rail, and Home rotates featured titles every eight seconds (#60)
+
 ## [0.8.0] - 2026-12-16
 
 ### Added

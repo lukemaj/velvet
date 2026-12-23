@@ -31,6 +31,13 @@ val ZoneFocus.contentZone: String get() = if (zoneId == TABS_ZONE) cameFrom ?: z
 fun railZone(active: Tab, focus: () -> ZoneFocus, fallback: () -> String?, onPick: (Tab) -> Unit) = Zone(
     id = TABS_ZONE, count = { Tab.entries.size }, columns = 1, fresh = true, enter = { active.ordinal },
     neighbors = { if (it == RemoteKey.Right) listOfNotNull(focus().cameFrom?.takeIf { z -> z != TABS_ZONE }, fallback()) else emptyList() },
+    onEdge = {
+        when (it) {
+            RemoteKey.Up -> focus().focus(TABS_ZONE, Tab.entries.lastIndex)
+            RemoteKey.Down -> focus().focus(TABS_ZONE, 0)
+            else -> false
+        }
+    },
     onAct = { if (it == active.ordinal) focus().move(RemoteKey.Right) else onPick(Tab.entries[it]) },
 )
 

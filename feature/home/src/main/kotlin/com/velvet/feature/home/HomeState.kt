@@ -119,11 +119,11 @@ class HomeState(
                 HERO, count = { if (featured.isEmpty()) 0 else 4 },
                 neighbors = {
                     when (it) {
+                        RemoteKey.Left -> listOf(TABS_ZONE)
                         RemoteKey.Down -> rows.firstOrNull()?.let { r -> listOf(rowZone(r.id)) }.orEmpty()
                         else -> emptyList()
                     }
                 },
-                onEdge = { when (it) { RemoteKey.Left -> { feature(-1); true }; RemoteKey.Right -> { feature(1); true }; else -> false } },
                 onAct = { i ->
                     val t = currentFeatured ?: return@Zone
                     when (i) {
@@ -158,9 +158,26 @@ class HomeState(
         }
     }
 
-    private fun feature(step: Int) {
-        if (featured.isEmpty()) return
-        featuredIndex = (featuredIndex + step + featured.size) % featured.size
+    internal suspend fun rotateFeatured() {
+        // Only hero button changes restart the interval while browsing content.
+        snapshotFlow {
+            when {
+                featured.size < 2 || focus.zoneId == TABS_ZONE -> null
+                focus.zoneId == HERO -> focus.index
+                else -> -1
+            }
+        }.collectLatest { button ->
+            if (button == null) return@collectLatest
+            while (true) {
+                delay(8_000L)
+                advanceFeatured()
+            }
+        }
+    }
+
+    internal fun advanceFeatured() {
+        if (featured.size < 2 || focus.zoneId == TABS_ZONE) return
+        featuredIndex = (featuredIndex + 1) % featured.size
         featuredId.value = currentFeatured?.id
     }
 
