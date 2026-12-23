@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import java.util.concurrent.ConcurrentHashMap
 
-enum class Section { Home, Movies, Series, Library }
+enum class Section { Home, Movies, Series, Library, Lists }
 
 interface HomeRepository {
     val featured: Flow<List<Title>>

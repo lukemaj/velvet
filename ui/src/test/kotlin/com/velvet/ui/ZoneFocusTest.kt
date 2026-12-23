@@ -12,11 +12,11 @@ class ZoneFocusTest {
         val rail = railZone(Tab.Search, { focus }, { null }) {}
         focus = ZoneFocus(listOf(rail, Zone("content", count = { 1 })), start = "content")
         focus.focus(TABS_ZONE)
-        assertTrue(focus.isFocused(TABS_ZONE, 0))
+        assertTrue(focus.isFocused(TABS_ZONE, Tab.Search.ordinal))
         focus.handle(RemoteKey.Up)
-        assertTrue(focus.isFocused(TABS_ZONE, Tab.entries.lastIndex))
+        assertTrue(focus.isFocused(TABS_ZONE, Tab.Settings.ordinal))
         focus.handle(RemoteKey.Down)
-        assertTrue(focus.isFocused(TABS_ZONE, 0))
+        assertTrue(focus.isFocused(TABS_ZONE, Tab.Search.ordinal))
         focus.handle(RemoteKey.Right)
         assertTrue(focus.isFocused("content", 0))
     }

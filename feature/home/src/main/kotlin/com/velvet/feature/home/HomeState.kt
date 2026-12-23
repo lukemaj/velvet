@@ -34,6 +34,7 @@ class HomeState(
         Section.Movies -> Tab.Movies
         Section.Series -> Tab.Series
         Section.Library -> Tab.Library
+        Section.Lists -> Tab.Lists
     }
     val hasHero: Boolean get() = section == Section.Home
 

@@ -4,12 +4,15 @@ import com.velvet.feature.player.PlayerState
 import kotlinx.coroutines.CompletableDeferred
 import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SignInState
+import com.velvet.feature.api.Section
 import com.velvet.feature.home.HomeState
 import com.velvet.tv.app.data.Fixture
 import com.velvet.tv.app.data.Fixture.Companion.noUser
 import com.velvet.tv.app.data.Fixture.Companion.signedInAs
 import com.velvet.tv.app.data.RealData
 import com.velvet.ui.RemoteKey
+import com.velvet.ui.TABS_ZONE
+import com.velvet.ui.Tab
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -55,6 +58,25 @@ class AppNavigatorTest {
     )
 
     private val AppNavigator.root get() = stack.firstOrNull()?.state
+
+    @Test
+    fun downFromLibraryOpensListsAndLeftFromItsFirstPosterReturnsToLists() = runTest(main) {
+        val nav = navigatorOver(Fixture(backgroundScope, main))
+        nav.openTab(Tab.Library)
+        runCurrent()
+        nav.onKey(RemoteKey.Left)
+        nav.onKey(RemoteKey.Down)
+        nav.onKey(RemoteKey.Enter)
+        runCurrent()
+
+        val lists = nav.top!!.state as HomeState
+        assertEquals(Section.Lists, lists.section)
+        assertEquals(Tab.Lists, lists.tab)
+        assertTrue(!lists.hasHero)
+        assertEquals(0, lists.focusedRow)
+        nav.onKey(RemoteKey.Left)
+        assertTrue(lists.focus.isFocused(TABS_ZONE, Tab.Lists.ordinal))
+    }
 
     @Test
     fun beforeTheAdapterKnowsWhoIsSignedInThereIsNoScreenAtAll() = runTest(main) {

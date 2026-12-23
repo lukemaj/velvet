@@ -46,6 +46,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.Section
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.formatRuntime
@@ -159,7 +160,11 @@ fun HomeScreen(state: HomeState, watchState: WatchStateRepository, modifier: Mod
             }
             if (rows.isEmpty() && state.featured.isEmpty()) {
                 VText(
-                    if (state.loaded) "Nothing here yet" else "Loading…", 30,
+                    when {
+                        !state.loaded -> "Loading…"
+                        state.section == Section.Lists -> "No Trakt lists to show"
+                        else -> "Nothing here yet"
+                    }, 30,
                     Modifier.padding(start = RAIL_CLEAR.px, top = 210.px), weight = 700, color = VelvetColors.Dim,
                 )
             }

@@ -4,7 +4,9 @@ import android.view.KeyEvent
 import androidx.benchmark.macro.junit4.BaselineProfileRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +32,14 @@ class BaselineProfileGenerator {
         // Demo mode: the same screens on synthetic data, with no account on the device.
         startActivityAndWait { it.putExtra("velvet.demo", true) }
         Thread.sleep(1_000)
+
+        // Open Lists from Home and verify a synthetic list before returning to the hero.
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        press(KeyEvent.KEYCODE_DPAD_DOWN, 4)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        check(device.wait(Until.hasObject(By.text("Weekend Picks")), 5_000)) { "Demo list missing" }
+        press(KeyEvent.KEYCODE_BACK, 2, pauseMs = 500)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
 
         // Home: hero carousel, then down and along the rows.
         press(KeyEvent.KEYCODE_DPAD_RIGHT, 3)

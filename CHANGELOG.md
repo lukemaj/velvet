@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.0] - 2026-12-23
+
+### Added
+
+- Browse all personal Trakt lists from the Lists tab, including lists hidden from Home.
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
