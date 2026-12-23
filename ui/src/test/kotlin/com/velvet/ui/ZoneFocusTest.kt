@@ -6,6 +6,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ZoneFocusTest {
+    @Test
+    fun railWrapsBetweenSearchAndSettingsAndReturnsToContent() {
+        lateinit var focus: ZoneFocus
+        val rail = railZone(Tab.Search, { focus }, { null }) {}
+        focus = ZoneFocus(listOf(rail, Zone("content", count = { 1 })), start = "content")
+        focus.focus(TABS_ZONE)
+        assertTrue(focus.isFocused(TABS_ZONE, 0))
+        focus.handle(RemoteKey.Up)
+        assertTrue(focus.isFocused(TABS_ZONE, Tab.entries.lastIndex))
+        focus.handle(RemoteKey.Down)
+        assertTrue(focus.isFocused(TABS_ZONE, 0))
+        focus.handle(RemoteKey.Right)
+        assertTrue(focus.isFocused("content", 0))
+    }
+
     private val acted = mutableListOf<String>()
     private var featured = 0
 

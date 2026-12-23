@@ -1,5 +1,7 @@
 package com.velvet.feature.home
 
+import androidx.compose.runtime.snapshots.Snapshot
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.CompletableDeferred
 import com.velvet.feature.api.Episode
@@ -19,6 +21,7 @@ import com.velvet.feature.api.VelvetData
 import com.velvet.feature.api.WatchStateRepository
 import com.velvet.feature.api.WriteOutcome
 import com.velvet.ui.RemoteKey
+import com.velvet.ui.TABS_ZONE
 import com.velvet.ui.Tab
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -85,6 +88,58 @@ class HomeStateTest {
     }
 
     @Test
+    fun heroEdgesOpenTheRailOrStopWithoutChangingSlides() = runTest {
+        val state = HomeState(data, nav, backgroundScope)
+        runCurrent()
+        assertTrue(state.focus.isFocused(HERO, 0))
+        state.onRemoteKey(RemoteKey.Left)
+        assertTrue(state.focus.isFocused(TABS_ZONE, Tab.Home.ordinal))
+        assertEquals(0, state.featuredIndex)
+        state.onRemoteKey(RemoteKey.Right)
+        assertTrue(state.focus.isFocused(HERO, 0))
+        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        assertTrue(state.focus.isFocused(HERO, 3))
+        assertEquals(0, state.featuredIndex)
+    }
+
+    @Test
+    fun rotationRestartsOnHeroMovementPausesOnRailAndWraps() = runTest {
+        val state = HomeState(data, nav, backgroundScope)
+        val rotation = backgroundScope.launch { state.rotateFeatured() }
+        runCurrent()
+
+        fun press(key: RemoteKey) {
+            state.onRemoteKey(key)
+            Snapshot.sendApplyNotifications()
+            runCurrent()
+        }
+
+        advanceTimeBy(7_000)
+        press(RemoteKey.Right)
+        advanceTimeBy(7_999)
+        runCurrent()
+        assertEquals(0, state.featuredIndex)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(1, state.featuredIndex)
+        assertTrue(state.heroWatched)
+
+        press(RemoteKey.Left)
+        press(RemoteKey.Left)
+        advanceTimeBy(9_000)
+        runCurrent()
+        assertEquals(1, state.featuredIndex)
+        press(RemoteKey.Right)
+        advanceTimeBy(8_000)
+        runCurrent()
+        assertEquals(0, state.featuredIndex)
+        rotation.cancel()
+        advanceTimeBy(9_000)
+        runCurrent()
+        assertEquals(0, state.featuredIndex)
+    }
+
+    @Test
     fun theHeroWatchedButtonShowsAndChangesTheSavedFlagOfTheTitleItFeatures() = runTest {
         val state = HomeState(data, nav, backgroundScope)
         runCurrent()
@@ -104,9 +159,8 @@ class HomeStateTest {
         assertEquals(listOf(first.id to true, first.id to false), calls)
         assertEquals(false, state.heroWatched)
 
-        // The next featured title has its own flag: Info, then one more to the right moves on.
-        state.onRemoteKey(RemoteKey.Right)
-        state.onRemoteKey(RemoteKey.Right)
+        // The next featured title has its own flag.
+        state.advanceFeatured()
         runCurrent()
         assertEquals(second, state.currentFeatured)
         assertEquals(true, state.heroWatched)
@@ -122,11 +176,11 @@ class HomeStateTest {
         runCurrent()
         assertEquals(false, state.heroWatched)
 
-        // Along the buttons to Info, one more to the right for the next title, then back to Watched.
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        // Rotate while Watched is focused.
+        repeat(2) { state.onRemoteKey(RemoteKey.Right) }
+        state.advanceFeatured()
         runCurrent()
         assertEquals(second, state.currentFeatured)
-        state.onRemoteKey(RemoteKey.Left)
         state.onRemoteKey(RemoteKey.Enter)
         runCurrent()
         // What is held is the first title's flag, not watched. Acting on it would mark the
@@ -184,14 +238,14 @@ class HomeStateTest {
         )
 
         // Second hero has no IMDb or remote ratings -> chips stay hidden.
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        state.advanceFeatured()
         runCurrent()
         assertEquals(unratedHero, state.currentFeatured)
         assertEquals(emptyList<String>(), state.ratingsFor(unratedHero).chips())
     }
 
     @Test
-    fun rapidlyScrubbingHomeHeroDebouncesRatingsToOnlyTheFocusedSlide() = runTest {
+    fun rapidlyChangingHomeHeroDebouncesRatingsToOnlyTheFocusedSlide() = runTest {
         val third = Title("movie:third", "Third", TitleKind.Movie)
         val asked = mutableListOf<String>()
         val customData = VelvetData(
@@ -213,14 +267,14 @@ class HomeStateTest {
         runCurrent()
         assertEquals("no rating call before debounce dwell", emptyList<String>(), asked)
 
-        // Scrub quickly from slide 0 -> slide 1 -> slide 2 within 100 ms each.
+        // Rotate quickly from slide 0 -> slide 1 -> slide 2 within 100 ms each.
         advanceTimeBy(100L)
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) } // moves to second
+        state.advanceFeatured()
         runCurrent()
         advanceTimeBy(100L)
-        state.onRemoteKey(RemoteKey.Right) // edge right moves to third
+        state.advanceFeatured()
         runCurrent()
-        assertEquals("intermediate slides skipped during fast scrub", emptyList<String>(), asked)
+        assertEquals("intermediate slides skipped during quick changes", emptyList<String>(), asked)
 
         // Dwell on slide 2 past debounce -> only slide 2 is queried.
         advanceTimeBy(HomeState.HERO_RATINGS_DEBOUNCE_MS + 10L)
@@ -262,12 +316,12 @@ class HomeStateTest {
         assertEquals(1, firstAttempts)
 
         // Move to second slide while first slide's lookup is still in flight -> cancels first lookup.
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        state.advanceFeatured()
         runCurrent()
         assertEquals(second, state.currentFeatured)
 
-        // Move back to first slide (across the 4 hero buttons to the left edge) -> cancelled lookup must retry.
-        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        // Move back to first slide -> cancelled lookup must retry.
+        state.advanceFeatured()
         runCurrent()
         assertEquals(first, state.currentFeatured)
         assertEquals("cancelled lookup must retry when revisiting slide", 2, firstAttempts)
@@ -309,20 +363,20 @@ class HomeStateTest {
         assertEquals(1, firstCalls)
 
         // Move away and revisit BEFORE TTL expires -> cached score reused, no re-request.
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        state.advanceFeatured()
         runCurrent()
         nowMs += HomeState.HERO_RATINGS_TTL_MS - 1_000L
         providerTrakt = "8.9"
-        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        state.advanceFeatured()
         runCurrent()
         assertEquals(1, firstCalls)
         assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
 
         // Move away, advance clock past 24 h TTL, and revisit -> re-requests and displays 8.9.
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        state.advanceFeatured()
         runCurrent()
         nowMs += 2_000L
-        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        state.advanceFeatured()
         runCurrent()
         assertEquals(2, firstCalls)
         assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
@@ -367,10 +421,10 @@ class HomeStateTest {
         assertEquals(listOf("Trakt 7.0"), state.ratingsFor(first).chips())
 
         // At hour 25 (only 2 hours after Home read it, but 25 hours after original fetch), revisit slide 0.
-        repeat(4) { state.onRemoteKey(RemoteKey.Right) }
+        state.advanceFeatured()
         runCurrent()
         nowMs = originalFetchAt + 25L * hourMs
-        repeat(4) { state.onRemoteKey(RemoteKey.Left) }
+        state.advanceFeatured()
         runCurrent()
         assertEquals("must re-request at hour 25 based on original fetch time", 2, calls)
         assertEquals(listOf("Trakt 8.9"), state.ratingsFor(first).chips())
