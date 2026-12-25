@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.1] - 2026-12-25
+
+### Changed
+
+- Enable Gradle Configuration Cache and parallel test forks, bound TV in-memory caches, and batch RealData seen() language updates
+
 ## [0.10.0] - 2026-12-23
 
 ### Added

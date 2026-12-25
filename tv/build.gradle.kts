@@ -34,16 +34,21 @@ plugins {
     alias(libs.plugins.androidx.baselineprofile)
 }
 
-val repoVersion: String = rootProject.file("VERSION").readText().trim()
+val repoVersion: String = providers.fileContents(rootProject.layout.projectDirectory.file("VERSION"))
+    .asText
+    .get()
+    .trim()
 
 // Local-only third-party API keys (never committed; empty in public/CI builds).
 val localProps: Properties = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.isFile) file.inputStream().use { load(it) }
+    providers.fileContents(rootProject.layout.projectDirectory.file("local.properties"))
+        .asText
+        .orNull
+        ?.let { load(it.reader()) }
 }
 
 fun optionalLocalKey(propName: String, envName: String): String =
-    (localProps.getProperty(propName) ?: System.getenv(envName) ?: "")
+    (localProps.getProperty(propName) ?: providers.environmentVariable(envName).orNull ?: "")
         .trim()
         .replace("\\", "\\\\")
         .replace("\"", "\\\"")

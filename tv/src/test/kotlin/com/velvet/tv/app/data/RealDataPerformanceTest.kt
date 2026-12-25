@@ -284,4 +284,130 @@ class RealDataPerformanceTest {
         assertEquals("invalidation without metadata refetches nonstandard resume episode ID", 2, streamCalls)
         cwCollector.cancel()
     }
+
+    @Test
+    fun seenAllBumpsOriginalLanguageVersionAtMostOncePerCatalogRow() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeVelvetDataClient()
+        val langRef = CatalogRef("addon", "Addon", "https://addon.example/manifest.json", "movie", "lang-row", "With Languages")
+        val plainRef = CatalogRef("addon", "Addon", "https://addon.example/manifest.json", "movie", "plain-row", "No Languages")
+        val langGate = CompletableDeferred<Unit>()
+        val plainGate = CompletableDeferred<Unit>()
+
+        val client = object : VelvetDataClient by fake {
+            override val account: AccountRepository = object : AccountRepository by fake.account {
+                override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
+            }
+            override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
+                override fun observeHomeCatalogs(): Flow<List<CatalogRef>> = flowOf(listOf(langRef, plainRef))
+                override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage {
+                    return if (ref.catalogId == "lang-row") {
+                        langGate.await()
+                        CatalogPage(ref, (1..25).map { i -> MetaPreview("tt10000%02d".format(i), "movie", "Film $i", originalLanguage = "ja") })
+                    } else {
+                        plainGate.await()
+                        CatalogPage(ref, (1..10).map { i -> MetaPreview("tt20000%02d".format(i), "movie", "Plain $i") })
+                    }
+                }
+            }
+        }
+
+        val real = RealData(client, backgroundScope, io = dispatcher, work = dispatcher, catalogCoalesceMs = 0L)
+        val collector = backgroundScope.launch(dispatcher) { real.data.home.rows(Section.Movies).collect {} }
+        runCurrent()
+
+        val versionBefore = real.originalLanguageVersionForTesting.value
+        langGate.complete(Unit)
+        runCurrent()
+        val versionAfterLangRow = real.originalLanguageVersionForTesting.value
+        assertEquals("25-item row with language metadata increments originalLanguageVersion once", versionBefore + 1, versionAfterLangRow)
+        assertEquals("ja", real.data.titles.cachedOriginalLanguage("movie:tt1000001"))
+        assertEquals("ja", real.data.titles.cachedOriginalLanguage("movie:tt1000025"))
+
+        plainGate.complete(Unit)
+        runCurrent()
+        assertEquals("row without language metadata does not increment originalLanguageVersion", versionAfterLangRow, real.originalLanguageVersionForTesting.value)
+        collector.cancel()
+    }
+
+    @Test
+    fun realDataCachesEvictLeastRecentlyUsedEntriesAtBounds() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeVelvetDataClient()
+        val metaCalls = HashMap<String, Int>()
+        val streamCalls = HashMap<String, Int>()
+        val refA = CatalogRef("addon", "Addon", "https://addon.example/manifest.json", "movie", "batch-a", "Batch A")
+        val refB = CatalogRef("addon", "Addon", "https://addon.example/manifest.json", "movie", "batch-b", "Batch B")
+        val gateB = CompletableDeferred<Unit>()
+
+        val client = object : VelvetDataClient by fake {
+            override val account: AccountRepository = object : AccountRepository by fake.account {
+                override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
+            }
+            override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
+                override fun observeHomeCatalogs(): Flow<List<CatalogRef>> = flowOf(listOf(refA, refB))
+                override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage {
+                    return if (ref.catalogId == "batch-a") {
+                        CatalogPage(ref, (1..512).map { i -> MetaPreview("tt3%06d".format(i), "movie", "Preview $i", originalLanguage = "fr") })
+                    } else {
+                        gateB.await()
+                        CatalogPage(ref, listOf(MetaPreview("tt3000513", "movie", "Preview 513", originalLanguage = "fr")))
+                    }
+                }
+            }
+            override val meta: MetaRepository = object : MetaRepository by fake.meta {
+                override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem {
+                    metaCalls[id] = (metaCalls[id] ?: 0) + 1
+                    return MetaItem(id = id, type = type, name = "Meta $id")
+                }
+            }
+            override val streams: StreamRepository = object : StreamRepository by fake.streams {
+                override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
+                    streamCalls[id] = (streamCalls[id] ?: 0) + 1
+                    return AddonFanOutResult(
+                        listOf(
+                            AddonStream(
+                                addonId = "addon", addonName = "Addon", name = "1080p",
+                                description = "1080p", source = StreamSource.DirectHttp("https://cdn.invalid/$id.mkv"),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+
+        val real = RealData(client, backgroundScope, io = dispatcher, work = dispatcher, catalogCoalesceMs = 0L)
+        runCurrent()
+
+        // 1. metas LRU bound (128): touch tt4000001 before inserting 129th entry so tt4000002 is evicted.
+        for (i in 1..128) real.data.titles.details("movie:tt4%06d".format(i))
+        real.data.titles.details("movie:tt4000001") // cache hit -> MRU
+        assertEquals(1, metaCalls["tt4000001"])
+        real.data.titles.details("movie:tt4000129") // evicts LRU tt4000002
+        real.data.titles.details("movie:tt4000001")
+        real.data.titles.details("movie:tt4000002")
+        assertEquals("MRU meta stays cached", 1, metaCalls["tt4000001"])
+        assertEquals("LRU meta evicted and refetched", 2, metaCalls["tt4000002"])
+
+        // 2. sourceCache LRU bound (64): touch tt5000001 before inserting 65th entry so tt5000002 is evicted.
+        for (i in 1..64) real.data.titles.sources("movie:tt5%06d".format(i), null, null)
+        real.data.titles.sources("movie:tt5000001", null, null) // cache hit -> MRU
+        assertEquals(1, streamCalls["tt5000001"])
+        real.data.titles.sources("movie:tt5000065", null, null) // evicts LRU tt5000002
+        real.data.titles.sources("movie:tt5000001", null, null)
+        real.data.titles.sources("movie:tt5000002", null, null)
+        assertEquals("MRU sources stay cached", 1, streamCalls["tt5000001"])
+        assertEquals("LRU sources evicted and refetched", 2, streamCalls["tt5000002"])
+
+        // 3. previews LRU bound (512): load 512 previews, touch tt3000001, then insert 513th so tt3000002 is evicted.
+        val collector = backgroundScope.launch(dispatcher) { real.data.home.rows(Section.Movies).collect {} }
+        runCurrent()
+        assertEquals("fr", real.data.titles.cachedOriginalLanguage("movie:tt3000001")) // touch -> MRU
+        gateB.complete(Unit)
+        runCurrent()
+        assertEquals("MRU preview stays cached", "fr", real.data.titles.cachedOriginalLanguage("movie:tt3000001"))
+        assertEquals("513th preview cached", "fr", real.data.titles.cachedOriginalLanguage("movie:tt3000513"))
+        assertEquals("LRU preview evicted", null, real.data.titles.cachedOriginalLanguage("movie:tt3000002"))
+        collector.cancel()
+    }
 }

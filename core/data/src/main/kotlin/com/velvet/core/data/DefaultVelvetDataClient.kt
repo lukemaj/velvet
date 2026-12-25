@@ -6,6 +6,8 @@ import com.velvet.core.model.*
 import com.velvet.core.storage.data.*
 import com.velvet.core.stremio.*
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -45,6 +47,8 @@ class DefaultVelvetDataClient private constructor(
     internal val ratingsCacheTtlMs: Long = DEFAULT_RATINGS_CACHE_TTL_MS,
     internal val progressSyncIntervalMs: Long = DEFAULT_PROGRESS_SYNC_INTERVAL_MS,
     private val tmdbClient: TmdbClient = TmdbClient(),
+    private val ratingsMemoryCacheMax: Int = RATINGS_MEMORY_CACHE_MAX,
+    private val tmdbCastCacheMax: Int = TMDB_CAST_CACHE_MAX,
 ) : VelvetDataClient {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -102,9 +106,9 @@ class DefaultVelvetDataClient private constructor(
     private val lastWatchlistOutcomes = LinkedHashMap<Pair<String, String>, WatchlistKeyOutcome>()
     private var inFlightTraktRefresh: Pair<TraktSessionKey, CompletableDeferred<TraktRefreshOutcome>>? = null
     private val accountRevision = MutableStateFlow(0L)
-    private val traktRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, TraktRating>>()
-    private val mdbListRatingsMemoryCache = ConcurrentHashMap<String, Pair<Long, MdbListRatings>>()
-    private val tmdbCastMemoryCache = ConcurrentHashMap<String, List<TmdbCastMember>>()
+    private val traktRatingsMemoryCache = boundedLruMap<String, Pair<Long, TraktRating>>(ratingsMemoryCacheMax)
+    private val mdbListRatingsMemoryCache = boundedLruMap<String, Pair<Long, MdbListRatings>>(ratingsMemoryCacheMax)
+    private val tmdbCastMemoryCache = boundedLruMap<String, List<TmdbCastMember>>(tmdbCastCacheMax)
     private val pendingLateMetaCounts = mutableMapOf<Pair<StremioSessionKey?, String>, Int>()
     private val failedLateMetaPersist = mutableSetOf<Pair<StremioSessionKey?, String>>()
     private val metaWriteSeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
@@ -1316,14 +1320,14 @@ class DefaultVelvetDataClient private constructor(
             // Keyed by the API key too, so a lookup finishing after the key changed cannot answer for the new key.
             val cacheKey = "${apiKey.hashCode()}|${WatchlistKey.normalizeType(type)}|${id.trim()}|$season|$episode"
             tmdbCastMemoryCache[cacheKey]?.let { return@withContext it }
-            tmdbClient.fetchCast(apiKey, type, id, season, episode)?.also { if (tmdbCastMemoryCache.size < TMDB_CAST_CACHE_MAX) tmdbCastMemoryCache[cacheKey] = it }
+            tmdbClient.fetchCast(apiKey, type, id, season, episode)?.also { tmdbCastMemoryCache[cacheKey] = it }
         }
     }
 
     private suspend fun <R : Any> fetchRating(
         type: String,
         id: String,
-        memCache: ConcurrentHashMap<String, Pair<Long, R>>,
+        memCache: MutableMap<String, Pair<Long, R>>,
         extractCached: (MetaItem, Long) -> Pair<Long, R>?,
         resolveKey: () -> String?,
         fetchRemote: suspend (String, String, String) -> R?,
@@ -2942,7 +2946,8 @@ class DefaultVelvetDataClient private constructor(
         const val DEFAULT_CATALOG_CACHE_TTL_MS = 15L * 60L * 1000L
         const val DEFAULT_META_CACHE_TTL_MS = 6L * 60L * 60L * 1000L
         const val DEFAULT_RATINGS_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
-        private const val TMDB_CAST_CACHE_MAX = 200
+        private const val RATINGS_MEMORY_CACHE_MAX = 512
+        private const val TMDB_CAST_CACHE_MAX = 512
         const val DEFAULT_PROGRESS_SYNC_INTERVAL_MS = 30L * 1000L
         private const val SCROBBLE_HISTORY_RECONCILE_WINDOW_MS = 10L * 60L * 1000L
         private const val SCROBBLE_CLOCK_SKEW_MS = 60L * 1000L
@@ -3021,9 +3026,12 @@ class DefaultVelvetDataClient private constructor(
             ratingsCacheTtlMs: Long = DEFAULT_RATINGS_CACHE_TTL_MS,
             progressSyncIntervalMs: Long = DEFAULT_PROGRESS_SYNC_INTERVAL_MS,
             tmdbClient: TmdbClient = TmdbClient(),
+            ratingsMemoryCacheMax: Int = RATINGS_MEMORY_CACHE_MAX,
+            tmdbCastCacheMax: Int = TMDB_CAST_CACHE_MAX,
         ): DefaultVelvetDataClient = DefaultVelvetDataClient(
             database, credentialsStore, addonClient, accountClient, traktClient, mdbListClient, remoteServerClient,
             defaultTraktClientId, mdbListApiKey, clockMs, catalogCacheTtlMs, metaCacheTtlMs, ratingsCacheTtlMs, progressSyncIntervalMs, tmdbClient,
+            ratingsMemoryCacheMax, tmdbCastCacheMax,
         )
 
         internal fun clearInstancesForTesting() {
@@ -3032,6 +3040,12 @@ class DefaultVelvetDataClient private constructor(
         }
 
         private val TRAKT_RATING_IMDB_ID = Regex("^tt[0-9]{7,}$")
+        private fun <K, V> boundedLruMap(maxEntries: Int): MutableMap<K, V> =
+            Collections.synchronizedMap(
+                object : LinkedHashMap<K, V>(minOf(maxEntries, 64), 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean = size > maxEntries
+                },
+            )
         private fun sha256Hex(input: String): String =
             MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }

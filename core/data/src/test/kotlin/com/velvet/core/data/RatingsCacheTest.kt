@@ -2088,4 +2088,67 @@ class RatingsCacheTest {
             directPlayClient.closeActor()
         }
     }
+
+    @Test
+    fun ratingsMemoryCachesEvictLeastRecentlyUsedEntries() = runTest {
+        val client = DefaultVelvetDataClient.createForTesting(
+            database = db,
+            credentialsStore = creds,
+            addonClient = StremioAddonClient(),
+            accountClient = StremioAccountClient(),
+            traktClient = TraktClient(
+                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            ),
+            mdbListClient = MdbListClient(
+                apiBaseUrl = mdbServer.url("/").toString().trimEnd('/'),
+                minRequestIntervalMs = 0L,
+            ),
+            defaultTraktClientId = "build-trakt-id",
+            mdbListApiKey = "build-mdb-key",
+            clockMs = { clock.get() },
+            ratingsMemoryCacheMax = 2,
+        )
+        try {
+            traktServer.enqueue(MockResponse().setBody("""{"rating":8.1,"votes":100}"""))
+            traktServer.enqueue(MockResponse().setBody("""{"rating":8.2,"votes":200}"""))
+            mdbServer.enqueue(MockResponse().setBody("""{"ratings":[{"source":"tomatoes","value":81,"votes":100}]}"""))
+            mdbServer.enqueue(MockResponse().setBody("""{"ratings":[{"source":"tomatoes","value":82,"votes":200}]}"""))
+
+            assertEquals(8.1, client.meta.getTraktRating("movie", "tt0000001")!!.rating, 0.0001)
+            assertEquals(8.2, client.meta.getTraktRating("movie", "tt0000002")!!.rating, 0.0001)
+            assertEquals(81, client.meta.getMdbListRatings("movie", "tt0000001")!!.rtCritics)
+            assertEquals(82, client.meta.getMdbListRatings("movie", "tt0000002")!!.rtCritics)
+            assertEquals(2, traktServer.requestCount)
+            assertEquals(2, mdbServer.requestCount)
+
+            // Touch tt0000001 so it becomes MRU; inserting tt0000003 evicts LRU tt0000002.
+            assertEquals(8.1, client.meta.getTraktRating("movie", "tt0000001")!!.rating, 0.0001)
+            assertEquals(81, client.meta.getMdbListRatings("movie", "tt0000001")!!.rtCritics)
+            assertEquals(2, traktServer.requestCount)
+            assertEquals(2, mdbServer.requestCount)
+
+            traktServer.enqueue(MockResponse().setBody("""{"rating":8.3,"votes":300}"""))
+            mdbServer.enqueue(MockResponse().setBody("""{"ratings":[{"source":"tomatoes","value":83,"votes":300}]}"""))
+            assertEquals(8.3, client.meta.getTraktRating("movie", "tt0000003")!!.rating, 0.0001)
+            assertEquals(83, client.meta.getMdbListRatings("movie", "tt0000003")!!.rtCritics)
+            assertEquals(3, traktServer.requestCount)
+            assertEquals(3, mdbServer.requestCount)
+
+            // MRU tt0000001 stays cached; LRU tt0000002 refetches.
+            assertEquals(8.1, client.meta.getTraktRating("movie", "tt0000001")!!.rating, 0.0001)
+            assertEquals(81, client.meta.getMdbListRatings("movie", "tt0000001")!!.rtCritics)
+            assertEquals(3, traktServer.requestCount)
+            assertEquals(3, mdbServer.requestCount)
+
+            traktServer.enqueue(MockResponse().setBody("""{"rating":9.2,"votes":220}"""))
+            mdbServer.enqueue(MockResponse().setBody("""{"ratings":[{"source":"tomatoes","value":92,"votes":220}]}"""))
+            assertEquals(9.2, client.meta.getTraktRating("movie", "tt0000002")!!.rating, 0.0001)
+            assertEquals(92, client.meta.getMdbListRatings("movie", "tt0000002")!!.rtCritics)
+            assertEquals(4, traktServer.requestCount)
+            assertEquals(4, mdbServer.requestCount)
+        } finally {
+            client.closeActor()
+        }
+    }
 }
