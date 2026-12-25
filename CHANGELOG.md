@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.1] - 2026-12-25
+
+### Changed
+
+- Eliminate double full-table Room reads and 6x redundant library JSON decoding
+
 ## [0.10.0] - 2026-12-23
 
 ### Added
