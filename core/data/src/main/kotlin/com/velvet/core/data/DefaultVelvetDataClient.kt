@@ -85,7 +85,7 @@ class DefaultVelvetDataClient private constructor(
     @Volatile private var stremioStartupValidated: Boolean = false
     @Volatile private var traktStartupValidated: Boolean = false
     @Volatile private var stremioSessionGen: Long = 0L
-    @Volatile private var stremioDataEpoch: Long = 0L // even = coherent, odd = Stremio transition in progress
+    private val stremioDataEpoch = MutableStateFlow(0L) // even = coherent, odd = Stremio transition in progress
     @Volatile private var traktSessionGen: Long = 0L
     private var watchlistMutationEpoch: Long = 0L
     private val recentWatchlistIntents = mutableMapOf<WatchlistKey, WatchlistIntent>()
@@ -378,11 +378,11 @@ class DefaultVelvetDataClient private constructor(
     // --- Startup validation & session reads ---
 
     private suspend inline fun <T> withStremioTransitionInActor(block: suspend () -> T): T {
-        stremioDataEpoch += 1L
+        stremioDataEpoch.value += 1L
         return try {
             block()
         } finally {
-            stremioDataEpoch += 1L
+            stremioDataEpoch.value += 1L
         }
     }
 
@@ -490,13 +490,13 @@ class DefaultVelvetDataClient private constructor(
      */
     private suspend fun <T> readStremioCoherentParallel(empty: T, read: suspend (StremioSessionState) -> T): CoherentStremioRead<T> {
         if (stremioStartupValidated) {
-            val e1 = stremioDataEpoch
+            val e1 = stremioDataEpoch.value
             if ((e1 and 1L) == 0L) {
                 val gen = stremioSessionGen
                 val state = readStremioSessionFromStore(gen)
                 if (state.isUnreadable) return CoherentStremioRead(state, e1, empty)
                 val value = read(state)
-                val e2 = stremioDataEpoch
+                val e2 = stremioDataEpoch.value
                 if (e2 == e1 && stremioSessionGen == gen) {
                     val verify = readStremioSessionFromStore(gen)
                     if (!verify.isUnreadable && verify.key == state.key) return CoherentStremioRead(state, e1, value)
@@ -504,7 +504,7 @@ class DefaultVelvetDataClient private constructor(
                 if (stremioSessionGen != gen) return CoherentStremioRead(state, e2, empty, sessionChanged = true)
             }
         }
-        return runActor { val s = readStremioSessionInActor(); CoherentStremioRead(s, stremioDataEpoch, if (s.isUnreadable) empty else read(s)) }
+        return runActor { val s = readStremioSessionInActor(); CoherentStremioRead(s, stremioDataEpoch.value, if (s.isUnreadable) empty else read(s)) }
     }
 
     private fun readTraktSessionInActor(): TraktSessionState {
@@ -1168,6 +1168,45 @@ class DefaultVelvetDataClient private constructor(
             if (snap.sessionChanged) runActor { if (readStremioSessionInActor().isUnreadable) empty else read(v) } else snap.value
         }.onStart { runActor { } }.flowOn(Dispatchers.IO)
 
+    /** Room rows read while [stremioDataEpoch] was [epoch]. Under a later epoch they may belong to the previous account. */
+    private data class EpochRows<T>(val epoch: Long, val rows: T)
+    private class Current<T>(val value: T)
+
+    /** Restarts [query] after every Stremio transition, so each emission was read no earlier than its [EpochRows.epoch]. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun <T> stremioEpochRows(query: () -> Flow<T>): Flow<EpochRows<T>> =
+        stremioDataEpoch.filter { (it and 1L) == 0L }.flatMapLatest { epoch -> query().map { EpochRows(epoch, it) } }
+
+    /**
+     * Like [observeStremioFlow], but serves the emitted rows instead of reading Room again. Rows from an earlier
+     * epoch are skipped, never emitted: [stremioEpochRows] is already reading the current account's rows.
+     */
+    private fun <T, R> observeStremioRows(source: Flow<EpochRows<T>>, empty: R, transform: (T) -> R): Flow<R> =
+        combine(accountRevision, source) { _, v ->
+            val snap = readStremioCoherentParallel<Current<R>?>(Current(empty)) {
+                if (v.epoch == stremioDataEpoch.value) Current(transform(v.rows)) else null
+            }
+            snap.value.takeUnless { snap.sessionChanged }
+        }.filterNotNull().map { it.value }.onStart { runActor { } }.flowOn(Dispatchers.IO)
+
+    private class LibrarySnapshot(val fingerprint: LibraryFingerprint, val activeItems: List<StremioLibraryItem>)
+
+    /** The one full-library read and JSON decode per database change, shared by every library observer. */
+    private val sharedLibrary: SharedFlow<Result<EpochRows<LibrarySnapshot>>> =
+        stremioEpochRows {
+            database.libraryItemDao().observeAll().map { rows ->
+                LibrarySnapshot(rows.fingerprint(), LibrarySyncMerger.activeLibrary(rows.mapNotNull { it.toDomain() }))
+            }
+        }.map { Result.success(it) }
+            .catch { emit(Result.failure(it)) } // a Room failure belongs to the observers, not to backgroundScope
+            .conflate()
+            .shareIn(backgroundScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0L), replay = 1)
+
+    /** [sharedLibrary] starting from rows at least as new as this subscription, so a read after a write sees the write. */
+    private fun observeLibrarySnapshots(): Flow<EpochRows<LibrarySnapshot>> =
+        sharedLibrary.map { it.getOrThrow() }
+            .dropWhile { it.rows.fingerprint != database.libraryItemDao().getFingerprint() }
+
     private fun <T, R> observeTraktConnectedFlow(source: Flow<T>, empty: R, read: suspend (T) -> R): Flow<R> =
         combine(accountRevision, source) { _, v ->
             runActor { if (readTraktSessionInActor() !is TraktSessionState.Connected) empty else read(v) }
@@ -1623,13 +1662,19 @@ class DefaultVelvetDataClient private constructor(
 
     private inner class DefaultLibraryRepository : LibraryRepository {
         override fun observeLibrary(): Flow<List<StremioLibraryItem>> =
-            observeStremioFlow(database.libraryItemDao().observeAll(), emptyList()) { LibrarySyncMerger.activeLibrary(database.libraryItemDao().getAll().mapNotNull { it.toDomain() }) }
+            observeStremioRows(observeLibrarySnapshots(), emptyList()) { it.activeItems }
 
         override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> =
-            observeStremioFlow(database.libraryItemDao().observeAll(), emptyList()) { LibrarySyncMerger.continueWatching(database.libraryItemDao().getAll().mapNotNull { it.toDomain() }) }
+            observeStremioRows(
+                stremioEpochRows {
+                    database.libraryItemDao().observeContinueWatchingCandidates()
+                        .map { rows -> LibrarySyncMerger.continueWatching(rows.mapNotNull { it.toDomain() }) }
+                },
+                emptyList(),
+            ) { it }
 
         override fun observeItem(id: String): Flow<StremioLibraryItem?> =
-            observeStremioFlow(database.libraryItemDao().observeAll(), null) { database.libraryItemDao().getById(id)?.toDomain() }
+            observeStremioRows(stremioEpochRows { database.libraryItemDao().observeById(id).map { it?.toDomain() } }, null) { it }
 
         override suspend fun syncWithRemote(): LibrarySyncOutcome {
             val start = runActor { readStremioSessionInActor() } as? StremioSessionState.SignedIn ?: return LibrarySyncOutcome(0)
@@ -1986,14 +2031,23 @@ class DefaultVelvetDataClient private constructor(
     // --- WatchlistRepository (UI = Room cache overlaid with pending account-stamped intents) ---
 
     private inner class DefaultWatchlistRepository : WatchlistRepository {
+        @OptIn(ExperimentalCoroutinesApi::class)
         override fun observeWatchlist(): Flow<List<WatchlistItem>> =
-            combine(accountRevision, database.watchlistDao().observeAll(), database.libraryItemDao().observeAll(), database.offlineMutationDao().observePendingCount()) { _, _, _, _ ->
+            accountRevision.map { runActor { readTraktSessionInActor() is TraktSessionState.Connected } }.distinctUntilChanged()
+                .flatMapLatest { traktConnected -> observeWatchlistRows(if (traktConnected) flowOf(null) else observeLibrarySnapshots()) }
+                .flowOn(Dispatchers.IO)
+
+        /** [library] is the disconnected fallback's source; null while Trakt is connected, so library writes wake nothing. */
+        private fun observeWatchlistRows(library: Flow<EpochRows<LibrarySnapshot>?>): Flow<List<WatchlistItem>> =
+            combine(accountRevision, database.watchlistDao().observeAll(), library, database.offlineMutationDao().observePendingCount()) { _, _, fallback, _ ->
                 runActor {
                     val trakt = readTraktSessionInActor()
                     val stremio = readStremioSessionInActor()
-                    if (trakt.isUnreadable || stremio.isUnreadable) return@runActor emptyList()
+                    if (trakt.isUnreadable || stremio.isUnreadable) return@runActor Current(emptyList())
                     if (trakt !is TraktSessionState.Connected) {
-                        return@runActor WatchlistSyncEngine.fallbackWatchlistFromStremioLibrary(database.libraryItemDao().getAll().mapNotNull { it.toDomain() })
+                        // Skipped rows are superseded: by the current epoch's rows, or by the switch to the fallback source.
+                        return@runActor fallback?.takeIf { it.epoch == stremioDataEpoch.value }
+                            ?.let { Current(WatchlistSyncEngine.fallbackWatchlistFromStremioLibrary(it.rows.activeItems)) }
                     }
                     val merged = LinkedHashMap<WatchlistKey, WatchlistItem>()
                     database.watchlistDao().getAll().mapNotNull { it.toDomain() }.forEach { merged[it.key] = it }
@@ -2004,9 +2058,9 @@ class DefaultVelvetDataClient private constructor(
                         if (m.add) merged.putIfAbsent(key, WatchlistItem(key.contentId, key.type, m.title ?: key.contentId, poster = m.poster, ids = m.ids, listedAtEpochMs = m.createdAtEpochMs, source = WatchlistSource.TRAKT))
                         else merged.remove(key)
                     }
-                    merged.values.sortedByDescending { it.listedAtEpochMs }
+                    Current(merged.values.sortedByDescending { it.listedAtEpochMs })
                 }
-            }.onStart { runActor { } }.flowOn(Dispatchers.IO)
+            }.filterNotNull().map { it.value }
 
         override fun observeIsOnWatchlist(type: String, id: String): Flow<Boolean> =
             WatchlistKey.of(type, id).let { key -> observeWatchlist().map { list -> list.any { it.key == key } } }

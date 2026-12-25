@@ -31,9 +31,25 @@ interface MetaCacheDao {
     @Query("DELETE FROM meta_cache") suspend fun deleteAll()
 }
 
+/**
+ * Identifies one state of `library_items` without reading its JSON: every library write either changes the row
+ * count or raises the row's `mtimeEpochMs`, and both are answered from the `mtimeEpochMs` index alone.
+ */
+data class LibraryFingerprint(val itemCount: Int, val mtimeSum: Long)
+
+fun List<LibraryItemEntity>.fingerprint(): LibraryFingerprint = LibraryFingerprint(size, sumOf { it.mtimeEpochMs })
+
 @Dao
 interface LibraryItemDao {
     @Query("SELECT * FROM library_items ORDER BY mtimeEpochMs DESC") fun observeAll(): Flow<List<LibraryItemEntity>>
+    @Query("SELECT * FROM library_items WHERE id = :id LIMIT 1") fun observeById(id: String): Flow<LibraryItemEntity?>
+    // `removed IN (0, 1)` lets SQLite seek the (removed, timeOffsetMs) index for both kinds of Continue Watching row.
+    @Query(
+        "SELECT * FROM library_items WHERE removed IN (0, 1) AND timeOffsetMs > 0 " +
+            "AND (removed = 0 OR temp = 1) AND type != 'other' ORDER BY mtimeEpochMs DESC",
+    )
+    fun observeContinueWatchingCandidates(): Flow<List<LibraryItemEntity>>
+    @Query("SELECT COUNT(*) AS itemCount, COALESCE(SUM(mtimeEpochMs), 0) AS mtimeSum FROM library_items") suspend fun getFingerprint(): LibraryFingerprint
     @Query("SELECT * FROM library_items") suspend fun getAll(): List<LibraryItemEntity>
     @Query("SELECT * FROM library_items WHERE id = :id LIMIT 1") suspend fun getById(id: String): LibraryItemEntity?
     @Query("SELECT id FROM library_items WHERE velvetAddedMirror = 1") suspend fun getVelvetAddedMirrorIds(): List<String>
