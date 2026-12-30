@@ -29,6 +29,7 @@ import com.velvet.core.model.TraktScrobbleResult
 import com.velvet.core.model.VideoEpisode
 import com.velvet.core.model.WatchlistItem
 import com.velvet.core.stremio.AddonFanOutResult
+import com.velvet.core.stremio.AddonStreamBatch
 import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
 import kotlinx.coroutines.flow.Flow
@@ -163,6 +164,10 @@ data class MetaUpdate(
 )
 
 interface MetaRepository {
+    /**
+     * Returns the title's metadata. A cached title that has expired or still awaits its language is returned
+     * at once and refreshed in the background; [observeMetaUpdates] then carries what changed.
+     */
     suspend fun getMeta(
         type: String,
         id: String,
@@ -170,9 +175,10 @@ interface MetaRepository {
     ): MetaItem?
 
     /**
-     * Emits session-scoped [MetaUpdate] values when late-arriving metadata (such as a slower
-     * lower-priority addon response) adds explicit original language or changes country evidence
-     * for an already-returned title in the active session.
+     * Emits session-scoped [MetaUpdate] values for an already-returned title in the active session:
+     * when late-arriving metadata (such as a slower lower-priority addon response) adds explicit
+     * original language or changes country evidence, when a slower higher-priority addon supplies better
+     * content, and when the background refresh of an expired cached title found something new.
      */
     fun observeMetaUpdates(): Flow<MetaUpdate> = kotlinx.coroutines.flow.emptyFlow()
 
@@ -215,6 +221,14 @@ interface StreamRepository {
         type: String,
         id: String,
     ): AddonFanOutResult<AddonStream>
+
+    /**
+     * Emits everything found so far, in installed-addon order, each time an addon answers with streams, so
+     * a slow addon never holds back a fast one. Ends with exactly one complete batch, which is empty when
+     * the account session changed on the way.
+     */
+    fun observeStreams(type: String, id: String): Flow<AddonStreamBatch> =
+        flow { emit(AddonStreamBatch(getStreams(type, id), complete = true)) }
 
     suspend fun resolveStreamUrl(
         source: StreamSource,

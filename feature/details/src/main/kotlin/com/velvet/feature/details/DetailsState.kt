@@ -5,6 +5,7 @@ import androidx.compose.runtime.*
 import com.velvet.feature.api.*
 import com.velvet.ui.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 
 interface DetailsNavigator {
     fun openDetails(titleId: String)
@@ -108,26 +109,53 @@ class DetailsState(
     )
 
     private var sourcesJob: Job? = null
+    private var lookup: SourceLookup? = null
     private var pickedHere = false
 
     private fun currentRuntimeMs(): Long =
         catalogRuntimeMs(details?.title, current?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second } })
 
-    private fun loadSources(prefetched: Deferred<List<SourceOption>>? = null) {
+    /** One lookup of the sources for one video; [batches] holds the latest answer, null before the first. */
+    private inner class SourceLookup(val season: Int?, val episode: Int?) {
+        val batches = MutableStateFlow<SourceBatch?>(null)
+        private val job = scope.launch { data.titles.observeSources(titleId, season, episode).collect { batches.value = it } }
+        fun cancel() = job.cancel()
+    }
+
+    private fun SourceLookup?.isFor(season: Int?, episode: Int?) = this != null && this.season == season && this.episode == episode
+
+    private fun loadSources(prefetched: SourceLookup? = null) {
         sourcesJob?.cancel()
+        if (lookup !== prefetched) lookup?.cancel()
         sourcesLoaded = false
         pickedHere = false
-        val cur = current
+        val now = prefetched ?: SourceLookup(current?.first, current?.second)
+        lookup = now
         sourcesJob = scope.launch {
-            val found = prefetched?.await() ?: data.titles.sources(titleId, cur?.first, cur?.second)
-            val runtimeMs = currentRuntimeMs()
-            sources = found
-            data.sourcePicks.changes.collect {
-                sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), runtimeMs, originalLanguage = details?.title?.originalLanguage)
-                sourcesLoaded = true
+            var picksSeen: Int? = null
+            now.batches.filterNotNull().combine(data.sourcePicks.changes) { batch, picks -> batch to picks }.collect { (batch, picks) ->
+                // A late addon must not move the viewer's own choice; a pick made since, here or in the player, does.
+                val keep = if (pickedHere && picks == picksSeen) sources.getOrNull(sourceIndex) else null
+                picksSeen = picks
+                showSources(batch.sources, keep)
+                sourcesLoaded = batch.complete || batch.sources.isNotEmpty()
             }
         }
     }
+
+    private fun showSources(found: List<SourceOption>, keep: SourceOption?) {
+        val focused = if (sheetOpen) sources.getOrNull(focus.index) else null
+        sources = found
+        sourceIndex = keep?.let { found.indexOfSame(it) }?.takeIf { it >= 0 }
+            ?: chooseSource(found, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = details?.title?.originalLanguage)
+        if (!sheetOpen) return
+        if (found.isEmpty()) closeSheet()
+        else focus.focus(SHEET, focused?.let { found.indexOfSame(it) }?.takeIf { it >= 0 } ?: sourceIndex)
+    }
+
+    /** Ids and positions shift as addons answer; the stream itself does not. */
+    private fun List<SourceOption>.indexOfSame(source: SourceOption): Int =
+        if (source.stream == null) indexOfFirst { it.id == source.id } else indexOfFirst { it.pick.exact == source.pick.exact }
 
     private fun follow(now: TitleWatch) {
         watch = now
@@ -157,22 +185,20 @@ class DetailsState(
     init {
         scope.launch {
             val initialEpisode = data.titles.cachedResumeEpisode(titleId)
-            var prefetchedTarget: Pair<Int?, Int?>? = when {
-                titleId.startsWith("movie:") -> null to null
-                initialEpisode != null -> initialEpisode.first to initialEpisode.second
+            var prefetched: SourceLookup? = when {
+                titleId.startsWith("movie:") -> SourceLookup(null, null)
+                initialEpisode != null -> SourceLookup(initialEpisode.first, initialEpisode.second)
                 else -> null
             }
-            var prefetched: Deferred<List<SourceOption>>? = prefetchedTarget?.let { (s, e) -> async { data.titles.sources(titleId, s, e) } }
             val d = data.titles.details(titleId)
             if (d == null) { prefetched?.cancel(); return@launch nav.close(this@DetailsState) }
             details = d
             if (d.title.kind == TitleKind.Series && d.seasons.isNotEmpty()) {
                 season = d.progress?.season ?: d.seasons.first()
                 val progressEp = d.progress?.episode
-                if (progressEp != null && prefetchedTarget != (season to progressEp)) {
+                if (progressEp != null && !prefetched.isFor(season, progressEp)) {
                     prefetched?.cancel()
-                    prefetchedTarget = season to progressEp
-                    prefetched = async { data.titles.sources(titleId, season, progressEp) }
+                    prefetched = SourceLookup(season, progressEp)
                 }
                 episodes = data.titles.episodes(titleId, season)
                 val episode = progressEp ?: firstEpisodeOf(season, episodes.map { it.number })?.episode
@@ -183,9 +209,8 @@ class DetailsState(
             }
             watch = TitleWatch(progress = d.progress)
             focus.focus(BUTTONS, 0)
-            val targetNow = current?.first to current?.second
-            val reusable = if (prefetched != null && prefetchedTarget == targetNow) prefetched else { prefetched?.cancel(); null }
-            loadSources(reusable)
+            if (!prefetched.isFor(current?.first, current?.second)) { prefetched?.cancel(); prefetched = null }
+            loadSources(prefetched)
             scope.launch {
                 val enriched = try { data.titles.ratings(titleId) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
                 val curDetails = details ?: return@launch

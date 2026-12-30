@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import java.util.concurrent.ConcurrentHashMap
 
@@ -42,10 +43,16 @@ val WriteOutcome.notice: String?
         WriteOutcome.NotOnTrakt -> "Trakt does not list this title"
     }
 
+/** The sources found so far for one video. Until [complete], slower addons can still add more. */
+data class SourceBatch(val sources: List<SourceOption>, val complete: Boolean)
+
 interface TitleRepository {
     suspend fun details(titleId: String): TitleDetails?
     suspend fun episodes(titleId: String, season: Int): List<Episode>
     suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption>
+    /** Emits everything found so far each time an addon answers, and ends with the one complete batch. */
+    fun observeSources(titleId: String, season: Int?, episode: Int?): Flow<SourceBatch> =
+        flow { emit(SourceBatch(sources(titleId, season, episode), complete = true)) }
     fun invalidateSources(titleId: String, season: Int?, episode: Int?) = Unit
     suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
         invalidateSources(titleId, season, episode)

@@ -8,6 +8,7 @@ import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.SearchRepository
 import com.velvet.feature.api.SearchResults
 import com.velvet.feature.api.Section
+import com.velvet.feature.api.SourceBatch
 import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.parseSizeBytes
 import com.velvet.feature.api.Title
@@ -473,6 +474,7 @@ class DetailsStateTest {
             home = data.home,
             watchState = data.watchState,
             titles = object : TitleRepository by data.titles {
+                override fun observeSources(titleId: String, season: Int?, episode: Int?) = super.observeSources(titleId, season, episode)
                 override suspend fun details(titleId: String): TitleDetails =
                     TitleDetails(inferredFilm, emptyList(), null, emptyList())
                 override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
@@ -541,5 +543,66 @@ class DetailsStateTest {
         assertEquals(null, none.cast)
         none.onRemoteKey(RemoteKey.Down)
         assertEquals("no cast, no row to go down to", BUTTONS, none.focus.zoneId)
+    }
+
+    private val fullHd = source("s0", "1080p", 'b')
+    private val ultraHd = source("s0", "4K", 'a')
+    private val lowRes = source("s1", "720p", 'c')
+
+    /** The film's screen, over addons that answer when the test sets [answers]. */
+    private fun kotlinx.coroutines.test.TestScope.screenOver(answers: Flow<SourceBatch>, plays: Plays = Plays()): DetailsState {
+        val titles = object : TitleRepository by data.titles {
+            override fun observeSources(titleId: String, season: Int?, episode: Int?) = answers
+        }
+        val late = VelvetData(data.home, data.watchState, titles, data.search)
+        return DetailsState(film.id, late, plays, backgroundScope).also { runCurrent() }
+    }
+
+    @Test
+    fun aFastAddonsSourcesCanBeChosenWhileASlowAddonIsStillSilent() = runTest {
+        val answers = MutableStateFlow(SourceBatch(emptyList(), complete = false))
+        val state = screenOver(answers)
+        assertEquals("nothing has answered, which is not the same as nothing found", false, state.sourcesLoaded)
+
+        answers.value = SourceBatch(listOf(fullHd), complete = false)
+        runCurrent()
+        assertEquals(true, state.sourcesLoaded)
+        state.focus.focus(BUTTONS, 1); state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(true, state.sheetOpen)
+    }
+
+    @Test
+    fun aLateBetterSourceBecomesTheDefaultUntilTheViewerPicksOne() = runTest {
+        val answers = MutableStateFlow(SourceBatch(listOf(fullHd), complete = false))
+        val state = screenOver(answers)
+        assertEquals("1080p", state.sources[state.sourceIndex].quality)
+        answers.value = SourceBatch(listOf(ultraHd, fullHd.copy(id = "s1")), complete = true)
+        runCurrent()
+        assertEquals("4K", state.sources[state.sourceIndex].quality)
+    }
+
+    @Test
+    fun aLateSourceMovesNeitherTheViewersPickNorTheFocusInTheOpenSheet() = runTest {
+        val answers = MutableStateFlow(SourceBatch(listOf(fullHd, lowRes), complete = false))
+        val plays = Plays()
+        val state = screenOver(answers, plays)
+        state.focus.focus(BUTTONS, 1); state.onRemoteKey(RemoteKey.Enter)
+        state.onRemoteKey(RemoteKey.Down)
+        assertEquals("720p", state.sources[state.focus.index].quality)
+
+        // A slow addon that is installed first puts its source on top while the sheet is open.
+        answers.value = SourceBatch(listOf(ultraHd, fullHd.copy(id = "s1"), lowRes.copy(id = "s2")), complete = false)
+        runCurrent()
+        assertEquals(SHEET, state.focus.zoneId)
+        assertEquals("720p", state.sources[state.focus.index].quality)
+
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        answers.value = SourceBatch(listOf(ultraHd, source("s1", "4K", 'd'), fullHd.copy(id = "s2"), lowRes.copy(id = "s3")), complete = true)
+        runCurrent()
+        assertEquals("720p", state.sources[state.sourceIndex].quality)
+        state.focus.focus(BUTTONS, 0); state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("720p", plays.startedWith.single()?.quality)
+        assertEquals(listOf(true), plays.chosen)
     }
 }

@@ -372,6 +372,7 @@ class AppNavigatorTest {
         var playbackSources = listOf(inserted720, harborV2)
         val base = f.real.data
         val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override fun observeSources(titleId: String, season: Int?, episode: Int?) = super.observeSources(titleId, season, episode)
             override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(harborV1)
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
                 base.titles.playback(titleId, season, episode)?.copy(sources = playbackSources)
@@ -412,6 +413,7 @@ class AppNavigatorTest {
         var token = "v1"
         val customClient = object : com.velvet.core.data.VelvetDataClient by f.client {
             override val streams = object : com.velvet.core.data.StreamRepository by f.client.streams {
+                override fun observeStreams(type: String, id: String) = super.observeStreams(type, id)
                 override suspend fun getStreams(type: String, id: String) = com.velvet.core.stremio.AddonFanOutResult(
                     listOf(
                         com.velvet.core.model.AddonStream(
@@ -499,6 +501,7 @@ class AppNavigatorTest {
 
         val base = f.real.data
         val titles = object : com.velvet.feature.api.TitleRepository by base.titles {
+            override fun observeSources(titleId: String, season: Int?, episode: Int?) = super.observeSources(titleId, season, episode)
             override suspend fun sources(titleId: String, season: Int?, episode: Int?) = listOf(mirror1, mirror2V1)
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) =
                 base.titles.playback(titleId, season, episode)?.copy(sources = listOf(mirror1, mirror2V2))

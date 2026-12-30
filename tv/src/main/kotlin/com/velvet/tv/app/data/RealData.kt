@@ -32,13 +32,17 @@ class RealData(
     private val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
     private val catalogCoalesceMs: Long = CATALOG_COALESCE_MS,
     private val recentSearches: RecentSearches = InMemoryRecentSearches(),
+    private val streamGraceMs: Long = STREAM_GRACE_MS,
+    private val subtitleGraceMs: Long = SUBTITLE_GRACE_MS,
 ) {
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
-    private val metaActiveCounts = HashMap<String, Int>()
+    /** The one lookup in flight per title, shared by everyone who asks meanwhile. Guarded by [caches]. */
+    private val metaLookups = HashMap<String, Deferred<MetaItem?>>()
     private val lateMetaEvidence = HashMap<String, Pair<MetaItem, Boolean>>()
     private val sourceCache = ConcurrentHashMap<String, List<SourceOption>>()
-    private val words = ConcurrentHashMap<String, String>()
+    /** The one stream lookup in flight per video, shared by Details and playback. Guarded by [caches]. */
+    private val sourceLookups = HashMap<String, MutableStateFlow<SourceLookup>>()
     private val resumeEpisodes = ConcurrentHashMap<String, Pair<Int, Int>>()
     private val resumeVideoIds = ConcurrentHashMap<String, Pair<Pair<Int, Int>, String>>()
 
@@ -98,7 +102,7 @@ class RealData(
 
     private fun hide() = synchronized(caches) {
         val next = ++epoch
-        previews.clear(); metas.clear(); metaActiveCounts.clear(); lateMetaEvidence.clear(); sourceCache.clear(); words.clear()
+        previews.clear(); metas.clear(); metaLookups.clear(); lateMetaEvidence.clear(); sourceCache.clear(); sourceLookups.clear()
         resumeEpisodes.clear(); resumeVideoIds.clear(); sessions.clear()
         current = NO_ACCOUNT
         session.value = AccountSession(next, signedIn = false)
@@ -226,19 +230,8 @@ class RealData(
     private fun previewFor(titleId: String): MetaPreview? =
         ContentKey.parse(titleId)?.let { k -> previews[k.titleId] ?: MetaPreview(id = k.id, type = k.type, name = "") }
 
-    private fun addonType(key: ContentKey): String = words[key.titleId] ?: previews[key.titleId]?.type ?: key.type
-    private fun otherWord(word: String): String? = when (word.trim().lowercase()) { "series" -> "show"; "show" -> "series"; else -> null }
-
-    private suspend fun <T> inItsWord(key: ContentKey, startedIn: Int, nothing: (T) -> Boolean, ask: suspend (String) -> T): T {
-        val first = addonType(key)
-        val answer = ask(first)
-        if (!nothing(answer)) { commit(startedIn) { words[key.titleId] = first }; return answer }
-        val other = otherWord(first) ?: return answer
-        val second = ask(other)
-        if (nothing(second)) return answer
-        commit(startedIn) { words[key.titleId] = other }
-        return second
-    }
+    /** The word the title's own catalog uses. The data layer asks an addon that only knows "show" for a "series", and the reverse. */
+    private fun addonType(key: ContentKey): String = previews[key.titleId]?.type ?: key.type
 
     fun sync() {
         scope.launch(io) {
@@ -461,62 +454,54 @@ class RealData(
     }
 
     private suspend fun meta(key: ContentKey): MetaItem? {
-        metas[key.titleId]?.let { return it }
-        val startedIn = epoch
-        commit(startedIn) { metaActiveCounts[key.titleId] = (metaActiveCounts[key.titleId] ?: 0) + 1 }
+        val lookup = synchronized(caches) {
+            metas[key.titleId]?.let { return it }
+            // Started outside the lock and after it is on record, so a lookup that answers at once still clears itself.
+            metaLookups.getOrPut(key.titleId) { val startedIn = epoch; scope.async(io, CoroutineStart.LAZY) { lookUpMeta(key, startedIn) } }
+        }
+        return lookup.await()
+    }
+
+    private suspend fun lookUpMeta(key: ContentKey, startedIn: Int): MetaItem? {
+        val self = currentCoroutineContext()[Job]
         return try {
-            withContext(io) {
-                inItsWord<MetaItem?>(key, startedIn, nothing = { it == null }) { word -> runCatching { client.meta.getMeta(word, key.id) }.getOrNull() }?.let { fetched ->
-                    var result = fetched
-                    var committed = false
-                    commit(startedIn) {
-                        val prev = previews[key.titleId]
-                        val late = lateMetaEvidence.remove(key.titleId)
-                        val fetchedWithLate = when {
-                            late == null -> fetched
-                            late.second -> fetched.copy(
-                                originalLanguage = late.first.originalLanguage ?: fetched.originalLanguage,
-                                countryLanguage = late.first.countryLanguage,
-                                countryMetadataPresent = late.first.countryMetadataPresent,
-                                languageLookupPending = if (late.first.originalLanguage != null) false else late.first.languageLookupPending,
-                            )
-                            else -> fetched.mergeLanguageMetadata(late.first)
-                        }
-                        val existingMeta = metas[key.titleId]
-                        val combined = when {
-                            existingMeta == null -> fetchedWithLate
-                            existingMeta.languageLookupPending && !fetchedWithLate.languageLookupPending && fetchedWithLate.originalLanguage != null ->
-                                fetchedWithLate.copy(
-                                    traktRating = fetchedWithLate.traktRating ?: existingMeta.traktRating,
-                                    traktVotes = fetchedWithLate.traktVotes ?: existingMeta.traktVotes,
-                                    mdbListRatings = fetchedWithLate.mdbListRatings ?: existingMeta.mdbListRatings,
-                                )
-                            else -> existingMeta.mergeLanguageMetadata(fetchedWithLate)
-                        }
-                        val storedMeta = combined.copy(
-                            traktRating = combined.traktRating ?: prev?.traktRating,
-                            traktVotes = combined.traktVotes ?: prev?.traktVotes,
-                            mdbListRatings = combined.mdbListRatings ?: prev?.mdbListRatings,
+            runCatching { client.meta.getMeta(addonType(key), key.id) }.getOrNull()?.let { fetched ->
+                var result = fetched
+                var committed = false
+                commit(startedIn) {
+                    val prev = previews[key.titleId]
+                    val late = lateMetaEvidence.remove(key.titleId)
+                    val fetchedWithLate = when {
+                        late == null -> fetched
+                        late.second -> late.first.copy(
+                            originalLanguage = late.first.originalLanguage ?: fetched.originalLanguage,
+                            traktRating = late.first.traktRating ?: fetched.traktRating,
+                            traktVotes = late.first.traktVotes ?: fetched.traktVotes,
+                            mdbListRatings = late.first.mdbListRatings ?: fetched.mdbListRatings,
+                            languageLookupPending = if (late.first.originalLanguage != null) false else late.first.languageLookupPending,
                         )
-                        metas[key.titleId] = storedMeta
-                        previews[key.titleId] = storedMeta.toPreview().copy(
-                            originalLanguage = prev?.originalLanguage,
-                            countryLanguage = prev?.countryLanguage,
-                            countryMetadataPresent = prev?.countryMetadataPresent ?: false,
-                            languageSources = prev?.languageSources.orEmpty(),
-                        )
-                        result = storedMeta
-                        committed = true
+                        else -> fetched.mergeLanguageMetadata(late.first)
                     }
-                    if (committed) originalLanguageVersion.update { v -> v + 1 }
-                    result
+                    val storedMeta = fetchedWithLate.copy(
+                        traktRating = fetchedWithLate.traktRating ?: prev?.traktRating,
+                        traktVotes = fetchedWithLate.traktVotes ?: prev?.traktVotes,
+                        mdbListRatings = fetchedWithLate.mdbListRatings ?: prev?.mdbListRatings,
+                    )
+                    metas[key.titleId] = storedMeta
+                    previews[key.titleId] = storedMeta.toPreview().copy(
+                        originalLanguage = prev?.originalLanguage,
+                        countryLanguage = prev?.countryLanguage,
+                        countryMetadataPresent = prev?.countryMetadataPresent ?: false,
+                        languageSources = prev?.languageSources.orEmpty(),
+                    )
+                    result = storedMeta
+                    committed = true
                 }
+                if (committed) originalLanguageVersion.update { v -> v + 1 }
+                result
             }
         } finally {
-            commit(startedIn) {
-                val left = (metaActiveCounts[key.titleId] ?: 0) - 1
-                if (left <= 0) metaActiveCounts.remove(key.titleId) else metaActiveCounts[key.titleId] = left
-            }
+            synchronized(caches) { if (metaLookups[key.titleId] === self) metaLookups.remove(key.titleId) }
         }
     }
 
@@ -536,6 +521,58 @@ class RealData(
         cachedVideoId(key, season, episode) ?: videoIdOf(meta(key), key, season, episode)
 
     private suspend inline fun <T> safeCall(block: () -> T): T? = try { block() } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+
+    /** [graceOver] once addons that are still silent have had their chance after the first sources arrived. */
+    private data class SourceLookup(val batch: SourceBatch, val graceOver: Boolean = false) {
+        /** [picked] is the source the viewer chose for this title, if any: once it is here there is nothing to wait for. */
+        fun canStart(picked: String?): Boolean =
+            batch.complete || (graceOver && batch.sources.isNotEmpty()) || (picked != null && batch.sources.any { it.pick.exact == picked })
+    }
+
+    private fun sourceKey(key: ContentKey, videoId: String) = "${key.type}|$videoId"
+
+    /** Joins the lookup in flight for this video, or starts one. It runs to the end even if nobody waits, and is kept only once complete. */
+    private fun lookUpSources(key: ContentKey, videoId: String): StateFlow<SourceLookup> {
+        val cacheKey = sourceKey(key, videoId)
+        val lookup = synchronized(caches) {
+            sourceCache[cacheKey]?.let { return MutableStateFlow(SourceLookup(SourceBatch(it, complete = true))) }
+            sourceLookups[cacheKey]?.let { return it }
+            MutableStateFlow(SourceLookup(SourceBatch(emptyList(), complete = false))).also { sourceLookups[cacheKey] = it }
+        }
+        fun finish(batch: SourceBatch, keep: Boolean) {
+            synchronized(caches) {
+                // Gone from the record when the account changed or the sources were invalidated: then nothing is kept.
+                if (sourceLookups[cacheKey] === lookup) {
+                    sourceLookups.remove(cacheKey)
+                    if (keep && batch.sources.isNotEmpty()) sourceCache[cacheKey] = batch.sources
+                }
+            }
+            lookup.update { it.copy(batch = batch) }
+        }
+        scope.launch(io) {
+            var grace: Job? = null
+            try {
+                safeCall {
+                    client.streams.observeStreams(addonType(key), videoId).collect { answer ->
+                        val batch = SourceBatch(withContext(work) { answer.result.items.toSourceOptions() }, answer.complete)
+                        if (batch.complete) return@collect finish(batch, keep = true)
+                        lookup.update { it.copy(batch = batch) }
+                        if (grace == null) grace = launch { delay(streamGraceMs); lookup.update { it.copy(graceOver = true) } }
+                    }
+                }
+            } finally {
+                grace?.cancel()
+                val last = lookup.value.batch
+                if (!last.complete) finish(last.copy(complete = true), keep = false)
+            }
+        }
+        return lookup
+    }
+
+    private fun forgetSources(key: ContentKey, videoId: String) = synchronized(caches) {
+        sourceCache.remove(sourceKey(key, videoId))
+        sourceLookups.remove(sourceKey(key, videoId))
+    }
 
     private val titles = object : TitleRepository {
         override suspend fun details(titleId: String): TitleDetails? = coroutineScope {
@@ -613,30 +650,31 @@ class RealData(
         override suspend fun episodes(titleId: String, season: Int): List<Episode> =
             ContentKey.parse(titleId)?.let { episodesOf(meta(it)?.videos.orEmpty(), season) }.orEmpty()
 
-        override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
-            val key = ContentKey.parse(titleId) ?: return emptyList()
-            val videoId = resolveVideoId(key, season, episode)
-            val cacheKey = "${key.type}|$videoId"
-            sourceCache[cacheKey]?.let { return it }
-            val startedIn = epoch
-            val streams = withContext(io) {
-                inItsWord(key, startedIn, nothing = { it.isEmpty() }) { word -> runCatching { client.streams.getStreams(word, videoId).items }.getOrNull().orEmpty() }
-            }
-            return withContext(work) { streams.toSourceOptions() }.also { if (it.isNotEmpty()) commit(startedIn) { sourceCache[cacheKey] = it } }
+        override suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption> =
+            observeSources(titleId, season, episode).last().sources
+
+        override fun observeSources(titleId: String, season: Int?, episode: Int?): Flow<SourceBatch> = flow {
+            val key = ContentKey.parse(titleId) ?: return@flow emit(SourceBatch(emptyList(), complete = true))
+            emitAll(
+                lookUpSources(key, resolveVideoId(key, season, episode))
+                    .map { it.batch }.distinctUntilChanged()
+                    .filter { it.complete || it.sources.isNotEmpty() }
+                    .transformWhile { emit(it); !it.complete },
+            )
         }
 
         override fun invalidateSources(titleId: String, season: Int?, episode: Int?) {
             val key = ContentKey.parse(titleId) ?: return
-            sourceCache.remove("${key.type}|${videoIdOf(metas[key.titleId], key, season, episode)}")
+            forgetSources(key, videoIdOf(metas[key.titleId], key, season, episode))
             if (season != null && episode != null) {
-                resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.let { sourceCache.remove("${key.type}|${it.second}") }
-                sourceCache.remove("${key.type}|${key.id}:$season:$episode")
+                resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.let { forgetSources(key, it.second) }
+                forgetSources(key, "${key.id}:$season:$episode")
             }
         }
 
         override suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
             val key = ContentKey.parse(titleId) ?: return emptyList()
-            sourceCache.remove("${key.type}|${resolveVideoId(key, season, episode)}")
+            forgetSources(key, resolveVideoId(key, season, episode))
             return sources(titleId, season, episode)
         }
 
@@ -645,20 +683,18 @@ class RealData(
             val meta = meta(key)
             val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
             val videoId = videoIdOf(meta, key, season, episode)
-            val startedIn = epoch
             val (found, externalSubs) = coroutineScope {
-                val streamsJob = async { sources(titleId, season, episode) }
-                val subsJob = async(io) {
-                    val collected = mutableListOf<ExternalSubtitle>()
+                val subtitles = MutableStateFlow(emptyList<ExternalSubtitle>())
+                val subsJob = launch(io) {
                     withTimeoutOrNull(SUBTITLES_WAIT_MS) {
-                        inItsWord(key, startedIn, nothing = { it.isEmpty() }) { word ->
-                            safeCall { client.subtitles.observeSubtitles(word, videoId, perAddonTimeoutMs = SUBTITLES_WAIT_MS).collect { if (it.isNotEmpty()) collected += it } }
-                            collected.toList()
-                        }
+                        safeCall { client.subtitles.observeSubtitles(addonType(key), videoId, perAddonTimeoutMs = SUBTITLES_WAIT_MS).collect { more -> subtitles.update { it + more } } }
                     }
-                    collected.toList()
                 }
-                streamsJob.await() to subsJob.await()
+                val picked = sourcePicks.pickFor(key.titleId)?.exact
+                val sources = lookUpSources(key, cachedVideoId(key, season, episode) ?: videoId).first { it.canStart(picked) }.batch.sources
+                withTimeoutOrNull(subtitleGraceMs) { subsJob.join() }
+                subsJob.cancel()
+                sources to subtitles.value
             }
             val title = baseTitle.withResolvedLanguage()
             val item = libraryItem(key)
@@ -843,7 +879,7 @@ class RealData(
                             metas[titleId] = merged
                             changed = true
                         }
-                    } else if ((metaActiveCounts[titleId] ?: 0) > 0) {
+                    } else if (titleId in metaLookups) {
                         val prior = lateMetaEvidence[titleId]
                         val nextPair = when {
                             prior == null -> updated to update.authoritativeRefresh
@@ -906,6 +942,7 @@ class RealData(
         const val ROW_ITEMS = 40; const val HOME_CATALOGS = 10; val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
         const val WATCH_NEXT_ITEMS = 10; const val LIBRARY_WRITE_MS = 30_000L
         const val SUBTITLES_WAIT_MS = 4_000L; const val TRENDING_WAIT_MS = 8_000L
+        const val STREAM_GRACE_MS = 600L; const val SUBTITLE_GRACE_MS = 500L
         const val CATALOG_COALESCE_MS = 40L; const val NO_ACCOUNT = "none"
         const val SETTLE_ATTEMPTS = 3; const val SETTLE_RETRY_MS = 500L; const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"

@@ -281,6 +281,7 @@ internal class Fixture(
                 searchSnapshots?.asFlow() ?: super.observeSearch(query, typeFilter)
         }
         override val streams: StreamRepository = object : StreamRepository by fake.streams {
+            override fun observeStreams(type: String, id: String) = super.observeStreams(type, id)
             override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
                 // The question goes out as the account is now; the answer may come much later.
                 val asked = id + streamsVariant

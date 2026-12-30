@@ -1279,7 +1279,8 @@ class DefaultVelvetDataClient private constructor(
     }
 
     private inner class DefaultMetaRepository : MetaRepository {
-        override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? = fetchMetaForSession(type, id, forceRefresh, null)
+        override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean): MetaItem? =
+            fetchMetaForSession(type, id, forceRefresh, null, forDisplay = true)
 
         override fun observeMetaUpdates(): Flow<MetaUpdate> = metaUpdates.asSharedFlow()
 
@@ -1365,11 +1366,33 @@ class DefaultVelvetDataClient private constructor(
         if (persisted) stamped else null
     }
 
+    private val metaRefreshes: MutableSet<Pair<StremioSessionKey?, String>> = ConcurrentHashMap.newKeySet()
+
+    /** Fetches a title again while [shown], its stale cached version, is on screen. One refresh per title at a time. */
+    private fun refreshMetaInBackground(type: String, id: String, sessionKey: StremioSessionKey?, shown: MetaItem) {
+        val refresh = sessionKey to "$type|$id"
+        if (!metaRefreshes.add(refresh)) return
+        backgroundScope.launch {
+            try {
+                fetchMetaForSession(type, id, forceRefresh = false, expectedKey = sessionKey, shown = shown)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The stale row stays in Room, so the next read tries again.
+            }
+        }.invokeOnCompletion { metaRefreshes.remove(refresh) }
+    }
+
     private suspend fun fetchMetaForSession(
         type: String,
         id: String,
         forceRefresh: Boolean,
         expectedKey: StremioSessionKey?,
+        // A screen is waiting: prefer a stale or lower-priority answer now over the best one later. Library
+        // writes and background refreshes wait, because they need the current title from the preferred addon.
+        forDisplay: Boolean = false,
+        // What the caller already shows, when this is the background refresh of it.
+        shown: MetaItem? = null,
         reportFresh: (Boolean) -> Unit = {},
     ): MetaItem? = withContext(Dispatchers.IO) {
         val now = clockMs()
@@ -1378,10 +1401,11 @@ class DefaultVelvetDataClient private constructor(
             val cached: MetaCacheEntity?,
             val parsed: MetaItem?,
             val freshHit: Boolean,
+            val staleHit: Boolean,
             val addons: List<AddonDescriptor>,
             val startMetaSeq: Long,
         )
-        val emptyMeta = MetaSnap(null, null, false, emptyList(), 0L)
+        val emptyMeta = MetaSnap(null, null, false, false, emptyList(), 0L)
         val snap = readStremioCoherentParallel(emptyMeta) { session ->
             if (expectedKey != null && session.key != expectedKey) return@readStremioCoherentParallel emptyMeta
             val seqBeforeRead = lastMetaWriteSeq[cacheKey] ?: 0L
@@ -1389,21 +1413,22 @@ class DefaultVelvetDataClient private constructor(
             val parsed = cached?.let { decodeMatchingMeta(it.metaJson, type, id) }
                 ?.let { mergeFreshestCachedRatings(type, id, now, it, cached.fetchedAtMs) }
             val hasCountrySchema = cached?.metaJson?.let(::hasCountryMetadataSchema) == true
-            val freshHit = !forceRefresh &&
-                cached != null &&
-                parsed != null &&
-                hasCountrySchema &&
-                !parsed.languageLookupPending &&
-                (now - cached.fetchedAtMs) <= metaCacheTtlMs
-            MetaSnap(cached, parsed, freshHit, if (freshHit) emptyList() else getInstalledAddonsDirect(), seqBeforeRead)
+            val usable = !forceRefresh && shown == null && parsed != null && hasCountrySchema
+            val freshHit = usable && !parsed!!.languageLookupPending && (now - cached!!.fetchedAtMs) <= metaCacheTtlMs
+            val staleHit = usable && !freshHit && forDisplay
+            MetaSnap(cached, parsed, freshHit, staleHit, if (freshHit || staleHit) emptyList() else getInstalledAddonsDirect(), seqBeforeRead)
         }
         val startSession = snap.session
         if (snap.sessionChanged || startSession.isUnreadable || (expectedKey != null && startSession.key != expectedKey)) return@withContext null
         val parsed = snap.value.parsed
         if (snap.value.freshHit) { reportFresh(true); return@withContext parsed }
+        if (snap.value.staleHit) {
+            refreshMetaInBackground(type, id, startSession.key, parsed!!)
+            return@withContext parsed
+        }
 
         val startMetaSeq = snap.value.startMetaSeq
-        var hasPendingLowerPriority = false
+        var hasPendingLate = false
         var countedPending = false
         val pendingKey = startSession.key to cacheKey
         val primaryCommitted = CompletableDeferred<Boolean>()
@@ -1412,9 +1437,10 @@ class DefaultVelvetDataClient private constructor(
                 addons = snap.value.addons,
                 type = type,
                 id = id,
+                priorityGraceMs = if (forDisplay) StremioAddonClient.DEFAULT_PRIORITY_GRACE_MS else StremioAddonClient.DEFAULT_ADDON_TIMEOUT_MS,
                 lateScope = backgroundScope,
-                onLateStart = { hasPendingLowerPriority = true },
-                onLateMeta = { lateMerged ->
+                onLateStart = { hasPendingLate = true },
+                onLateMeta = { lateMerged, replacesContent ->
                     if (!primaryCommitted.await()) return@fetchMetaParallel
                     var emitAuthoritative = false
                     val updatedMeta = runActor {
@@ -1424,7 +1450,11 @@ class DefaultVelvetDataClient private constructor(
                         val latestParsed = latestRow?.let { decodeMatchingMeta(it.metaJson, type, id) } ?: return@runActor null
                         val replaceCarriedForward = latestParsed.languageLookupPending && lateMerged.originalLanguage != null
                         val baseForMerge = if (replaceCarriedForward) latestParsed.copy(originalLanguage = null) else latestParsed
-                        val mergedLate = baseForMerge.mergeLanguageMetadata(lateMerged)
+                        val mergedLate = if (replacesContent) {
+                            lateMerged.mergeLanguageMetadata(latestParsed).copy(languageLookupPending = latestParsed.languageLookupPending)
+                        } else {
+                            baseForMerge.mergeLanguageMetadata(lateMerged)
+                        }
                         val resolvedLate = if (lateMerged.originalLanguage != null && mergedLate.languageLookupPending) {
                             mergedLate.copy(languageLookupPending = false)
                         } else {
@@ -1439,7 +1469,7 @@ class DefaultVelvetDataClient private constructor(
                             pendingLateMetaCounts.remove(pendingKey)
                             failedLateMetaPersist.remove(pendingKey)
                         }
-                        emitAuthoritative = replaceCarriedForward
+                        emitAuthoritative = replaceCarriedForward || replacesContent
                         resolvedLate
                     }
                     if (updatedMeta != null) {
@@ -1513,7 +1543,7 @@ class DefaultVelvetDataClient private constructor(
                         stored = stored.copy(originalLanguage = latestParsed.originalLanguage)
                     }
                     authoritativeRefresh = forceRefresh || ((!overlappedWithFreshMeta || replacedCarriedForward) && latestParsed != null)
-                    val thisPending = hasPendingLowerPriority && !freshHasExplicitLanguage
+                    val thisPending = hasPendingLate && !freshHasExplicitLanguage
                     val anyPending = !freshHasExplicitLanguage && (thisPending || (pendingLateMetaCounts[pendingKey] ?: 0) > 0)
                     if (stored.languageLookupPending != anyPending) {
                         stored = stored.copy(languageLookupPending = anyPending)
@@ -1542,7 +1572,7 @@ class DefaultVelvetDataClient private constructor(
                 primaryCommitted.complete(false)
                 throw t
             }
-            if (ok && languageEvidenceChanged) {
+            if (ok && (languageEvidenceChanged || (shown != null && stored != shown))) {
                 metaUpdates.tryEmit(MetaUpdate(startSession.key?.userId, stored, authoritativeRefresh = authoritativeRefresh))
             }
             primaryCommitted.complete(ok)
@@ -1565,6 +1595,21 @@ class DefaultVelvetDataClient private constructor(
     }
 
     private inner class DefaultStreamRepository : StreamRepository {
+        override fun observeStreams(type: String, id: String): Flow<AddonStreamBatch> = flow {
+            val nothing = AddonStreamBatch(AddonFanOutResult(emptyList()), complete = true)
+            val snap = readStremioCoherentParallel<List<AddonDescriptor>?>(null) { getInstalledAddonsDirect() }
+            val addons = snap.value
+            if (snap.sessionChanged || snap.session.isUnreadable || addons == null) return@flow emit(nothing)
+            emitAll(
+                addonClient.fetchStreamsIncremental(addons, type, id).transformWhile { batch ->
+                    val live = runActor { readStremioSessionInActor() }
+                    val sameSession = !live.isUnreadable && live.key == snap.session.key
+                    emit(if (sameSession) batch else nothing)
+                    sameSession
+                },
+            )
+        }
+
         override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> = runAddonFanOut { addonClient.fetchStreamsParallel(it, type, id) }
         override suspend fun resolveStreamUrl(source: StreamSource, serverConfig: RemoteServerConfig?): String = when (source) {
             is StreamSource.DirectHttp -> source.url

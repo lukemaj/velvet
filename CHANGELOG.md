@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.1] - 2026-12-30
+
+### Changed
+
+- Titles, sources and playback start as soon as a reachable addon answers, instead of waiting for addons that cannot be reached (#68)
+
 ## [0.10.0] - 2026-12-23
 
 ### Added

@@ -192,6 +192,7 @@ class RealDataPerformanceTest {
                 override fun observeItem(id: String): Flow<StremioLibraryItem?> = itemFlow
             }
             override val streams: StreamRepository = object : StreamRepository by fake.streams {
+                override fun observeStreams(type: String, id: String) = super.observeStreams(type, id)
                 override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
                     streamsStarted.complete(Unit)
                     releaseStreams.await()
@@ -252,6 +253,7 @@ class RealDataPerformanceTest {
                 override fun observeContinueWatching(): Flow<List<StremioLibraryItem>> = continuing
             }
             override val streams: StreamRepository = object : StreamRepository by fake.streams {
+                override fun observeStreams(type: String, id: String) = super.observeStreams(type, id)
                 override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> {
                     assertEquals(nonstandardVideoId, id)
                     streamCalls++
