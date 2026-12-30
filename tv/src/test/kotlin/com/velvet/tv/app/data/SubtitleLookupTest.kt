@@ -88,6 +88,7 @@ class SubtitleLookupTest {
         )
         val client = object : VelvetDataClient by fake {
             override val streams: StreamRepository = object : StreamRepository by fake.streams {
+                override fun observeStreams(type: String, id: String) = super.observeStreams(type, id)
                 override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> =
                     AddonFanOutResult(
                         items = listOf(

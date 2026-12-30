@@ -13,6 +13,7 @@ import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowHardware
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.tracks.*
@@ -33,7 +34,13 @@ import okhttp3.OkHttpClient
 class AppGraph(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val httpClient: OkHttpClient by lazy { OkHttpClient() }
+    val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val resume: ResumeStorage by lazy {
         ResumeStorage(context).also { storage -> background.launch { runCatching { storage.cleanAll() } } }

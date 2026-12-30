@@ -188,7 +188,7 @@ class PlayerState(
         notePicture()
         if (moment == PlaybackMoment.Stopped || moment == PlaybackMoment.Finished) sessionOpen = false
         lastProgressReportMs = positionMs
-        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, durationMs, seeked, played = shownInThisPlay))
+        data.playback.report(PlaybackReport(titleId, season, episode, moment, lastProgressReportMs, durationMs, seeked, played = shownInThisPlay, videoId = item?.videoId))
     }
 
     private fun carried(): SavedPosition = carriedPosition(engine?.positionMs(), engine?.hasPlayed == true, handedIn, System.currentTimeMillis())

@@ -1116,48 +1116,14 @@ class AccountSessionTest {
 
 
     @Test
-    fun aTitleKnownOnlyByItsKeyIsAskedForInTheOtherWordWhenTheFirstBringsNothing() = runTest {
+    fun aSeriesTheAddonsDoNotHaveIsAskedForOnce() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val f = Fixture(backgroundScope, dispatcher)
-        // The account's addon calls its series "show". A launcher card names the series only by its key.
-        f.addonsWord = "show"
-        val titles = f.real.data.titles
-
-        assertTrue("the episode has sources", titles.sources("series:tt9000101", 1, 1).isNotEmpty())
-        // The title's episode list is asked for first: in the key's word, then once in the other.
-        assertEquals(listOf("series", "show"), f.metaAskedWith)
-        assertEquals("by then the word is known, and the streams are asked for in it", listOf("show"), f.streamsAskedWith)
-        assertTrue("and the title is described", titles.details("series:tt9000101") != null)
-
-        // The word that answered is the one asked from then on.
-        f.streamsAskedWith.clear()
-        assertTrue(titles.sources("series:tt9000101", 1, 2).isNotEmpty())
-        assertEquals(listOf("show"), f.streamsAskedWith)
-
-        // A film has one word. Nothing found is nothing found, asked once.
-        f.streamsAskedWith.clear()
-        assertEquals(emptyList<Any>(), titles.sources("movie:tt9000001", null, null))
-        assertEquals(listOf("movie"), f.streamsAskedWith)
-    }
-
-    @Test
-    fun streamsAreAskedForInTheOtherWordTooWhenNoAddonDescribesTheTitle() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        val f = Fixture(backgroundScope, dispatcher)
-        f.addonsWord = "show"
-        // No addon can describe the title, so nothing has taught the word yet.
-        f.noDetails = true
-        assertTrue(f.real.data.titles.sources("series:tt9000101", 1, 1).isNotEmpty())
-        assertEquals("asked in the key's word, then once in the other", listOf("series", "show"), f.streamsAskedWith)
-    }
-
-    @Test
-    fun aSeriesNoAddonHasInEitherWordIsAskedForTwiceAndNoMore() = runTest {
-        val dispatcher = UnconfinedTestDispatcher(testScheduler)
-        val f = Fixture(backgroundScope, dispatcher)
+        // The data layer already asks each addon in the word it declares, so asking again only doubles the wait.
         f.addonsWord = "channel"
         assertEquals(emptyList<Any>(), f.real.data.titles.sources("series:tt9000101", 1, 1))
-        assertEquals(listOf("series", "show"), f.streamsAskedWith)
+        assertEquals(listOf("series"), f.metaAskedWith)
+        assertEquals(listOf("series"), f.streamsAskedWith)
     }
 
     @Test

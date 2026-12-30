@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import java.util.concurrent.ConcurrentHashMap
 
@@ -42,10 +43,26 @@ val WriteOutcome.notice: String?
         WriteOutcome.NotOnTrakt -> "Trakt does not list this title"
     }
 
+/** The sources found so far for one video. Until [complete], slower addons can still add more. */
+data class SourceBatch(val sources: List<SourceOption>, val complete: Boolean)
+
+/** What the addons say about a title now. The episodes that go with it come from [TitleRepository.episodes]. */
+data class TitleMetadata(val title: Title, val seasons: List<Int>)
+
 interface TitleRepository {
     suspend fun details(titleId: String): TitleDetails?
+    /**
+     * The title's metadata now, and again each time a slower addon or a background refresh changes the title,
+     * its seasons, episodes, video ids or cast.
+     */
+    fun observeMetadata(titleId: String): Flow<TitleMetadata> = emptyFlow()
     suspend fun episodes(titleId: String, season: Int): List<Episode>
+    /** The id the addons are asked for sources under, as far as it is known now. Late metadata can change it. */
+    fun videoId(titleId: String, season: Int?, episode: Int?): String? = null
     suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption>
+    /** Emits everything found so far each time an addon answers, and ends with the one complete batch. */
+    fun observeSources(titleId: String, season: Int?, episode: Int?): Flow<SourceBatch> =
+        flow { emit(SourceBatch(sources(titleId, season, episode), complete = true)) }
     fun invalidateSources(titleId: String, season: Int?, episode: Int?) = Unit
     suspend fun refreshSources(titleId: String, season: Int?, episode: Int?): List<SourceOption> {
         invalidateSources(titleId, season, episode)
@@ -82,6 +99,8 @@ data class PlaybackReport(
     val durationMs: Long,
     val seeked: Boolean = false,
     val played: Boolean = true,
+    /** The [PlaybackItem.videoId] that is playing. Metadata can name the episode differently by the time of a report. */
+    val videoId: String? = null,
 )
 
 fun interface PlaybackReporter {

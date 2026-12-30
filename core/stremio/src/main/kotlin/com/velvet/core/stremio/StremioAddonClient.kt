@@ -6,8 +6,10 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
@@ -16,6 +18,10 @@ import okhttp3.Request
 
 data class AddonFailure(val addonId: String, val timedOut: Boolean, val errorCode: String)
 data class AddonFanOutResult<T>(val items: List<T>, val failures: List<AddonFailure> = emptyList())
+
+/** Everything the stream addons have answered so far, in installed-addon order. The last batch of a lookup is [complete]. */
+data class AddonStreamBatch(val result: AddonFanOutResult<AddonStream>, val complete: Boolean)
+
 class StremioAddonException(val errorCode: String, val httpStatus: Int? = null, val timedOut: Boolean = false, cause: Throwable? = null) : IOException(errorCode, cause)
 
 /**
@@ -114,19 +120,24 @@ class StremioAddonClient(
     /**
      * Queries eligible meta addons concurrently and returns the first non-null [MetaItem] in addon
      * priority order, merging language/country evidence from any already-completed lower-priority
-     * response with the same id and normalized media type. When [lateScope] and [onLateMeta] are
-     * provided and the initial hit has no explicit original language, slower lower-priority addon
-     * responses continue on [lateScope] without delaying return and invoke [onLateMeta] if they
-     * add explicit language or change country evidence; otherwise slower requests cancel immediately.
+     * response with the same id and normalized media type. Once any addon has a hit, addons of higher
+     * priority get at most [priorityGraceMs] more before the best hit so far is returned.
+     *
+     * When [lateScope] and [onLateMeta] are provided, slower addons that can still improve the hit
+     * continue on [lateScope] without delaying return: every higher-priority addon, and lower-priority
+     * ones while the hit has no explicit original language. [onLateMeta] gets the improved item, with
+     * `replacesContent` true when a higher-priority addon supplied it and false when only language or
+     * country evidence changed. All other slower requests cancel immediately.
      */
     suspend fun fetchMetaParallel(
         addons: List<AddonDescriptor>,
         type: String,
         id: String,
         perAddonTimeoutMs: Long = defaultTimeoutMs,
+        priorityGraceMs: Long = DEFAULT_PRIORITY_GRACE_MS,
         lateScope: CoroutineScope? = null,
         onLateStart: (() -> Unit)? = null,
-        onLateMeta: (suspend (MetaItem) -> Unit)? = null,
+        onLateMeta: (suspend (item: MetaItem, replacesContent: Boolean) -> Unit)? = null,
         onLateComplete: (suspend (allPersisted: Boolean) -> Unit)? = null,
     ): MetaItem? {
         val eligible = eligibleFor(addons, "meta", type, id)
@@ -134,13 +145,13 @@ class StremioAddonClient(
         if (lateScope == null || onLateMeta == null) {
             return supervisorScope {
                 runMetaParallel(
-                    this, eligible, type, id, perAddonTimeoutMs,
+                    this, eligible, type, id, perAddonTimeoutMs, priorityGraceMs,
                     lateScope = null, onLateStart = null, onLateMeta = null, onLateComplete = null,
                 )
             }
         }
         return runMetaParallel(
-            lateScope, eligible, type, id, perAddonTimeoutMs,
+            lateScope, eligible, type, id, perAddonTimeoutMs, priorityGraceMs,
             lateScope = lateScope, onLateStart = onLateStart, onLateMeta = onLateMeta, onLateComplete = onLateComplete,
         )
     }
@@ -151,15 +162,44 @@ class StremioAddonClient(
         data object TransientFailure : MetaFetchOutcome
     }
 
+    /**
+     * Index of the first hit in priority order, or null when no addon has the title. From the first hit
+     * on, addons ahead of it get at most [graceMs]; then the best hit that has arrived wins.
+     */
+    private suspend fun CoroutineScope.awaitBestHit(jobs: List<Deferred<MetaFetchOutcome>>, graceMs: Long): Int? {
+        var grace: Job? = null
+        try {
+            while (true) {
+                val graceOver = grace?.isCompleted == true
+                val open = jobs.filterNot { it.isCompleted }
+                val hit = jobs.indices.firstOrNull { jobs[it] !in open && jobs[it].await() is MetaFetchOutcome.Hit }
+                if (hit != null) {
+                    if (graceOver || jobs.subList(0, hit).none { it in open }) return hit
+                    // Wall-clock time, like the requests it bounds.
+                    if (grace == null) grace = launch(Dispatchers.IO) { delay(graceMs) }
+                } else if (open.isEmpty()) {
+                    return null
+                }
+                select<Unit> {
+                    open.forEach { it.onJoin { } }
+                    grace?.onJoin { }
+                }
+            }
+        } finally {
+            grace?.cancel()
+        }
+    }
+
     private suspend fun runMetaParallel(
         launchScope: CoroutineScope,
         eligible: List<Pair<AddonDescriptor, String>>,
         requestedType: String,
         id: String,
         perAddonTimeoutMs: Long,
+        priorityGraceMs: Long,
         lateScope: CoroutineScope?,
         onLateStart: (() -> Unit)?,
-        onLateMeta: (suspend (MetaItem) -> Unit)?,
+        onLateMeta: (suspend (item: MetaItem, replacesContent: Boolean) -> Unit)?,
         onLateComplete: (suspend (allPersisted: Boolean) -> Unit)?,
     ): MetaItem? {
         val jobs = eligible.map { (addon, addonType) ->
@@ -180,100 +220,88 @@ class StremioAddonClient(
             }
         }
         var handedOff = false
-        var anyTransientFailure = false
         try {
-            for (i in jobs.indices) {
-                val outcome = jobs[i].await()
-                if (outcome is MetaFetchOutcome.TransientFailure) {
-                    anyTransientFailure = true
-                    continue
-                }
-                if (outcome is MetaFetchOutcome.Hit) {
-                    var merged: MetaItem = outcome.item
-                    val pending = mutableListOf<Deferred<MetaFetchOutcome>>()
-                    for (j in i + 1 until jobs.size) {
-                        if (jobs[j].isCompleted && !jobs[j].isCancelled) {
-                            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-                            when (val other = runCatching { jobs[j].getCompleted() }.getOrNull()) {
-                                is MetaFetchOutcome.Hit -> if (matchesSameMeta(merged, other.item)) {
-                                    merged = merged.mergeLanguageMetadata(other.item)
-                                }
-                                is MetaFetchOutcome.TransientFailure -> anyTransientFailure = true
-                                MetaFetchOutcome.Absent, null -> Unit
-                            }
-                        } else if (lateScope != null && onLateMeta != null && merged.originalLanguage == null) {
-                            pending.add(jobs[j])
-                        } else {
-                            jobs[j].cancel()
-                        }
-                    }
-                    if (lateScope != null && onLateMeta != null && merged.originalLanguage == null && (pending.isNotEmpty() || anyTransientFailure)) {
-                        handedOff = true
-                        onLateStart?.invoke()
-                        val baseline = merged
-                        val mergeMutex = Mutex()
-                        var latest = baseline
-                        val anyPersistFailed = java.util.concurrent.atomic.AtomicBoolean(false)
-                        val anyLateTransient = java.util.concurrent.atomic.AtomicBoolean(anyTransientFailure)
-                        lateScope.launch(Dispatchers.IO) {
-                            val watchers = pending.map { job ->
-                                launch {
-                                    val otherOutcome = try {
-                                        job.await()
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (_: Throwable) {
-                                        MetaFetchOutcome.TransientFailure
-                                    }
-                                    if (otherOutcome is MetaFetchOutcome.TransientFailure) {
-                                        anyLateTransient.set(true)
-                                        return@launch
-                                    }
-                                    val other = (otherOutcome as? MetaFetchOutcome.Hit)?.item ?: return@launch
-                                    if (!matchesSameMeta(baseline, other)) return@launch
-                                    val updated = mergeMutex.withLock {
-                                        if (latest.originalLanguage != null && !anyPersistFailed.get()) return@withLock null
-                                        val next = latest.mergeLanguageMetadata(other)
-                                        if (next == latest) null else {
-                                            latest = next
-                                            next
-                                        }
-                                    }
-                                    if (updated != null) {
-                                        val persisted = try {
-                                            onLateMeta(updated)
-                                            true
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (_: Throwable) {
-                                            anyPersistFailed.set(true)
-                                            false
-                                        }
-                                        if (persisted && updated.originalLanguage != null) {
-                                            pending.forEach { it.cancel() }
-                                        }
-                                    }
-                                }
-                            }
-                            watchers.joinAll()
-                            val hasExplicit = mergeMutex.withLock { latest.originalLanguage != null }
-                            val completedCleanly = !anyPersistFailed.get() && (hasExplicit || !anyLateTransient.get())
-                            try {
-                                onLateComplete?.invoke(completedCleanly)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Throwable) {
-                            }
-                        }
-                    } else {
-                        pending.forEach { it.cancel() }
-                    }
-                    return merged
+            val winner = coroutineScope { awaitBestHit(jobs, priorityGraceMs) } ?: return null
+            var merged = (jobs[winner].await() as MetaFetchOutcome.Hit).item
+            var anyTransientFailure = false
+            val open = mutableListOf<Int>()
+            for (j in jobs.indices) {
+                if (j == winner) continue
+                if (!jobs[j].isCompleted) { open += j; continue }
+                when (val other = jobs[j].await()) {
+                    // A higher-priority hit that landed after the choice was made still upgrades it below.
+                    is MetaFetchOutcome.Hit -> if (j < winner) open += j else if (matchesSameMeta(merged, other.item)) merged = merged.mergeLanguageMetadata(other.item)
+                    MetaFetchOutcome.TransientFailure -> anyTransientFailure = true
+                    MetaFetchOutcome.Absent -> Unit
                 }
             }
-            return null
+            if (lateScope == null || onLateMeta == null) return merged
+            val pending = open.filter { it < winner || merged.originalLanguage == null }
+            if (pending.isEmpty() && (merged.originalLanguage != null || !anyTransientFailure)) return merged
+            handedOff = true
+            (open - pending.toSet()).forEach { jobs[it].cancel() }
+            onLateStart?.invoke()
+            lateScope.launch(Dispatchers.IO) {
+                finishLateMeta(jobs, pending, winner, merged, anyTransientFailure, onLateMeta, onLateComplete)
+            }
+            return merged
         } finally {
             if (!handedOff) jobs.forEach { it.cancel() }
+        }
+    }
+
+    private suspend fun finishLateMeta(
+        jobs: List<Deferred<MetaFetchOutcome>>,
+        pending: List<Int>,
+        winner: Int,
+        baseline: MetaItem,
+        anyTransientFailure: Boolean,
+        onLateMeta: suspend (item: MetaItem, replacesContent: Boolean) -> Unit,
+        onLateComplete: (suspend (allPersisted: Boolean) -> Unit)?,
+    ) {
+        val mergeMutex = Mutex()
+        var latest = baseline
+        var contentFrom = winner
+        val anyPersistFailed = AtomicBoolean(false)
+        val anyLateTransient = AtomicBoolean(anyTransientFailure)
+        supervisorScope {
+            for (position in pending) launch {
+                val outcome = try {
+                    jobs[position].await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    MetaFetchOutcome.TransientFailure
+                }
+                if (outcome is MetaFetchOutcome.TransientFailure) anyLateTransient.set(true)
+                val other = (outcome as? MetaFetchOutcome.Hit)?.item?.takeIf { matchesSameMeta(baseline, it) } ?: return@launch
+                // Held while persisting, so a language merge can never overtake or undo a content upgrade.
+                mergeMutex.withLock {
+                    val upgrades = position < contentFrom
+                    if (!upgrades && latest.originalLanguage != null && !anyPersistFailed.get()) return@withLock
+                    val next = if (upgrades) other.mergeLanguageMetadata(latest) else latest.mergeLanguageMetadata(other)
+                    if (upgrades) contentFrom = position
+                    if (next == latest) return@withLock
+                    latest = next
+                    try {
+                        onLateMeta(next, upgrades)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        anyPersistFailed.set(true)
+                        return@withLock
+                    }
+                    // With an explicit language only better content is still worth waiting for.
+                    if (next.originalLanguage != null) pending.forEach { if (it > contentFrom) jobs[it].cancel() }
+                }
+            }
+        }
+        val completedCleanly = !anyPersistFailed.get() && (latest.originalLanguage != null || !anyLateTransient.get())
+        try {
+            onLateComplete?.invoke(completedCleanly)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
         }
     }
 
@@ -290,6 +318,42 @@ class StremioAddonClient(
         perAddonTimeoutMs: Long = defaultTimeoutMs,
     ): AddonFanOutResult<AddonStream> = fanOut(eligibleFor(addons, "stream", type, id)) { (addon, addonType) ->
         addon.manifest.id to fetchStreams(addon, addonType, id, perAddonTimeoutMs)
+    }
+
+    /**
+     * Asks every stream addon at once. Each time one answers with streams, emits everything found so far
+     * in installed-addon order. The last batch, and only the last, is complete: every addon has answered,
+     * failed or timed out by then, and its result equals what [fetchStreamsParallel] returns.
+     */
+    fun fetchStreamsIncremental(
+        addons: List<AddonDescriptor>,
+        type: String,
+        id: String,
+        perAddonTimeoutMs: Long = defaultTimeoutMs,
+    ): Flow<AddonStreamBatch> = channelFlow {
+        val targets = eligibleFor(addons, "stream", type, id)
+        if (targets.isEmpty()) return@channelFlow send(AddonStreamBatch(AddonFanOutResult(emptyList()), complete = true))
+        val answered = arrayOfNulls<AddonFanOutResult<AddonStream>>(targets.size)
+        val lock = Mutex()
+        targets.forEachIndexed { position, (addon, addonType) ->
+            launch(Dispatchers.IO) {
+                val answer = try {
+                    AddonFanOutResult(fetchStreams(addon, addonType, id, perAddonTimeoutMs))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AddonFanOutResult(emptyList(), listOf(toAddonFailure(addon.manifest.id, e)))
+                }
+                // Under one lock so batches go out in the order they were built: the last one is the fullest.
+                lock.withLock {
+                    answered[position] = answer
+                    val complete = answered.all { it != null }
+                    if (answer.items.isEmpty() && !complete) return@withLock
+                    val soFar = answered.filterNotNull()
+                    send(AddonStreamBatch(AddonFanOutResult(soFar.flatMap { it.items }, soFar.flatMap { it.failures }), complete))
+                }
+            }
+        }
     }
 
     suspend fun fetchSubtitlesParallel(
@@ -438,10 +502,16 @@ class StremioAddonClient(
             .connectTimeout(minOf(timeoutMs, 5_000L), TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .build()
-        val resp = perCallClient.executeText(Request.Builder().url(url).get().build()) { e ->
-            val timedOut = e is InterruptedIOException
-            StremioAddonException(if (timedOut) "timeout" else "network_error", timedOut = timedOut, cause = e)
-        }
+        // OkHttp's own timeouts cannot interrupt a blocking DNS lookup; leaving the coroutine can.
+        // On Dispatchers.IO so the limit is wall-clock time whatever the caller runs on.
+        val resp = withContext(Dispatchers.IO) {
+            withTimeoutOrNull(timeoutMs) {
+                perCallClient.executeText(Request.Builder().url(url).get().build()) { e ->
+                    val timedOut = e is InterruptedIOException
+                    StremioAddonException(if (timedOut) "timeout" else "network_error", timedOut = timedOut, cause = e)
+                }
+            }
+        } ?: throw StremioAddonException("timeout", timedOut = true)
         if (!resp.isSuccessful) throw StremioAddonException("http_${resp.code}", httpStatus = resp.code)
         return resp.body
     }
@@ -640,6 +710,7 @@ class StremioAddonClient(
 
     companion object {
         const val DEFAULT_ADDON_TIMEOUT_MS = 8_000L
+        const val DEFAULT_PRIORITY_GRACE_MS = 500L
         private val ANIME_ABSOLUTE_ID_PREFIXES = setOf("kitsu", "mal", "anidb", "anilist")
         private val PREFIXED_SEASON_EPISODE_IDS = setOf("tmdb", "tvdb", "trakt")
 

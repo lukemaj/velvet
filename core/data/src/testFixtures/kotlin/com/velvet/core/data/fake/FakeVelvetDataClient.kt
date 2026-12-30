@@ -3,6 +3,7 @@ package com.velvet.core.data.fake
 import com.velvet.core.data.*
 import com.velvet.core.model.*
 import com.velvet.core.stremio.AddonFanOutResult
+import com.velvet.core.stremio.AddonStreamBatch
 import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
 import java.security.MessageDigest
@@ -57,6 +58,8 @@ class FakeVelvetDataClient(
     }
 
     override val streams: StreamRepository = object : StreamRepository {
+        override fun observeStreams(type: String, id: String): Flow<AddonStreamBatch> = super.observeStreams(type, id)
+
         override suspend fun getStreams(type: String, id: String): AddonFanOutResult<AddonStream> = AddonFanOutResult(
             items = listOf(
                 AddonStream(

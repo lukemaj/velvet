@@ -5,6 +5,7 @@ import androidx.compose.runtime.*
 import com.velvet.feature.api.*
 import com.velvet.ui.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 
 interface DetailsNavigator {
     fun openDetails(titleId: String)
@@ -71,12 +72,14 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> nav.play(
-                            titleId, current?.first, current?.second,
-                            sources.getOrNull(sourceIndex).takeIf { sourcesLoaded && pickedHere },
-                            sourceChosen = sourcesLoaded && pickedHere,
-                            previousSources = if (sourcesLoaded && pickedHere) sources else emptyList(),
-                        )
+                        0 -> {
+                            val chosen = sources.getOrNull(sourceIndex)?.takeIf { sourcesLoaded && pickedHere && it.isPick() }
+                            nav.play(
+                                titleId, current?.first, current?.second, chosen,
+                                sourceChosen = chosen != null,
+                                previousSources = if (chosen != null) sources else emptyList(),
+                            )
+                        }
                         1 -> openSheet()
                         2 -> scope.launch { data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value).notice?.let(nav::message) }
                         else -> scope.launch { data.watchState.setWatched(d.title.id, !watch.watched).notice?.let(nav::message) }
@@ -108,26 +111,60 @@ class DetailsState(
     )
 
     private var sourcesJob: Job? = null
+    private var lookup: SourceLookup? = null
+
+    /** The viewer picked a source on this screen. Its addon may still have to answer: see [isPick]. */
     private var pickedHere = false
+
+    private fun SourceOption.isPick(): Boolean {
+        val picked = data.sourcePicks.pickFor(titleId) ?: return false
+        return if (picked.exact != null) pick.exact == picked.exact else pick == picked
+    }
 
     private fun currentRuntimeMs(): Long =
         catalogRuntimeMs(details?.title, current?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second } })
 
-    private fun loadSources(prefetched: Deferred<List<SourceOption>>? = null) {
+    /** One lookup of the sources for one video; [batches] holds the latest answer, null before the first. */
+    private inner class SourceLookup(val season: Int?, val episode: Int?) {
+        val videoId = data.titles.videoId(titleId, season, episode)
+        val batches = MutableStateFlow<SourceBatch?>(null)
+        private val job = scope.launch { data.titles.observeSources(titleId, season, episode).collect { batches.value = it } }
+        fun cancel() = job.cancel()
+    }
+
+    private fun SourceLookup?.isFor(season: Int?, episode: Int?) = this != null && this.season == season && this.episode == episode
+
+    /** [keepPick] when late metadata points the same screen at another video id: the viewer's pick stands if it is still offered. */
+    private fun loadSources(prefetched: SourceLookup? = null, keepPick: Boolean = false) {
         sourcesJob?.cancel()
+        if (lookup !== prefetched) lookup?.cancel()
         sourcesLoaded = false
-        pickedHere = false
-        val cur = current
+        pickedHere = pickedHere && keepPick
+        val now = prefetched ?: SourceLookup(current?.first, current?.second)
+        lookup = now
         sourcesJob = scope.launch {
-            val found = prefetched?.await() ?: data.titles.sources(titleId, cur?.first, cur?.second)
-            val runtimeMs = currentRuntimeMs()
-            sources = found
-            data.sourcePicks.changes.collect {
-                sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), runtimeMs, originalLanguage = details?.title?.originalLanguage)
-                sourcesLoaded = true
+            now.batches.filterNotNull().combine(data.sourcePicks.changes) { batch, _ -> batch }.collect { batch ->
+                showSources(batch)
+                sourcesLoaded = batch.complete || batch.sources.isNotEmpty()
             }
         }
     }
+
+    private fun showSources(batch: SourceBatch) {
+        val focused = if (sheetOpen) sources.getOrNull(focus.index) else null
+        val found = batch.sources
+        sources = found
+        sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = details?.title?.originalLanguage)
+        // Until every addon has answered, a missing pick may still arrive.
+        if (batch.complete && found.getOrNull(sourceIndex)?.isPick() != true) pickedHere = false
+        if (!sheetOpen) return
+        if (found.isEmpty()) closeSheet()
+        else focus.focus(SHEET, focused?.let { found.indexOfSame(it) }?.takeIf { it >= 0 } ?: sourceIndex)
+    }
+
+    /** Ids and positions shift as addons answer; the stream itself does not. */
+    private fun List<SourceOption>.indexOfSame(source: SourceOption): Int =
+        if (source.stream == null) indexOfFirst { it.id == source.id } else indexOfFirst { it.pick.exact == source.pick.exact }
 
     private fun follow(now: TitleWatch) {
         watch = now
@@ -137,6 +174,39 @@ class DetailsState(
         current = target
         currentEpisodeName = episodes.firstOrNull { it.season == target.first && it.number == target.second }?.name
         loadSources()
+    }
+
+    /** A slower, preferred addon or a refresh changed the title while it is open. The language has its own flow. */
+    private suspend fun applyMetadata(now: TitleMetadata) {
+        val before = details ?: return
+        details = before.copy(
+            title = now.title.copy(
+                ratings = now.title.ratings.mergeWith(before.title.ratings),
+                originalLanguage = before.title.originalLanguage,
+                originalLanguageInferred = before.title.originalLanguageInferred,
+            ),
+            seasons = now.seasons,
+        )
+        if (!isSeries || now.seasons.isEmpty()) return
+        val resumes = watch.progress?.let { p -> p.season?.let { s -> p.episode?.let { e -> s to e } } }
+        val shown = season.takeIf { before.seasons.isNotEmpty() && it in now.seasons }
+            ?: resumes?.first?.takeIf { it in now.seasons } ?: now.seasons.first()
+        showEpisodes(shown, data.titles.episodes(titleId, shown))
+        val target = current?.takeIf { it.first in now.seasons } ?: resumes ?: firstEpisodeOf(season, episodes.map { it.number })?.let { season to it.episode }
+        val sameVideo = target == current && lookup?.videoId == data.titles.videoId(titleId, target?.first, target?.second)
+        current = target
+        if (target?.first == season) currentEpisodeName = episodes.firstOrNull { it.number == target.second }?.name
+        if (!sameVideo) loadSources(keepPick = true)
+    }
+
+    private fun showEpisodes(shown: Int, list: List<Episode>) {
+        val focused = if (focus.zoneId == EPISODES) episodes.getOrNull(focus.index)?.number else null
+        val moved = shown != season || list.map { it.number } != episodes.map { it.number }
+        season = shown
+        episodes = list
+        if (!moved) return
+        if (focus.zoneId != EPISODES) focus.forget(EPISODES)
+        else if (!focus.focus(EPISODES, list.indexOfFirst { it.number == focused }.coerceAtLeast(0))) focus.focus(BUTTONS, 0)
     }
 
     private fun applyOriginalLanguageState(state: OriginalLanguage) {
@@ -149,7 +219,7 @@ class DetailsState(
                 title = curDetails.title.copy(originalLanguage = nextLanguage, originalLanguageInferred = nextInferred),
             )
         }
-        if (langChanged && sourcesLoaded && !pickedHere && sources.isNotEmpty()) {
+        if (langChanged && sourcesLoaded && sources.isNotEmpty()) {
             sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = nextLanguage)
         }
     }
@@ -157,22 +227,20 @@ class DetailsState(
     init {
         scope.launch {
             val initialEpisode = data.titles.cachedResumeEpisode(titleId)
-            var prefetchedTarget: Pair<Int?, Int?>? = when {
-                titleId.startsWith("movie:") -> null to null
-                initialEpisode != null -> initialEpisode.first to initialEpisode.second
+            var prefetched: SourceLookup? = when {
+                titleId.startsWith("movie:") -> SourceLookup(null, null)
+                initialEpisode != null -> SourceLookup(initialEpisode.first, initialEpisode.second)
                 else -> null
             }
-            var prefetched: Deferred<List<SourceOption>>? = prefetchedTarget?.let { (s, e) -> async { data.titles.sources(titleId, s, e) } }
             val d = data.titles.details(titleId)
             if (d == null) { prefetched?.cancel(); return@launch nav.close(this@DetailsState) }
             details = d
             if (d.title.kind == TitleKind.Series && d.seasons.isNotEmpty()) {
                 season = d.progress?.season ?: d.seasons.first()
                 val progressEp = d.progress?.episode
-                if (progressEp != null && prefetchedTarget != (season to progressEp)) {
+                if (progressEp != null && !prefetched.isFor(season, progressEp)) {
                     prefetched?.cancel()
-                    prefetchedTarget = season to progressEp
-                    prefetched = async { data.titles.sources(titleId, season, progressEp) }
+                    prefetched = SourceLookup(season, progressEp)
                 }
                 episodes = data.titles.episodes(titleId, season)
                 val episode = progressEp ?: firstEpisodeOf(season, episodes.map { it.number })?.episode
@@ -183,9 +251,8 @@ class DetailsState(
             }
             watch = TitleWatch(progress = d.progress)
             focus.focus(BUTTONS, 0)
-            val targetNow = current?.first to current?.second
-            val reusable = if (prefetched != null && prefetchedTarget == targetNow) prefetched else { prefetched?.cancel(); null }
-            loadSources(reusable)
+            if (!prefetched.isFor(current?.first, current?.second)) { prefetched?.cancel(); prefetched = null }
+            loadSources(prefetched)
             scope.launch {
                 val enriched = try { data.titles.ratings(titleId) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
                 val curDetails = details ?: return@launch
@@ -202,15 +269,23 @@ class DetailsState(
                     fetchedLang != null -> applyOriginalLanguageState(OriginalLanguage.Explicit(fetchedLang))
                 }
             }
+            scope.launch { loadCast() }
             scope.launch {
-                cast = try { data.titles.cast(titleId, null, null) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
-                    ?.takeIf { it.size > 0 }
+                data.titles.observeMetadata(titleId).collectIndexed { i, now ->
+                    applyMetadata(now)
+                    if (i > 0 && cast == null) loadCast()
+                }
             }
             scope.launch {
                 data.titles.observeOriginalLanguage(titleId).collect(::applyOriginalLanguageState)
             }
             data.titles.watch(titleId).collect(::follow)
         }
+    }
+
+    private suspend fun loadCast() {
+        cast = try { data.titles.cast(titleId, null, null) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+            ?.takeIf { it.size > 0 }
     }
 
     fun episodeInProgress(): Int? = watch.progress?.takeIf { isSeries && it.season == season }?.episode

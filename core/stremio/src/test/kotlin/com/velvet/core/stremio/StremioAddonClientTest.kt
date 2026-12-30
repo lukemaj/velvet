@@ -535,7 +535,7 @@ class StremioAddonClientTest {
                 type = "movie",
                 id = "tt9999051",
                 lateScope = this,
-                onLateMeta = { lateExplicit.complete(it) },
+                onLateMeta = { item, _ -> lateExplicit.complete(item) },
             )
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
             assertNotNull(initial)
@@ -564,7 +564,7 @@ class StremioAddonClientTest {
                 type = "movie",
                 id = "tt9999052",
                 lateScope = this,
-                onLateMeta = { lateCoProd.complete(it) },
+                onLateMeta = { item, _ -> lateCoProd.complete(item) },
             )
             assertEquals("ja", initialCoProd?.countryLanguage)
             val updatedCoProd = withTimeout(3_000L) { lateCoProd.await() }
@@ -588,7 +588,7 @@ class StremioAddonClientTest {
                 type = "movie",
                 id = "tt9999053",
                 lateScope = this,
-                onLateMeta = { throw IllegalStateException("simulated persistence failure") },
+                onLateMeta = { _, _ -> throw IllegalStateException("simulated persistence failure") },
                 onLateComplete = { allPersistedResult.complete(it) },
             )
             assertEquals("ja", initialFail?.countryLanguage)
@@ -615,7 +615,7 @@ class StremioAddonClientTest {
                 id = "tt9999054",
                 perAddonTimeoutMs = 200L,
                 lateScope = this,
-                onLateMeta = {},
+                onLateMeta = { _, _ -> },
                 onLateComplete = { timeoutComplete.complete(it) },
             )
             assertNotNull(timeoutHit)
@@ -640,7 +640,7 @@ class StremioAddonClientTest {
                 id = "tt9999055",
                 perAddonTimeoutMs = 1_000L,
                 lateScope = this,
-                onLateMeta = {},
+                onLateMeta = { _, _ -> },
                 onLateComplete = { notFoundComplete.complete(it) },
             )
             assertTrue(
@@ -667,7 +667,7 @@ class StremioAddonClientTest {
                     id = caseId,
                     perAddonTimeoutMs = 1_000L,
                     lateScope = this,
-                    onLateMeta = {},
+                    onLateMeta = { _, _ -> },
                     onLateComplete = { emptyComplete.complete(it) },
                 )
                 assertTrue(
@@ -1015,4 +1015,106 @@ class StremioAddonClientTest {
             resources = listOf(ManifestResource("stream")),
         ),
     )
+
+    private fun addonAt(server: MockWebServer, id: String, resource: String) = AddonDescriptor(
+        transportUrl = server.url("/manifest.json").toString(),
+        manifest = AddonManifest(id = id, version = "1.0.0", name = id, types = listOf("movie", "show"), resources = listOf(ManifestResource(resource))),
+    )
+
+    /** Answers with [body] only once [gate] opens. */
+    private fun heldBack(gate: java.util.concurrent.CountDownLatch, body: String) = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            gate.await(5, TimeUnit.SECONDS)
+            return MockResponse().setBody(body)
+        }
+    }
+
+    @Test
+    fun streamsAreEmittedAsAddonsAnswerInInstalledOrderAndEndWithOneCompleteBatch() = kotlinx.coroutines.runBlocking {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        slowServer.dispatcher = heldBack(gate, """{"streams":[{"name":"Slow","url":"https://slow.invalid/a.mkv"}]}""")
+        fastServer.enqueue(MockResponse().setBody("""{"streams":[{"name":"Fast","url":"https://fast.invalid/a.mkv"}]}"""))
+        failingServer.enqueue(MockResponse().setResponseCode(503))
+        val addons = listOf(addonAt(slowServer, "slow", "stream"), addonAt(fastServer, "fast", "stream"), addonAt(failingServer, "failing", "stream"))
+
+        val batches = mutableListOf<AddonStreamBatch>()
+        withTimeout(8_000L) {
+            client.fetchStreamsIncremental(addons, "movie", "tt0000001").collect {
+                batches += it
+                gate.countDown()
+            }
+        }
+        assertEquals(listOf(listOf("Fast"), listOf("Slow", "Fast")), batches.map { b -> b.result.items.map { it.name } }.distinct())
+        assertEquals("only the last batch is complete", batches.indices.map { it == batches.lastIndex }, batches.map { it.complete })
+        assertEquals(listOf(AddonFailure("failing", timedOut = false, errorCode = "http_503")), batches.last().result.failures)
+    }
+
+    @Test
+    fun aStreamLookupWithNothingToFindStillCompletes() = kotlinx.coroutines.runBlocking {
+        failingServer.enqueue(MockResponse().setResponseCode(503))
+        assertEquals(listOf(true), client.fetchStreamsIncremental(listOf(addonAt(failingServer, "failing", "stream")), "movie", "tt1").toList().map { it.complete })
+        assertEquals(listOf(true), client.fetchStreamsIncremental(emptyList(), "movie", "tt1").toList().map { it.complete })
+    }
+
+    @Test
+    fun aSeriesIsAskedForInTheWordTheAddonDeclares() = kotlinx.coroutines.runBlocking {
+        fastServer.enqueue(MockResponse().setBody("""{"streams":[{"name":"Fast","url":"https://fast.invalid/a.mkv"}]}"""))
+        assertEquals(1, client.fetchStreamsIncremental(listOf(addonAt(fastServer, "fast", "stream")), "series", "tt1:1:1").toList().last().result.items.size)
+        assertEquals("/stream/show/tt1:1:1.json", fastServer.takeRequest().path)
+    }
+
+    @Test
+    fun aHungPreferredMetaAddonYieldsToAFastOneAndUpgradesItWhenItAnswers() = kotlinx.coroutines.runBlocking {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        slowServer.dispatcher = heldBack(gate, """{"meta":{"id":"tt0000002","type":"movie","name":"Preferred"}}""")
+        fastServer.enqueue(MockResponse().setBody("""{"meta":{"id":"tt0000002","type":"movie","name":"Fast","language":"French"}}"""))
+        val late = CompletableDeferred<Pair<MetaItem, Boolean>>()
+        val finished = CompletableDeferred<Boolean>()
+
+        val first = withTimeout(4_000L) {
+            client.fetchMetaParallel(
+                listOf(addonAt(slowServer, "preferred", "meta"), addonAt(fastServer, "fast", "meta")), "movie", "tt0000002",
+                priorityGraceMs = 100L,
+                lateScope = this@runBlocking,
+                onLateMeta = { item, replacesContent -> late.complete(item to replacesContent) },
+                onLateComplete = { finished.complete(it) },
+            )
+        }
+        assertEquals("Fast", first?.name)
+        assertFalse(late.isCompleted)
+
+        gate.countDown()
+        val (item, replacesContent) = withTimeout(4_000L) { late.await() }
+        assertEquals("Preferred", item.name)
+        assertEquals("what the fast addon knew is kept", "fr", item.originalLanguage)
+        assertTrue(replacesContent)
+        assertTrue(withTimeout(4_000L) { finished.await() })
+    }
+
+    @Test
+    fun aPreferredMetaAddonThatAnswersWithinTheGraceStillWins() = kotlinx.coroutines.runBlocking {
+        slowServer.enqueue(MockResponse().setHeadersDelay(200, TimeUnit.MILLISECONDS).setBody("""{"meta":{"id":"tt0000003","type":"movie","name":"Preferred"}}"""))
+        fastServer.enqueue(MockResponse().setBody("""{"meta":{"id":"tt0000003","type":"movie","name":"Fast"}}"""))
+        val addons = listOf(addonAt(slowServer, "preferred", "meta"), addonAt(fastServer, "fast", "meta"))
+        assertEquals("Preferred", client.fetchMetaParallel(addons, "movie", "tt0000003", priorityGraceMs = 5_000L)?.name)
+    }
+
+    @Test
+    fun aBlockingDnsLookupCannotOutlastTheAddonTimeout() = kotlinx.coroutines.runBlocking {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val stuck = StremioAddonClient(
+            okhttp3.OkHttpClient.Builder().dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> {
+                    gate.await(20, TimeUnit.SECONDS)
+                    throw java.net.UnknownHostException(hostname)
+                }
+            }).build(),
+        )
+        try {
+            val failure = withTimeout(4_000L) { runCatching { stuck.fetchManifest("http://stuck.invalid", timeoutMs = 200L) }.exceptionOrNull() }
+            assertTrue("was $failure", failure is StremioAddonException && failure.timedOut && failure.errorCode == "timeout")
+        } finally {
+            gate.countDown()
+        }
+    }
 }

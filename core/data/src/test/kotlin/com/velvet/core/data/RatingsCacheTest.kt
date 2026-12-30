@@ -22,8 +22,10 @@ import com.velvet.core.stremio.StremioAddonClient
 import com.velvet.core.stremio.TraktClient
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -100,7 +102,7 @@ class RatingsCacheTest {
         mdbServer.shutdown()
     }
 
-    private suspend fun installMetaAddon() {
+    private suspend fun installMetaAddon(resource: String = "meta") {
         val descriptor = AddonDescriptor(
             transportUrl = addonServer.url("/manifest.json").toString(),
             manifest = AddonManifest(
@@ -108,7 +110,7 @@ class RatingsCacheTest {
                 version = "1.0.0",
                 name = "Cinemeta Test",
                 types = listOf("movie", "series"),
-                resources = listOf(ManifestResource("meta")),
+                resources = listOf(ManifestResource(resource)),
             ),
         )
         db.installedAddonDao().replaceAll(
@@ -509,9 +511,12 @@ class RatingsCacheTest {
             val ratingBeforeMeta = upgradeClient.meta.getTraktRating("movie", "tt9999054")
             assertEquals(8.6, ratingBeforeMeta!!.rating, 0.0001)
 
-            val upgraded = upgradeClient.meta.getMeta("movie", "tt9999054")
-            assertEquals("Upgraded read after ratings write must refetch and recover ja country fallback", "ja", upgraded?.countryLanguage)
-            assertEquals("Upgraded read preserves Trakt rating", 8.6, upgraded?.traktRating ?: 0.0, 0.0001)
+            // The rewritten row awaits its language: it is shown at once, and the refetch arrives as an update.
+            val refreshed = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { upgradeClient.meta.observeMetaUpdates().first { it.item.id == "tt9999054" } }
+            assertEquals("Legacy Cached Movie", upgradeClient.meta.getMeta("movie", "tt9999054")?.name)
+            val upgraded = withTimeout(5_000L) { refreshed.await() }.item
+            assertEquals("Upgraded read after ratings write must refetch and recover ja country fallback", "ja", upgraded.countryLanguage)
+            assertEquals("Upgraded read preserves Trakt rating", 8.6, upgraded.traktRating ?: 0.0, 0.0001)
             assertEquals(1, addonServer.requestCount)
 
             // Subsequent read on a fresh client serves upgraded row from Room with zero extra HTTP calls.
@@ -539,8 +544,10 @@ class RatingsCacheTest {
             addonServer.enqueue(
                 MockResponse().setBody("""{"meta":{"id":"tt9999057","type":"movie","name":"Legacy Wrong Lang","language":"Japanese"}}"""),
             )
-            val corrected = upgradeClient.meta.getMeta("movie", "tt9999057")
-            assertEquals("Upgrade refetch must adopt corrected addon language ja over legacy en", "ja", corrected?.originalLanguage)
+            val correction = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { upgradeClient.meta.observeMetaUpdates().first { it.item.id == "tt9999057" } }
+            upgradeClient.meta.getMeta("movie", "tt9999057")
+            val corrected = withTimeout(5_000L) { correction.await() }.item
+            assertEquals("Upgrade refetch must adopt corrected addon language ja over legacy en", "ja", corrected.originalLanguage)
             val verifyCorrected = buildClient(defaultTraktClientId = "trakt-test-key", mdbListApiKey = "")
             try {
                 assertEquals("ja", verifyCorrected.meta.getMeta("movie", "tt9999057")?.originalLanguage)
@@ -911,9 +918,10 @@ class RatingsCacheTest {
             }
             val lateOverlapClient = buildClient(defaultTraktClientId = "", mdbListApiKey = "")
             val aLateWritten = CompletableDeferred<MetaUpdate>()
+            val bRefreshed = CompletableDeferred<MetaUpdate>()
             val aLateCollector = launch(Dispatchers.IO) {
                 lateOverlapClient.meta.observeMetaUpdates().collect {
-                    if (it.item.id == "tt9999059" && it.item.originalLanguage != null) aLateWritten.complete(it)
+                    if (it.item.id == "tt9999059" && it.item.originalLanguage != null && !aLateWritten.complete(it)) bRefreshed.complete(it)
                 }
             }
             try {
@@ -922,8 +930,8 @@ class RatingsCacheTest {
                 assertEquals("ja", resA?.countryLanguage)
                 assertEquals(true, aSecondaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
 
-                // Lookup B starts, sees A's pending Room row (cache miss), and reaches primary addon.
-                val jobB = async(Dispatchers.IO) { lateOverlapClient.meta.getMeta("movie", "tt9999059") }
+                // Lookup B starts, is shown A's pending Room row, and its background refresh reaches the primary addon.
+                assertEquals("ja", lateOverlapClient.meta.getMeta("movie", "tt9999059")?.countryLanguage)
                 assertEquals(true, bPrimaryHit.await(3, java.util.concurrent.TimeUnit.SECONDS))
 
                 // A's late secondary finishes and persists explicit "fr" to Room BEFORE B commits.
@@ -932,8 +940,8 @@ class RatingsCacheTest {
 
                 // Now B's primary returns country="Japan" and B's secondary returns 404.
                 allowBPrimary.countDown()
-                val resB = jobB.await()
-                assertEquals("Overlapping lookup B must merge A's late-written explicit fr", "fr", resB?.originalLanguage)
+                val resB = withTimeout(3_000L) { bRefreshed.await() }.item
+                assertEquals("Overlapping lookup B must merge A's late-written explicit fr", "fr", resB.originalLanguage)
 
                 // Fresh client after restart reads explicit "fr" from Room with zero extra HTTP calls.
                 val primaryBeforeRestart5 = addonServer.requestCount
@@ -2087,5 +2095,155 @@ class RatingsCacheTest {
         } finally {
             directPlayClient.closeActor()
         }
+    }
+
+    @Test
+    fun anExpiredTitleIsReturnedAtOnceAndItsRefreshArrivesAsAnUpdate() = runBlocking {
+        installMetaAddon()
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "movie|tt9999301",
+                type = "movie",
+                id = "tt9999301",
+                metaJson = """{"id":"tt9999301","type":"movie","name":"Old Name","originalLanguage":"en","countryMetadataPresent":false}""",
+                fetchedAtMs = clock.get() - 7L * 60L * 60L * 1000L,
+            ),
+        )
+        val addonAnswers = java.util.concurrent.CountDownLatch(1)
+        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                addonAnswers.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return MockResponse().setBody("""{"meta":{"id":"tt9999301","type":"movie","name":"New Name","language":"English"}}""")
+            }
+        }
+        val client = buildClient()
+        try {
+            val update = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { client.meta.observeMetaUpdates().first() }
+            // The addon has not answered, yet both reads return what Room holds, and share one refresh.
+            repeat(2) { assertEquals("Old Name", withTimeout(3_000L) { client.meta.getMeta("movie", "tt9999301") }?.name) }
+
+            addonAnswers.countDown()
+            val refreshed = withTimeout(5_000L) { update.await() }
+            assertEquals("New Name", refreshed.item.name)
+            assertEquals("the screen must take the new content, not only its language", true, refreshed.authoritativeRefresh)
+            assertEquals("New Name", client.meta.getMeta("movie", "tt9999301")?.name)
+            assertEquals(1, addonServer.requestCount)
+        } finally {
+            addonAnswers.countDown()
+            client.closeActor()
+        }
+    }
+
+    @Test
+    fun aTitleCachedBeforeCountryMetadataIsReturnedAtOnceWhileTheAddonHangs() = runBlocking {
+        installMetaAddon()
+        db.metaCacheDao().upsert(
+            com.velvet.core.storage.data.MetaCacheEntity(
+                cacheKey = "movie|tt9999304",
+                type = "movie",
+                id = "tt9999304",
+                metaJson = """{"id":"tt9999304","type":"movie","name":"Legacy","originalLanguage":"en"}""",
+                fetchedAtMs = clock.get(),
+            ),
+        )
+        val asked = java.util.concurrent.CountDownLatch(1)
+        val addonAnswers = java.util.concurrent.CountDownLatch(1)
+        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                asked.countDown()
+                addonAnswers.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return MockResponse().setBody("""{"meta":{"id":"tt9999304","type":"movie","name":"Current","language":"Japanese"}}""")
+            }
+        }
+        val client = buildClient()
+        try {
+            val update = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { client.meta.observeMetaUpdates().first() }
+            val shown = withTimeout(3_000L) { client.meta.getMeta("movie", "tt9999304") }
+            assertEquals("Legacy", shown?.name)
+            assertEquals("its language is not settled yet", true, shown?.languageLookupPending)
+            assertEquals("a refresh is under way although the row is recent", true, asked.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+            addonAnswers.countDown()
+            val refreshed = withTimeout(5_000L) { update.await() }.item
+            assertEquals("Current" to "ja", refreshed.name to refreshed.originalLanguage)
+            assertEquals("Current", client.meta.getMeta("movie", "tt9999304")?.name)
+            assertEquals(1, addonServer.requestCount)
+        } finally {
+            addonAnswers.countDown()
+            client.closeActor()
+        }
+    }
+
+    @Test
+    fun aSlowPreferredAddonReplacesTheFastAddonsTitleOnScreenAndInRoom() = runBlocking {
+        installMetaAddon()
+        installSecondAddon("meta")
+        val preferredAnswers = java.util.concurrent.CountDownLatch(1)
+        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                preferredAnswers.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return MockResponse().setBody("""{"meta":{"id":"tt9999302","type":"movie","name":"Preferred","language":"English"}}""")
+            }
+        }
+        traktServer.enqueue(MockResponse().setBody("""{"meta":{"id":"tt9999302","type":"movie","name":"Fast","language":"English"}}"""))
+        val client = buildClient()
+        try {
+            val update = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { client.meta.observeMetaUpdates().first { it.item.name == "Preferred" } }
+            assertEquals("Fast", withTimeout(4_000L) { client.meta.getMeta("movie", "tt9999302") }?.name)
+            preferredAnswers.countDown()
+            assertEquals(true, withTimeout(5_000L) { update.await() }.authoritativeRefresh)
+            assertEquals("Preferred", client.meta.getMeta("movie", "tt9999302")?.name)
+        } finally {
+            preferredAnswers.countDown()
+            client.closeActor()
+        }
+    }
+
+    @Test
+    fun observedStreamsArriveBeforeASlowAddonAnswersAndEndComplete() = runBlocking {
+        installMetaAddon("stream")
+        installSecondAddon("stream")
+        val slowAnswers = java.util.concurrent.CountDownLatch(1)
+        addonServer.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                slowAnswers.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return MockResponse().setBody("""{"streams":[{"name":"Slow","url":"https://slow.invalid/a.mkv"}]}""")
+            }
+        }
+        traktServer.enqueue(MockResponse().setBody("""{"streams":[{"name":"Fast","url":"https://fast.invalid/a.mkv"}]}"""))
+        val client = buildClient()
+        try {
+            val seen = mutableListOf<Pair<List<String?>, Boolean>>()
+            withTimeout(8_000L) {
+                client.streams.observeStreams("movie", "tt9999303").collect {
+                    seen += it.result.items.map { s -> s.name } to it.complete
+                    slowAnswers.countDown()
+                }
+            }
+            assertEquals(listOf(listOf("Fast") to false, listOf("Slow", "Fast") to true), seen)
+        } finally {
+            slowAnswers.countDown()
+            client.closeActor()
+        }
+    }
+
+    /** A second addon, after the one of [installMetaAddon], answered by the server Trakt does not use in these tests. */
+    private suspend fun installSecondAddon(resource: String) {
+        val descriptor = AddonDescriptor(
+            transportUrl = traktServer.url("/manifest.json").toString(),
+            manifest = AddonManifest(
+                id = "second.test", version = "1.0.0", name = "Second Test",
+                types = listOf("movie", "series"), resources = listOf(ManifestResource(resource)),
+            ),
+        )
+        db.installedAddonDao().replaceAll(
+            db.installedAddonDao().getAll() + InstalledAddonEntity(
+                transportUrl = descriptor.transportUrl,
+                addonId = descriptor.manifest.id,
+                orderIndex = 1,
+                descriptorJson = json.encodeToString(AddonDescriptor.serializer(), descriptor),
+                updatedAtMs = clock.get(),
+            ),
+        )
     }
 }
