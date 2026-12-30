@@ -10,9 +10,14 @@ import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.MetaItem
 import com.velvet.core.model.StreamSource
 import com.velvet.core.model.SubtitleFormat
+import com.velvet.core.model.VideoEpisode
 import com.velvet.core.stremio.AddonFanOutResult
 import com.velvet.core.stremio.AddonStreamBatch
+import com.velvet.feature.api.SourceOption
 import com.velvet.feature.api.pick
+import com.velvet.feature.details.DetailsNavigator
+import com.velvet.feature.details.DetailsState
+import com.velvet.ui.KeyTarget
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -68,7 +73,7 @@ class SlowAddonTest {
         return RealData(client, backgroundScope, io = dispatcher, work = dispatcher).also { runCurrent() }
     }
 
-    private fun names(sources: List<com.velvet.feature.api.SourceOption>) = sources.map { it.addonName }
+    private fun names(sources: List<SourceOption>) = sources.map { it.addonName }
 
     @Test
     fun playbackStartsShortlyAfterTheFirstSourcesInsteadOfWaitingForTheSilentAddon() = runTest {
@@ -165,5 +170,46 @@ class SlowAddonTest {
         assertEquals("Fresh", play.await()?.title?.name)
         cast.await()
         assertEquals(1, asked)
+    }
+
+    @Test
+    fun theOpenDetailsScreenTakesOverThePreferredAddonsEpisodesAndAsksForTheirSources() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fixture = adapter(backgroundScope, dispatcher)
+        val updates = kotlinx.coroutines.flow.MutableSharedFlow<MetaUpdate>()
+        val askedFor = mutableListOf<String>()
+        val client = object : VelvetDataClient by fixture.client {
+            override val meta = object : MetaRepository by fixture.client.meta {
+                override suspend fun getMeta(type: String, id: String, forceRefresh: Boolean) = MetaItem(id = id, type = type, name = "Fast")
+                override fun observeMetaUpdates() = updates
+            }
+            override val streams = object : StreamRepository by fixture.client.streams {
+                override fun observeStreams(type: String, id: String) = flow { askedFor += id; emit(batch(true, near)) }
+            }
+        }
+        val data = RealData(client, backgroundScope, io = dispatcher, work = dispatcher).also { runCurrent() }.data
+        val nav = object : DetailsNavigator {
+            override fun openDetails(titleId: String) = Unit
+            override fun play(titleId: String, season: Int?, episode: Int?, selectedSource: SourceOption?, sourceChosen: Boolean, previousSources: List<SourceOption>) = Unit
+            override fun close(screen: KeyTarget) = Unit
+            override fun message(text: String) = Unit
+        }
+        val screen = DetailsState("series:tt9000002", data, nav, backgroundScope)
+        runCurrent()
+        assertEquals("Fast", screen.details?.title?.name)
+        assertEquals(emptyList<Int>(), screen.details?.seasons)
+        assertEquals(listOf("tt9000002"), askedFor)
+
+        val preferred = MetaItem(
+            id = "tt9000002", type = "series", name = "Preferred",
+            videos = listOf(VideoEpisode(id = "kitsu:900:1", title = "Pilot", season = 1, episode = 1)),
+        )
+        updates.emit(MetaUpdate("user-a", preferred, authoritativeRefresh = true))
+        runCurrent()
+        assertEquals("Preferred", screen.details?.title?.name)
+        assertEquals(listOf("Pilot"), screen.episodes.map { it.name })
+        assertEquals(1 to 1, screen.current)
+        assertEquals(listOf("tt9000002", "kitsu:900:1"), askedFor)
+        assertEquals(listOf("near"), names(screen.sources))
     }
 }

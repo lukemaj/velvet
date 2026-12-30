@@ -96,7 +96,8 @@ class RealData(
 
     private val boundary = Mutex()
     private val watchNextDue = MutableSharedFlow<Int>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    private val originalLanguageVersion = MutableStateFlow(0)
+    /** Goes up whenever [previews] or [metas] changed in a way an open screen may show. */
+    private val titleVersion = MutableStateFlow(0)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val caches = Any()
 
@@ -106,7 +107,7 @@ class RealData(
         resumeEpisodes.clear(); resumeVideoIds.clear(); sessions.clear()
         current = NO_ACCOUNT
         session.value = AccountSession(next, signedIn = false)
-        originalLanguageVersion.update { it + 1 }
+        titleVersion.update { it + 1 }
     }
 
     private fun ensureSignedOut() {
@@ -195,7 +196,7 @@ class RealData(
                 }
             }
         }
-        if (changed) originalLanguageVersion.update { v -> v + 1 }
+        if (changed) titleVersion.update { v -> v + 1 }
         return base.withResolvedLanguage()
     }
 
@@ -223,7 +224,7 @@ class RealData(
                 merged.toTitle()
             }
         }
-        if (changed) originalLanguageVersion.update { v -> v + 1 }
+        if (changed) titleVersion.update { v -> v + 1 }
         return result.withResolvedLanguage()
     }
 
@@ -497,7 +498,7 @@ class RealData(
                     result = storedMeta
                     committed = true
                 }
-                if (committed) originalLanguageVersion.update { v -> v + 1 }
+                if (committed) titleVersion.update { v -> v + 1 }
                 result
             }
         } finally {
@@ -513,8 +514,11 @@ class RealData(
 
     private fun cachedVideoId(key: ContentKey, season: Int?, episode: Int?): String? {
         if (season == null || episode == null) return key.id
-        metas[key.titleId]?.let { return videoIdOf(it, key, season, episode) }
-        return resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.second
+        val meta = metas[key.titleId]
+        return meta?.videos?.firstOrNull { it.season == season && it.episode == episode }?.id
+            // The library knows the id of the episode it resumes even when the addon that answered lists no episodes.
+            ?: resumeVideoIds[key.titleId]?.takeIf { it.first == (season to episode) }?.second
+            ?: meta?.let { videoIdOf(it, key, season, episode) }
     }
 
     private suspend fun resolveVideoId(key: ContentKey, season: Int?, episode: Int?): String =
@@ -587,7 +591,12 @@ class RealData(
 
         override fun watch(titleId: String): Flow<TitleWatch> {
             val key = ContentKey.parse(titleId) ?: return flowOf(TitleWatch())
-            return owned(TitleWatch()) { client.library.observeItem(key.id).map { item -> titleWatch(item.takeIf { it.isRowOf(key) }, meta(key)?.videos) } }
+            // Late metadata brings the episodes that the watched marks and the progress refer to.
+            return owned(TitleWatch()) {
+                client.library.observeItem(key.id).combine(titleVersion.map { metas[key.titleId]?.videos }.distinctUntilChanged()) { item, videos ->
+                    titleWatch(item.takeIf { it.isRowOf(key) }, videos ?: meta(key)?.videos)
+                }
+            }
                 .distinctUntilChanged().flowOn(io)
         }
 
@@ -615,7 +624,7 @@ class RealData(
                     }
                     previews[key.titleId]?.let { p -> previews[key.titleId] = p.copy(traktRating = traktRating?.rating ?: p.traktRating, traktVotes = traktRating?.votes ?: p.traktVotes, mdbListRatings = mdbRatings ?: p.mdbListRatings) }
                 }
-                if (mdbRatings != null) originalLanguageVersion.update { it + 1 }
+                if (mdbRatings != null) titleVersion.update { it + 1 }
             }
             val liveState = if (startedIn == epoch) resolvedLanguage(titleId) else null
             val result = buildTitleRatings(
@@ -633,10 +642,26 @@ class RealData(
         override fun observeOriginalLanguage(titleId: String): Flow<OriginalLanguage> {
             ContentKey.parse(titleId) ?: return emptyFlow()
             val startedIn = epoch
-            return originalLanguageVersion
+            return titleVersion
                 .takeWhile { startedIn == epoch }
                 .map { resolvedLanguage(titleId) ?: OriginalLanguage.Unknown }
                 .distinctUntilChanged()
+        }
+
+        override fun observeMetadata(titleId: String): Flow<TitleMetadata> {
+            val key = ContentKey.parse(titleId) ?: return emptyFlow()
+            val startedIn = epoch
+            return titleVersion
+                .takeWhile { startedIn == epoch }
+                .mapNotNull { metas[key.titleId] }
+                .distinctUntilChangedBy { Triple(it.toTitle(), it.videos, it.cast) }
+                .map { TitleMetadata(it.toTitle().withResolvedLanguage(), seasonsOf(it.videos)) }
+                .flowOn(work)
+        }
+
+        override fun videoId(titleId: String, season: Int?, episode: Int?): String? {
+            val key = ContentKey.parse(titleId) ?: return null
+            return cachedVideoId(key, season, episode) ?: videoIdOf(null, key, season, episode)
         }
 
         override fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = ContentKey.parse(titleId)?.let { resumeEpisodes[it.titleId] }
@@ -682,7 +707,7 @@ class RealData(
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
             val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
-            val videoId = videoIdOf(meta, key, season, episode)
+            val videoId = cachedVideoId(key, season, episode) ?: videoIdOf(meta, key, season, episode)
             val (found, externalSubs) = coroutineScope {
                 val subtitles = MutableStateFlow(emptyList<ExternalSubtitle>())
                 val subsJob = launch(io) {
@@ -691,7 +716,7 @@ class RealData(
                     }
                 }
                 val picked = sourcePicks.pickFor(key.titleId)?.exact
-                val sources = lookUpSources(key, cachedVideoId(key, season, episode) ?: videoId).first { it.canStart(picked) }.batch.sources
+                val sources = lookUpSources(key, videoId).first { it.canStart(picked) }.batch.sources
                 withTimeoutOrNull(subtitleGraceMs) { subsJob.join() }
                 subsJob.cancel()
                 sources to subtitles.value
@@ -899,7 +924,7 @@ class RealData(
                         changed = true
                     }
                 }
-                if (changed) originalLanguageVersion.update { v -> v + 1 }
+                if (changed) titleVersion.update { v -> v + 1 }
             }
         }
     }

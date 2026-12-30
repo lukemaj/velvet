@@ -14,6 +14,7 @@ import com.velvet.feature.api.parseSizeBytes
 import com.velvet.feature.api.Title
 import com.velvet.feature.api.TitleDetails
 import com.velvet.feature.api.TitleKind
+import com.velvet.feature.api.TitleMetadata
 import com.velvet.feature.api.EpisodeRef
 import com.velvet.feature.api.TitleRepository
 import com.velvet.feature.api.TitleWatch
@@ -604,5 +605,104 @@ class DetailsStateTest {
         state.focus.focus(BUTTONS, 0); state.onRemoteKey(RemoteKey.Enter)
         assertEquals("720p", plays.startedWith.single()?.quality)
         assertEquals(listOf(true), plays.chosen)
+    }
+
+    /** A series whose metadata the test upgrades while its screen is open, as a slow preferred addon would. */
+    private inner class UpgradedSeries(var listed: Map<Int, List<Int>>, var idPrefix: String) {
+        val metadata = MutableStateFlow(TitleMetadata(series, listed.keys.toList()))
+        val askedFor = mutableListOf<String>()
+        var answer: (String) -> List<SourceOption> = { offered }
+        val titles = object : TitleRepository by data.titles {
+            override suspend fun details(titleId: String) = TitleDetails(series, listed.keys.toList(), held.value.progress, emptyList())
+            override suspend fun episodes(titleId: String, season: Int) = listed[season].orEmpty().map { Episode(season, it, "$idPrefix $it") }
+            override fun observeMetadata(titleId: String) = metadata
+            override fun videoId(titleId: String, season: Int?, episode: Int?) = if (season == null) titleId else "$idPrefix:$season:$episode"
+            override fun observeSources(titleId: String, season: Int?, episode: Int?): Flow<SourceBatch> {
+                val id = videoId(titleId, season, episode)
+                askedFor += id
+                return flowOf(SourceBatch(answer(id), complete = true))
+            }
+        }
+
+        fun upgrade(name: String, listed: Map<Int, List<Int>>, idPrefix: String) {
+            this.listed = listed
+            this.idPrefix = idPrefix
+            metadata.value = TitleMetadata(series.copy(name = name), listed.keys.toList())
+        }
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.screenOver(upgraded: UpgradedSeries, plays: Plays = Plays()) =
+        DetailsState(series.id, VelvetData(data.home, data.watchState, upgraded.titles, data.search), plays, backgroundScope).also { runCurrent() }
+
+    @Test
+    fun episodesThatArriveLateAppearAndTheirSourcesReplaceTheSeriesOwn() = runTest {
+        val late = UpgradedSeries(emptyMap(), "fast")
+        val state = screenOver(late)
+        assertEquals(null, state.current)
+        assertEquals(listOf(series.id), late.askedFor)
+
+        late.upgrade("Preferred", mapOf(1 to listOf(1, 2), 2 to listOf(1)), "good")
+        runCurrent()
+        assertEquals("Preferred", state.details?.title?.name)
+        assertEquals(listOf(1, 2), state.details?.seasons)
+        assertEquals(listOf("good 1", "good 2"), state.episodes.map { it.name })
+        assertEquals(1 to 1, state.current)
+        assertEquals("good 1", state.currentEpisodeName)
+        assertEquals(listOf(series.id, "good:1:1"), late.askedFor)
+    }
+
+    @Test
+    fun lateMetadataOpensTheSeasonTheAccountWouldResume() = runTest {
+        held.value = TitleWatch(progress = WatchProgress(season = 2, episode = 3, fraction = 0.1f, remainingMinutes = 40))
+        val late = UpgradedSeries(emptyMap(), "same")
+        val state = screenOver(late)
+        late.upgrade("Preferred", mapOf(1 to listOf(1), 2 to listOf(1, 2, 3)), "same")
+        runCurrent()
+        assertEquals(2, state.season)
+        assertEquals(2 to 3, state.current)
+        assertEquals("same 3", state.currentEpisodeName)
+        assertEquals("the same video needs no second lookup", 1, late.askedFor.count { it == "same:2:3" })
+    }
+
+    @Test
+    fun lateMetadataKeepsTheSeasonTheFocusedEpisodeAndTheLoadedSources() = runTest {
+        val late = UpgradedSeries(mapOf(1 to listOf(1, 2), 2 to listOf(2, 3)), "same")
+        val state = screenOver(late)
+        state.focus.focus(SEASON); state.onRemoteKey(RemoteKey.Enter); state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        state.focus.focus(EPISODES, 1)
+        assertEquals(3, state.episodes[state.focus.index].number)
+
+        late.upgrade("Preferred", mapOf(1 to listOf(1, 2), 2 to listOf(1, 2, 3)), "same")
+        runCurrent()
+        assertEquals(2, state.season)
+        assertEquals(EPISODES, state.focus.zoneId)
+        assertEquals("focus stays on episode 3, which moved", 3, state.episodes[state.focus.index].number)
+        assertEquals("Play still starts the first episode", 1 to 1, state.current)
+        assertEquals(listOf("same:1:1"), late.askedFor)
+    }
+
+    @Test
+    fun aChangedVideoIdReloadsSourcesAndKeepsAPickOnlyWhileItIsOffered() = runTest {
+        val late = UpgradedSeries(mapOf(1 to listOf(1)), "fast")
+        late.answer = { listOf(ultraHd, lowRes) }
+        val plays = Plays()
+        val state = screenOver(late, plays)
+        state.focus.focus(BUTTONS, 1); state.onRemoteKey(RemoteKey.Enter); state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+
+        late.answer = { listOf(ultraHd, fullHd.copy(id = "s1"), lowRes.copy(id = "s2")) }
+        late.upgrade("Preferred", mapOf(1 to listOf(1)), "good")
+        runCurrent()
+        assertEquals(listOf("fast:1:1", "good:1:1"), late.askedFor)
+        assertEquals("720p", state.sources[state.sourceIndex].quality)
+        state.focus.focus(BUTTONS, 0); state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("720p", plays.startedWith.single()?.quality)
+
+        late.answer = { listOf(ultraHd) }
+        late.upgrade("Preferred again", mapOf(1 to listOf(1)), "other")
+        runCurrent()
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals("a source nobody picked is not handed over as the viewer's choice", listOf(true, false), plays.chosen)
     }
 }

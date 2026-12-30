@@ -1413,10 +1413,12 @@ class DefaultVelvetDataClient private constructor(
             val parsed = cached?.let { decodeMatchingMeta(it.metaJson, type, id) }
                 ?.let { mergeFreshestCachedRatings(type, id, now, it, cached.fetchedAtMs) }
             val hasCountrySchema = cached?.metaJson?.let(::hasCountryMetadataSchema) == true
-            val usable = !forceRefresh && shown == null && parsed != null && hasCountrySchema
-            val freshHit = usable && !parsed!!.languageLookupPending && (now - cached!!.fetchedAtMs) <= metaCacheTtlMs
+            val usable = !forceRefresh && shown == null && parsed != null
+            val freshHit = usable && hasCountrySchema && !parsed!!.languageLookupPending && (now - cached!!.fetchedAtMs) <= metaCacheTtlMs
             val staleHit = usable && !freshHit && forDisplay
-            MetaSnap(cached, parsed, freshHit, staleHit, if (freshHit || staleHit) emptyList() else getInstalledAddonsDirect(), seqBeforeRead)
+            // A row from before country metadata cannot vouch for its language, so it is shown with that still pending.
+            val known = if (staleHit && !hasCountrySchema) parsed!!.copy(languageLookupPending = true) else parsed
+            MetaSnap(cached, known, freshHit, staleHit, if (freshHit || staleHit) emptyList() else getInstalledAddonsDirect(), seqBeforeRead)
         }
         val startSession = snap.session
         if (snap.sessionChanged || startSession.isUnreadable || (expectedKey != null && startSession.key != expectedKey)) return@withContext null

@@ -46,9 +46,19 @@ val WriteOutcome.notice: String?
 /** The sources found so far for one video. Until [complete], slower addons can still add more. */
 data class SourceBatch(val sources: List<SourceOption>, val complete: Boolean)
 
+/** What the addons say about a title now. The episodes that go with it come from [TitleRepository.episodes]. */
+data class TitleMetadata(val title: Title, val seasons: List<Int>)
+
 interface TitleRepository {
     suspend fun details(titleId: String): TitleDetails?
+    /**
+     * The title's metadata now, and again each time a slower addon or a background refresh changes the title,
+     * its seasons, episodes, video ids or cast.
+     */
+    fun observeMetadata(titleId: String): Flow<TitleMetadata> = emptyFlow()
     suspend fun episodes(titleId: String, season: Int): List<Episode>
+    /** The id the addons are asked for sources under, as far as it is known now. Late metadata can change it. */
+    fun videoId(titleId: String, season: Int?, episode: Int?): String? = null
     suspend fun sources(titleId: String, season: Int?, episode: Int?): List<SourceOption>
     /** Emits everything found so far each time an addon answers, and ends with the one complete batch. */
     fun observeSources(titleId: String, season: Int?, episode: Int?): Flow<SourceBatch> =

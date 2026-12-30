@@ -117,6 +117,7 @@ class DetailsState(
 
     /** One lookup of the sources for one video; [batches] holds the latest answer, null before the first. */
     private inner class SourceLookup(val season: Int?, val episode: Int?) {
+        val videoId = data.titles.videoId(titleId, season, episode)
         val batches = MutableStateFlow<SourceBatch?>(null)
         private val job = scope.launch { data.titles.observeSources(titleId, season, episode).collect { batches.value = it } }
         fun cancel() = job.cancel()
@@ -124,15 +125,16 @@ class DetailsState(
 
     private fun SourceLookup?.isFor(season: Int?, episode: Int?) = this != null && this.season == season && this.episode == episode
 
-    private fun loadSources(prefetched: SourceLookup? = null) {
+    /** [keepPick] when late metadata points the same screen at another video id: the viewer's pick stands if it is still offered. */
+    private fun loadSources(prefetched: SourceLookup? = null, keepPick: Boolean = false) {
         sourcesJob?.cancel()
         if (lookup !== prefetched) lookup?.cancel()
         sourcesLoaded = false
-        pickedHere = false
+        pickedHere = pickedHere && keepPick
         val now = prefetched ?: SourceLookup(current?.first, current?.second)
         lookup = now
         sourcesJob = scope.launch {
-            var picksSeen: Int? = null
+            var picksSeen = if (keepPick) data.sourcePicks.changes.value else null
             now.batches.filterNotNull().combine(data.sourcePicks.changes) { batch, picks -> batch to picks }.collect { (batch, picks) ->
                 // A late addon must not move the viewer's own choice; a pick made since, here or in the player, does.
                 val keep = if (pickedHere && picks == picksSeen) sources.getOrNull(sourceIndex) else null
@@ -148,6 +150,7 @@ class DetailsState(
         sources = found
         sourceIndex = keep?.let { found.indexOfSame(it) }?.takeIf { it >= 0 }
             ?: chooseSource(found, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = details?.title?.originalLanguage)
+        if (pickedHere && found.getOrNull(sourceIndex)?.pick?.exact != data.sourcePicks.pickFor(titleId)?.exact) pickedHere = false
         if (!sheetOpen) return
         if (found.isEmpty()) closeSheet()
         else focus.focus(SHEET, focused?.let { found.indexOfSame(it) }?.takeIf { it >= 0 } ?: sourceIndex)
@@ -165,6 +168,40 @@ class DetailsState(
         current = target
         currentEpisodeName = episodes.firstOrNull { it.season == target.first && it.number == target.second }?.name
         loadSources()
+    }
+
+    /** A slower, preferred addon or a refresh changed the title while it is open. The language has its own flow. */
+    private suspend fun applyMetadata(now: TitleMetadata) {
+        val before = details ?: return
+        details = before.copy(
+            title = now.title.copy(
+                ratings = now.title.ratings.mergeWith(before.title.ratings),
+                originalLanguage = before.title.originalLanguage,
+                originalLanguageInferred = before.title.originalLanguageInferred,
+            ),
+            // An addon that lists no episodes takes none away from the screen.
+            seasons = now.seasons.ifEmpty { before.seasons },
+        )
+        if (!isSeries || now.seasons.isEmpty()) return
+        val resumes = watch.progress?.let { p -> p.season?.let { s -> p.episode?.let { e -> s to e } } }
+        val shown = season.takeIf { before.seasons.isNotEmpty() && it in now.seasons }
+            ?: resumes?.first?.takeIf { it in now.seasons } ?: now.seasons.first()
+        showEpisodes(shown, data.titles.episodes(titleId, shown))
+        val target = current?.takeIf { it.first in now.seasons } ?: resumes ?: firstEpisodeOf(season, episodes.map { it.number })?.let { season to it.episode }
+        val sameVideo = target == current && lookup?.videoId == data.titles.videoId(titleId, target?.first, target?.second)
+        current = target
+        if (target?.first == season) currentEpisodeName = episodes.firstOrNull { it.number == target.second }?.name
+        if (!sameVideo) loadSources(keepPick = true)
+    }
+
+    private fun showEpisodes(shown: Int, list: List<Episode>) {
+        val focused = if (focus.zoneId == EPISODES) episodes.getOrNull(focus.index)?.number else null
+        val moved = shown != season || list.map { it.number } != episodes.map { it.number }
+        season = shown
+        episodes = list
+        if (!moved) return
+        if (focus.zoneId != EPISODES) focus.forget(EPISODES)
+        else if (!focus.focus(EPISODES, list.indexOfFirst { it.number == focused }.coerceAtLeast(0))) focus.focus(BUTTONS, 0)
     }
 
     private fun applyOriginalLanguageState(state: OriginalLanguage) {
@@ -227,15 +264,23 @@ class DetailsState(
                     fetchedLang != null -> applyOriginalLanguageState(OriginalLanguage.Explicit(fetchedLang))
                 }
             }
+            scope.launch { loadCast() }
             scope.launch {
-                cast = try { data.titles.cast(titleId, null, null) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
-                    ?.takeIf { it.size > 0 }
+                data.titles.observeMetadata(titleId).collectIndexed { i, now ->
+                    applyMetadata(now)
+                    if (i > 0 && cast == null) loadCast()
+                }
             }
             scope.launch {
                 data.titles.observeOriginalLanguage(titleId).collect(::applyOriginalLanguageState)
             }
             data.titles.watch(titleId).collect(::follow)
         }
+    }
+
+    private suspend fun loadCast() {
+        cast = try { data.titles.cast(titleId, null, null) } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+            ?.takeIf { it.size > 0 }
     }
 
     fun episodeInProgress(): Int? = watch.progress?.takeIf { isSeries && it.season == season }?.episode
