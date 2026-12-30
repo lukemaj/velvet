@@ -176,14 +176,15 @@ val LibraryWriteResult.playIsOver: Boolean get() = this == LibraryWriteResult.Pl
 val LibraryWriteResult.isTypeConflict: Boolean get() = this is LibraryWriteResult.NotSaved && reason == TYPE_CONFLICT_REASON
 private const val TYPE_CONFLICT_REASON = "type_conflict"
 
-internal fun playVideoId(meta: MetaItem?, key: ContentKey, season: Int?, episode: Int?): String? {
-    val episodeNamed = season != null && episode != null
-    return when (WatchlistKey.normalizeType(key.type)) {
-        "movie" -> key.id
-        "series" -> if (episodeNamed) videoIdOf(meta, key, season, episode).takeIf { it != key.id } else null
-        else -> if (episodeNamed) videoIdOf(meta, key, season, episode) else key.id
-    }
+/** The id a play of [videoId] is saved under, or null when it names no episode of its series. */
+internal fun playVideoId(key: ContentKey, videoId: String): String? = when (WatchlistKey.normalizeType(key.type)) {
+    "movie" -> key.id
+    "series" -> videoId.takeIf { it != key.id }
+    else -> videoId
 }
+
+/** An addon that lists no episodes takes none away. */
+internal fun MetaItem.keepingEpisodesOf(older: MetaItem): MetaItem = if (videos.isEmpty()) copy(videos = older.videos) else this
 
 fun libraryOutcome(result: LibraryWriteResult): WriteOutcome = when (result) {
     LibraryWriteResult.Saved, is LibraryWriteResult.SavedWithoutEpisodeBitfield -> WriteOutcome.Saved

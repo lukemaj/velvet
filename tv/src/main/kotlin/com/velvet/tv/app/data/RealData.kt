@@ -480,7 +480,7 @@ class RealData(
                             traktVotes = late.first.traktVotes ?: fetched.traktVotes,
                             mdbListRatings = late.first.mdbListRatings ?: fetched.mdbListRatings,
                             languageLookupPending = if (late.first.originalLanguage != null) false else late.first.languageLookupPending,
-                        )
+                        ).keepingEpisodesOf(fetched)
                         else -> fetched.mergeLanguageMetadata(late.first)
                     }
                     val storedMeta = fetchedWithLate.copy(
@@ -521,8 +521,12 @@ class RealData(
             ?: meta?.let { videoIdOf(it, key, season, episode) }
     }
 
+    /** The one id a video goes by: its sources, its playback and its saved progress all use it. */
+    private fun videoIdNow(key: ContentKey, season: Int?, episode: Int?, meta: MetaItem? = metas[key.titleId]): String =
+        cachedVideoId(key, season, episode) ?: videoIdOf(meta, key, season, episode)
+
     private suspend fun resolveVideoId(key: ContentKey, season: Int?, episode: Int?): String =
-        cachedVideoId(key, season, episode) ?: videoIdOf(meta(key), key, season, episode)
+        cachedVideoId(key, season, episode) ?: videoIdNow(key, season, episode, meta(key))
 
     private suspend inline fun <T> safeCall(block: () -> T): T? = try { block() } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
 
@@ -661,7 +665,7 @@ class RealData(
 
         override fun videoId(titleId: String, season: Int?, episode: Int?): String? {
             val key = ContentKey.parse(titleId) ?: return null
-            return cachedVideoId(key, season, episode) ?: videoIdOf(null, key, season, episode)
+            return videoIdNow(key, season, episode)
         }
 
         override fun cachedResumeEpisode(titleId: String): Pair<Int, Int>? = ContentKey.parse(titleId)?.let { resumeEpisodes[it.titleId] }
@@ -707,7 +711,7 @@ class RealData(
             val key = ContentKey.parse(titleId) ?: return null
             val meta = meta(key)
             val baseTitle = meta?.toTitle() ?: previews[key.titleId]?.toTitle() ?: return null
-            val videoId = cachedVideoId(key, season, episode) ?: videoIdOf(meta, key, season, episode)
+            val videoId = videoIdNow(key, season, episode, meta)
             val (found, externalSubs) = coroutineScope {
                 val subtitles = MutableStateFlow(emptyList<ExternalSubtitle>())
                 val subsJob = launch(io) {
@@ -787,7 +791,7 @@ class RealData(
         if (stale()) return
         val key = ContentKey.parse(r.titleId) ?: return
         val preview = previewFor(r.titleId) ?: return
-        val videoId = playVideoId(metas[key.titleId], key, r.season, r.episode)
+        val videoId = playVideoId(key, r.videoId ?: videoIdNow(key, r.season, r.episode))
         val sessionKey = "${r.titleId}|${r.season}|${r.episode}"
         val ending = r.moment == PlaybackMoment.Stopped || r.moment == PlaybackMoment.Finished
         val session = if (r.moment == PlaybackMoment.Started) Session(UUID.randomUUID().toString(), r.positionMs).also { sessions[sessionKey] = it }
@@ -896,7 +900,7 @@ class RealData(
                                 traktRating = updated.traktRating ?: existing.traktRating,
                                 traktVotes = updated.traktVotes ?: existing.traktVotes,
                                 mdbListRatings = updated.mdbListRatings ?: existing.mdbListRatings,
-                            )
+                            ).keepingEpisodesOf(existing)
                         } else {
                             existing.mergeLanguageMetadata(updated)
                         }
@@ -910,7 +914,7 @@ class RealData(
                             prior == null -> updated to update.authoritativeRefresh
                             update.authoritativeRefresh -> updated.copy(
                                 originalLanguage = updated.originalLanguage ?: prior.first.originalLanguage,
-                            ) to true
+                            ).keepingEpisodesOf(prior.first) to true
                             else -> prior.first.mergeLanguageMetadata(updated) to prior.second
                         }
                         lateMetaEvidence[titleId] = nextPair

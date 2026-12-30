@@ -705,4 +705,51 @@ class DetailsStateTest {
         state.onRemoteKey(RemoteKey.Enter)
         assertEquals("a source nobody picked is not handed over as the viewer's choice", listOf(true, false), plays.chosen)
     }
+
+    /** The viewer picks 720p, then late metadata renames the episode and its sources arrive as [batches]. */
+    private fun kotlinx.coroutines.test.TestScope.pickThenRename(batches: Flow<SourceBatch>, plays: Plays): DetailsState {
+        val late = UpgradedSeries(mapOf(1 to listOf(1)), "fast")
+        val titles = object : TitleRepository by late.titles {
+            override fun observeSources(titleId: String, season: Int?, episode: Int?) =
+                if (late.idPrefix == "fast") flowOf(SourceBatch(listOf(ultraHd, lowRes), complete = true)) else batches
+        }
+        val state = DetailsState(series.id, VelvetData(data.home, data.watchState, titles, data.search), plays, backgroundScope)
+        runCurrent()
+        state.focus.focus(BUTTONS, 1); state.onRemoteKey(RemoteKey.Enter); state.onRemoteKey(RemoteKey.Down); state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        state.focus.focus(BUTTONS, 0)
+        late.upgrade("Preferred", mapOf(1 to listOf(1)), "good")
+        runCurrent()
+        return state
+    }
+
+    @Test
+    fun aPickSurvivesTheBatchesOfARenamedEpisodeThatDoNotHaveItYet() = runTest {
+        val answers = MutableStateFlow(SourceBatch(listOf(ultraHd), complete = false))
+        val plays = Plays()
+        val state = pickThenRename(answers, plays)
+        // Its addon has not answered: Play must not present the stand-in as what the viewer chose.
+        state.onRemoteKey(RemoteKey.Enter)
+
+        answers.value = SourceBatch(listOf(ultraHd, fullHd.copy(id = "s1")), complete = false)
+        runCurrent()
+        answers.value = SourceBatch(listOf(ultraHd, fullHd.copy(id = "s1"), lowRes.copy(id = "s2")), complete = true)
+        runCurrent()
+        assertEquals("720p", state.sources[state.sourceIndex].quality)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(null, "720p"), plays.startedWith.map { it?.quality })
+        assertEquals(listOf(false, true), plays.chosen)
+    }
+
+    @Test
+    fun aPickNoAddonOffersForTheRenamedEpisodeIsNoLongerTheViewersChoice() = runTest {
+        val answers = MutableStateFlow(SourceBatch(listOf(ultraHd), complete = false))
+        val plays = Plays()
+        val state = pickThenRename(answers, plays)
+        answers.value = SourceBatch(listOf(ultraHd, fullHd.copy(id = "s1")), complete = true)
+        runCurrent()
+        assertEquals("4K", state.sources[state.sourceIndex].quality)
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf(false), plays.chosen)
+    }
 }

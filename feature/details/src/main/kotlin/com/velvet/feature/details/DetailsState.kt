@@ -72,12 +72,14 @@ class DetailsState(
                 onAct = { i ->
                     val d = details ?: return@Zone
                     when (i) {
-                        0 -> nav.play(
-                            titleId, current?.first, current?.second,
-                            sources.getOrNull(sourceIndex).takeIf { sourcesLoaded && pickedHere },
-                            sourceChosen = sourcesLoaded && pickedHere,
-                            previousSources = if (sourcesLoaded && pickedHere) sources else emptyList(),
-                        )
+                        0 -> {
+                            val chosen = sources.getOrNull(sourceIndex)?.takeIf { sourcesLoaded && pickedHere && it.isPick() }
+                            nav.play(
+                                titleId, current?.first, current?.second, chosen,
+                                sourceChosen = chosen != null,
+                                previousSources = if (chosen != null) sources else emptyList(),
+                            )
+                        }
                         1 -> openSheet()
                         2 -> scope.launch { data.watchState.setOnWatchlist(titleId, titleId !in data.watchState.watchlist.value).notice?.let(nav::message) }
                         else -> scope.launch { data.watchState.setWatched(d.title.id, !watch.watched).notice?.let(nav::message) }
@@ -110,7 +112,14 @@ class DetailsState(
 
     private var sourcesJob: Job? = null
     private var lookup: SourceLookup? = null
+
+    /** The viewer picked a source on this screen. Its addon may still have to answer: see [isPick]. */
     private var pickedHere = false
+
+    private fun SourceOption.isPick(): Boolean {
+        val picked = data.sourcePicks.pickFor(titleId) ?: return false
+        return if (picked.exact != null) pick.exact == picked.exact else pick == picked
+    }
 
     private fun currentRuntimeMs(): Long =
         catalogRuntimeMs(details?.title, current?.let { c -> episodes.firstOrNull { it.season == c.first && it.number == c.second } })
@@ -134,23 +143,20 @@ class DetailsState(
         val now = prefetched ?: SourceLookup(current?.first, current?.second)
         lookup = now
         sourcesJob = scope.launch {
-            var picksSeen = if (keepPick) data.sourcePicks.changes.value else null
-            now.batches.filterNotNull().combine(data.sourcePicks.changes) { batch, picks -> batch to picks }.collect { (batch, picks) ->
-                // A late addon must not move the viewer's own choice; a pick made since, here or in the player, does.
-                val keep = if (pickedHere && picks == picksSeen) sources.getOrNull(sourceIndex) else null
-                picksSeen = picks
-                showSources(batch.sources, keep)
+            now.batches.filterNotNull().combine(data.sourcePicks.changes) { batch, _ -> batch }.collect { batch ->
+                showSources(batch)
                 sourcesLoaded = batch.complete || batch.sources.isNotEmpty()
             }
         }
     }
 
-    private fun showSources(found: List<SourceOption>, keep: SourceOption?) {
+    private fun showSources(batch: SourceBatch) {
         val focused = if (sheetOpen) sources.getOrNull(focus.index) else null
+        val found = batch.sources
         sources = found
-        sourceIndex = keep?.let { found.indexOfSame(it) }?.takeIf { it >= 0 }
-            ?: chooseSource(found, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = details?.title?.originalLanguage)
-        if (pickedHere && found.getOrNull(sourceIndex)?.pick?.exact != data.sourcePicks.pickFor(titleId)?.exact) pickedHere = false
+        sourceIndex = chooseSource(found, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = details?.title?.originalLanguage)
+        // Until every addon has answered, a missing pick may still arrive.
+        if (batch.complete && found.getOrNull(sourceIndex)?.isPick() != true) pickedHere = false
         if (!sheetOpen) return
         if (found.isEmpty()) closeSheet()
         else focus.focus(SHEET, focused?.let { found.indexOfSame(it) }?.takeIf { it >= 0 } ?: sourceIndex)
@@ -179,8 +185,7 @@ class DetailsState(
                 originalLanguage = before.title.originalLanguage,
                 originalLanguageInferred = before.title.originalLanguageInferred,
             ),
-            // An addon that lists no episodes takes none away from the screen.
-            seasons = now.seasons.ifEmpty { before.seasons },
+            seasons = now.seasons,
         )
         if (!isSeries || now.seasons.isEmpty()) return
         val resumes = watch.progress?.let { p -> p.season?.let { s -> p.episode?.let { e -> s to e } } }
@@ -214,7 +219,7 @@ class DetailsState(
                 title = curDetails.title.copy(originalLanguage = nextLanguage, originalLanguageInferred = nextInferred),
             )
         }
-        if (langChanged && sourcesLoaded && !pickedHere && sources.isNotEmpty()) {
+        if (langChanged && sourcesLoaded && sources.isNotEmpty()) {
             sourceIndex = chooseSource(sources, data.sourcePicks.pickFor(titleId), currentRuntimeMs(), originalLanguage = nextLanguage)
         }
     }

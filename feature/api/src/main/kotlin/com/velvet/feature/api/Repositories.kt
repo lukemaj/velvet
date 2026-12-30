@@ -99,6 +99,8 @@ data class PlaybackReport(
     val durationMs: Long,
     val seeked: Boolean = false,
     val played: Boolean = true,
+    /** The [PlaybackItem.videoId] that is playing. Metadata can name the episode differently by the time of a report. */
+    val videoId: String? = null,
 )
 
 fun interface PlaybackReporter {

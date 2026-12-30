@@ -143,6 +143,7 @@ class PlayerStartReportTest {
             override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
             override suspend fun playback(titleId: String, season: Int?, episode: Int?) = PlaybackItem(
                 title = film.copy(runtimeMinutes = catalogMinutes), episode = episodeMinutes?.let { Episode(1, 1, "One", runtimeMinutes = it) }, durationMs = catalogRuntimeMs, startPositionMs = accountPositionMs, startPositionAtMs = 1_000L, startMeasuredMs = accountMeasuredMs,
+                videoId = "tt1234567:01:02",
                 sources = offered ?: listOf(
                     SourceOption("s0", "4K", "", "", null, "Relay", bingeGroup = "relay-4k"),
                     // Plays through the streaming server.
@@ -192,6 +193,7 @@ class PlayerStartReportTest {
         engines.single().decided.complete(90_000L)
         runCurrent()
         assertEquals(listOf(PlaybackMoment.Started to 90_000L), reports.map { it.moment to it.positionMs })
+        assertEquals("progress is saved under the video that plays", "tt1234567:01:02", reports.single().videoId)
     }
 
     @Test
