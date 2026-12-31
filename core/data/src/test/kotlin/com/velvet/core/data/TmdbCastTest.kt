@@ -89,4 +89,45 @@ class TmdbCastTest {
         assertNull("removed key stops TMDB use", client.meta.getTmdbCast("series", "tt7654321", 1, 2))
         assertEquals(4, tmdbServer.requestCount)
     }
+
+    @Test
+    fun tmdbCastMemoryCacheEvictsLeastRecentlyUsedEntries() = runTest {
+        val client = DefaultVelvetDataClient.createForTesting(
+            database = db,
+            credentialsStore = creds,
+            tmdbClient = TmdbClient(apiBaseUrl = tmdbServer.url("/").toString()),
+            tmdbCastCacheMax = 2,
+        )
+        try {
+            client.account.setTmdbApiKey("0123456789abcdef0123456789abcdef")
+            fun enqueueCast(tmdbId: Int, actor: String) {
+                tmdbServer.enqueue(MockResponse().setBody("""{ "movie_results": [ { "id": $tmdbId } ] }"""))
+                tmdbServer.enqueue(MockResponse().setBody("""{ "cast": [ { "name": "$actor" } ] }"""))
+            }
+
+            enqueueCast(1, "Actor One")
+            enqueueCast(2, "Actor Two")
+            assertEquals(listOf(TmdbCastMember("Actor One")), client.meta.getTmdbCast("movie", "tt0000001", null, null))
+            assertEquals(listOf(TmdbCastMember("Actor Two")), client.meta.getTmdbCast("movie", "tt0000002", null, null))
+            assertEquals(4, tmdbServer.requestCount)
+
+            // Touch tt0000001 so it becomes MRU; inserting tt0000003 evicts LRU tt0000002.
+            assertEquals(listOf(TmdbCastMember("Actor One")), client.meta.getTmdbCast("movie", "tt0000001", null, null))
+            assertEquals(4, tmdbServer.requestCount)
+
+            enqueueCast(3, "Actor Three")
+            assertEquals(listOf(TmdbCastMember("Actor Three")), client.meta.getTmdbCast("movie", "tt0000003", null, null))
+            assertEquals(6, tmdbServer.requestCount)
+
+            // MRU tt0000001 remains cached; evicted tt0000002 refetches.
+            assertEquals(listOf(TmdbCastMember("Actor One")), client.meta.getTmdbCast("movie", "tt0000001", null, null))
+            assertEquals(6, tmdbServer.requestCount)
+
+            enqueueCast(2, "Actor Two Refetched")
+            assertEquals(listOf(TmdbCastMember("Actor Two Refetched")), client.meta.getTmdbCast("movie", "tt0000002", null, null))
+            assertEquals(8, tmdbServer.requestCount)
+        } finally {
+            client.closeActor()
+        }
+    }
 }

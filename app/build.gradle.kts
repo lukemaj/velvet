@@ -4,7 +4,10 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val repoVersion: String = rootProject.file("VERSION").readText().trim()
+val repoVersion: String = providers.fileContents(rootProject.layout.projectDirectory.file("VERSION"))
+    .asText
+    .get()
+    .trim()
 
 android {
     namespace = "com.velvet.tv"

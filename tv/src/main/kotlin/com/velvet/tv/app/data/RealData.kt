@@ -13,6 +13,8 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,12 +39,12 @@ class RealData(
     /** Whether an image exists at the URL; null when the check could not tell (offline, timeout). */
     private val imageExists: suspend (String) -> Boolean? = { null },
 ) {
-    private val previews = ConcurrentHashMap<String, MetaPreview>()
-    private val metas = ConcurrentHashMap<String, MetaItem>()
+    private val previews = boundedLruMap<String, MetaPreview>(PREVIEW_CACHE_MAX)
+    private val metas = boundedLruMap<String, MetaItem>(META_CACHE_MAX)
     /** The one lookup in flight per title, shared by everyone who asks meanwhile. Guarded by [caches]. */
     private val metaLookups = HashMap<String, Deferred<MetaItem?>>()
     private val lateMetaEvidence = HashMap<String, Pair<MetaItem, Boolean>>()
-    private val sourceCache = ConcurrentHashMap<String, List<SourceOption>>()
+    private val sourceCache = boundedLruMap<String, List<SourceOption>>(SOURCE_CACHE_MAX)
     /** The one stream lookup in flight per video, shared by Details and playback. Guarded by [caches]. */
     private val sourceLookups = HashMap<String, MutableStateFlow<SourceLookup>>()
     private val resumeEpisodes = ConcurrentHashMap<String, Pair<Int, Int>>()
@@ -100,6 +102,7 @@ class RealData(
     private val watchNextDue = MutableSharedFlow<Int>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     /** Goes up whenever [previews] or [metas] changed in a way an open screen may show. */
     private val titleVersion = MutableStateFlow(0)
+    internal val titleVersionForTesting: StateFlow<Int> get() = titleVersion
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val caches = Any()
 
@@ -182,24 +185,33 @@ class RealData(
     private fun mergePreviewLanguages(existing: MetaPreview, incoming: MetaPreview): MetaPreview =
         existing.mergeLanguageMetadata(incoming)
 
-    private fun seen(preview: MetaPreview, startedIn: Int): Title {
-        val base = preview.toTitle()
+    private fun recordPreviewLocked(preview: MetaPreview, titleId: String): Boolean {
+        val existing = previews[titleId]
+        return if (existing == null) {
+            previews[titleId] = preview
+            preview.originalLanguage != null || preview.countryLanguage != null || preview.countryMetadataPresent || preview.mdbListRatings != null
+        } else {
+            val merged = mergePreviewLanguages(existing, preview)
+            if (merged !== existing) {
+                previews[titleId] = merged
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun seenAll(items: List<MetaPreview>, startedIn: Int): List<Title> {
+        if (items.isEmpty()) return emptyList()
+        val bases = items.map { it.toTitle() }
         var changed = false
         commit(startedIn) {
-            val existing = previews[base.id]
-            if (existing == null) {
-                previews[base.id] = preview
-                changed = preview.originalLanguage != null || preview.countryLanguage != null || preview.countryMetadataPresent || preview.mdbListRatings != null
-            } else {
-                val merged = mergePreviewLanguages(existing, preview)
-                if (merged !== existing) {
-                    previews[base.id] = merged
-                    changed = true
-                }
+            for (i in items.indices) {
+                if (recordPreviewLocked(items[i], bases[i].id)) changed = true
             }
         }
         if (changed) titleVersion.update { v -> v + 1 }
-        return base.withResolvedLanguage()
+        return bases.map { it.withResolvedLanguage() }
     }
 
     /**
@@ -298,7 +310,7 @@ class RealData(
                                     val row = HomeRow.Posters(
                                         "${ref.addonId}|${ref.type}|${ref.catalogId}",
                                         heading(ref),
-                                        items.map { seen(it, startedIn) }.uniqueTitles().take(ROW_ITEMS),
+                                        seenAll(items, startedIn).uniqueTitles().take(ROW_ITEMS),
                                     )
                                     synchronized(slots) { slots[i] = row }
                                     dirty.trySend(Unit)
@@ -317,8 +329,8 @@ class RealData(
     private val continueRow: Flow<HomeRow?> = owned(null) { startedIn ->
         client.library.observeContinueWatching().map { items ->
             items.distinctBy { it.type to it.id }.take(ROW_ITEMS).takeIf { it.isNotEmpty() }?.let { list ->
+                seenAll(list.map(StremioLibraryItem::toPreview), startedIn)
                 HomeRow.ContinueWatching("continue", "Continue Watching", list.map { lib ->
-                    seen(lib.toPreview(), startedIn)
                     lib.toContinueItem().also { item ->
                         val s = item.progress.season; val e = item.progress.episode
                         if (s != null && e != null) commit(startedIn) {
@@ -345,7 +357,7 @@ class RealData(
     private val watchlistRow: Flow<HomeRow?> = owned(null) { startedIn ->
         client.watchlist.observeWatchlist().map { items ->
             items.takeIf { it.isNotEmpty() }?.let { list ->
-                HomeRow.Posters("watchlist", "Watchlist", list.map { seen(it.toPreview(), startedIn) }.uniqueTitles().take(ROW_ITEMS))
+                HomeRow.Posters("watchlist", "Watchlist", seenAll(list.map(WatchlistItem::toPreview), startedIn).uniqueTitles().take(ROW_ITEMS))
             }
         }
     }
@@ -358,7 +370,7 @@ class RealData(
             else combine(lists.map { list ->
                 client.watchlist.observePersonalListItems(list.id).map { items ->
                     items.takeIf { it.isNotEmpty() }?.let {
-                        HomeRow.Posters("list:${list.id}", list.name, it.map { i -> seen(i.toPreview(), startedIn) }.uniqueTitles().take(ROW_ITEMS))
+                        HomeRow.Posters("list:${list.id}", list.name, seenAll(it.map(PersonalListItem::toPreview), startedIn).uniqueTitles().take(ROW_ITEMS))
                     }
                 }
             }) { it.filterNotNull() }
@@ -369,7 +381,7 @@ class RealData(
     private fun libraryGrid(type: String, heading: String): Flow<HomeRow?> = owned(null) { startedIn ->
         client.library.observeLibrary().map { items ->
             items.filter { it.isInLibrary && WatchlistKey.normalizeType(it.type) == type }.sortedByDescending { it.mtimeEpochMs }
-                .takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Grid("library:$type", heading, list.map { seen(it.toPreview(), startedIn) }.uniqueTitles()) }
+                .takeIf { it.isNotEmpty() }?.let { list -> HomeRow.Grid("library:$type", heading, seenAll(list.map(StremioLibraryItem::toPreview), startedIn).uniqueTitles()) }
         }
     }
 
@@ -1003,6 +1015,16 @@ class RealData(
         const val POSTER_CHECK_WAIT_MS = 1_500L
         const val TYPE_CONFLICT = "This title conflicts with another one in your library"
         const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
+        const val PREVIEW_CACHE_MAX = 512
+        const val META_CACHE_MAX = 128
+        const val SOURCE_CACHE_MAX = 64
+
+        private fun <K, V> boundedLruMap(maxEntries: Int): MutableMap<K, V> =
+            Collections.synchronizedMap(
+                object : LinkedHashMap<K, V>(minOf(maxEntries, 64), 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean = size > maxEntries
+                },
+            )
     }
 }
 
