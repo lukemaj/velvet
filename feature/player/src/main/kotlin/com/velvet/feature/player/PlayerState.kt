@@ -45,6 +45,14 @@ const val WATCH_STEP_MS = 1_000L
 const val PROGRESS_STEP_MS = 5_000L
 private const val SEEK_STEP_MS = 10_000L
 
+/** One seek step while Left or Right is held on the timeline: it grows with the hold, like other TV players. */
+internal fun heldSeekStepMs(heldForMs: Long): Long = when {
+    heldForMs < 1_500L -> SEEK_STEP_MS
+    heldForMs < 3_000L -> 30_000L
+    heldForMs < 5_000L -> 60_000L
+    else -> 120_000L
+}
+
 /** Player state holder: active engine, HUD visibility, D-pad focus, skip guard, and track/offset sync. */
 class PlayerState(
     private val titleId: String,
@@ -106,13 +114,15 @@ class PlayerState(
             Zone(OPTIONS, count = { if (cast != null) CAST_OPTION + 1 else CAST_OPTION }, neighbors = { when (it) { RemoteKey.Up -> listOf(SKIP); RemoteKey.Down -> listOf(TIMELINE); else -> emptyList() } }, onAct = { openOption(it) }),
             Zone(
                 TIMELINE, count = { 1 }, neighbors = { if (it == RemoteKey.Up) listOf(OPTIONS) else emptyList() },
-                onEdge = { key -> when (key) { RemoteKey.Left -> { seekBy(-SEEK_STEP_MS); true }; RemoteKey.Right -> { seekBy(SEEK_STEP_MS); true }; else -> false } },
+                onEdge = { key -> when (key) { RemoteKey.Left -> { seekBy(-heldSeekStepMs(keyHeldForMs)); true }; RemoteKey.Right -> { seekBy(heldSeekStepMs(keyHeldForMs)); true }; else -> false } },
                 onAct = { togglePlay() },
             ),
         ),
         start = TIMELINE,
     )
 
+    /** How long the key being handled has been held; 0 for a fresh press. */
+    private var keyHeldForMs = 0L
     private var hideJob: Job? = null
     private var skipHideJob: Job? = null
     private var skipLoadJob: Job? = null
@@ -814,6 +824,7 @@ class PlayerState(
     override fun onRemoteKey(key: RemoteKey): Boolean = onRemoteKey(key, repeatCount = 0, heldForMs = 0L)
 
     override fun onRemoteKey(key: RemoteKey, repeatCount: Int, heldForMs: Long): Boolean {
+        keyHeldForMs = if (repeatCount > 0) heldForMs else 0L
         if (failure != null || item == null) {
             if (key == RemoteKey.Back) return if (menu.isOpen) { menu.close(); true } else false
             if (menu.isOpen) return focus.handle(key)

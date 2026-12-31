@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.0] - 2026-12-31
+
+### Added
+
+- Holding Left or Right on the player timeline seeks faster the longer it is held (#72)
+
 ## [0.10.2] - 2026-12-31
 
 ### Changed

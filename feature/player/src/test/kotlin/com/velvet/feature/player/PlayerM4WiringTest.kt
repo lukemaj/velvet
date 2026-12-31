@@ -304,6 +304,27 @@ class PlayerM4WiringTest {
     }
 
     @Test
+    fun holdingLeftOrRightOnTheTimelineSeeksFurtherTheLongerItIsHeld() = runTest {
+        val engine = FakeEngine(measuredDurationMs = 3 * 3_600_000L, posMs = 3_600_000L)
+        val state = makePlayer(engineFactory = { _, _ -> engine })
+        runCurrent()
+        if (!state.hudVisible) state.onRemoteKey(RemoteKey.Right, repeatCount = 0, heldForMs = 0L)
+        assertEquals(TIMELINE, state.focus.zoneId)
+        fun step(key: RemoteKey, repeatCount: Int, heldForMs: Long): Long {
+            val before = engine.posMs
+            state.onRemoteKey(key, repeatCount, heldForMs)
+            return engine.posMs - before
+        }
+
+        assertEquals("a single press seeks 10 s", 10_000L, step(RemoteKey.Right, 0, 0L))
+        assertEquals("early repeats keep 10 s", 10_000L, step(RemoteKey.Right, 3, 500L))
+        val late = step(RemoteKey.Right, 40, 6_000L)
+        assertTrue("a long hold moves further per repeat (moved $late ms)", late >= 60_000L)
+        assertEquals("a fresh press starts at 10 s again", 10_000L, step(RemoteKey.Right, 0, 0L))
+        assertEquals("Left mirrors Right", -late, step(RemoteKey.Left, 40, 6_000L))
+    }
+
+    @Test
     fun timingIsDisabledForReplaceModeTracksAndOff() = runTest {
         val replaceSelected = sampleTracks.copy(
             text = listOf(srtTrack.copy(selected = false), addonSrtTrack, pgsTrack.copy(selected = true)),
