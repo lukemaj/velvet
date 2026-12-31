@@ -34,6 +34,8 @@ class RealData(
     private val recentSearches: RecentSearches = InMemoryRecentSearches(),
     private val streamGraceMs: Long = STREAM_GRACE_MS,
     private val subtitleGraceMs: Long = SUBTITLE_GRACE_MS,
+    /** Whether an image exists at the URL; null when the check could not tell (offline, timeout). */
+    private val imageExists: suspend (String) -> Boolean? = { null },
 ) {
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
@@ -766,9 +768,27 @@ class RealData(
                 val cards = ranked.map { onCards[it.id] ?: it }
                 answered = true
                 emit(SearchResults(query, cards.take(4), cards.drop(4), ranked.map { it.name }))
+                // Titles whose poster does not exist (mostly fan films and featurettes) go last, still findable.
+                val missing = missingPosters(cards)
+                if (missing.isNotEmpty()) {
+                    val ordered = posterlessLast(cards) { it.id in missing }
+                    emit(SearchResults(query, ordered.take(4), ordered.drop(4), posterlessLast(ranked) { it.id in missing }.map { it.name }))
+                }
             }
             if (!answered) emit(SearchResults(query, emptyList(), emptyList()))
         }.distinctUntilChanged().flowOn(io)
+    }
+
+    /** Poster checks by URL, kept for the app's life: a poster that exists or not rarely changes within a session. */
+    private val posterChecks = ConcurrentHashMap<String, Boolean>()
+
+    /** The ids of [titles] whose poster URL answers that nothing is there. Checks the unknown ones at once, waiting at most [POSTER_CHECK_WAIT_MS]. */
+    private suspend fun missingPosters(titles: List<Title>): Set<String> {
+        val unknown = titles.mapNotNull { it.poster }.distinct().filter { !posterChecks.containsKey(it) }
+        if (unknown.isNotEmpty()) withTimeoutOrNull(POSTER_CHECK_WAIT_MS) {
+            coroutineScope { unknown.map { url -> async { imageExists(url)?.let { posterChecks[url] = it } } }.awaitAll() }
+        }
+        return titles.filter { t -> t.poster?.let { posterChecks[it] } == false }.mapTo(HashSet()) { it.id }
     }
 
     suspend fun episodeFor(titleId: String, videoId: String): EpisodeRef? =
@@ -977,6 +997,7 @@ class RealData(
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
         const val SEARCH_PRIORS_WAIT_MS = 500L
+        const val POSTER_CHECK_WAIT_MS = 1_500L
         const val TYPE_CONFLICT = "This title conflicts with another one in your library"
         const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
     }

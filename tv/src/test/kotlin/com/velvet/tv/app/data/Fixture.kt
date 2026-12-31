@@ -304,7 +304,14 @@ internal class Fixture(
         }
     }
 
-    val real = RealData(client, scope, io = dispatcher, work = dispatcher, local = local, owner = owner)
+    /** Poster URLs that answer 404; [posterChecksFail] makes every check unable to tell. */
+    val missingImages = mutableSetOf<String>()
+    var posterChecksFail = false
+
+    val real = RealData(
+        client, scope, io = dispatcher, work = dispatcher, local = local, owner = owner,
+        imageExists = { url -> if (posterChecksFail) null else url !in missingImages },
+    )
 
     companion object {
         fun signedInAs(userId: String) = AccountState(stremioSignedIn = true, stremioUser = StremioUser(id = userId, traktLinked = false))
