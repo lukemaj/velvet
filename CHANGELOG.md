@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.2] - 2026-12-31
+
+### Changed
+
+- Poster cards name the title when the poster fails to load (#70)
+
 ## [0.10.1] - 2026-12-30
 
 ### Changed
