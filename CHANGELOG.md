@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.2] - 2026-12-31
+
+### Changed
+
+- Direct HTTP sources play before torrents by default
+
 ## [0.11.1] - 2026-12-31
 
 ### Changed

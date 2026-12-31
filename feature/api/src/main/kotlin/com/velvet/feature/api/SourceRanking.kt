@@ -17,13 +17,14 @@ fun rankedSourceIndices(sources: List<SourceOption>, runtimeMs: Long, originalLa
     sources.indices.sortedWith(
         compareBy<Int>(
             { sourceLanguageRank(sources[it], originalLanguage) },
+            // A direct stream (a self-hosted library, say) plays before any torrent; torrents are the fallback.
+            { if (sources[it].stream is StreamSource.DirectHttp) 1 else 0 },
             { if (sources[it].overBitrateCap(runtimeMs)) 0 else 1 },
             { if (sources[it].poorlySeeded) 0 else 1 },
             { resolutionRank(sources[it].quality) },
             { dynamicRangeRank(sources[it].dynamicRange) },
             { audioRank(sources[it].audio) },
         )
-            .thenBy { if (sources[it].stream is StreamSource.DirectHttp) 1 else 0 }
             .thenBy { sources[it].seeders ?: MIN_SEEDERS }
             .thenBy { sizeRank(sources[it].sizeBytes, runtimeKnown = runtimeMs > 0L) }
             .thenBy { -it }
