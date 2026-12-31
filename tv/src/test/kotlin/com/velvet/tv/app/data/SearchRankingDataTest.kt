@@ -48,6 +48,30 @@ class SearchRankingDataTest {
             listOf("tt7400003", "tt7400004", "tt7400001", "tt7400002").map { ContentKey("movie", it).titleId },
             (found.top + found.more).map { it.id },
         )
+        assertEquals("voice picks by the name ranking, not the card order", "Quest", found.matchedNames.first())
+    }
+
+    @Test
+    fun aTitleWithNoPosterAtAllComesAfterEveryTitleWithOne() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        f.searchAnswer = listOf(
+            MetaPreview("velvettest:1", "movie", "Quest", poster = null),
+            MetaPreview("tt7400003", "movie", "Quest Returns", poster = "https://posters.test/real1"),
+        )
+        val found = f.real.data.search.search("quest").last()
+        assertEquals(listOf(ContentKey("movie", "tt7400003").titleId, ContentKey("movie", "velvettest:1").titleId), (found.top + found.more).map { it.id })
+    }
+
+    @Test
+    fun aStalledPosterCheckDoesNotHoldBackALaterCatalogsResults() = runTest {
+        val f = Fixture(backgroundScope, UnconfinedTestDispatcher(testScheduler))
+        val first = MetaPreview("tt7400001", "movie", "Quest", poster = "https://posters.test/slow")
+        val second = MetaPreview("tt7400003", "movie", "Quest Returns", poster = "https://posters.test/real1")
+        f.searchSnapshots = listOf(listOf(first), listOf(first, second))
+        f.stalledImages += "https://posters.test/slow"
+        val arrived = mutableListOf<Long>()
+        f.real.data.search.search("quest").collect { if ((it.top + it.more).size == 2) arrived += testScheduler.currentTime }
+        assertEquals("the second catalog results show as they arrive", 0L, arrived.first())
     }
 
     @Test
