@@ -22,15 +22,21 @@ class SourceRankingTest {
     )
 
     @Test
-    fun aLocal1080pFileDoesNotBeatA4kDolbyVisionSource() {
-        // The list a real account showed: a home-library 1080p stereo file first, 4K Dolby Vision after it.
+    fun aDirectStreamPlaysBeforeEveryTorrentHoweverGoodTheTorrent() {
         val sources = listOf(
-            local("1080p", "", "AAC 2.0", "3.0 GB"),
             torrent("4K", "Dolby Vision", "E-AC-3 5.1 Atmos", "25.81 GB"),
-            torrent("4K", "Dolby Vision", "", "28.5 GB"),
+            local("1080p", "", "AAC 2.0", "3.0 GB"),
             torrent("4K", "Dolby Vision", "TrueHD Atmos", "78.27 GB"),
         )
         assertEquals(1, defaultSourceIndex(sources))
+        assertEquals(listOf(1, 0, 2), rankedSourceIndices(sources))
+    }
+
+    @Test
+    fun theOriginalLanguageStillComesBeforeADirectStream() {
+        val dubbedDirect = local("4K", "Dolby Vision", "E-AC-3 5.1", "20 GB").copy(languages = setOf("pl"))
+        val originalTorrent = torrent("1080p", "", "AAC 2.0", "2 GB").copy(languages = setOf("en"))
+        assertEquals(1, defaultSourceIndex(listOf(dubbedDirect, originalTorrent), runtimeMs = 0L, originalLanguage = "en"))
     }
 
     @Test
