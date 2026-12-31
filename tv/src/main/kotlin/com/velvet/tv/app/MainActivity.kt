@@ -175,6 +175,7 @@ private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
                 is AboutState -> AboutScreen(state)
                 is TraktListsState -> TraktListsScreen(state)
                 is TrackSettingsState -> TrackSettingsScreen(state)
+                is LibraryCatalogsState -> LibraryCatalogsScreen(state)
                 else -> Box(Modifier.fillMaxSize())
             }
         }

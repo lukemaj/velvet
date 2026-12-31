@@ -22,6 +22,7 @@ interface AccountNavigator {
     fun openAbout()
     fun openTraktLists()
     fun openTrackSettings()
+    fun openLibraryCatalogs()
     fun accountChanged()
     fun signedIn()
     fun signOut()

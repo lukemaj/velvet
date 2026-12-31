@@ -120,6 +120,7 @@ class ScreenRegressionTest {
                 override fun openTraktConnect() = Unit
                 override fun openTraktLists() = Unit
                 override fun openTrackSettings() = Unit
+                override fun openLibraryCatalogs() = Unit
                 override fun openAbout() = Unit
                 override fun accountChanged() = Unit
                 override fun signedIn() = Unit

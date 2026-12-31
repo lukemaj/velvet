@@ -49,6 +49,22 @@ class FakeDataTest {
     }
 
     @Test
+    fun demoLibraryShowsTheChosenCatalogsInsteadOfItsOwnGridsAndGoesBackWhenNoneIsChosen() = runTest {
+        val data = fakeVelvetData()
+        suspend fun headings() = data.home.rows(Section.Library).first().map { it.heading }
+        val catalogs = data.libraryCatalogs.catalogs.first()
+        assertTrue(catalogs.none { it.chosen })
+        assertEquals(listOf("Continue Watching", "Series", "Movies"), headings())
+
+        data.libraryCatalogs.setChosen(catalogs.first().key, true)
+        assertEquals(listOf("Continue Watching", "Downloads · Movies"), headings())
+        assertTrue(catalogs.all { FakeCatalog.titlesOf(it).isNotEmpty() })
+
+        data.libraryCatalogs.setChosen(catalogs.first().key, false)
+        assertEquals(listOf("Continue Watching", "Series", "Movies"), headings())
+    }
+
+    @Test
     fun playbackResumesOnlyTheEpisodeInProgress() {
         val resumed = FakeCatalog.playback("meridian", 2, 4)!!
         assertEquals(52 * 60_000L, resumed.durationMs)

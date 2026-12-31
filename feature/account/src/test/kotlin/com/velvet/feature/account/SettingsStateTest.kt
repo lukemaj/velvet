@@ -6,6 +6,8 @@ import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.StremioUser
+import com.velvet.feature.api.InMemoryLibraryCatalogsRepository
+import com.velvet.feature.api.LibraryCatalog
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Tab
@@ -52,6 +54,7 @@ class SettingsStateTest {
         override fun openAbout() { opened += "about" }
         override fun openTraktLists() { opened += "lists" }
         override fun openTrackSettings() { opened += "tracks" }
+        override fun openLibraryCatalogs() { opened += "library" }
         override fun accountChanged() = Unit
         override fun signedIn() = Unit
         override fun signOut() = Unit
@@ -85,9 +88,29 @@ class SettingsStateTest {
         val nav = Nav()
         val demoSettings = SettingsState(account = null, nav = nav, scope = backgroundScope)
         runCurrent()
-        assertEquals(listOf("Audio and subtitles", "About and licenses"), demoSettings.rows.map { it.label })
+        assertEquals(listOf("Audio and subtitles", "Library", "About and licenses"), demoSettings.rows.map { it.label })
         demoSettings.onRemoteKey(RemoteKey.Enter)
         assertEquals(listOf("tracks"), nav.opened)
+    }
+
+    @Test
+    fun libraryRowSaysWhatLibraryShowsAndOpensItsPage() = runTest {
+        val nav = Nav()
+        val catalogs = InMemoryLibraryCatalogsRepository(listOf(LibraryCatalog("a", "Films · Movies", "Shelf"), LibraryCatalog("b", "Shows · Series", "Shelf")))
+        val state = SettingsState(account, nav, backgroundScope, libraryCatalogs = catalogs)
+        runCurrent()
+        val row = state.rows.indexOfFirst { it.label == "Library" }
+        assertEquals("Shows your Stremio library. Choose addon catalogs to show instead", state.rows[row].value)
+        catalogs.setChosen("a", true)
+        runCurrent()
+        assertEquals("Shows 1 addon catalog", state.rows[row].value)
+        catalogs.setChosen("b", true)
+        runCurrent()
+        assertEquals("Shows 2 addon catalogs", state.rows[row].value)
+
+        repeat(row) { state.onRemoteKey(RemoteKey.Down) }
+        state.onRemoteKey(RemoteKey.Enter)
+        assertEquals(listOf("library"), nav.opened)
     }
 
     @Test

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.0] - 2026-12-31
+
+### Added
+
+- Settings has a Library page that picks which addon catalogs Library shows instead of the Stremio library (#79)
+
 ## [0.11.4] - 2026-12-31
 
 ### Changed
