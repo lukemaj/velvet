@@ -8,6 +8,7 @@ import com.velvet.core.model.StremioUser
 import com.velvet.core.model.TraktClientCredentials
 import com.velvet.core.model.TraktToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -22,6 +23,43 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class VelvetDataStorageTest {
+
+    @Test
+    fun libraryObserversFilterInSqlAndUseIndexes() = runTest {
+        val db = VelvetDataDatabase.createInMemory(ApplicationProvider.getApplicationContext())
+        val dao = db.libraryItemDao()
+        fun row(id: String, mtime: Long, offset: Long, removed: Boolean = false, temp: Boolean = false, type: String = "movie") =
+            LibraryItemEntity(id, type, id, null, removed, temp, mtime, null, offset, 100L, 0, false, "{}")
+        try {
+            assertEquals(LibraryFingerprint(0, 0L), dao.getFingerprint())
+            val rows = listOf(
+                row("bookmarked", 1L, 10L),
+                row("played-only", 2L, 10L, removed = true, temp = true),
+                row("removed", 3L, 10L, removed = true),
+                row("unstarted", 4L, 0L),
+                row("other", 5L, 10L, type = "other"),
+            )
+            dao.upsertAll(rows)
+            assertEquals(listOf("played-only", "bookmarked"), dao.observeContinueWatchingCandidates().first().map { it.id })
+            assertEquals(rows[3], dao.observeById("unstarted").first())
+            assertEquals(null, dao.observeById("absent").first())
+            assertEquals(LibraryFingerprint(5, 15L), dao.getFingerprint())
+            assertEquals(dao.getFingerprint(), dao.observeAll().first().fingerprint())
+
+            fun plan(sql: String) = db.openHelper.readableDatabase.query("EXPLAIN QUERY PLAN $sql").use { c ->
+                buildString { while (c.moveToNext()) appendLine(c.getString(c.getColumnIndexOrThrow("detail"))) }
+            }
+            val candidates = plan(
+                "SELECT * FROM library_items WHERE removed IN (0, 1) AND timeOffsetMs > 0 " +
+                    "AND (removed = 0 OR temp = 1) AND type != 'other' ORDER BY mtimeEpochMs DESC",
+            )
+            assertTrue(candidates, candidates.contains("index_library_items_removed_timeOffsetMs (removed=? AND timeOffsetMs>?)"))
+            val fingerprint = plan("SELECT COUNT(*), SUM(mtimeEpochMs) FROM library_items")
+            assertTrue(fingerprint, fingerprint.contains("COVERING INDEX index_library_items_mtimeEpochMs"))
+        } finally {
+            db.close()
+        }
+    }
 
     @Test
     fun databasePersistsLibraryAndScopedOfflineQueueAcrossReopen() = runTest {
