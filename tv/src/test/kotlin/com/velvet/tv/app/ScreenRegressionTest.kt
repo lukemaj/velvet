@@ -13,6 +13,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import coil3.asImage
 import com.velvet.core.data.fake.FakeVelvetDataClient
@@ -268,6 +269,17 @@ class ScreenRegressionTest {
             compose.waitForIdle()
             assertEquals(0f, zIndexOnNode("First Film"))
             assertEquals(1f, zIndexOnNode("Second Film"))
+        }
+    }
+
+    @Test
+    fun posterCardNamesTheTitleWhenItsPosterFailsToLoad() {
+        // An addon's poster URL that points at nothing, like metahub's 404 for obscure titles (#70).
+        val title = Title("movie:tt0000000", "Missing Poster Film", TitleKind.Movie, poster = "file:///velvet-test/missing-poster.jpg", posterShowsName = true)
+
+        withActivity(content = { PosterCard(title, focused = false, after = false) }) {
+            val name = { compose.onAllNodesWithText("Missing Poster Film", substring = true, ignoreCase = true, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.waitUntil(timeoutMillis = 5_000L) { name() }
         }
     }
 

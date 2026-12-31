@@ -408,10 +408,12 @@ fun PosterCard(title: Title, focused: Boolean, after: Boolean, modifier: Modifie
 
 @Composable
 private fun BoxScope.PosterCardContent(title: Title) {
-    if (title.poster != null && title.posterShowsName) {
-        Art(title.poster, 190, 285, Modifier.fillMaxSize(), placeholderColor = VelvetColors.Placeholder)
+    // A poster URL can point at nothing (metahub answers 404 for many obscure titles): the card then names the title.
+    var failed by remember(title.poster) { mutableStateOf(false) }
+    if (title.poster != null && title.posterShowsName && !failed) {
+        Art(title.poster, 190, 285, Modifier.fillMaxSize(), placeholderColor = VelvetColors.Placeholder, onError = { failed = true })
     } else {
-        Art(title.poster, 190, 285, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds, scrim = POSTER_SCRIM, placeholderColor = VelvetColors.Placeholder)
+        Art(title.poster.takeUnless { failed }, 190, 285, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds, scrim = POSTER_SCRIM, placeholderColor = VelvetColors.Placeholder)
         TitleLogo(
             title.name, title.logoStyle, 25.65f,
             Modifier.align(Alignment.BottomStart).padding(start = 15.px, end = 15.px, bottom = 17.px), compact = true,
