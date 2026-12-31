@@ -34,6 +34,8 @@ class RealData(
     private val recentSearches: RecentSearches = InMemoryRecentSearches(),
     private val streamGraceMs: Long = STREAM_GRACE_MS,
     private val subtitleGraceMs: Long = SUBTITLE_GRACE_MS,
+    /** Whether an image exists at the URL; null when the check could not tell (offline, timeout). */
+    private val imageExists: suspend (String) -> Boolean? = { null },
 ) {
     private val previews = ConcurrentHashMap<String, MetaPreview>()
     private val metas = ConcurrentHashMap<String, MetaItem>()
@@ -759,16 +761,37 @@ class RealData(
                 .runningFold(emptySet<String>()) { known, items -> known + items.map { ContentKey.of(it.type, it.id).titleId } }
             val snapshots = client.search.observeSearch(query).catch { }.map<List<MetaPreview>, List<MetaPreview>?> { it }.onStart { emit(null) }
             var answered = false
-            combine(snapshots, priors) { snapshot, known -> snapshot?.let { it to known } }.filterNotNull().collect { (snapshot, known) ->
+            // A later snapshot replaces the one whose posters are still being checked, so no answer waits on a slow poster host.
+            emitAll(combine(snapshots, priors) { snapshot, known -> snapshot?.let { it to known } }.filterNotNull().transformLatest { (snapshot, known) ->
                 // Rank by the names the addons matched; show each card as the app already knows that title.
                 val onCards = snapshot.map { shown(it, startedIn) }.associateBy { it.id }
                 val ranked = rankSearch(query, snapshot.map { it.toTitle() }.uniqueTitles(), known).take(28)
                 val cards = ranked.map { onCards[it.id] ?: it }
+                // Titles without a poster (mostly fan films and featurettes) go last, still findable. Voice picks by the name ranking alone.
+                fun results(missing: Set<String>) = posterlessLast(cards) { it.id in missing }.let { SearchResults(query, it.take(4), it.drop(4), ranked.map { t -> t.name }) }
                 answered = true
-                emit(SearchResults(query, cards.take(4), cards.drop(4), ranked.map { it.name }))
-            }
+                emit(results(knownMissingPosters(cards)))
+                if (checkPosters(cards)) emit(results(knownMissingPosters(cards)))
+            })
             if (!answered) emit(SearchResults(query, emptyList(), emptyList()))
         }.distinctUntilChanged().flowOn(io)
+    }
+
+    /** Poster checks by URL, kept for the app's life: a poster that exists or not rarely changes within a session. */
+    private val posterChecks = ConcurrentHashMap<String, Boolean>()
+
+    /** The ids of [titles] with no poster URL, or whose URL answered that nothing is there. */
+    private fun knownMissingPosters(titles: List<Title>): Set<String> =
+        titles.filter { t -> t.poster?.let { posterChecks[it] == false } ?: true }.mapTo(HashSet()) { it.id }
+
+    /** Checks the not yet checked poster URLs of [titles] at once, waiting at most [POSTER_CHECK_WAIT_MS]. True when one turned out missing. */
+    private suspend fun checkPosters(titles: List<Title>): Boolean {
+        val unknown = titles.mapNotNull { it.poster }.distinct().filter { !posterChecks.containsKey(it) }
+        if (unknown.isEmpty()) return false
+        withTimeoutOrNull(POSTER_CHECK_WAIT_MS) {
+            coroutineScope { unknown.map { url -> async { imageExists(url)?.let { posterChecks[url] = it } } }.awaitAll() }
+        }
+        return unknown.any { posterChecks[it] == false }
     }
 
     suspend fun episodeFor(titleId: String, videoId: String): EpisodeRef? =
@@ -977,6 +1000,7 @@ class RealData(
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"
         const val SEARCH_PRIORS_WAIT_MS = 500L
+        const val POSTER_CHECK_WAIT_MS = 1_500L
         const val TYPE_CONFLICT = "This title conflicts with another one in your library"
         const val TRAKT_REFUSED_EARLIER = "Trakt refused a watchlist change made earlier"
     }

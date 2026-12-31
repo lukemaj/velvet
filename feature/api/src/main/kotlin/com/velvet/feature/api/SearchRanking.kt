@@ -45,3 +45,9 @@ fun rankSearch(query: String, titles: List<Title>, priors: Set<String> = emptySe
     titles.withIndex()
         .sortedWith(compareBy<IndexedValue<Title>>({ searchMatch(query, it.value.name) }, { if (it.value.id in priors) 0 else 1 }, { it.index }))
         .map { it.value }
+
+/** Moves titles whose poster is known to be missing after all others, keeping each group's order. */
+fun posterlessLast(titles: List<Title>, posterMissing: (Title) -> Boolean): List<Title> {
+    val (missing, shown) = titles.partition(posterMissing)
+    return shown + missing
+}

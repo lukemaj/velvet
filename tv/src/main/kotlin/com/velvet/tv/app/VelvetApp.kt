@@ -30,6 +30,13 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 class AppGraph(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -72,6 +79,22 @@ class AppGraph(context: Context) {
             LoadedSkipSegments(loaded.segments.mapNotNull { it.toUiSkipSegment(query.durationMs) }, loaded.protectedIntervals)
         }
     }
+    /** A HEAD request that follows redirects: true for 2xx, false for 404 or 410, null when it could not tell. Cancels with its caller. */
+    private suspend fun imageExists(url: String): Boolean? {
+        val request = runCatching { Request.Builder().url(url).head().build() }.getOrNull() ?: return null
+        val call = httpClient.newCall(request)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { cont.resume(null) }
+                override fun onResponse(call: Call, response: Response) {
+                    val code = response.use { it.code }
+                    cont.resume(when { code in 200..299 -> true; code == 404 || code == 410 -> false; else -> null })
+                }
+            })
+        }
+    }
+
     val real: RealData by lazy {
         RealData(
             client, scope, sourcePicks,
@@ -90,6 +113,7 @@ class AppGraph(context: Context) {
             subtitleOffsets = subtitleOffsets,
             skipSegments = skipSegments,
             recentSearches = recentSearches,
+            imageExists = ::imageExists,
         ).also { real -> scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } } }
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.1] - 2026-12-31
+
+### Changed
+
+- Search lists titles without a poster after every title with one (#74)
+
 ## [0.11.0] - 2026-12-31
 
 ### Added
