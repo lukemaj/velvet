@@ -20,10 +20,13 @@ class FakeWatchState(initialWatchlist: Set<String> = FakeCatalog.initialWatchlis
     }
 }
 
-class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
+class FakeHome(
+    private val watchState: WatchStateRepository,
+    private val libraryCatalogs: LibraryCatalogsRepository = InMemoryLibraryCatalogsRepository(FakeCatalog.libraryCatalogs),
+) : HomeRepository {
     override val featured: Flow<List<Title>> = flowOf(FakeCatalog.featured)
 
-    override fun rows(section: Section): Flow<List<HomeRow>> = watchState.watchlist.map { onList ->
+    override fun rows(section: Section): Flow<List<HomeRow>> = combine(watchState.watchlist, libraryCatalogs.catalogs) { onList, catalogs ->
         val listed = onList.reversed().mapNotNull { FakeCatalog.title(it) }
         val movies = FakeCatalog.titles.filter { it.kind == TitleKind.Movie }
         buildList {
@@ -52,8 +55,12 @@ class FakeHome(private val watchState: WatchStateRepository) : HomeRepository {
                 }
                 Section.Library -> {
                     add(HomeRow.ContinueWatching("continue", "Continue Watching", FakeCatalog.continueWatching))
-                    add(HomeRow.Grid("library:series", "Series", FakeCatalog.newSeries))
-                    add(HomeRow.Grid("library:movie", "Movies", movies))
+                    val chosen = catalogs.filter { it.chosen }
+                    chosen.forEach { add(HomeRow.Grid("catalog:${it.key}", it.heading, FakeCatalog.titlesOf(it))) }
+                    if (chosen.isEmpty()) {
+                        add(HomeRow.Grid("library:series", "Series", FakeCatalog.newSeries))
+                        add(HomeRow.Grid("library:movie", "Movies", movies))
+                    }
                 }
             }
         }
@@ -77,5 +84,9 @@ class FakeSearch : SearchRepository {
 
 fun fakeVelvetData(demoStreamUrl: String? = null, playback: PlaybackReporter = PlaybackReporter { }): VelvetData {
     val watchState = FakeWatchState()
-    return VelvetData(FakeHome(watchState), watchState, FakeTitles(demoStreamUrl, watchState), FakeSearch(), playback)
+    val libraryCatalogs = InMemoryLibraryCatalogsRepository(FakeCatalog.libraryCatalogs)
+    return VelvetData(
+        FakeHome(watchState, libraryCatalogs), watchState, FakeTitles(demoStreamUrl, watchState), FakeSearch(), playback,
+        libraryCatalogs = libraryCatalogs,
+    )
 }

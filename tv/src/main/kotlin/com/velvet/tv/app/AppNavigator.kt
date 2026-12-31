@@ -165,7 +165,7 @@ class AppNavigator(
             Tab.Library -> push { HomeState(data, this, it, Section.Library) }
             Tab.Lists -> push { HomeState(data, this, it, Section.Lists) }
             Tab.Addons -> push { AddonsState(accountRepo!!, this, it) }
-            Tab.Settings -> push { SettingsState(accountRepo, this, it, data.trackPreferences) }
+            Tab.Settings -> push { SettingsState(accountRepo, this, it, data.trackPreferences, data.libraryCatalogs) }
         }
     }
 
@@ -174,6 +174,7 @@ class AppNavigator(
     override fun openAddons() = openTab(Tab.Addons)
     override fun openAbout() = push { AboutState(version) }
     override fun openTrackSettings() = push { TrackSettingsState(data.trackPreferences, it) }
+    override fun openLibraryCatalogs() = push { LibraryCatalogsState(data.libraryCatalogs, it) }
     override fun signedIn() { if (real == null) resetTo { HomeState(data, this, it) } else rootIs(real.root.value) }
     override fun accountChanged() { real?.sync() }
     override fun serverChanged() { appScope.launch { real?.refreshServerConfig() } }

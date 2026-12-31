@@ -13,6 +13,7 @@ import com.velvet.feature.api.CastInfo
 import com.velvet.feature.api.CastPerson
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
+import com.velvet.feature.api.LibraryCatalog
 import com.velvet.feature.api.LogoStyle
 import com.velvet.feature.api.PlaybackItem
 import com.velvet.feature.api.SearchResults
@@ -114,6 +115,15 @@ object FakeCatalog {
     val topPicks: List<Title> = ids("lantern", "ashfall", "orchard", "tidewake", "lullaby", "emberline", "halcyon", "choir", "vantablue", "kestrel")
     val newSeries: List<Title> = titles.filter { it.kind == TitleKind.Series }
     val thrillers: List<Title> = titles.filter { "Thriller" in it.genres || "Mystery" in it.genres }
+    /** The demo addons' catalogs that Library can show, and what is in them. */
+    private val libraryCatalogTitles: List<Pair<LibraryCatalog, List<Title>>> = listOf(
+        LibraryCatalog("shelf-movies", "Downloads · Movies", "Home Shelf") to ids("tidewake", "engine", "lullaby", "marrow", "choir", "ghosts", "orchard", "emberline", "vantablue"),
+        LibraryCatalog("shelf-series", "Downloads · Series", "Home Shelf") to ids("copper", "sable", "thornfield", "paper"),
+        LibraryCatalog("reel-movies", "Night Cinema · Movies", "Open Reel") to ids("ashfall", "kestrel", "tidewake"),
+        LibraryCatalog("reel-search", "Find a Film · Movies", "Open Reel", available = false) to emptyList(),
+    )
+    val libraryCatalogs: List<LibraryCatalog> = libraryCatalogTitles.map { it.first }
+    internal fun titlesOf(catalog: LibraryCatalog): List<Title> = libraryCatalogTitles.first { it.first.key == catalog.key }.second
     val initialWatchlist: Set<String> = linkedSetOf("orchard", "lighthouse", "static", "halcyon", "sable", "copper")
 
     const val SEASONS = 3

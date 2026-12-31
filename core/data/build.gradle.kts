@@ -43,6 +43,9 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     testFixturesImplementation(libs.kotlinx.coroutines.core)
+    testFixturesImplementation(libs.kotlinx.serialization.json)
+    testFixturesImplementation(libs.okhttp)
+    testFixturesImplementation(libs.room.runtime)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

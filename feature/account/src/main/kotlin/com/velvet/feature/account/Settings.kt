@@ -7,7 +7,9 @@ import com.velvet.core.data.AccountRepository
 import com.velvet.core.model.AccountState
 import com.velvet.core.model.RemoteServerConfig
 import com.velvet.core.model.TraktClientCredentials
+import com.velvet.feature.api.InMemoryLibraryCatalogsRepository
 import com.velvet.feature.api.InMemoryTrackPreferencesRepository
+import com.velvet.feature.api.LibraryCatalogsRepository
 import com.velvet.feature.api.TrackPreferencesRepository
 import com.velvet.ui.*
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +31,7 @@ class SettingsState(
     private val nav: AccountNavigator,
     private val scope: CoroutineScope,
     private val trackPreferences: TrackPreferencesRepository = InMemoryTrackPreferencesRepository(),
+    private val libraryCatalogs: LibraryCatalogsRepository = InMemoryLibraryCatalogsRepository(),
 ) : KeyTarget {
     var state by mutableStateOf(AccountState())
         private set
@@ -38,12 +41,15 @@ class SettingsState(
         private set
     var trackPrefs by mutableStateOf(trackPreferences.preferences.value)
         private set
+    var chosenCatalogs by mutableIntStateOf(0)
+        private set
     val listState = LazyListState()
 
     val rows: List<SettingRow>
         get() = if (account == null) {
             listOf(
                 SettingRow("Audio and subtitles", LanguageCatalog.summary(trackPrefs), "Edit") { nav.openTrackSettings() },
+                SettingRow("Library", librarySummary(chosenCatalogs), "Choose") { nav.openLibraryCatalogs() },
                 SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
             )
         } else {
@@ -61,6 +67,7 @@ class SettingsState(
                 if (state.tmdbKeyConfigured) SettingRow("TMDB", "Key saved. Cast in the player shows photos, roles and guest stars", "Change") { tmdbKeyMenu() }
                 else SettingRow("TMDB", "Optional. Your own TMDB key adds photos and guest stars to Cast in the player", "Add key") { enterTmdbKey() },
                 SettingRow("Audio and subtitles", LanguageCatalog.summary(trackPrefs), "Edit") { nav.openTrackSettings() },
+                SettingRow("Library", librarySummary(chosenCatalogs), "Choose") { nav.openLibraryCatalogs() },
                 SettingRow("Addons", "${state.installedAddonsCount} from your Stremio account", "View") { nav.openAddons() },
                 SettingRow("About and licenses", "Velvet is free software under GPL-3.0", "Open") { nav.openAbout() },
             )
@@ -88,6 +95,7 @@ class SettingsState(
             scope.launch { serverUrl = runCatching { account.getRemoteServerConfig()?.baseUrl }.getOrNull() }
         }
         scope.launch { trackPreferences.preferences.collect { trackPrefs = it } }
+        scope.launch { libraryCatalogs.catalogs.collect { all -> chosenCatalogs = all.count { it.chosen } } }
     }
 
     private fun confirmSignOut() = menu.open(

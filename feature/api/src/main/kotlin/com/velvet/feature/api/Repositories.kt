@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
 
 enum class Section { Home, Movies, Series, Library, Lists }
@@ -189,6 +190,27 @@ class InMemoryRecentSearches : RecentSearches {
     @Synchronized override fun remember(query: String) { list = withRecent(list, query) }
 }
 
+/**
+ * One movie or series catalog of an installed addon, and whether the viewer chose it for Library.
+ * One that is not [available] answers only requests Library cannot make, such as a search, and is never chosen.
+ */
+data class LibraryCatalog(
+    val key: String, val heading: String, val addonName: String, val chosen: Boolean = false, val available: Boolean = true,
+)
+
+/** The addon catalogs Library can show. With at least one chosen, they replace the Stremio library there. */
+interface LibraryCatalogsRepository {
+    val catalogs: Flow<List<LibraryCatalog>>
+    fun setChosen(key: String, chosen: Boolean)
+}
+
+class InMemoryLibraryCatalogsRepository(initial: List<LibraryCatalog> = emptyList()) : LibraryCatalogsRepository {
+    private val state = MutableStateFlow(initial)
+    override val catalogs: StateFlow<List<LibraryCatalog>> = state.asStateFlow()
+    override fun setChosen(key: String, chosen: Boolean) =
+        state.update { list -> list.map { if (it.key == key) it.copy(chosen = chosen) else it } }
+}
+
 class VelvetData(
     val home: HomeRepository,
     val watchState: WatchStateRepository,
@@ -201,4 +223,5 @@ class VelvetData(
     val subtitleOffsets: SubtitleOffsetRepository = InMemorySubtitleOffsetRepository(),
     val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
     val recentSearches: RecentSearches = InMemoryRecentSearches(),
+    val libraryCatalogs: LibraryCatalogsRepository = InMemoryLibraryCatalogsRepository(),
 )

@@ -128,6 +128,7 @@ class SettingsScreenRenderTest {
             override fun openAbout() = Unit
             override fun openTraktLists() = Unit
             override fun openTrackSettings() = Unit
+            override fun openLibraryCatalogs() = Unit
             override fun accountChanged() = Unit
             override fun signedIn() = Unit
             override fun signOut() = Unit

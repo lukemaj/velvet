@@ -4,6 +4,7 @@ import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
+import com.velvet.core.data.observeHomeCatalogs
 import com.velvet.core.model.*
 import com.velvet.feature.api.*
 import kotlinx.coroutines.*
@@ -34,6 +35,7 @@ class RealData(
     private val skipSegments: SkipSegmentLoader = SkipSegmentLoader { emptyList() },
     private val catalogCoalesceMs: Long = CATALOG_COALESCE_MS,
     private val recentSearches: RecentSearches = InMemoryRecentSearches(),
+    private val libraryChoices: LibraryCatalogChoices = InMemoryLibraryCatalogChoices(),
     private val streamGraceMs: Long = STREAM_GRACE_MS,
     private val subtitleGraceMs: Long = SUBTITLE_GRACE_MS,
     /** Whether an image exists at the URL; null when the check could not tell (offline, timeout). */
@@ -270,10 +272,6 @@ class RealData(
         serverConfig = withContext(io) { runCatching { client.account.getRemoteServerConfig() }.getOrNull() }
     }
 
-    private fun typeLabel(type: String) = when (WatchlistKey.normalizeType(type)) {
-        "movie" -> "Movies"; "series" -> "Series"; else -> type.replaceFirstChar { it.uppercase() }
-    }
-
     /** [select] picks and orders the account's catalogs that get a row; [heading] names each row. */
     private fun catalogRows(startedIn: Int, select: (List<CatalogRef>) -> List<CatalogRef>, heading: (CatalogRef) -> String): Flow<List<HomeRow.Posters>> =
         client.catalogs.observeHomeCatalogs()
@@ -304,8 +302,7 @@ class RealData(
                         launch {
                             try {
                                 val page = runCatching { client.catalogs.loadCatalogPage(ref) }.getOrNull()
-                                val sourceKey = MetaPreview.catalogSourceKey(ref.addonId, ref.transportUrl, ref.type, ref.catalogId)
-                                val items = page?.items?.map { it.withCatalogFreshness(page.fetchedAtEpochMs, page.fromCache, sourceKey) }.orEmpty()
+                                val items = page?.stampedItems().orEmpty()
                                 if (items.isNotEmpty()) {
                                     val row = HomeRow.Posters(
                                         "${ref.addonId}|${ref.type}|${ref.catalogId}",
@@ -385,6 +382,55 @@ class RealData(
         }
     }
 
+    private val chosenKeys: Flow<Set<String>> =
+        owned(emptySet()) { libraryChoices.changes.map { libraryChoices.chosen() } }.distinctUntilChanged()
+
+    val libraryCatalogs: LibraryCatalogsRepository = object : LibraryCatalogsRepository {
+        override val catalogs: Flow<List<LibraryCatalog>> = owned(emptyList<LibraryCatalog>()) {
+            combine(client.catalogs.observeCatalogs(), chosenKeys) { refs, chosen -> libraryCatalogRefs(refs).map { it.toLibraryCatalog(chosen) } }
+        }.flowOn(io)
+
+        override fun setChosen(key: String, chosen: Boolean) { if (accountKnown) libraryChoices.set(key, chosen) }
+    }
+
+    /**
+     * Every title of one chosen catalog, up to [limit], growing as its pages arrive; null while there is nothing to show.
+     * Pages are asked for until one repeats only what came before: an addon without paging answers the same page again.
+     * A page the addon failed to answer ends that series, even when the client still holds an old copy of it.
+     */
+    private fun catalogGrid(startedIn: Int, ref: CatalogRef, limit: Int): Flow<HomeRow?> = flow {
+        emit(null)
+        val titles = LinkedHashMap<String, Title>()
+        for (extra in ref.browseExtras()) {
+            val answered = HashSet<String>()
+            var skip = 0
+            while (titles.size < limit) {
+                val page = try {
+                    client.catalogs.loadCatalogPage(ref, if (skip == 0) extra else extra + ("skip" to "$skip"))
+                } catch (e: CancellationException) { throw e } catch (_: Exception) { break }
+                if (page.stale) break
+                val fresh = page.stampedItems().filter { answered.add(ContentKey.of(it.type, it.id).titleId) }
+                if (fresh.isEmpty()) break
+                skip += page.items.size
+                val before = titles.size
+                val added = fresh.filter { ContentKey.of(it.type, it.id).titleId !in titles }.take(limit - before)
+                seenAll(added, startedIn).forEach { titles[it.id] = it }
+                if (titles.size > before) emit(HomeRow.Grid("catalog:${ref.key}", catalogHeading(ref), titles.values.toList()))
+            }
+        }
+    }
+
+    /** Library's own grids: the chosen addon catalogs, or the Stremio library while none of the account's catalogs is chosen. */
+    private val libraryGrids: Flow<List<HomeRow>> = owned(emptyList()) { startedIn ->
+        chosenKeys.flatMapLatest { keys ->
+            if (keys.isEmpty()) flowOf(emptyList())
+            else client.catalogs.observeCatalogs().map { refs -> libraryCatalogRefs(refs).filter { it.toLibraryCatalog(keys).chosen } }
+        }.distinctUntilChanged().flatMapLatest { refs ->
+            if (refs.isEmpty()) combine(libraryGrid("series", "Series"), libraryGrid("movie", "Movies")) { s, m -> listOfNotNull(s, m) }
+            else combine(refs.map { catalogGrid(startedIn, it, titlesPerLibraryCatalog(refs.size)) }) { it.filterNotNull() }
+        }
+    }
+
     val traktLists: WatchlistRepository = object : WatchlistRepository by client.watchlist {
         override fun observePersonalLists() = owned(emptyList<PersonalList>()) { client.watchlist.observePersonalLists() }
         override fun observeHomePersonalLists() = owned(emptyList<PersonalList>()) { client.watchlist.observeHomePersonalLists() }
@@ -406,10 +452,9 @@ class RealData(
         session.filterNotNull().flatMapLatest { cur ->
             val none = emptyList<HomeRow.Posters>() to emptyList<HomeRow.Posters>()
             val rows = if (!cur.signedIn) flowOf(none) else {
-                val heading = { ref: CatalogRef -> "${ref.name} · ${typeLabel(ref.type)}" }
                 combine(
-                    catalogRows(cur.number, { pickHomeCatalogs(it, HOME_CATALOGS).pinned }, heading),
-                    catalogRows(cur.number, { pickHomeCatalogs(it, HOME_CATALOGS).rest }, heading),
+                    catalogRows(cur.number, { pickHomeCatalogs(it, HOME_CATALOGS).pinned }, ::catalogHeading),
+                    catalogRows(cur.number, { pickHomeCatalogs(it, HOME_CATALOGS).rest }, ::catalogHeading),
                 ) { pinned, rest -> pinned to rest }
             }
             rows.onStart { emit(none) }.map { cur.number to it }
@@ -429,8 +474,8 @@ class RealData(
             Section.Movies -> sectionCatalogs("movie")
             Section.Series -> sectionCatalogs("series")
             Section.Lists -> personalListRows { client.watchlist.observePersonalLists() }
-            Section.Library -> combine(continueRow, libraryGrid("series", "Series"), libraryGrid("movie", "Movies"), homePersonalListRows) { cw, s, m, lists ->
-                listOfNotNull(cw, s, m) + lists
+            Section.Library -> combine(continueRow, libraryGrids, homePersonalListRows) { cw, grids, lists ->
+                listOfNotNull(cw) + grids + lists
             }
         }.flowOn(io)
     }
@@ -898,7 +943,7 @@ class RealData(
         if (r.moment == PlaybackMoment.Paused || ending) watchNextDue.tryEmit(queued.epoch)
     }
 
-    val data = VelvetData(home, watchState, titles, search, reporter, sourcePicks, trackPreferences, trackMemory, subtitleOffsets, skipSegments, recentSearches)
+    val data = VelvetData(home, watchState, titles, search, reporter, sourcePicks, trackPreferences, trackMemory, subtitleOffsets, skipSegments, recentSearches, libraryCatalogs)
 
     init {
         scope.launch(io) {
@@ -1003,7 +1048,7 @@ class RealData(
     }
 
     private companion object {
-        const val ROW_ITEMS = 40; const val HOME_CATALOGS = 10; val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
+        const val ROW_ITEMS = 40; const val HOME_CATALOGS = 10
         const val WATCH_NEXT_ITEMS = 10; const val LIBRARY_WRITE_MS = 30_000L
         const val SUBTITLES_WAIT_MS = 4_000L; const val TRENDING_WAIT_MS = 8_000L
         const val STREAM_GRACE_MS = 600L; const val SUBTITLE_GRACE_MS = 500L
@@ -1065,3 +1110,18 @@ class InMemoryAccountOwner : AccountOwner {
 }
 
 fun interface LocalData { suspend fun wipe(): Boolean }
+
+/** Which addon catalogs the signed-in viewer chose for Library, by [key]. */
+interface LibraryCatalogChoices {
+    /** Goes up with every change to [chosen]. */
+    val changes: StateFlow<Int>
+    fun chosen(): Set<String>
+    fun set(key: String, chosen: Boolean)
+}
+
+class InMemoryLibraryCatalogChoices : LibraryCatalogChoices {
+    private val keys = MutableStateFlow(emptySet<String>())
+    override val changes = MutableStateFlow(0)
+    override fun chosen(): Set<String> = keys.value
+    override fun set(key: String, chosen: Boolean) { keys.update { if (chosen) it + key else it - key }; changes.update { it + 1 } }
+}

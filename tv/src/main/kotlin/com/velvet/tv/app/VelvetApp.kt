@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 import com.velvet.core.data.DefaultVelvetDataClient
 import com.velvet.core.model.subtitles.SubtitleOffsetKey
 import com.velvet.core.model.tracks.*
+import com.velvet.core.storage.LibraryCatalogsStorage
 import com.velvet.core.storage.PlaybackResumeDao
 import com.velvet.core.storage.TrackPreferencesStorage
 import com.velvet.core.storage.data.SubtitleOffsetStore
@@ -62,6 +63,8 @@ class AppGraph(context: Context) {
     }
     private val sourcePicks = StoredSourcePicks(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val recentSearches = StoredRecentSearches(context, open = { real.localStoresOpen }, session = { real.sessionNumber })
+    private val libraryChoices =
+        StoredLibraryCatalogChoices(LibraryCatalogsStorage(context), open = { real.localStoresOpen }, session = { real.sessionNumber })
     private val watchNext = WatchNextPublisher(context)
     private val trackPreferencesStorage by lazy { TrackPreferencesStorage(context) }
     val trackPreferences: TrackPreferencesRepository by lazy {
@@ -105,6 +108,7 @@ class AppGraph(context: Context) {
                     trackMemoryWipe = { trackMemory.wipe() },
                     subtitleOffsetWipe = { subtitleOffsets.wipe() },
                     recentSearches = recentSearches,
+                    libraryChoices = libraryChoices,
                 )
             },
             owner = StoredAccountOwner(context),
@@ -114,6 +118,7 @@ class AppGraph(context: Context) {
             skipSegments = skipSegments,
             recentSearches = recentSearches,
             imageExists = ::imageExists,
+            libraryChoices = libraryChoices,
         ).also { real -> scope.launch { real.watchNext.collectLatest { watchNext.sync(it) } } }
     }
 }
@@ -128,6 +133,7 @@ suspend fun wipeLocalData(
     trackMemoryWipe: (suspend () -> Unit)? = null,
     subtitleOffsetWipe: (suspend () -> Unit)? = null,
     recentSearches: StoredRecentSearches? = null,
+    libraryChoices: StoredLibraryCatalogChoices? = null,
 ): Boolean {
     suspend fun wipeOptional(custom: (suspend () -> Unit)?, fallback: (suspend () -> Unit)?): Boolean = when {
         custom != null -> runCatching { custom() }.isSuccess
@@ -140,7 +146,8 @@ suspend fun wipeLocalData(
     val memoryGone = wipeOptional(trackMemoryWipe, trackMemory?.let { { it.clear() } })
     val offsetsGone = wipeOptional(subtitleOffsetWipe, subtitleOffsets?.let { { it.clear() } })
     val searchesGone = recentSearches?.clear() ?: true
-    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone && searchesGone
+    val choicesGone = libraryChoices?.clear() ?: true
+    return picksGone && positionsGone && cardsGone && memoryGone && offsetsGone && searchesGone && choicesGone
 }
 
 /** Serializes session-bound reads/writes against [wipe], dropping stale ops after sign-out or switch. */
@@ -313,6 +320,35 @@ class StoredRecentSearches(context: Context, private val open: () -> Boolean, pr
     fun clear(): Boolean = prefs.edit().clear().commit()
 
     private companion object { const val KEY = "queries" }
+}
+
+/** The catalogs chosen for Library, stored while the account's local stores are open; until then only for this session. */
+class StoredLibraryCatalogChoices(
+    private val stored: LibraryCatalogsStorage,
+    private val open: () -> Boolean,
+    private val session: () -> Int,
+) : LibraryCatalogChoices {
+    private var temporary = emptySet<String>()
+    private var temporaryIsOf = Int.MIN_VALUE
+    override val changes = MutableStateFlow(0)
+
+    private fun unsaved(): Set<String> {
+        val now = session()
+        if (now != temporaryIsOf) { temporary = emptySet(); temporaryIsOf = now }
+        return temporary
+    }
+
+    @Synchronized
+    override fun chosen(): Set<String> = if (open()) stored.read() else unsaved()
+
+    @Synchronized
+    override fun set(key: String, chosen: Boolean) {
+        val next = chosen().let { if (chosen) it + key else it - key }
+        if (open()) stored.write(next) else temporary = next
+        changes.update { it + 1 }
+    }
+
+    fun clear(): Boolean = stored.clear()
 }
 
 fun encodePick(pick: SourcePick): String = "${pick.exact.orEmpty()}\t${pick.group}"

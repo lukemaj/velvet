@@ -4,6 +4,7 @@ import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.core.data.episodeWatchedOrder
 import com.velvet.core.model.AddonStream
+import com.velvet.core.model.CatalogPage
 import com.velvet.core.model.CatalogRef
 import com.velvet.core.model.ExternalSubtitle
 import com.velvet.core.model.MdbListRatings
@@ -27,6 +28,7 @@ import com.velvet.feature.api.CastPerson
 import com.velvet.feature.api.ContinueItem
 import com.velvet.feature.api.Episode
 import com.velvet.feature.api.EpisodeRef
+import com.velvet.feature.api.LibraryCatalog
 import com.velvet.feature.api.OriginalLanguage
 import com.velvet.feature.api.SkipSegment as UiSkipSegment
 import com.velvet.feature.api.SourceOption
@@ -460,6 +462,47 @@ fun sectionCatalogHeading(ref: CatalogRef): String? = when {
     ref.fromAddon("jellyfin") || ref.name.startsWith("Jellyfin ", ignoreCase = true) -> "Library"
     else -> ref.name
 }
+
+internal fun typeLabel(type: String): String = when (WatchlistKey.normalizeType(type)) {
+    "movie" -> "Movies"; "series" -> "Series"; else -> type.replaceFirstChar { it.uppercase() }
+}
+
+/** A catalog's row heading where movies and series are shown together. */
+internal fun catalogHeading(ref: CatalogRef): String = "${ref.name} · ${typeLabel(ref.type)}"
+
+/** Names a catalog of an installed addon. Holds a hash of the addon's address, so it can be stored. */
+internal val CatalogRef.key: String get() = MetaPreview.catalogSourceKey(addonId, transportUrl, type, catalogId)
+
+/** The page's titles, stamped with when they were fetched and from which catalog. */
+internal fun CatalogPage.stampedItems(): List<MetaPreview> = items.map { it.withCatalogFreshness(fetchedAtEpochMs, fromCache, ref.key) }
+
+/** Catalogs that answer only for videos the asker names, so they get no row on Home, Movies or Series. */
+internal val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
+
+/** The catalogs Settings lists for Library: every movie and series catalog, in installed-addon order. */
+internal fun libraryCatalogRefs(refs: List<CatalogRef>): List<CatalogRef> =
+    refs.filter { WatchlistKey.normalizeType(it.type) in setOf("movie", "series") }.distinctBy { it.key }
+
+/**
+ * The extras to ask with, one request series each, to browse the whole catalog. A catalog that needs a genre is
+ * browsed genre by genre. Empty when it needs something only a viewer or a player can give, such as a search.
+ */
+internal fun CatalogRef.browseExtras(): List<Map<String, String>> = when (requiredExtras - "skip") {
+    emptySet<String>() -> listOf(emptyMap())
+    setOf("genre") -> genres.map { mapOf("genre" to it) }
+    else -> emptyList()
+}
+
+internal fun CatalogRef.toLibraryCatalog(chosen: Set<String>): LibraryCatalog {
+    val available = browseExtras().isNotEmpty()
+    return LibraryCatalog(key, catalogHeading(this), addonName, chosen = available && key in chosen, available = available)
+}
+
+/** The most titles one chosen catalog shows in Library, and the most all of them hold together, to bound memory on a 2 GB TV. */
+internal const val LIBRARY_CATALOG_TITLES = 1_000
+internal const val LIBRARY_TITLES = 3_000
+
+internal fun titlesPerLibraryCatalog(chosenCatalogs: Int): Int = (LIBRARY_TITLES / chosenCatalogs.coerceAtLeast(1)).coerceIn(1, LIBRARY_CATALOG_TITLES)
 
 /** Home's addon catalogs, in order: Trakt Recommendations for movies, then for series, then the first [limit] others. */
 data class HomeCatalogs(val pinned: List<CatalogRef>, val rest: List<CatalogRef>)

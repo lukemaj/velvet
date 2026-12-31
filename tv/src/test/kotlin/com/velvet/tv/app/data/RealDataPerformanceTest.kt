@@ -84,7 +84,7 @@ class RealDataPerformanceTest {
                 override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
             }
             override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
-                override fun observeHomeCatalogs(): Flow<List<CatalogRef>> = flowOf(refs)
+                override fun observeCatalogs(): Flow<List<CatalogRef>> = flowOf(refs)
                 override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage {
                     val i = ref.catalogId.substringAfter("cat-").toInt()
                     gates[i].await()
@@ -301,7 +301,7 @@ class RealDataPerformanceTest {
                 override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
             }
             override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
-                override fun observeHomeCatalogs(): Flow<List<CatalogRef>> = flowOf(listOf(langRef, plainRef))
+                override fun observeCatalogs(): Flow<List<CatalogRef>> = flowOf(listOf(langRef, plainRef))
                 override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage {
                     return if (ref.catalogId == "lang-row") {
                         langGate.await()
@@ -347,7 +347,7 @@ class RealDataPerformanceTest {
                 override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
             }
             override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
-                override fun observeHomeCatalogs(): Flow<List<CatalogRef>> = flowOf(listOf(refA, refB))
+                override fun observeCatalogs(): Flow<List<CatalogRef>> = flowOf(listOf(refA, refB))
                 override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage {
                     return if (ref.catalogId == "batch-a") {
                         CatalogPage(ref, (1..512).map { i -> MetaPreview("tt3%06d".format(i), "movie", "Preview $i", originalLanguage = "fr") })

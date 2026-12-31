@@ -1219,14 +1219,15 @@ class DefaultVelvetDataClient private constructor(
     // --- CatalogRepository & MetaRepository (parallel read-only cache hits off the write actor) ---
 
     private inner class DefaultCatalogRepository : CatalogRepository {
-        override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
+        override fun observeCatalogs(): Flow<List<CatalogRef>> =
             observeStremioFlow(database.installedAddonDao().observeAll(), emptyList()) {
                 getInstalledAddonsDirect().flatMap { addon ->
-                    addon.manifest.catalogs.filterNot { it.requiresSearch() }.map { cat ->
+                    addon.manifest.catalogs.map { cat ->
                         CatalogRef(
                             addon.manifest.id, addon.manifest.name, addon.transportUrl, cat.type, cat.id,
                             cat.name ?: "${addon.manifest.name} (${cat.type})", cat.supportsSearch(),
                             cat.extra.firstOrNull { it.name == "genre" }?.options.orEmpty(),
+                            cat.extra.filter { it.isRequired }.map { it.name }.toSet(),
                         )
                     }
                 }
@@ -1313,7 +1314,7 @@ class DefaultVelvetDataClient private constructor(
                     val stale = runCatching { json.decodeFromString(ListSerializer(MetaPreview.serializer()), cached.itemsJson) }
                         .getOrDefault(emptyList())
                         .map { it.withCatalogFreshness(cached.fetchedAtMs, fromCache = true, fallbackSourceKey = sourceKey) }
-                    CatalogPage(ref, stale, false, true, cached.fetchedAtMs)
+                    CatalogPage(ref, stale, false, true, cached.fetchedAtMs, stale = true)
                 } else {
                     throw e
                 }

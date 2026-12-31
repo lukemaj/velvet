@@ -14,6 +14,8 @@ import com.velvet.core.data.WatchlistRepository
 import com.velvet.core.model.AddonDescriptor
 import com.velvet.core.model.PersonalList
 import com.velvet.core.stremio.TraktDevicePollResult
+import com.velvet.feature.api.LibraryCatalog
+import com.velvet.feature.api.LibraryCatalogsRepository
 import com.velvet.ui.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -186,4 +188,50 @@ fun TraktListsScreen(state: TraktListsState, modifier: Modifier = Modifier) {
         state.lists.map { SettingRow(it.name, listSummary(it), if (it.enabledOnHome) "On" else "Off") {} },
         state.focus, state.listState, modifier, subtitle = sub, topPadding = 132, titleSize = 36,
     )
+}
+
+fun librarySummary(chosen: Int): String = when (chosen) {
+    0 -> "Shows your Stremio library. Choose addon catalogs to show instead"
+    1 -> "Shows 1 addon catalog"
+    else -> "Shows $chosen addon catalogs"
+}
+
+/** Settings' Library page: every movie and series catalog of the installed addons, each switched on or off. */
+class LibraryCatalogsState(private val repository: LibraryCatalogsRepository, scope: CoroutineScope) : KeyTarget {
+    /** Null until the addons' catalogs have been read. */
+    var catalogs by mutableStateOf<List<LibraryCatalog>?>(null)
+        private set
+    val listState = LazyListState()
+
+    val rows: List<SettingRow>
+        get() = catalogs.orEmpty().map { c ->
+            if (c.available) SettingRow(c.heading, c.addonName, if (c.chosen) "On" else "Off") { repository.setChosen(c.key, !c.chosen) }
+            else SettingRow(c.heading, "${c.addonName}. Only answers a search or a similar request, so Library cannot show it", "Unavailable") {}
+        }
+
+    val focus = ZoneFocus(
+        listOf(Zone(ROWS, count = { rows.size }, columns = 1, onAct = { rows.getOrNull(it)?.run?.invoke() })), start = ROWS,
+    )
+
+    init {
+        scope.launch {
+            repository.catalogs.collect {
+                catalogs = it
+                if (it.isNotEmpty() && focus.index > it.lastIndex) focus.focus(ROWS, it.lastIndex)
+            }
+        }
+    }
+
+    override fun onRemoteKey(key: RemoteKey): Boolean = if (key == RemoteKey.Back) false else focus.handle(key)
+}
+
+@Composable
+fun LibraryCatalogsScreen(state: LibraryCatalogsState, modifier: Modifier = Modifier) {
+    val catalogs = state.catalogs
+    val sub = when {
+        catalogs == null -> "Loading…"
+        catalogs.isEmpty() -> "Your addons have no movie or series catalogs"
+        else -> "Library shows the catalogs you switch on. With none on, it shows your Stremio library"
+    }
+    SettingsListLayout("Library", state.rows, state.focus, state.listState, modifier, subtitle = sub, topPadding = 132, titleSize = 36)
 }
