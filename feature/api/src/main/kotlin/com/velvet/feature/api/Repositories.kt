@@ -190,8 +190,13 @@ class InMemoryRecentSearches : RecentSearches {
     @Synchronized override fun remember(query: String) { list = withRecent(list, query) }
 }
 
-/** One movie or series catalog of an installed addon, and whether the viewer chose it for Library. */
-data class LibraryCatalog(val key: String, val heading: String, val addonName: String, val chosen: Boolean = false)
+/**
+ * One movie or series catalog of an installed addon, and whether the viewer chose it for Library.
+ * One that is not [available] answers only requests Library cannot make, such as a search, and is never chosen.
+ */
+data class LibraryCatalog(
+    val key: String, val heading: String, val addonName: String, val chosen: Boolean = false, val available: Boolean = true,
+)
 
 /** The addon catalogs Library can show. With at least one chosen, they replace the Stremio library there. */
 interface LibraryCatalogsRepository {

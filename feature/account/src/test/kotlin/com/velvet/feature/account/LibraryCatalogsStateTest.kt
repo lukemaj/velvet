@@ -52,6 +52,18 @@ class LibraryCatalogsStateTest {
     }
 
     @Test
+    fun aCatalogLibraryCannotShowSaysSoAndOkLeavesItOff() = runTest {
+        all.value = listOf(LibraryCatalog("s", "Find · Movies", "Shelf", available = false))
+        val state = LibraryCatalogsState(repository, backgroundScope)
+        runCurrent()
+        assertEquals("Unavailable", state.rows.single().action)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertFalse(all.value!!.single().chosen)
+        assertEquals("Unavailable", state.rows.single().action)
+    }
+
+    @Test
     fun whenAnAddonGoesAwayFocusMovesOntoTheLastCatalogLeft() = runTest {
         all.value = three
         val state = LibraryCatalogsState(repository, backgroundScope)

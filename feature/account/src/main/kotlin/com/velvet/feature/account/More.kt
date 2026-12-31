@@ -205,7 +205,8 @@ class LibraryCatalogsState(private val repository: LibraryCatalogsRepository, sc
 
     val rows: List<SettingRow>
         get() = catalogs.orEmpty().map { c ->
-            SettingRow(c.heading, c.addonName, if (c.chosen) "On" else "Off") { repository.setChosen(c.key, !c.chosen) }
+            if (c.available) SettingRow(c.heading, c.addonName, if (c.chosen) "On" else "Off") { repository.setChosen(c.key, !c.chosen) }
+            else SettingRow(c.heading, "${c.addonName}. Only answers a search or a similar request, so Library cannot show it", "Unavailable") {}
         }
 
     val focus = ZoneFocus(

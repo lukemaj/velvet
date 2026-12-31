@@ -476,14 +476,27 @@ internal val CatalogRef.key: String get() = MetaPreview.catalogSourceKey(addonId
 /** The page's titles, stamped with when they were fetched and from which catalog. */
 internal fun CatalogPage.stampedItems(): List<MetaPreview> = items.map { it.withCatalogFreshness(fetchedAtEpochMs, fromCache, ref.key) }
 
-/** Catalogs that answer only for videos the asker names, so they have no titles of their own to show. */
+/** Catalogs that answer only for videos the asker names, so they get no row on Home, Movies or Series. */
 internal val FEED_CATALOGS = setOf("last-videos", "calendar-videos")
 
-/** The catalogs Library can show: every movie and series catalog, in installed-addon order. */
+/** The catalogs Settings lists for Library: every movie and series catalog, in installed-addon order. */
 internal fun libraryCatalogRefs(refs: List<CatalogRef>): List<CatalogRef> =
-    refs.filter { it.catalogId !in FEED_CATALOGS && WatchlistKey.normalizeType(it.type) in setOf("movie", "series") }.distinctBy { it.key }
+    refs.filter { WatchlistKey.normalizeType(it.type) in setOf("movie", "series") }.distinctBy { it.key }
 
-internal fun CatalogRef.toLibraryCatalog(chosen: Set<String>) = LibraryCatalog(key, catalogHeading(this), addonName, key in chosen)
+/**
+ * The extras to ask with, one request series each, to browse the whole catalog. A catalog that needs a genre is
+ * browsed genre by genre. Empty when it needs something only a viewer or a player can give, such as a search.
+ */
+internal fun CatalogRef.browseExtras(): List<Map<String, String>> = when (requiredExtras - "skip") {
+    emptySet<String>() -> listOf(emptyMap())
+    setOf("genre") -> genres.map { mapOf("genre" to it) }
+    else -> emptyList()
+}
+
+internal fun CatalogRef.toLibraryCatalog(chosen: Set<String>): LibraryCatalog {
+    val available = browseExtras().isNotEmpty()
+    return LibraryCatalog(key, catalogHeading(this), addonName, chosen = available && key in chosen, available = available)
+}
 
 /** The most titles one chosen catalog shows in Library, and the most all of them hold together, to bound memory on a 2 GB TV. */
 internal const val LIBRARY_CATALOG_TITLES = 1_000

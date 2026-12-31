@@ -23,10 +23,11 @@ import org.junit.Test
 /** Library with and without addon catalogs chosen in Settings. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class LibraryCatalogsTest {
-    private val secretUrl = "https://example.invalid/secret-token/manifest.json"
+    /** Stands in for an addon address, which can hold credentials. */
+    private val secretUrl = "addon-address-with-secret-token"
     private val films = CatalogRef("shelf", "Shelf", secretUrl, "movie", "films", "Films")
     private val shows = CatalogRef("shelf", "Shelf", secretUrl, "show", "shows", "Shows")
-    private val otherFilms = films.copy(transportUrl = "https://example.invalid/other/manifest.json", addonName = "Other")
+    private val otherFilms = films.copy(transportUrl = "other-addon-address", addonName = "Other")
 
     private fun movies(range: IntRange) = range.map { MetaPreview(id = "tt%07d".format(it), type = "movie", name = "Film $it") }
 
@@ -57,7 +58,7 @@ class LibraryCatalogsTest {
     @Test
     fun settingsListsEveryMovieAndSeriesCatalogWithoutTheAddonsAddress() = runTest {
         val f = fixture()
-        f.catalogRefs.value = listOf(films, shows, otherFilms, films.copy(type = "channel"), films.copy(type = "series", catalogId = "last-videos"))
+        f.catalogRefs.value = listOf(films, shows, otherFilms, films.copy(type = "channel"))
         f.choose(otherFilms)
         val listed = f.real.data.libraryCatalogs.catalogs.first { it.isNotEmpty() }
         assertEquals(
@@ -65,7 +66,24 @@ class LibraryCatalogsTest {
             listed.map { it.copy(key = "") },
         )
         assertEquals(3, listed.map { it.key }.toSet().size)
-        assertTrue(listed.none { "example.invalid" in it.key || "secret-token" in it.key })
+        assertTrue(listed.none { "address" in it.key || "secret-token" in it.key })
+    }
+
+    @Test
+    fun aCatalogLibraryCannotBrowseIsListedAsUnavailableAndAnEarlierChoiceOfItDoesNotEmptyLibrary() = runTest {
+        val f = fixture()
+        f.catalogPages = { _, skip -> if (skip > 0) emptyList() else movies(1..2) }
+        f.choose(films)
+        val shown = library(f)
+        assertEquals(listOf("Continue Watching", "Films · Movies", "4K Reference Cinema"), shown.last().headings())
+
+        // The addon's update makes the chosen catalog need a search.
+        f.catalogRefs.value = listOf(films.copy(requiredExtras = setOf("search")), shows)
+        runCurrent()
+        val listed = f.real.data.libraryCatalogs.catalogs.first { it.isNotEmpty() }
+        assertEquals(listOf("Films · Movies" to false, "Shows · Series" to true), listed.map { it.heading to it.available })
+        assertTrue(listed.none { it.chosen })
+        assertEquals(listOf("Continue Watching", "Movies", "4K Reference Cinema"), shown.last().headings())
     }
 
     @Test

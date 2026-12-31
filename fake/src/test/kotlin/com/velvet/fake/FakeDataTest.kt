@@ -58,7 +58,7 @@ class FakeDataTest {
 
         data.libraryCatalogs.setChosen(catalogs.first().key, true)
         assertEquals(listOf("Continue Watching", "Downloads · Movies"), headings())
-        assertTrue(catalogs.all { FakeCatalog.titlesOf(it).isNotEmpty() })
+        assertTrue(catalogs.all { FakeCatalog.titlesOf(it).isNotEmpty() == it.available })
 
         data.libraryCatalogs.setChosen(catalogs.first().key, false)
         assertEquals(listOf("Continue Watching", "Series", "Movies"), headings())

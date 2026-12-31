@@ -299,9 +299,9 @@ internal class Fixture(
             }
         }
         override val catalogs: CatalogRepository = object : CatalogRepository by fake.catalogs {
-            override fun observeHomeCatalogs(): Flow<List<CatalogRef>> =
+            override fun observeCatalogs(): Flow<List<CatalogRef>> =
                 catalogsArrived.flatMapLatest { arrived ->
-                    if (arrived) fake.catalogs.observeHomeCatalogs().combine(catalogRefs) { refs, own -> own ?: (refs + listOfNotNull(showCatalog)) } else flow { awaitCancellation() }
+                    if (arrived) fake.catalogs.observeCatalogs().combine(catalogRefs) { refs, own -> own ?: (refs + listOfNotNull(showCatalog)) } else flow { awaitCancellation() }
                 }
 
             override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage =

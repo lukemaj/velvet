@@ -4,6 +4,7 @@ import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
+import com.velvet.core.data.observeHomeCatalogs
 import com.velvet.core.model.*
 import com.velvet.feature.api.*
 import kotlinx.coroutines.*
@@ -386,7 +387,7 @@ class RealData(
 
     val libraryCatalogs: LibraryCatalogsRepository = object : LibraryCatalogsRepository {
         override val catalogs: Flow<List<LibraryCatalog>> = owned(emptyList<LibraryCatalog>()) {
-            combine(client.catalogs.observeHomeCatalogs(), chosenKeys) { refs, chosen -> libraryCatalogRefs(refs).map { it.toLibraryCatalog(chosen) } }
+            combine(client.catalogs.observeCatalogs(), chosenKeys) { refs, chosen -> libraryCatalogRefs(refs).map { it.toLibraryCatalog(chosen) } }
         }.flowOn(io)
 
         override fun setChosen(key: String, chosen: Boolean) { if (accountKnown) libraryChoices.set(key, chosen) }
@@ -394,25 +395,28 @@ class RealData(
 
     /**
      * Every title of one chosen catalog, up to [limit], growing as its pages arrive; null while there is nothing to show.
-     * Pages are asked for until one adds no title: an addon without paging answers the same page again, and a page
-     * served from cache while the addon is away does not say whether more follow.
+     * Pages are asked for until one repeats only what came before: an addon without paging answers the same page again.
+     * A page the addon failed to answer ends that series, even when the client still holds an old copy of it.
      */
     private fun catalogGrid(startedIn: Int, ref: CatalogRef, limit: Int): Flow<HomeRow?> = flow {
         emit(null)
         val titles = LinkedHashMap<String, Title>()
-        var skip = 0
-        while (titles.size < limit) {
-            val page = try {
-                client.catalogs.loadCatalogPage(ref, if (skip == 0) emptyMap() else mapOf("skip" to "$skip"))
-            } catch (e: CancellationException) { throw e } catch (_: Exception) { break }
-            val before = titles.size
-            val added = page.stampedItems().distinctBy { ContentKey.of(it.type, it.id) }
-                .filter { ContentKey.of(it.type, it.id).titleId !in titles }
-                .take(limit - before)
-            seenAll(added, startedIn).forEach { titles[it.id] = it }
-            if (titles.size == before) break
-            skip += page.items.size
-            emit(HomeRow.Grid("catalog:${ref.key}", catalogHeading(ref), titles.values.toList()))
+        for (extra in ref.browseExtras()) {
+            val answered = HashSet<String>()
+            var skip = 0
+            while (titles.size < limit) {
+                val page = try {
+                    client.catalogs.loadCatalogPage(ref, if (skip == 0) extra else extra + ("skip" to "$skip"))
+                } catch (e: CancellationException) { throw e } catch (_: Exception) { break }
+                if (page.stale) break
+                val fresh = page.stampedItems().filter { answered.add(ContentKey.of(it.type, it.id).titleId) }
+                if (fresh.isEmpty()) break
+                skip += page.items.size
+                val before = titles.size
+                val added = fresh.filter { ContentKey.of(it.type, it.id).titleId !in titles }.take(limit - before)
+                seenAll(added, startedIn).forEach { titles[it.id] = it }
+                if (titles.size > before) emit(HomeRow.Grid("catalog:${ref.key}", catalogHeading(ref), titles.values.toList()))
+            }
         }
     }
 
@@ -420,7 +424,7 @@ class RealData(
     private val libraryGrids: Flow<List<HomeRow>> = owned(emptyList()) { startedIn ->
         chosenKeys.flatMapLatest { keys ->
             if (keys.isEmpty()) flowOf(emptyList())
-            else client.catalogs.observeHomeCatalogs().map { refs -> libraryCatalogRefs(refs).filter { it.key in keys } }
+            else client.catalogs.observeCatalogs().map { refs -> libraryCatalogRefs(refs).filter { it.toLibraryCatalog(keys).chosen } }
         }.distinctUntilChanged().flatMapLatest { refs ->
             if (refs.isEmpty()) combine(libraryGrid("series", "Series"), libraryGrid("movie", "Movies")) { s, m -> listOfNotNull(s, m) }
             else combine(refs.map { catalogGrid(startedIn, it, titlesPerLibraryCatalog(refs.size)) }) { it.filterNotNull() }

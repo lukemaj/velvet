@@ -8,7 +8,6 @@ data class ManifestCatalogExtra(val name: String, val isRequired: Boolean = fals
 @Serializable
 data class ManifestCatalog(val type: String, val id: String, val name: String? = null, val extra: List<ManifestCatalogExtra> = emptyList()) {
     fun supportsSearch(): Boolean = extra.any { it.name == "search" }
-    fun requiresSearch(): Boolean = extra.any { it.name == "search" && it.isRequired }
     fun supportsExtra(extraKeys: Set<String>): Boolean {
         val required = extra.filter { it.isRequired }.map { it.name }.toSet()
         if (!extraKeys.containsAll(required)) return false
@@ -349,6 +348,8 @@ data class CatalogRef(
     val name: String,
     val supportsSearch: Boolean = false,
     val genres: List<String> = emptyList(),
+    /** The extras the addon needs in every request for this catalog. */
+    val requiredExtras: Set<String> = emptySet(),
 ) {
     override fun toString(): String = "CatalogRef(addonId=$addonId, type=$type, catalogId=$catalogId, transportUrl=${TelemetryRedactor.redactUrl(transportUrl)})"
 }
@@ -360,4 +361,6 @@ data class CatalogPage(
     val hasMore: Boolean = false,
     val fromCache: Boolean = false,
     val fetchedAtEpochMs: Long = 0L,
+    /** The addon failed to answer; [items] are what it last answered, past their time to live. */
+    val stale: Boolean = false,
 )

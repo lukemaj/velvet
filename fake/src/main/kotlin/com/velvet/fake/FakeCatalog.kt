@@ -120,6 +120,7 @@ object FakeCatalog {
         LibraryCatalog("shelf-movies", "Downloads · Movies", "Home Shelf") to ids("tidewake", "engine", "lullaby", "marrow", "choir", "ghosts", "orchard", "emberline", "vantablue"),
         LibraryCatalog("shelf-series", "Downloads · Series", "Home Shelf") to ids("copper", "sable", "thornfield", "paper"),
         LibraryCatalog("reel-movies", "Night Cinema · Movies", "Open Reel") to ids("ashfall", "kestrel", "tidewake"),
+        LibraryCatalog("reel-search", "Find a Film · Movies", "Open Reel", available = false) to emptyList(),
     )
     val libraryCatalogs: List<LibraryCatalog> = libraryCatalogTitles.map { it.first }
     internal fun titlesOf(catalog: LibraryCatalog): List<Title> = libraryCatalogTitles.first { it.first.key == catalog.key }.second

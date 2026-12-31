@@ -47,7 +47,7 @@ class FakeVelvetDataClient(
         fakeLibrary.value[item.id]?.let { WatchlistKey.normalizeType(it.type) != WatchlistKey.normalizeType(item.type) } ?: false
 
     override val catalogs: CatalogRepository = object : CatalogRepository {
-        override fun observeHomeCatalogs(): Flow<List<CatalogRef>> = fakeCatalogRefs
+        override fun observeCatalogs(): Flow<List<CatalogRef>> = fakeCatalogRefs
         override suspend fun loadCatalogPage(ref: CatalogRef, extra: Map<String, String>, forceRefresh: Boolean): CatalogPage =
             CatalogPage(ref, metaById.values.filter { it.type == ref.type }.map { it.toPreview() }, hasMore = false, fromCache = !forceRefresh, fetchedAtEpochMs = BASE_EPOCH_MS)
     }

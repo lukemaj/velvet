@@ -34,6 +34,7 @@ import com.velvet.core.stremio.ServerHealth
 import com.velvet.core.stremio.TraktDevicePollResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 
 /**
  * One play of one video, bound to the Stremio account session that was current when
@@ -149,13 +150,18 @@ sealed interface ScrobbleExecutionResult {
 }
 
 interface CatalogRepository {
-    fun observeHomeCatalogs(): Flow<List<CatalogRef>>
+    /** Every catalog the installed addons declare, in installed order. */
+    fun observeCatalogs(): Flow<List<CatalogRef>>
     suspend fun loadCatalogPage(
         ref: CatalogRef,
         extra: Map<String, String> = emptyMap(),
         forceRefresh: Boolean = false,
     ): CatalogPage
 }
+
+/** The catalogs that can have a row of their own: all but those that only answer a search. */
+fun CatalogRepository.observeHomeCatalogs(): Flow<List<CatalogRef>> =
+    observeCatalogs().map { refs -> refs.filterNot { "search" in it.requiredExtras } }
 
 data class MetaUpdate(
     val accountUserId: String?,
