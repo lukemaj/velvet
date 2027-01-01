@@ -64,6 +64,9 @@ class SearchState(
     private val nav: SearchNavigator,
     private val scope: CoroutineScope,
 ) : KeyTarget {
+    /** The languages the viewer speaks, which voice search listens for alongside the TV's own. */
+    val spokenLanguages: List<String> get() = data.trackPreferences.preferences.value.spoken
+
     var query by mutableStateOf("")
         private set
     var voice by mutableStateOf(VoicePhase.Idle)
@@ -319,6 +322,9 @@ class SearchState(
 
     /** The screen's voice binding went away (another screen opened): whatever was listening is gone. */
     fun voiceDetached() { if (listening) stopVoice() }
+
+    /** The app went to the background (e.g. Home pressed): cancel any active voice listening. */
+    fun onStop() { if (listening) { cancelVoice?.invoke(); stopVoice() } }
 
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {

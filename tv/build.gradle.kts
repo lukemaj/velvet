@@ -55,6 +55,7 @@ fun optionalLocalKey(propName: String, envName: String): String =
 
 val traktClientId: String = optionalLocalKey("velvet.trakt.clientId", "VELVET_TRAKT_CLIENT_ID")
 val mdbListApiKey: String = optionalLocalKey("velvet.mdblist.apiKey", "VELVET_MDBLIST_API_KEY")
+val elevenLabsApiKey: String = optionalLocalKey("velvet.elevenlabs.apiKey", "VELVET_ELEVENLABS_API_KEY")
 
 android {
     // The code lives in com.velvet.tv.app so it cannot be mistaken for the
@@ -72,6 +73,7 @@ android {
 
         buildConfigField("String", "TRAKT_CLIENT_ID", "\"$traktClientId\"")
         buildConfigField("String", "MDBLIST_API_KEY", "\"$mdbListApiKey\"")
+        buildConfigField("String", "ELEVENLABS_API_KEY", "\"$elevenLabsApiKey\"")
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

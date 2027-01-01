@@ -30,8 +30,8 @@ private const val CHIP_HEIGHT = 56
 private const val RESULTS_TOP = 226
 
 @Composable
-fun SearchScreen(state: SearchState, modifier: Modifier = Modifier) {
-    VoiceBinding(state)
+fun SearchScreen(state: SearchState, modifier: Modifier = Modifier, scribeApiKey: String = "") {
+    VoiceBinding(state, scribeApiKey)
     Box(modifier.fillMaxSize()) {
         Results(state)
         Box(Modifier.fillMaxWidth().height((RESULTS_TOP - 14).px).drawBehind { drawRect(Color.Black) })
