@@ -256,19 +256,26 @@ internal suspend fun runScribeVoice(
     }
 }
 
-internal class ScribeRecognizer(apiKey: String) {
-    private val client = ScribeClient(apiKey)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+internal class ScribeRecognizer internal constructor(
+    private val scope: CoroutineScope,
+    private val capture: suspend (onReady: suspend () -> Unit) -> AudioCaptureResult,
+    private val transcribe: suspend (ByteArray, ScribeLanguages) -> ScribeResult,
+) {
+    constructor(apiKey: String) : this(
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+        capture = { onReady -> capturePcm16 { withContext(Dispatchers.Main.immediate) { onReady() } } },
+        transcribe = ScribeClient(apiKey)::transcribe,
+    )
+
     private var activeJob: Job? = null
+    val isActive: Boolean get() = activeJob?.isActive == true
 
     fun listen(events: VoiceEvents, languages: ScribeLanguages) {
         cancel()
         activeJob = scope.launch {
             runScribeVoice(
-                capture = { onReady ->
-                    capturePcm16 { withContext(Dispatchers.Main.immediate) { onReady() } }
-                },
-                transcribe = { pcm -> client.transcribe(pcm, languages) },
+                capture = capture,
+                transcribe = { pcm -> transcribe(pcm, languages) },
                 events = events,
             )
         }
@@ -284,58 +291,58 @@ internal class ScribeRecognizer(apiKey: String) {
         scope.cancel()
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun capturePcm16(onReady: suspend () -> Unit): AudioCaptureResult = withContext(Dispatchers.IO) {
-        val sampleRate = EndOfSpeechDetector.SAMPLE_RATE_HZ
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
-        if (minBuf <= 0) return@withContext AudioCaptureResult.Failed
-
-        val chunkSamples = (sampleRate * CHUNK_MS) / 1_000
-        val bufferBytes = maxOf(minBuf, chunkSamples * 2 * 4)
-        val record = runCatching {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate, channelConfig, encoding, bufferBytes)
-        }.getOrNull() ?: return@withContext AudioCaptureResult.Failed
-
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { record.release() }
-            return@withContext AudioCaptureResult.Failed
-        }
-
-        val detector = EndOfSpeechDetector(sampleRateHz = sampleRate)
-        val samples = ShortArray(chunkSamples)
-        val out = ByteArrayOutputStream(sampleRate * 2 * 4)
-        try {
-            record.startRecording()
-            onReady()
-            while (currentCoroutineContext().isActive) {
-                val read = record.read(samples, 0, samples.size)
-                if (read < 0) return@withContext AudioCaptureResult.Failed
-                if (read == 0) continue
-                for (i in 0 until read) {
-                    val s = samples[i].toInt()
-                    out.write(s and 0xFF)
-                    out.write((s ushr 8) and 0xFF)
-                }
-                when (detector.feed(samples, read)) {
-                    EndOfSpeechDecision.Continue -> Unit
-                    EndOfSpeechDecision.Complete -> return@withContext AudioCaptureResult.Audio(out.toByteArray())
-                    EndOfSpeechDecision.NoSpeech -> return@withContext AudioCaptureResult.NoSpeech
-                }
-            }
-            throw CancellationException()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            AudioCaptureResult.Failed
-        } finally {
-            runCatching { record.stop() }
-            runCatching { record.release() }
-        }
-    }
-
     private companion object {
         const val CHUNK_MS = 20
+
+        @SuppressLint("MissingPermission")
+        private suspend fun capturePcm16(onReady: suspend () -> Unit): AudioCaptureResult = withContext(Dispatchers.IO) {
+            val sampleRate = EndOfSpeechDetector.SAMPLE_RATE_HZ
+            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val encoding = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+            if (minBuf <= 0) return@withContext AudioCaptureResult.Failed
+
+            val chunkSamples = (sampleRate * CHUNK_MS) / 1_000
+            val bufferBytes = maxOf(minBuf, chunkSamples * 2 * 4)
+            val record = runCatching {
+                AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate, channelConfig, encoding, bufferBytes)
+            }.getOrNull() ?: return@withContext AudioCaptureResult.Failed
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { record.release() }
+                return@withContext AudioCaptureResult.Failed
+            }
+
+            val detector = EndOfSpeechDetector(sampleRateHz = sampleRate)
+            val samples = ShortArray(chunkSamples)
+            val out = ByteArrayOutputStream(sampleRate * 2 * 4)
+            try {
+                record.startRecording()
+                onReady()
+                while (currentCoroutineContext().isActive) {
+                    val read = record.read(samples, 0, samples.size)
+                    if (read < 0) return@withContext AudioCaptureResult.Failed
+                    if (read == 0) continue
+                    for (i in 0 until read) {
+                        val s = samples[i].toInt()
+                        out.write(s and 0xFF)
+                        out.write((s ushr 8) and 0xFF)
+                    }
+                    when (detector.feed(samples, read)) {
+                        EndOfSpeechDecision.Continue -> Unit
+                        EndOfSpeechDecision.Complete -> return@withContext AudioCaptureResult.Audio(out.toByteArray())
+                        EndOfSpeechDecision.NoSpeech -> return@withContext AudioCaptureResult.NoSpeech
+                    }
+                }
+                throw CancellationException()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                AudioCaptureResult.Failed
+            } finally {
+                runCatching { record.stop() }
+                runCatching { record.release() }
+            }
+        }
     }
 }

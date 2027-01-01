@@ -16,6 +16,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.Locale
 
 enum class VoiceRoute { Scribe, InApp, SystemScreen, None }
@@ -43,6 +46,16 @@ private fun recognizeIntent(bias: List<String>) = Intent(RecognizerIntent.ACTION
     .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, VOICE_HYPOTHESES)
     .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
     .apply { if (Build.VERSION.SDK_INT >= 33 && bias.isNotEmpty()) putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(bias)) }
+
+internal fun scribeStopObserver(
+    route: VoiceRoute,
+    isScribeRunning: () -> Boolean,
+    state: SearchState,
+): LifecycleEventObserver = LifecycleEventObserver { _, event ->
+    if (event == Lifecycle.Event.ON_STOP && route == VoiceRoute.Scribe && isScribeRunning()) {
+        state.onStop()
+    }
+}
 
 @Composable
 fun VoiceBinding(state: SearchState, scribeApiKey: String = "") {
@@ -77,7 +90,10 @@ fun VoiceBinding(state: SearchState, scribeApiKey: String = "") {
             if (granted) inApp() else useScreen()
         }
     }
-    DisposableEffect(state, route, scribe, recognizer) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(state, route, scribe, recognizer, lifecycle) {
+        val stopObserver = if (route == VoiceRoute.Scribe) scribeStopObserver(route, { scribe?.isActive == true }, state) else null
+        stopObserver?.let(lifecycle::addObserver)
         state.micAvailability(route != VoiceRoute.None)
         state.startVoice = { bias, events ->
             pending.events = events; pending.bias = bias
@@ -99,6 +115,7 @@ fun VoiceBinding(state: SearchState, scribeApiKey: String = "") {
             pending.take()
         }
         onDispose {
+            stopObserver?.let(lifecycle::removeObserver)
             state.startVoice = null; state.retryVoice = null; state.cancelVoice = null
             scribe?.destroy()
             recognizer?.destroy()

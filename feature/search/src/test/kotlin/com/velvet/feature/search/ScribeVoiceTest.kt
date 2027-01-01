@@ -1,6 +1,34 @@
 package com.velvet.feature.search
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import com.velvet.feature.api.Episode
+import com.velvet.feature.api.HomeRepository
+import com.velvet.feature.api.HomeRow
+import com.velvet.feature.api.PlaybackItem
+import com.velvet.feature.api.SearchRepository
+import com.velvet.feature.api.SearchResults
+import com.velvet.feature.api.Section
+import com.velvet.feature.api.SourceOption
+import com.velvet.feature.api.Title
+import com.velvet.feature.api.TitleRepository
+import com.velvet.feature.api.TitleWatch
+import com.velvet.feature.api.VelvetData
+import com.velvet.feature.api.WatchStateRepository
+import com.velvet.feature.api.WriteOutcome
+import com.velvet.ui.RemoteKey
+import com.velvet.ui.Tab
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
@@ -299,6 +327,157 @@ class ScribeVoiceTest {
         assertFalse(events.brokenCalled)
         assertEquals(0, transcribeCalls)
     }
+
+    // --- Lifecycle ON_STOP handling (Scribe running vs permission pending vs keyless route) ---
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun onStopCancelsRunningScribeJobAndIgnoresLateTranscript() = runTest {
+        val state = newSearchState(backgroundScope)
+        runCurrent()
+        val captureGate = CompletableDeferred<Unit>()
+        var captureCancelled = false
+        val recognizer = ScribeRecognizer(
+            scope = backgroundScope,
+            capture = { onReady ->
+                onReady()
+                try {
+                    captureGate.await()
+                    AudioCaptureResult.Audio(byteArrayOf(1, 2))
+                } catch (e: CancellationException) {
+                    captureCancelled = true
+                    throw e
+                }
+            },
+            transcribe = { _, _ -> ScribeResult.Transcript("Dune.") },
+        )
+        var capturedEvents: VoiceEvents? = null
+        state.startVoice = { _, events ->
+            capturedEvents = events
+            recognizer.listen(events, ScribeLanguages("pl", "en"))
+        }
+        state.cancelVoice = { recognizer.cancel() }
+        state.micAvailability(true)
+
+        state.focus.focus(QUERY, MIC_INDEX)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(VoicePhase.Listening, state.voice)
+        assertTrue(recognizer.isActive)
+
+        val observer = scribeStopObserver(VoiceRoute.Scribe, { recognizer.isActive }, state)
+        observer.onStateChanged(fakeLifecycleOwner(), Lifecycle.Event.ON_STOP)
+        runCurrent()
+
+        assertTrue("running Scribe capture should be cancelled on ON_STOP", captureCancelled)
+        assertFalse(recognizer.isActive)
+        assertEquals(VoicePhase.Idle, state.voice)
+
+        capturedEvents!!.results(listOf("Dune"))
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals("", state.query)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun onStopDoesNotCancelScribeWhileWaitingForPermission() = runTest {
+        val state = newSearchState(backgroundScope)
+        runCurrent()
+        val recognizer = ScribeRecognizer(
+            scope = backgroundScope,
+            capture = { onReady -> onReady(); AudioCaptureResult.Audio(byteArrayOf(1, 2)) },
+            transcribe = { _, _ -> ScribeResult.Transcript("Dune.") },
+        )
+        var pendingEvents: VoiceEvents? = null
+        state.startVoice = { _, events ->
+            // Simulates launching the system permission dialog: recognizer.listen has not started yet.
+            pendingEvents = events
+        }
+        state.cancelVoice = { recognizer.cancel(); pendingEvents = null }
+        state.micAvailability(true)
+
+        state.focus.focus(QUERY, MIC_INDEX)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(VoicePhase.Starting, state.voice)
+        assertFalse(recognizer.isActive)
+
+        val observer = scribeStopObserver(VoiceRoute.Scribe, { recognizer.isActive }, state)
+        observer.onStateChanged(fakeLifecycleOwner(), Lifecycle.Event.ON_STOP)
+        runCurrent()
+
+        assertTrue("permission-pending Scribe session must survive ON_STOP", state.listening)
+        assertEquals(VoicePhase.Starting, state.voice)
+
+        // Permission granted after returning from dialog: Scribe now starts and delivers transcript.
+        recognizer.listen(pendingEvents!!, ScribeLanguages("pl", "en"))
+        runCurrent()
+        assertEquals("Dune", state.query)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun onStopLeavesKeylessVoiceRouteUntouched() = runTest {
+        val state = newSearchState(backgroundScope)
+        runCurrent()
+        var pendingEvents: VoiceEvents? = null
+        var cancelled = false
+        state.startVoice = { _, events -> pendingEvents = events }
+        state.cancelVoice = { cancelled = true; pendingEvents = null }
+        state.micAvailability(true)
+
+        state.focus.focus(QUERY, MIC_INDEX)
+        state.onRemoteKey(RemoteKey.Enter)
+        runCurrent()
+        assertEquals(VoicePhase.Starting, state.voice)
+
+        val observer = scribeStopObserver(VoiceRoute.SystemScreen, { false }, state)
+        observer.onStateChanged(fakeLifecycleOwner(), Lifecycle.Event.ON_STOP)
+        runCurrent()
+
+        assertFalse("keyless SystemScreen route must not be cancelled on ON_STOP", cancelled)
+        assertTrue(state.listening)
+
+        pendingEvents!!.results(listOf("The Witcher"))
+        runCurrent()
+        assertEquals("The Witcher", state.query)
+    }
+
+    private fun fakeLifecycleOwner(): LifecycleOwner = object : LifecycleOwner {
+        override val lifecycle: Lifecycle get() = error("unused in direct onStateChanged test")
+    }
+
+    private fun newSearchState(scope: CoroutineScope): SearchState = SearchState(
+        data = VelvetData(
+            home = object : HomeRepository {
+                override val featured: Flow<List<Title>> = flowOf(emptyList())
+                override fun rows(section: Section): Flow<List<HomeRow>> = flowOf(emptyList())
+            },
+            watchState = object : WatchStateRepository {
+                override val watchlist: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override val watched: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+                override suspend fun setOnWatchlist(titleId: String, on: Boolean) = WriteOutcome.Saved
+                override suspend fun setWatched(titleId: String, watched: Boolean) = WriteOutcome.Saved
+            },
+            titles = object : TitleRepository {
+                override suspend fun details(titleId: String) = null
+                override suspend fun episodes(titleId: String, season: Int) = emptyList<Episode>()
+                override suspend fun sources(titleId: String, season: Int?, episode: Int?) = emptyList<SourceOption>()
+                override suspend fun playback(titleId: String, season: Int?, episode: Int?): PlaybackItem? = null
+                override fun watch(titleId: String): Flow<TitleWatch> = flowOf(TitleWatch())
+            },
+            search = object : SearchRepository {
+                override suspend fun trending() = SearchResults("", emptyList(), emptyList())
+                override fun search(query: String): Flow<SearchResults> = flowOf(SearchResults(query, emptyList(), emptyList()))
+            },
+        ),
+        nav = object : SearchNavigator {
+            override fun openDetails(titleId: String) = Unit
+            override fun openTab(tab: Tab) = Unit
+        },
+        scope = scope,
+    )
 
     private class RecordingVoiceEvents : VoiceEvents {
         var readyCalled = false
