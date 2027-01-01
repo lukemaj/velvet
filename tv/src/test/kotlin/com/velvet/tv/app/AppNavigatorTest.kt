@@ -6,6 +6,9 @@ import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SignInState
 import com.velvet.feature.api.Section
 import com.velvet.feature.home.HomeState
+import com.velvet.feature.search.SearchState
+import com.velvet.feature.search.VoiceEvents
+import com.velvet.feature.search.VoicePhase
 import com.velvet.tv.app.data.Fixture
 import com.velvet.tv.app.data.Fixture.Companion.noUser
 import com.velvet.tv.app.data.Fixture.Companion.signedInAs
@@ -765,5 +768,33 @@ class AppNavigatorTest {
         } finally {
             cleanNav.dispose()
         }
+    }
+
+    @Test
+    fun stoppingTheAppWhileListeningCancelsVoiceSearchAndIgnoresLateTranscripts() = runTest(main) {
+        val nav = navigatorOver(Fixture(backgroundScope, main))
+        nav.openTab(Tab.Search)
+        runCurrent()
+
+        val search = nav.top!!.state as SearchState
+        var capturedEvents: VoiceEvents? = null
+        var cancelled = false
+        search.startVoice = { _, events -> capturedEvents = events }
+        search.cancelVoice = { cancelled = true }
+        search.micAvailability(true)
+        // Focus moves from field (0) to mic (1) on Right, then Enter starts listening.
+        nav.onKey(RemoteKey.Right)
+        nav.onKey(RemoteKey.Enter)
+        capturedEvents!!.ready()
+        assertEquals(VoicePhase.Listening, search.voice)
+
+        nav.onStop()
+        assertTrue("onStop should cancel the active voice recognizer", cancelled)
+        assertEquals(VoicePhase.Idle, search.voice)
+
+        capturedEvents!!.results(listOf("Dune"))
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals("", search.query)
     }
 }

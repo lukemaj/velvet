@@ -205,11 +205,13 @@ internal class ScribeClient(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val result = response.use { res ->
-                        if (!res.isSuccessful) return@use ScribeResult.Failed
-                        val raw = res.body?.string() ?: return@use ScribeResult.Failed
-                        parseTranscript(raw)
-                    }
+                    val result = runCatching {
+                        response.use { res ->
+                            if (!res.isSuccessful) return@use ScribeResult.Failed
+                            val raw = res.body?.string() ?: return@use ScribeResult.Failed
+                            parseTranscript(raw)
+                        }
+                    }.getOrElse { ScribeResult.Failed }
                     if (cont.isActive) cont.resume(result)
                 }
             })

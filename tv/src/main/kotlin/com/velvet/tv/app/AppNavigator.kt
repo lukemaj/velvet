@@ -123,7 +123,11 @@ class AppNavigator(
 
     fun onStop() {
         started = false; linkJob?.cancel(); linkJob = null
-        (top?.state as? PlayerState)?.onStop()
+        when (val screen = top?.state) {
+            is PlayerState -> screen.onStop()
+            is SearchState -> screen.onStop()
+            else -> Unit
+        }
     }
 
     fun onStart() {

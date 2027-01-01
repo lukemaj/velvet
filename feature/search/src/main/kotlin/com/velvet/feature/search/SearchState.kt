@@ -323,6 +323,9 @@ class SearchState(
     /** The screen's voice binding went away (another screen opened): whatever was listening is gone. */
     fun voiceDetached() { if (listening) stopVoice() }
 
+    /** The app went to the background (e.g. Home pressed): cancel any active voice listening. */
+    fun onStop() { if (listening) { cancelVoice?.invoke(); stopVoice() } }
+
     override fun onRemoteKey(key: RemoteKey): Boolean {
         if (key == RemoteKey.Back) {
             if (listening) { cancelVoice?.invoke(); stopVoice(); return true }

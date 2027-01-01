@@ -1,8 +1,11 @@
 package com.velvet.feature.search
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -204,6 +207,35 @@ class ScribeVoiceTest {
             assertFalse(events.nothingCalled)
             assertTrue(events.results.isEmpty())
             assertEquals(1, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun scribeDisconnectDuringResponseBodyReportsBroken() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"text":"The Lord of the Rings.","language_code":"eng"}""")
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+        server.start()
+        try {
+            val client = ScribeClient(apiKey = "fake-scribe-key", endpoint = server.url("/v1/speech-to-text").toString())
+            val events = RecordingVoiceEvents()
+            withTimeout(3_000L) {
+                runScribeVoice(
+                    capture = { onReady -> onReady(); AudioCaptureResult.Audio(byteArrayOf(1, 2)) },
+                    transcribe = { pcm -> client.transcribe(pcm, ScribeLanguages("en", null)) },
+                    events = events,
+                )
+            }
+            assertTrue(events.readyCalled)
+            assertTrue(events.brokenCalled)
+            assertFalse(events.nothingCalled)
+            assertTrue(events.results.isEmpty())
         } finally {
             server.shutdown()
         }
