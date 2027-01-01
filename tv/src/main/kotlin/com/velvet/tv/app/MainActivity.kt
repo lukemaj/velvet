@@ -164,7 +164,7 @@ private fun VelvetRoot(navigator: AppNavigator, data: VelvetData) {
             when (val state = entry?.state) {
                 is HomeState -> HomeScreen(state, data.watchState)
                 is DetailsState -> DetailsScreen(state, data.watchState)
-                is SearchState -> SearchScreen(state)
+                is SearchState -> SearchScreen(state, scribeApiKey = BuildConfig.ELEVENLABS_API_KEY)
                 is PlayerState -> PlayerScreen(state)
                 is SignInState -> SignInScreen(state)
                 is FinishingSignOutState -> FinishingSignOutScreen(state)

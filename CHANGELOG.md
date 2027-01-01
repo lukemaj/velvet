@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.13.0] - 2027-01-01
+
+### Added
+
+- Recognize voice search in multiple languages via ElevenLabs Scribe v3 (#78)
+
 ## [0.12.0] - 2026-12-31
 
 ### Added

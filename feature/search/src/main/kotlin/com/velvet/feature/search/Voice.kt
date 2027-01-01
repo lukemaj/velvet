@@ -16,16 +16,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import java.util.Locale
 
-enum class VoiceRoute { InApp, SystemScreen, None }
+enum class VoiceRoute { Scribe, InApp, SystemScreen, None }
 
-fun voiceRoute(context: Context): VoiceRoute = when {
-    SpeechRecognizer.isRecognitionAvailable(context) -> VoiceRoute.InApp
-    recognizeIntent(emptyList()).resolveActivity(context.packageManager) != null -> VoiceRoute.SystemScreen
-    else -> VoiceRoute.None
-}
+fun voiceRoute(context: Context, scribeApiKey: String = ""): VoiceRoute = selectVoiceRoute(
+    scribeApiKey = scribeApiKey,
+    inAppAvailable = SpeechRecognizer.isRecognitionAvailable(context),
+    systemScreenAvailable = recognizeIntent(emptyList()).resolveActivity(context.packageManager) != null,
+)
 
 internal const val VOICE_HYPOTHESES = 5
+
+/**
+ * The languages voice search listens for: the TV's own first, then each language the viewer speaks.
+ * One entry means there is nothing to tell apart.
+ */
+internal fun voiceLanguages(device: Locale, spoken: List<String>): List<String> {
+    val tags = listOf(device.toLanguageTag()) + spoken.map { Locale.forLanguageTag(it.trim()).toLanguageTag() }
+    return tags.filter { it.isNotEmpty() && it != "und" }.distinctBy { Locale.forLanguageTag(it).language }
+}
 
 /** Asks for partial results and five hypotheses; on Android 13+ biases recognition towards the given titles. */
 private fun recognizeIntent(bias: List<String>) = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -35,9 +45,9 @@ private fun recognizeIntent(bias: List<String>) = Intent(RecognizerIntent.ACTION
     .apply { if (Build.VERSION.SDK_INT >= 33 && bias.isNotEmpty()) putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(bias)) }
 
 @Composable
-fun VoiceBinding(state: SearchState) {
+fun VoiceBinding(state: SearchState, scribeApiKey: String = "") {
     val context = LocalContext.current
-    val route = remember { voiceRoute(context) }
+    val route = remember(scribeApiKey) { voiceRoute(context, scribeApiKey) }
     val canUseScreen = remember { recognizeIntent(emptyList()).resolveActivity(context.packageManager) != null }
     val pending = remember { PendingVoice() }
     val screen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -45,7 +55,8 @@ fun VoiceBinding(state: SearchState) {
         val heard = if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty() else emptyList()
         if (heard.isEmpty()) events.nothing() else events.results(heard)
     }
-    val recognizer = remember { InAppRecognizer(context) }
+    val scribe = remember(route, scribeApiKey) { if (route == VoiceRoute.Scribe) ScribeRecognizer(scribeApiKey) else null }
+    val recognizer = remember(route) { if (route == VoiceRoute.InApp) InAppRecognizer(context) else null }
     // Only for a listening still pending (Back, the speech screen's answer and leaving Search clear it); SearchState's session guard stops late in-app callbacks first.
     val useScreen: () -> Unit = {
         if (pending.events != null) {
@@ -53,26 +64,45 @@ fun VoiceBinding(state: SearchState) {
             else pending.take()?.let { state.voiceUnavailable() }
         }
     }
-    val inApp: () -> Unit = { pending.events?.let { recognizer.listen(it, pending.bias) } }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) inApp() else useScreen()
+    val startScribe: () -> Unit = {
+        pending.events?.let { events ->
+            scribe?.listen(events, scribeLanguages(Locale.getDefault(), state.spokenLanguages))
+        }
     }
-    DisposableEffect(state) {
+    val inApp: () -> Unit = { pending.events?.let { recognizer?.listen(it, pending.bias) } }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (route == VoiceRoute.Scribe) {
+            if (granted) startScribe() else pending.take()?.broken()
+        } else {
+            if (granted) inApp() else useScreen()
+        }
+    }
+    DisposableEffect(state, route, scribe, recognizer) {
         state.micAvailability(route != VoiceRoute.None)
         state.startVoice = { bias, events ->
             pending.events = events; pending.bias = bias
             when (route) {
+                VoiceRoute.Scribe -> if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                    startScribe() else permission.launch(Manifest.permission.RECORD_AUDIO)
                 VoiceRoute.InApp -> if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                     inApp() else permission.launch(Manifest.permission.RECORD_AUDIO)
                 VoiceRoute.SystemScreen -> useScreen()
                 VoiceRoute.None -> pending.take()?.nothing()
             }
         }
-        state.retryVoice = { events -> if (pending.events === events) { recognizer.cancel(); useScreen() } }
-        state.cancelVoice = { recognizer.cancel(); pending.take() }
+        state.retryVoice = if (route == VoiceRoute.Scribe) null else { events ->
+            if (pending.events === events) { recognizer?.cancel(); useScreen() }
+        }
+        state.cancelVoice = {
+            scribe?.cancel()
+            recognizer?.cancel()
+            pending.take()
+        }
         onDispose {
             state.startVoice = null; state.retryVoice = null; state.cancelVoice = null
-            recognizer.destroy(); pending.take()
+            scribe?.destroy()
+            recognizer?.destroy()
+            pending.take()
             state.voiceDetached()
         }
     }

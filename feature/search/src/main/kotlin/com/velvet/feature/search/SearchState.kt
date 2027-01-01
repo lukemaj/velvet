@@ -64,6 +64,9 @@ class SearchState(
     private val nav: SearchNavigator,
     private val scope: CoroutineScope,
 ) : KeyTarget {
+    /** The languages the viewer speaks, which voice search listens for alongside the TV's own. */
+    val spokenLanguages: List<String> get() = data.trackPreferences.preferences.value.spoken
+
     var query by mutableStateOf("")
         private set
     var voice by mutableStateOf(VoicePhase.Idle)
