@@ -1,5 +1,6 @@
 package com.velvet.tv.app.data
 
+import android.os.SystemClock
 import com.velvet.core.data.LibraryWriteResult
 import com.velvet.core.data.PlaySessionHandle
 import com.velvet.core.data.VelvetDataClient
@@ -19,6 +20,8 @@ import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+internal const val WATCHLIST_ROW_ID = "watchlist"
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RealData(
@@ -40,6 +43,7 @@ class RealData(
     private val subtitleGraceMs: Long = SUBTITLE_GRACE_MS,
     /** Whether an image exists at the URL; null when the check could not tell (offline, timeout). */
     private val imageExists: suspend (String) -> Boolean? = { null },
+    private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val previews = boundedLruMap<String, MetaPreview>(PREVIEW_CACHE_MAX)
     private val metas = boundedLruMap<String, MetaItem>(META_CACHE_MAX)
@@ -250,7 +254,42 @@ class RealData(
     /** The word the title's own catalog uses. The data layer asks an addon that only knows "show" for a "series", and the reverse. */
     private fun addonType(key: ContentKey): String = previews[key.titleId]?.type ?: key.type
 
-    fun sync() {
+    private val watchlistSync = Mutex()
+    // Both the cooldown and its account session are guarded by watchlistSync.
+    private var lastWatchlistSync: Pair<Int, Long>? = null
+
+    fun refreshTraktLists() {
+        val startedIn = session.value?.takeIf { it.signedIn }?.number ?: return
+        scope.launch(io) {
+            if (!watchlistSync.tryLock()) return@launch
+            try {
+                syncTraktLists(startedIn)
+            } finally {
+                watchlistSync.unlock()
+            }
+        }
+    }
+
+    private suspend fun syncTraktLists(startedIn: Int, afterTraktConnect: Boolean = false) {
+        if (!afterTraktConnect && lastWatchlistSync?.let { (owner, at) ->
+            owner == startedIn && elapsedRealtimeMs() - at < TRAKT_LIST_COOLDOWN_MS
+        } == true) return
+
+        try {
+            val account = client.account.observeAccountState().first()
+            if (!account.stremioSignedIn || !account.traktConnected) return
+            val accountScope = account.stremioUser?.id?.let(::shortSha256) ?: return
+            if (!synchronized(caches) { epoch == startedIn && current == accountScope }) return
+            lastWatchlistSync = startedIn to elapsedRealtimeMs()
+            client.watchlist.syncWatchlistAndLists(forceRefresh = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The stored rows stay visible when Trakt cannot be reached.
+        }
+    }
+
+    fun sync(afterTraktConnect: Boolean = false) {
         scope.launch(io) {
             if (!client.account.observeAccountState().first().stremioSignedIn) return@launch
             val startedIn = session.filterNotNull().first { it.signedIn }.number
@@ -258,7 +297,7 @@ class RealData(
                 val cfg = async { runCatching { client.account.getRemoteServerConfig() }.getOrNull() }
                 val addons = async { runCatching { client.account.refreshAddons() } }
                 val lib = async { runCatching { client.library.syncWithRemote() } }
-                val wl = async { runCatching { client.watchlist.syncWatchlistAndLists() } }
+                val wl = async { watchlistSync.withLock { syncTraktLists(startedIn, afterTraktConnect) } }
                 serverConfig = cfg.await()
                 addons.await(); lib.await(); wl.await()
             }
@@ -354,7 +393,7 @@ class RealData(
     private val watchlistRow: Flow<HomeRow?> = owned(null) { startedIn ->
         client.watchlist.observeWatchlist().map { items ->
             items.takeIf { it.isNotEmpty() }?.let { list ->
-                HomeRow.Posters("watchlist", "Watchlist", seenAll(list.map(WatchlistItem::toPreview), startedIn).uniqueTitles().take(ROW_ITEMS))
+                HomeRow.Posters(WATCHLIST_ROW_ID, "Watchlist", seenAll(list.map(WatchlistItem::toPreview), startedIn).uniqueTitles().take(ROW_ITEMS))
             }
         }
     }
@@ -1053,6 +1092,7 @@ class RealData(
         const val SUBTITLES_WAIT_MS = 4_000L; const val TRENDING_WAIT_MS = 8_000L
         const val STREAM_GRACE_MS = 600L; const val SUBTITLE_GRACE_MS = 500L
         const val CATALOG_COALESCE_MS = 40L; const val NO_ACCOUNT = "none"
+        const val TRAKT_LIST_COOLDOWN_MS = 45_000L
         const val SETTLE_ATTEMPTS = 3; const val SETTLE_RETRY_MS = 500L; const val SETTLE_AGAIN_MS = 5 * 60_000L
         const val PROGRESS_NOT_SAVED = "Progress not saved, no connection"
         const val PROGRESS_REFUSED = "Progress not saved"

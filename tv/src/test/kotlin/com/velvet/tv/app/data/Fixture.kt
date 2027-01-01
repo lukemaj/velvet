@@ -19,6 +19,7 @@ import com.velvet.core.model.TraktScrobbleRequest
 import com.velvet.core.data.TraktScrobbleRepository
 import com.velvet.core.data.VelvetDataClient
 import com.velvet.core.data.WatchlistRepository
+import com.velvet.core.data.WatchlistSyncOutcome
 import com.velvet.core.data.WatchlistToggleResult
 import com.velvet.core.data.fake.FakeVelvetDataClient
 import com.velvet.core.model.AccountState
@@ -119,6 +120,15 @@ internal class RecordingLibrary(private val real: LibraryRepository) : LibraryRe
 }
 
 internal class SteeredWatchlist(private val real: WatchlistRepository) : WatchlistRepository by real {
+    val syncCalls = mutableListOf<Boolean>()
+    var syncGate: CompletableDeferred<Unit>? = null
+
+    override suspend fun syncWatchlistAndLists(forceRefresh: Boolean): WatchlistSyncOutcome {
+        syncCalls += forceRefresh
+        syncGate?.await()
+        return real.syncWatchlistAndLists(forceRefresh)
+    }
+
     /** When set, a toggle is answered with this and changes nothing. */
     var answer: WatchlistToggleResult? = null
 

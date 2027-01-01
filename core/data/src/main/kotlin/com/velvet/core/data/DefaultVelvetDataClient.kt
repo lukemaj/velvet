@@ -2381,8 +2381,9 @@ class DefaultVelvetDataClient private constructor(
                     }
                     val wl = traktClient.getWatchlist(creds, token)
                     val lists = traktClient.getPersonalLists(creds, token)
+                    // Commit the activity fingerprint only with a complete snapshot.
                     val listItems = lists.associate { list ->
-                        list.id to try { traktClient.getPersonalListItems(creds, token, list.id) } catch (e: CancellationException) { throw e } catch (e: TraktSessionInvalidatedException) { throw e } catch (_: Exception) { emptyList() }
+                        list.id to traktClient.getPersonalListItems(creds, token, list.id)
                     }
                     SyncPayload(activityFp, wl, lists, listItems)
                 }

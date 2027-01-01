@@ -35,7 +35,7 @@ class RealDataPerformanceTest {
 
         val client = object : VelvetDataClient by fake {
             override val account: AccountRepository = object : AccountRepository by fake.account {
-                override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a"))
+                override fun observeAccountState() = MutableStateFlow(Fixture.signedInAs("user-a").copy(traktConnected = true))
                 override suspend fun getRemoteServerConfig(): RemoteServerConfig? {
                     serverStarted.complete(Unit); release.await(); return fake.account.getRemoteServerConfig()
                 }
@@ -58,7 +58,7 @@ class RealDataPerformanceTest {
             }
         }
 
-        RealData(client, backgroundScope, io = dispatcher, work = dispatcher)
+        RealData(client, backgroundScope, io = dispatcher, work = dispatcher, elapsedRealtimeMs = { testScheduler.currentTime })
         runCurrent()
 
         assertTrue("getRemoteServerConfig started concurrently", serverStarted.isCompleted)

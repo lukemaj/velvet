@@ -3991,6 +3991,48 @@ class VelvetDataIntegrationTest {
     }
 
     @Test
+    fun traktListRefreshRetriesAfterAnItemFetchFailsAndSkipsUnchangedActivities() = runTest {
+        credsStore.saveTraktCredentials(TraktClientCredentials("cid", "csec"))
+        credsStore.saveTraktSession("fixture-user", TraktToken("tok_fixture", "ref_fixture", expiresInSec = 7_776_000L, createdAtEpochSec = clock.get() / 1000))
+        val requests = CopyOnWriteArrayList<String>()
+        val revision = AtomicInteger(1)
+        val itemsUnavailable = AtomicBoolean(false)
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl!!.encodedPath
+                requests += path
+                return when (path) {
+                    "/sync/last_activities" -> MockResponse().setBody("""{"lists":{"updated_at":"2026-03-0${revision.get()}T00:00:00.000Z"}}""")
+                    "/sync/watchlist" -> MockResponse().setBody("[]")
+                    "/users/me/lists" -> MockResponse().setBody("""[{"name":"Fixture list","item_count":1,"ids":{"trakt":42,"slug":"fixture-list"}}]""")
+                    "/users/me/lists/42/items" -> if (itemsUnavailable.get()) MockResponse().setResponseCode(503)
+                    else MockResponse().setBody("""[{"rank":1,"type":"movie","movie":{"title":"Fixture film ${revision.get()}","ids":{"imdb":"tt300000${revision.get()}"}}}]""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        assertFalse(client.watchlist.syncWatchlistAndLists(forceRefresh = false).skippedUnchangedByLastActivities)
+        assertEquals("Fixture film 1", client.watchlist.observePersonalListItems("42").first().single().title)
+
+        revision.set(2)
+        itemsUnavailable.set(true)
+        val failure = runCatching { client.watchlist.syncWatchlistAndLists(forceRefresh = false) }.exceptionOrNull()
+        assertEquals(listOf("Fixture film 1"), client.watchlist.observePersonalListItems("42").first().map { it.title })
+        assertEquals(503, (failure as? TraktApiException)?.httpStatus)
+
+        itemsUnavailable.set(false)
+        requests.clear()
+        assertFalse(client.watchlist.syncWatchlistAndLists(forceRefresh = false).skippedUnchangedByLastActivities)
+        assertEquals(listOf("/sync/last_activities", "/sync/watchlist", "/users/me/lists", "/users/me/lists/42/items"), requests.toList())
+        assertEquals("Fixture film 2", client.watchlist.observePersonalListItems("42").first().single().title)
+
+        requests.clear()
+        assertTrue(client.watchlist.syncWatchlistAndLists(forceRefresh = false).skippedUnchangedByLastActivities)
+        assertEquals(listOf("/sync/last_activities"), requests.toList())
+    }
+
+    @Test
     fun stremioSignOutClearsMetaCacheAndPreventsInFlightRepopulation() = runTest {
         stremioServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {

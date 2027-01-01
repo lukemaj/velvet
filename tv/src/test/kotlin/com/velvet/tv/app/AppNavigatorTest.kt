@@ -6,6 +6,7 @@ import com.velvet.feature.account.FinishingSignOutState
 import com.velvet.feature.account.SignInState
 import com.velvet.feature.api.Section
 import com.velvet.feature.home.HomeState
+import com.velvet.core.model.MetaPreview
 import com.velvet.tv.app.data.Fixture
 import com.velvet.tv.app.data.Fixture.Companion.noUser
 import com.velvet.tv.app.data.Fixture.Companion.signedInAs
@@ -33,6 +34,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 
 /**
  * Which screen is at the bottom of the stack, for every state the data
@@ -58,6 +61,81 @@ class AppNavigatorTest {
     )
 
     private val AppNavigator.root get() = stack.firstOrNull()?.state
+
+    @Test
+    fun foregroundAndListsShareACooldownAndSkipWhileSyncIsInFlight() = runTest(main) {
+        val f = Fixture(backgroundScope, main, startAs = signedInAs("user-a").copy(traktConnected = true))
+        val nav = navigatorOver(f)
+        runCurrent()
+        assertEquals(listOf(false), f.watchlist.syncCalls)
+
+        nav.onStart()
+        nav.openTab(Tab.Lists)
+        runCurrent()
+        assertEquals(listOf(false), f.watchlist.syncCalls)
+
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(60))
+        nav.onStop()
+        f.watchlist.syncGate = CompletableDeferred()
+        nav.onStart()
+        runCurrent()
+        assertEquals(listOf(false, false), f.watchlist.syncCalls)
+
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(60))
+        nav.openTab(Tab.Lists)
+        runCurrent()
+        assertEquals(listOf(false, false), f.watchlist.syncCalls)
+
+        f.watchlist.syncGate!!.complete(Unit)
+        runCurrent()
+        nav.openTab(Tab.Lists)
+        runCurrent()
+        assertEquals(listOf(false, false, false), f.watchlist.syncCalls)
+
+        nav.openDetails("movie:tt9000001")
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(60))
+        nav.onKey(RemoteKey.Back)
+        runCurrent()
+        assertEquals(Section.Lists, (nav.top!!.state as HomeState).section)
+        assertEquals(listOf(false, false, false, false), f.watchlist.syncCalls)
+    }
+
+    @Test
+    fun enteringWatchlistRowRefreshesWithoutTreatingOtherRowsAsWatchlist() = runTest(main) {
+        val f = Fixture(backgroundScope, main, startAs = signedInAs("user-a").copy(traktConnected = true))
+        f.watchlist.toggleWatchlist(MetaPreview("tt9000001", "movie", "Fixture film"), add = true)
+        val nav = navigatorOver(f)
+        runCurrent()
+        val home = nav.root as HomeState
+        val watchlistIndex = home.rows.indexOfFirst { it.id == "watchlist" }
+        assertTrue(watchlistIndex >= 0)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(60))
+        repeat(watchlistIndex) { nav.onKey(RemoteKey.Down) }
+        assertEquals(listOf(false), f.watchlist.syncCalls)
+        nav.onKey(RemoteKey.Down)
+        runCurrent()
+        assertEquals(watchlistIndex, home.focusedRow)
+        assertEquals(listOf(false, false), f.watchlist.syncCalls)
+
+        nav.onKey(RemoteKey.Enter)
+        assertTrue(nav.top!!.state !== home)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(60))
+        nav.onKey(RemoteKey.Back)
+        runCurrent()
+        assertTrue(nav.top!!.state === home)
+        assertEquals(listOf(false, false, false), f.watchlist.syncCalls)
+    }
+
+    @Test
+    fun foregroundAndListsDoNotSyncWithoutTrakt() = runTest(main) {
+        val f = Fixture(backgroundScope, main)
+        val nav = navigatorOver(f)
+        runCurrent()
+        nav.onStart()
+        nav.openTab(Tab.Lists)
+        runCurrent()
+        assertTrue(f.watchlist.syncCalls.isEmpty())
+    }
 
     @Test
     fun downFromLibraryOpensListsAndLeftFromItsFirstPosterReturnsToLists() = runTest(main) {
