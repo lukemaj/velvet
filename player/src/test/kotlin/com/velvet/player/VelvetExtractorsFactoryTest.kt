@@ -16,6 +16,8 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +26,69 @@ import org.robolectric.RobolectricTestRunner
 @OptIn(UnstableApi::class)
 @RunWith(RobolectricTestRunner::class)
 class VelvetExtractorsFactoryTest {
+
+    @Test
+    fun av1WithIncompatibleDolbyVisionMappingEmitsTheAv1HdrBaseFormat() {
+        val base = videoFormat(dolbyVisionMatroska(dvProfile = null))
+        assertEquals(MimeTypes.VIDEO_AV1, base.sampleMimeType)
+        assertEquals(C.COLOR_SPACE_BT2020, base.colorInfo?.colorSpace)
+        assertEquals(C.COLOR_TRANSFER_ST2084, base.colorInfo?.colorTransfer)
+        assertEquals(1, base.initializationData.size)
+
+        for ((mapping, profile, codecs) in listOf(
+            Triple("dvcC", 8, "dvhe.08.06"),
+            Triple("dvvC", 8, "dvhe.08.06"),
+            Triple("dvvC", 9, "dvav.09.06"),
+        )) {
+            val bytes = dolbyVisionMatroska(dvProfile = profile, mappingType = mapping)
+            val stock = videoFormat(bytes, MatroskaExtractor(DefaultSubtitleParserFactory()))
+            assertEquals(MimeTypes.VIDEO_DOLBY_VISION, stock.sampleMimeType)
+            assertEquals(codecs, stock.codecs)
+            assertEquals("AV1 base format for $mapping Profile $profile", base, videoFormat(bytes))
+        }
+    }
+
+    @Test
+    fun keepsDolbyVisionForMatchingHevcAndAv1Profiles() {
+        for ((codecId, profile, codecs) in listOf(
+            Triple("V_MPEGH/ISO/HEVC", 8, "dvhe.08.06"),
+            Triple("V_AV1", 10, "dav1.10.06"),
+        )) {
+            val bytes = dolbyVisionMatroska(codecId, profile)
+            val format = videoFormat(bytes)
+            assertEquals(MimeTypes.VIDEO_DOLBY_VISION, format.sampleMimeType)
+            assertEquals(codecs, format.codecs)
+            assertEquals(videoFormat(bytes, MatroskaExtractor(DefaultSubtitleParserFactory())), format)
+        }
+    }
+
+    private fun videoFormat(
+        bytes: ByteArray,
+        extractor: Extractor = VelvetExtractorsFactory().createExtractors()
+            .single { it is MatroskaJocAndFormatGuardExtractor },
+    ): Format {
+        val source = ByteArrayDataSource(bytes)
+        val recorder = RecordingTrackOutput()
+        try {
+            val size = source.open(DataSpec(Uri.parse("memory://video.mkv")))
+            val input = DefaultExtractorInput(source, 0, size)
+            check(extractor.sniff(input))
+            extractor.init(object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput {
+                    check(type == C.TRACK_TYPE_VIDEO)
+                    return recorder
+                }
+
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) = Unit
+            })
+            assertEquals(Extractor.RESULT_CONTINUE, extractor.read(input, PositionHolder()))
+            return recorder.formats.first()
+        } finally {
+            extractor.release()
+            source.close()
+        }
+    }
 
     private class RecordingTrackOutput : TrackOutput {
         val formats = mutableListOf<Format>()
@@ -38,7 +103,7 @@ class VelvetExtractorsFactoryTest {
             length: Int,
             allowEndOfInput: Boolean,
             sampleDataPart: Int,
-        ): Int = length
+        ): Int = input.read(ByteArray(length), 0, length)
 
         override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
             data.skipBytes(length)

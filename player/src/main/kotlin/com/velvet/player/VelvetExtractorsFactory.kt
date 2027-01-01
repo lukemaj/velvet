@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 1. Upgrade MKV E-AC-3 JOC syncframes to `audio/eac3-joc` for Atmos HAL passthrough.
  * 2. Re-emit track [Format] after seek/IOException to prevent `SampleQueue.commitSample` NPE.
  * 3. Read Matroska role flags, `LanguageBCP47`, chapters, and bulk-parse MKV `Cues`.
+ * 4. Keep AV1 tracks on their base codec when their Dolby Vision profile belongs to another codec.
  */
 @OptIn(UnstableApi::class)
 internal class VelvetExtractorsFactory(
@@ -149,7 +150,13 @@ internal class MatroskaJocAndFormatGuardExtractor(
             object : ExtractorOutput {
                 override fun track(id: Int, type: Int): TrackOutput {
                     trackFlags?.onTrackRegistered(id, type)
-                    return Eac3JocAndFormatGuardTrackOutput(output.track(id, type), type, roleFlagsFor(id), languageFor(id))
+                    return Eac3JocAndFormatGuardTrackOutput(
+                        output.track(id, type),
+                        type,
+                        roleFlagsFor(id),
+                        languageFor(id),
+                        isAv1 = trackFlags?.isCurrentTrackAv1() == true,
+                    )
                         .also { trackedOutputs.add(it) }
                 }
 
@@ -195,6 +202,7 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     private val trackType: Int,
     private val extraRoleFlags: Int = 0,
     private val languageOverride: String? = null,
+    private val isAv1: Boolean = false,
 ) : TrackOutput {
     private var lastFormat: Format? = null
     private var formatNeedsReemit = false
@@ -211,10 +219,14 @@ internal class Eac3JocAndFormatGuardTrackOutput(
     override fun format(incoming: Format) {
         val needsFlags = extraRoleFlags != 0 && incoming.roleFlags and extraRoleFlags != extraRoleFlags
         val needsLang = languageOverride != null && incoming.language != languageOverride
-        val format = if (needsFlags || needsLang) {
+        // Media3 can replace the AV1 MIME type with Dolby Vision using a profile for another codec.
+        val needsAv1Fallback = isAv1 && incoming.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION &&
+            incoming.codecs?.substringBefore('.') in listOf("dvhe", "dvh1", "dvav", "dva1")
+        val format = if (needsFlags || needsLang || needsAv1Fallback) {
             incoming.buildUpon()
                 .setRoleFlags(incoming.roleFlags or extraRoleFlags)
                 .apply { if (needsLang) setLanguage(languageOverride) }
+                .apply { if (needsAv1Fallback) setSampleMimeType(MimeTypes.VIDEO_AV1).setCodecs(null) }
                 .build()
         } else incoming
         lastFormat = format
@@ -358,6 +370,8 @@ internal class TrackFlagsMatroskaExtractor(
     fun onSeekMapEmitted() { seekMapEmitted = true }
     fun roleFlags(trackNumber: Int): Int = byTrackNumber[trackNumber] ?: 0
     fun bcp47Language(trackNumber: Int): String? = languageByTrackNumber[trackNumber]
+    // Media3 announces each track while closing its TrackEntry, before clearing the current track.
+    fun isCurrentTrackAv1(): Boolean = getCurrentTrack(ID_TRACK_ENTRY).codecId == "V_AV1"
 
     override fun seek(position: Long, timeUs: Long) {
         pendingBulkSeekMap = null; clearBulkCuesBuffer(); resetChapterDrafts(); super.seek(position, timeUs)
