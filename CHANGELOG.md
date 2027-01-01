@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.0] - 2027-01-01
+
+### Added
+
+- Refresh Trakt watchlist and personal lists when Velvet returns to the foreground or the viewer opens Lists or Watchlist (#82)
+
 ## [0.13.0] - 2027-01-01
 
 ### Added

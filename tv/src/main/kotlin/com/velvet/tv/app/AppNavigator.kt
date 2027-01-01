@@ -21,9 +21,11 @@ import com.velvet.feature.player.PlayerState
 import com.velvet.feature.search.SearchNavigator
 import com.velvet.feature.search.SearchState
 import com.velvet.tv.app.data.RealData
+import com.velvet.tv.app.data.WATCHLIST_ROW_ID
 import com.velvet.ui.KeyTarget
 import com.velvet.ui.RemoteKey
 import com.velvet.ui.Tab
+import com.velvet.ui.TABS_ZONE
 import com.velvet.ui.ToastState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,7 +100,9 @@ class AppNavigator(
         cancelPendingLink()
         val scope = CoroutineScope(SupervisorJob(parentJob) + Dispatchers.Main)
         popping = false
-        stack.add(Entry(nextId++, build(scope), scope))
+        val state = build(scope)
+        stack.add(Entry(nextId++, state, scope))
+        refreshIfTraktSection(state)
     }
 
     private fun dispose(entry: Entry) {
@@ -111,14 +115,30 @@ class AppNavigator(
         if (stack.size < 2) return false
         popping = true
         dispose(stack.removeAt(stack.lastIndex))
+        refreshIfTraktSection(top?.state)
         return true
     }
 
     fun onKey(key: RemoteKey, repeatCount: Int = 0, heldForMs: Long = 0L): Boolean {
         if (key == RemoteKey.Back) cancelPendingLink()
         val entry = top ?: return false
-        if (entry.state.onRemoteKey(key, repeatCount, heldForMs)) return true
+        val home = entry.state as? HomeState
+        val previousZone = home?.focus?.zoneId
+        if (entry.state.onRemoteKey(key, repeatCount, heldForMs)) {
+            if (home != null && home.focus.zoneId != previousZone && home.isOnWatchlist()) real?.refreshTraktLists()
+            return true
+        }
         return key == RemoteKey.Back && pop()
+    }
+
+    private fun HomeState.isOnWatchlist(): Boolean =
+        section == Section.Home && focus.zoneId != TABS_ZONE && rows.getOrNull(focusedRow)?.id == WATCHLIST_ROW_ID
+
+    private fun refreshIfTraktSection(state: KeyTarget?) {
+        when (state) {
+            is HomeState -> if (state.section == Section.Lists || state.isOnWatchlist()) real?.refreshTraktLists()
+            is TraktListsState -> real?.refreshTraktLists()
+        }
     }
 
     fun onStop() {
@@ -128,6 +148,7 @@ class AppNavigator(
 
     fun onStart() {
         started = true
+        real?.refreshTraktLists()
         (top?.state as? PlayerState)?.onStart()
         val link = pendingLink
         if (link != null && linkJob == null && stack.size == 1 && stack.firstOrNull()?.state is HomeState) {
@@ -158,7 +179,7 @@ class AppNavigator(
         if (accountRepo == null && tab == Tab.Addons) return notAvailable("${tab.label ?: "Addons"} in demo mode")
         popToRoot()
         when (tab) {
-            Tab.Home -> Unit
+            Tab.Home -> refreshIfTraktSection(top?.state)
             Tab.Search -> push { SearchState(data, this, it) }
             Tab.Movies -> push { HomeState(data, this, it, Section.Movies) }
             Tab.Series -> push { HomeState(data, this, it, Section.Series) }
@@ -176,7 +197,7 @@ class AppNavigator(
     override fun openTrackSettings() = push { TrackSettingsState(data.trackPreferences, it) }
     override fun openLibraryCatalogs() = push { LibraryCatalogsState(data.libraryCatalogs, it) }
     override fun signedIn() { if (real == null) resetTo { HomeState(data, this, it) } else rootIs(real.root.value) }
-    override fun accountChanged() { real?.sync() }
+    override fun accountChanged() { real?.sync(afterTraktConnect = true) }
     override fun serverChanged() { appScope.launch { real?.refreshServerConfig() } }
     override fun message(text: String) = toast.show(text)
     override fun notAvailable(what: String) = toast.show("$what is not available yet")
