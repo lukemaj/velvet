@@ -19,6 +19,7 @@ import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.SubtitleParser
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.velvet.core.model.ExternalSubtitle
@@ -49,7 +50,7 @@ import org.robolectric.shadows.ShadowLog
 
 /**
  * Wiring tests through the real controller: each fails when the controller line it names is
- * reverted. The stream URL points at a closed local port, so nothing is fetched.
+ * reverted. The default request points at a closed local port.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -89,6 +90,29 @@ class ControllerWiringTest {
         idle()
         assertNotNull("player built", controller.playerForTest)
         return controller
+    }
+
+    @Test
+    fun mkvWithHevcDolbyVisionTagReachesThePlayerAsAv1() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody(Buffer().write(dolbyVisionMatroska())))
+            val player = started(request().copy(
+                source = StreamSource.DirectHttp(server.url("/av1.mkv").toString()),
+            )).playerForTest!!
+
+            // The test observes the format supplied to track selection without a hardware decoder.
+            val selector = controller.trackSelectorForTest!!
+            selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (player.currentTracks.isEmpty && player.playerError == null && System.nanoTime() < deadline) {
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(10))
+                Thread.sleep(10)
+            }
+            assertNull(player.playerError)
+            val format = player.currentTracks.groups.single { it.type == C.TRACK_TYPE_VIDEO }.getTrackFormat(0)
+            assertEquals(MimeTypes.VIDEO_AV1, format.sampleMimeType)
+            assertNull(format.codecs)
+        }
     }
 
     private fun eventTime() = AnalyticsListener.EventTime(

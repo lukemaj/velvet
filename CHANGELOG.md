@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.1] - 2027-01-01
+
+### Changed
+
+- Fix AV1 Matroska playback with incompatible Dolby Vision profiles
+
 ## [0.14.0] - 2027-01-01
 
 ### Added
