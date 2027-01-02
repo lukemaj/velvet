@@ -62,11 +62,14 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -78,6 +81,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1114,6 +1118,102 @@ class VelvetDataIntegrationTest {
         val waiterRes = withTimeout(5_000L) { waiter.await() }
         assertEquals(LibraryWriteResult.Saved, waiterRes)
         assertEquals(30_000L, client.library.observeItem(movie.id).first()!!.state.timeOffsetMs)
+    }
+
+    @Test
+    fun traktRefresh400DisconnectsWithoutRemovingAppKeys(): Unit = runBlocking {
+        assertTraktRefreshRejectionDisconnects(400)
+    }
+
+    @Test
+    fun traktRefresh401DisconnectsWithoutRemovingAppKeys(): Unit = runBlocking {
+        assertTraktRefreshRejectionDisconnects(401)
+    }
+
+    private suspend fun assertTraktRefreshRejectionDisconnects(status: Int): Unit = coroutineScope {
+        val keys = TraktClientCredentials("client-id", "client-secret")
+        credsStore.saveTraktCredentials(keys)
+        credsStore.saveTraktSession("fixture", TraktToken("old-access", "old-refresh", 10L, 1_000L))
+        traktServer.enqueue(MockResponse().setResponseCode(status))
+
+        val sawConnected = CompletableDeferred<Unit>()
+        val disconnected = async {
+            client.account.observeAccountState()
+                .onEach { if (it.traktConnected) sawConnected.complete(Unit) }
+                .first { !it.traktConnected }
+        }
+        withTimeout(5_000) { sawConnected.await() }
+        client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+
+        assertEquals("/oauth/token", traktServer.takeRequest(1, TimeUnit.SECONDS)?.path)
+        val state = withTimeout(5_000) { disconnected.await() }
+        assertFalse(state.traktConnected)
+        assertTrue(state.traktCredentialsConfigured)
+        assertNull(credsStore.getTraktToken())
+        assertEquals(keys, credsStore.getTraktCredentials())
+    }
+
+    @Test
+    fun traktTransientRefreshFailuresKeepSessionAndCachedRows(): Unit = runBlocking {
+        val token = TraktToken("old-access", "old-refresh", 600L, clock.get() / 1000)
+        credsStore.saveTraktCredentials(TraktClientCredentials("client-id", "client-secret"))
+        credsStore.saveTraktSession("fixture", token)
+        traktServer.enqueue(MockResponse().setBody("{}"))
+        traktServer.enqueue(MockResponse().setBody("""[{"type":"movie","movie":{"title":"Fixture Film","ids":{"imdb":"tt1234567"}}}]"""))
+        traktServer.enqueue(MockResponse().setBody("""[{"name":"Fixture List","ids":{"trakt":42,"slug":"fixture-list"}}]"""))
+        traktServer.enqueue(MockResponse().setBody("[]"))
+        assertEquals(1, client.watchlist.syncWatchlistAndLists(forceRefresh = true).itemCount)
+        assertEquals(4, traktServer.requestCount)
+
+        clock.addAndGet(601_000L)
+        val failures = listOf(
+            MockResponse().setResponseCode(429),
+            MockResponse().setResponseCode(503),
+            MockResponse().setBody("incomplete response").setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+        for ((index, failure) in failures.withIndex()) {
+            traktServer.enqueue(failure)
+            client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+
+            assertEquals(5 + index, traktServer.requestCount)
+            assertTrue(client.account.observeAccountState().first().traktConnected)
+            assertEquals(token, credsStore.getTraktToken())
+            assertEquals(listOf("tt1234567"), client.watchlist.observeWatchlist().first().map { it.id })
+            assertEquals(listOf("42"), client.watchlist.observePersonalLists().first().map { it.id })
+        }
+    }
+
+    @Test
+    fun traktUnauthorizedSyncRetriesWithFreshToken(): Unit = runBlocking {
+        assertTraktSyncAfterUnauthorized(retryStatus = 200, connected = true)
+    }
+
+    @Test
+    fun traktUnauthorizedAfterRefreshDisconnects(): Unit = runBlocking {
+        assertTraktSyncAfterUnauthorized(retryStatus = 401, connected = false)
+    }
+
+    private suspend fun assertTraktSyncAfterUnauthorized(retryStatus: Int, connected: Boolean) {
+        val keys = TraktClientCredentials("client-id", "client-secret")
+        credsStore.saveTraktCredentials(keys)
+        credsStore.saveTraktSession("fixture", TraktToken("old-access", "old-refresh", 600L, clock.get() / 1000))
+        traktServer.enqueue(MockResponse().setResponseCode(401))
+        traktServer.enqueue(MockResponse().setBody("""{"access_token":"new-access","refresh_token":"new-refresh","expires_in":600,"created_at":1760000000}"""))
+        traktServer.enqueue(MockResponse().setResponseCode(retryStatus).setBody("{}"))
+        if (connected) repeat(2) { traktServer.enqueue(MockResponse().setBody("[]")) }
+
+        client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+
+        val initial = traktServer.takeRequest(1, TimeUnit.SECONDS)
+        assertEquals("/sync/last_activities", initial?.path)
+        assertEquals("Bearer old-access", initial?.getHeader("Authorization"))
+        assertEquals("/oauth/token", traktServer.takeRequest(1, TimeUnit.SECONDS)?.path)
+        val retry = traktServer.takeRequest(1, TimeUnit.SECONDS)
+        assertEquals("/sync/last_activities", retry?.path)
+        assertEquals("Bearer new-access", retry?.getHeader("Authorization"))
+        assertEquals(connected, client.account.observeAccountState().first().traktConnected)
+        assertEquals(if (connected) "new-access" else null, credsStore.getTraktToken()?.accessToken)
+        assertEquals(keys, credsStore.getTraktCredentials())
     }
 
     @Test

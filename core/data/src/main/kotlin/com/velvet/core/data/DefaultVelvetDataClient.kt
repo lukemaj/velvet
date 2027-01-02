@@ -272,7 +272,13 @@ class DefaultVelvetDataClient private constructor(
     private sealed interface TraktSessionState {
         val key: TraktSessionKey?
         val isUnreadable: Boolean get() = this is Unreadable
-        data class Connected(override val key: TraktSessionKey, val credentials: TraktClientCredentials, val token: TraktToken, val accountSlug: String) : TraktSessionState {
+        data class Connected(
+            override val key: TraktSessionKey,
+            val credentials: TraktClientCredentials,
+            val token: TraktToken,
+            val accountSlug: String,
+            val justRefreshed: Boolean = false,
+        ) : TraktSessionState {
             val accountScope: String get() = "trakt:$accountSlug"
         }
         data class Disconnected(override val key: TraktSessionKey, val credentials: TraktClientCredentials?) : TraktSessionState
@@ -730,12 +736,17 @@ class DefaultVelvetDataClient private constructor(
 
     // --- Single-flight Trakt token refresh (bound to captured session key) ---
 
-    private suspend fun requireValidTraktSession(expectedKey: TraktSessionKey): TraktSessionState.Connected? {
+    private suspend fun requireValidTraktSession(
+        expectedKey: TraktSessionKey,
+        rejectedToken: TraktToken? = null,
+    ): TraktSessionState.Connected? {
         while (true) {
             val plan: TraktRefreshPlan = runActorNonCancellable {
                 val current = readTraktSessionInActor()
                 if (current !is TraktSessionState.Connected || current.key != expectedKey) return@runActorNonCancellable TraktRefreshPlan.Unavailable
-                if (!current.token.isExpired(clockMs() / 1000L)) return@runActorNonCancellable TraktRefreshPlan.Ready(current)
+                if (current.token != rejectedToken && !current.token.isExpired(clockMs() / 1000L)) {
+                    return@runActorNonCancellable TraktRefreshPlan.Ready(current)
+                }
                 inFlightTraktRefresh?.takeIf { it.first == current.key }?.let { return@runActorNonCancellable TraktRefreshPlan.WaitOn(it.second) }
                 val deferred = CompletableDeferred<TraktRefreshOutcome>()
                 inFlightTraktRefresh = current.key to deferred
@@ -753,7 +764,7 @@ class DefaultVelvetDataClient private constructor(
                     var outcome: TraktRefreshOutcome = TraktRefreshOutcome.Failed
                     try {
                         currentCoroutineContext().ensureActive()
-                        val refreshed = withTraktSession(plan.session, attachBearer = false) {
+                        val refreshed = withTraktRequestContext(plan.session, attachBearer = false) {
                             traktClient.refreshToken(plan.session.credentials, plan.session.token.refreshToken)
                         }
                         val committed = runActorNonCancellable {
@@ -763,12 +774,15 @@ class DefaultVelvetDataClient private constructor(
                             }
                             credentialsStore.saveTraktSession(latest.accountSlug, refreshed)
                             notifyAccountChangedInActor()
-                            latest.copy(token = refreshed)
+                            latest.copy(token = refreshed, justRefreshed = true)
                         }
                         outcome = if (committed != null) TraktRefreshOutcome.Succeeded(committed) else TraktRefreshOutcome.Failed
                         return committed
                     } catch (e: CancellationException) {
                         outcome = TraktRefreshOutcome.Cancelled; throw e
+                    } catch (e: TraktApiException) {
+                        if (e.httpStatus == 400 || e.httpStatus == 401) invalidateTraktSession(plan.session)
+                        return null
                     } catch (_: Exception) {
                         return null
                     } finally {
@@ -840,7 +854,64 @@ class DefaultVelvetDataClient private constructor(
         return if (traktSessionGen == expectedGen) token else null
     }
 
+    private suspend fun disconnectTraktInActor(): Boolean {
+        if (!credentialsStore.clearTraktToken()) return false
+        traktSessionGen++
+        try {
+            clearTraktLocalDataInActor()
+        } finally {
+            notifyAccountChangedInActor()
+        }
+        return true
+    }
+
+    private suspend fun invalidateTraktSession(rejected: TraktSessionState.Connected): Boolean = runActorNonCancellable {
+        val current = readTraktSessionInActor()
+        if (current !is TraktSessionState.Connected || current.key != rejected.key ||
+            current.token != rejected.token || current.credentials != rejected.credentials
+        ) {
+            return@runActorNonCancellable false
+        }
+        disconnectTraktInActor()
+    }
+
     private suspend fun <T> withTraktSession(
+        session: TraktSessionState.Connected,
+        retryRead: Boolean = false,
+        block: suspend (TraktSessionState.Connected) -> T,
+    ): T {
+        val rejected = try {
+            return withTraktRequestContext(session) { block(session) }
+        } catch (e: TraktApiException) {
+            if (e.httpStatus != 401) throw e
+            e
+        }
+        if (session.justRefreshed) {
+            if (invalidateTraktSession(session)) throw TraktSessionInvalidatedException()
+            throw rejected
+        }
+        val refreshed = requireValidTraktSession(session.key, rejectedToken = session.token)
+        if (refreshed == null) {
+            if (runActor { readTraktSessionInActor().key != session.key }) throw TraktSessionInvalidatedException()
+            throw rejected
+        }
+        try {
+            if (retryRead) return withTraktRequestContext(refreshed) { block(refreshed) }
+            // A write may have succeeded earlier in this operation. Validate the new
+            // token with a read and leave write retries to the existing queue.
+            withTraktRequestContext(refreshed) {
+                traktClient.getLastActivities(refreshed.credentials, refreshed.token.accessToken)
+            }
+        } catch (retryError: TraktApiException) {
+            if (retryError.httpStatus == 401 && invalidateTraktSession(refreshed)) {
+                throw TraktSessionInvalidatedException()
+            }
+            throw retryError
+        }
+        throw rejected
+    }
+
+    private suspend fun <T> withTraktRequestContext(
         session: TraktSessionState.Connected,
         attachBearer: Boolean = true,
         block: suspend () -> T,
@@ -2367,10 +2438,22 @@ class DefaultVelvetDataClient private constructor(
             val startTrakt = snap.trakt as? TraktSessionState.Connected ?: return WatchlistSyncOutcome(0, 0)
             val validTrakt = requireValidTraktSession(startTrakt.key) ?: return WatchlistSyncOutcome(0, 0)
             data class SyncPayload(val fp: String?, val wl: List<WatchlistItem>, val lists: List<PersonalList>, val items: Map<String, List<PersonalListItem>>, val skipped: WatchlistSyncOutcome? = null)
-            val creds = validTrakt.credentials; val token = validTrakt.token.accessToken
             val payload = try {
-                withTraktSession(validTrakt) {
-                    val activities = try { traktClient.getLastActivities(creds, token) } catch (e: CancellationException) { throw e } catch (e: TraktSessionInvalidatedException) { throw e } catch (_: Exception) { null }
+                withTraktSession(validTrakt, retryRead = true) { session ->
+                    val creds = session.credentials
+                    val token = session.token.accessToken
+                    val activities = try {
+                        traktClient.getLastActivities(creds, token)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: TraktSessionInvalidatedException) {
+                        throw e
+                    } catch (e: TraktApiException) {
+                        if (e.httpStatus == 401) throw e
+                        null
+                    } catch (_: Exception) {
+                        null
+                    }
                     val activityFp = activities?.let { listOf(it.moviesWatchlistedAtIso.orEmpty(), it.showsWatchlistedAtIso.orEmpty(), it.listsUpdatedAtIso.orEmpty()).joinToString("|") }
                     if (!forceRefresh && activityFp != null && activityFp == snap.savedFp) {
                         val skipped = runActor {
@@ -2956,10 +3039,7 @@ class DefaultVelvetDataClient private constructor(
         }
 
         override suspend fun disconnectTrakt() {
-            val persisted = runActorNonCancellable {
-                if (!credentialsStore.clearTraktToken()) return@runActorNonCancellable false
-                traktSessionGen++; clearTraktLocalDataInActor(); notifyAccountChangedInActor(); true
-            }
+            val persisted = runActorNonCancellable { disconnectTraktInActor() }
             if (!persisted) throw CredentialsNotPersistedException("trakt_disconnect")
         }
 
