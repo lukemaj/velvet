@@ -1234,6 +1234,7 @@ class VelvetDataIntegrationTest {
         }
 
         assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(movie, add = true))
+        client.watchlist.syncWatchlistAndLists(forceRefresh = false)
         trakt.failPosts.set(true)
         assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(movie, add = false))
         assertEquals(OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE, db.offlineMutationDao().getAllPending().single().mutationType)
@@ -1247,7 +1248,7 @@ class VelvetDataIntegrationTest {
             trakt.failPosts.set(false)
             assertTrue(client.account.pollTraktDeviceAuth("fixture-code") is TraktDevicePollResult.Authorized)
             client.account.flushOfflineQueue()
-            client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+            assertFalse(client.watchlist.syncWatchlistAndLists(forceRefresh = false).skippedUnchangedByLastActivities)
         }
 
         stremio.failGets.set(failure == StremioWriteFailure.GET)
@@ -1281,6 +1282,8 @@ class VelvetDataIntegrationTest {
             reconnectAndSync()
         } else if (failure != null) {
             client.account.flushOfflineQueue()
+        } else {
+            assertFalse(client.watchlist.syncWatchlistAndLists(forceRefresh = false).skippedUnchangedByLastActivities)
         }
 
         assertEquals(if (failure == null) listOf("add:42") else listOf("add:42", "remove:42"), trakt.postLog.toList())

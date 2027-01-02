@@ -2283,6 +2283,8 @@ class DefaultVelvetDataClient private constructor(
                                     for (type in watchlistQueueTypes) {
                                         database.offlineMutationDao().deleteByDedupeKeyUpToId(scope, type, dedupeKey, maxId)
                                     }
+                                    // The cached watchlist may still reflect the superseded intent.
+                                    database.syncMetadataDao().deleteByKey(KEY_TRAKT_ACTIVITIES)
                                 }
                             }
                         },
@@ -3080,6 +3082,7 @@ class DefaultVelvetDataClient private constructor(
                     val newScope = "trakt:$newSlug"
                     if (prevSlug != newSlug) { clearTraktLocalDataInActor(); traktSessionGen++ }
                     else database.offlineMutationDao().getAllPending().filter { it.mutationType in OfflineMutationTypes.TRAKT_TYPES && it.accountScope != newScope }.forEach { database.offlineMutationDao().deleteById(it.id) }
+                    database.syncMetadataDao().deleteByKey(KEY_TRAKT_ACTIVITIES)
                     credentialsStore.saveTraktSession(newSlug, result.token)
                     database.syncMetadataDao().upsert(SyncMetadataEntity(KEY_TRAKT_DATA_OWNER, newSlug, clockMs()))
                     notifyAccountChangedInActor(); true
