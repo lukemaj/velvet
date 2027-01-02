@@ -1181,15 +1181,40 @@ class VelvetDataIntegrationTest {
 
     @Test
     fun traktReconnectDoesNotReplayRemovalSupersededByDisconnectedAdd(): Unit = runBlocking {
-        assertTraktReconnectDoesNotReplayRemoval(reconnectDuringPut = false)
+        assertTraktReconnectAfterDisconnectedAdd(reconnectDuringWrite = false)
     }
 
     @Test
     fun traktReconnectDuringDisconnectedAddDoesNotReplayQueuedRemoval(): Unit = runBlocking {
-        assertTraktReconnectDoesNotReplayRemoval(reconnectDuringPut = true)
+        assertTraktReconnectAfterDisconnectedAdd(reconnectDuringWrite = true)
     }
 
-    private suspend fun assertTraktReconnectDoesNotReplayRemoval(reconnectDuringPut: Boolean): Unit = coroutineScope {
+    @Test
+    fun traktReconnectReplaysRemovalAfterDisconnectedAddGetFails(): Unit = runBlocking {
+        assertTraktReconnectAfterDisconnectedAdd(reconnectDuringWrite = false, failure = StremioWriteFailure.GET)
+    }
+
+    @Test
+    fun traktReconnectReplaysRemovalAfterDisconnectedAddPutFails(): Unit = runBlocking {
+        assertTraktReconnectAfterDisconnectedAdd(reconnectDuringWrite = false, failure = StremioWriteFailure.PUT)
+    }
+
+    @Test
+    fun traktReconnectDuringDisconnectedAddGetFailureDefersThenReplaysRemoval(): Unit = runBlocking {
+        assertTraktReconnectAfterDisconnectedAdd(reconnectDuringWrite = true, failure = StremioWriteFailure.GET)
+    }
+
+    @Test
+    fun traktReconnectDuringDisconnectedAddPutFailureDefersThenReplaysRemoval(): Unit = runBlocking {
+        assertTraktReconnectAfterDisconnectedAdd(reconnectDuringWrite = true, failure = StremioWriteFailure.PUT)
+    }
+
+    private enum class StremioWriteFailure { GET, PUT }
+
+    private suspend fun assertTraktReconnectAfterDisconnectedAdd(
+        reconnectDuringWrite: Boolean,
+        failure: StremioWriteFailure? = null,
+    ): Unit = coroutineScope {
         connectR15Accounts()
         val stremio = installR15StremioRemote()
         val movie = MetaPreview("tt1234567", "movie", "Fixture Film")
@@ -1217,37 +1242,51 @@ class VelvetDataIntegrationTest {
         clock.addAndGet(7_776_001_000L)
         client.account.flushOfflineQueue()
         assertFalse(client.account.observeAccountState().first().traktConnected)
-        assertEquals(1, db.offlineMutationDao().getPendingCount())
+        val queuedRemovalId = db.offlineMutationDao().getAllPending().single().id
         suspend fun reconnectAndSync() {
             trakt.failPosts.set(false)
             assertTrue(client.account.pollTraktDeviceAuth("fixture-code") is TraktDevicePollResult.Authorized)
+            client.account.flushOfflineQueue()
             client.watchlist.syncWatchlistAndLists(forceRefresh = true)
         }
 
-        val result = if (reconnectDuringPut) {
-            val putEntered = CompletableDeferred<Unit>()
-            val releasePut = CountDownLatch(1)
-            stremio.beforePutAnswers = {
-                putEntered.complete(Unit)
-                check(releasePut.await(5, TimeUnit.SECONDS)) { "Timed out waiting to release Stremio PUT" }
+        stremio.failGets.set(failure == StremioWriteFailure.GET)
+        if (failure == StremioWriteFailure.PUT) stremio.putMode.set("reject")
+        val result = if (reconnectDuringWrite) {
+            val writeEntered = CompletableDeferred<Unit>()
+            val releaseWrite = CountDownLatch(1)
+            val pause: () -> Unit = {
+                writeEntered.complete(Unit)
+                check(releaseWrite.await(5, TimeUnit.SECONDS)) { "Timed out waiting to release Stremio request" }
             }
+            if (failure == StremioWriteFailure.GET) stremio.beforeGetAnswers = pause else stremio.beforePutAnswers = pause
             val add = async { client.watchlist.toggleWatchlist(movie, add = true) }
             try {
-                withTimeout(5_000) { putEntered.await() }
+                withTimeout(5_000) { writeEntered.await() }
                 reconnectAndSync()
                 assertFalse("Stremio add must still be in flight after reconnect sync", add.isCompleted)
+                assertEquals(listOf(queuedRemovalId), db.offlineMutationDao().getAllPending().map { it.id })
+                assertEquals(listOf("add:42"), trakt.postLog.toList())
             } finally {
-                releasePut.countDown()
+                releaseWrite.countDown()
             }
             add.await()
         } else {
-            client.watchlist.toggleWatchlist(movie, add = true).also { reconnectAndSync() }
+            client.watchlist.toggleWatchlist(movie, add = true)
         }
-        assertEquals(WatchlistToggleResult.Synced, result)
-        assertEquals(listOf("add:42"), trakt.postLog.toList())
+
+        assertEquals(if (failure == null) WatchlistToggleResult.Synced else WatchlistToggleResult.Offline, result)
+        assertEquals(if (failure == null) emptyList() else listOf(queuedRemovalId), db.offlineMutationDao().getAllPending().map { it.id })
+        if (!reconnectDuringWrite) {
+            reconnectAndSync()
+        } else if (failure != null) {
+            client.account.flushOfflineQueue()
+        }
+
+        assertEquals(if (failure == null) listOf("add:42") else listOf("add:42", "remove:42"), trakt.postLog.toList())
         assertEquals(0, db.offlineMutationDao().getPendingCount())
-        assertTrue(client.watchlist.observeIsOnWatchlist(movie.type, movie.id).first())
-        assertEquals(true, stremio.bookmarkActive(movie.id))
+        assertEquals(failure == null, client.watchlist.observeIsOnWatchlist(movie.type, movie.id).first())
+        assertEquals(failure == null, stremio.bookmarkActive(movie.id))
     }
 
     private suspend fun assertTraktRefreshRejectionDisconnects(status: Int): Unit = coroutineScope {
@@ -5069,8 +5108,9 @@ class VelvetDataIntegrationTest {
         /** Runs (blocking) before a datastoreGet answers; used to interleave account switches. */
         @Volatile var beforeGetAnswers: (() -> Unit)? = null
         @Volatile var beforePutAnswers: (() -> Unit)? = null
+        val failGets = AtomicBoolean(false)
 
-        /** "ok", or "lost_ack": store the row but answer 503 as if the acknowledgement was lost. */
+        /** "ok", "reject" before storing, or "lost_ack" after storing. */
         val putMode = AtomicReference("ok")
 
         fun rows(auth: String): MutableMap<String, String> =
@@ -5090,6 +5130,7 @@ class VelvetDataIntegrationTest {
                     "/api/datastoreGet" -> {
                         remote.gets.incrementAndGet()
                         remote.beforeGetAnswers?.invoke()
+                        if (remote.failGets.get()) return MockResponse().setResponseCode(503)
                         val all = json.parseToJsonElement(body).jsonObject["all"]?.toString() == "true"
                         val matched = synchronized(store) { store.entries.filter { (k, _) -> all || body.contains("\"$k\"") }.map { it.value } }
                         MockResponse().setBody("""{"result":[${matched.joinToString(",")}]}""")
@@ -5097,6 +5138,7 @@ class VelvetDataIntegrationTest {
                     "/api/datastorePut" -> {
                         remote.puts.incrementAndGet()
                         remote.beforePutAnswers?.invoke()
+                        if (remote.putMode.get() == "reject") return MockResponse().setResponseCode(503)
                         val parsed = json.parseToJsonElement(body).jsonObject["changes"]?.jsonArray?.firstOrNull()
                         val id = parsed?.jsonObject?.get("_id")?.toString()?.trim('"')
                         if (id != null) store[id] = parsed.toString()
