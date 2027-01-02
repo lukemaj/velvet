@@ -1179,6 +1179,48 @@ class VelvetDataIntegrationTest {
         assertEquals(listOf("42"), client.watchlist.observeHomePersonalLists().first().map { it.id })
     }
 
+    @Test
+    fun traktReconnectDoesNotReplayRemovalSupersededByDisconnectedAdd(): Unit = runBlocking {
+        connectR15Accounts()
+        val stremio = installR15StremioRemote()
+        val movie = MetaPreview("tt1234567", "movie", "Fixture Film")
+        val title = R15TraktWatchlist.Title("movie", 42L, movie.id, null, movie.name)
+        val trakt = R15TraktWatchlist(listOf(title))
+        installR15TraktWatchlist(trakt)
+        val watchlistDispatcher = traktServer.dispatcher
+        traktServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/oauth/token" -> MockResponse().setResponseCode(401)
+                "/oauth/device/token" -> MockResponse().setBody(
+                    """{"access_token":"new-access","refresh_token":"new-refresh","expires_in":86400,"created_at":${clock.get() / 1000}}""",
+                )
+                "/users/settings" -> MockResponse().setBody("""{"user":{"ids":{"slug":"alice"}}}""")
+                else -> watchlistDispatcher.dispatch(request)
+            }
+        }
+
+        assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(movie, add = true))
+        trakt.failPosts.set(true)
+        assertEquals(WatchlistToggleResult.QueuedOffline, client.watchlist.toggleWatchlist(movie, add = false))
+        assertEquals(OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE, db.offlineMutationDao().getAllPending().single().mutationType)
+        assertFalse(stremio.bookmarkActive(movie.id)!!)
+
+        clock.addAndGet(7_776_001_000L)
+        client.account.flushOfflineQueue()
+        assertFalse(client.account.observeAccountState().first().traktConnected)
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+        assertEquals(WatchlistToggleResult.Synced, client.watchlist.toggleWatchlist(movie, add = true))
+        assertEquals(true, stremio.bookmarkActive(movie.id))
+
+        trakt.failPosts.set(false)
+        assertTrue(client.account.pollTraktDeviceAuth("fixture-code") is TraktDevicePollResult.Authorized)
+        client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+        assertEquals(listOf("add:42"), trakt.postLog.toList())
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        assertTrue(client.watchlist.observeIsOnWatchlist(movie.type, movie.id).first())
+        assertEquals(true, stremio.bookmarkActive(movie.id))
+    }
+
     private suspend fun assertTraktRefreshRejectionDisconnects(status: Int): Unit = coroutineScope {
         val keys = TraktClientCredentials("client-id", "client-secret")
         credsStore.saveTraktCredentials(keys)

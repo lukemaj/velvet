@@ -2411,7 +2411,17 @@ class DefaultVelvetDataClient private constructor(
                     }
                 }
             } else {
-                null
+                {
+                    // A saved Stremio-only toggle replaces this title's older Trakt intent.
+                    val disconnected = readTraktSessionInActor() as? TraktSessionState.Disconnected
+                    disconnected?.key?.accountScope?.let { scope ->
+                        val queue = database.offlineMutationDao()
+                        OfflineMutationTypes.TRAKT_WATCHLIST_TYPES.forEach { type ->
+                            queue.deleteByDedupeKey(scope, type, key.storageKey)
+                        }
+                        queue.deleteByDedupeKey(scope, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, key.storageKey)
+                    }
+                }
             }
             OnlineLibraryTransformResult.Write(OnlineLibraryTransformOutcome(subPlan.stremioLibraryMutation, mirror, traktCommit))
         }
