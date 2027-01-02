@@ -156,6 +156,8 @@ class SecureCredentialsStore(
     fun getTraktAccountId(): String? = (readTraktAccountIdResult() as? SecretReadResult.Present)?.value
     fun readTraktAccountIdResult(): SecretReadResult<String> = readCachedString(KEY_TRAKT_ACCOUNT_ID)
     fun saveTraktSession(accountId: String, token: TraktToken) = putEncryptedPair(KEY_TRAKT_ACCOUNT_ID, accountId, KEY_TRAKT_TOKEN, json.encodeToString(TraktToken.serializer(), token))
+    /** Retains the account owner so a reconnect can recover its local Trakt data. */
+    fun clearRejectedTraktToken(): Boolean = removeDurably(KEY_TRAKT_TOKEN)
     fun clearTraktToken(): Boolean = removeDurably(KEY_TRAKT_TOKEN, KEY_TRAKT_ACCOUNT_ID)
     fun saveTmdbApiKey(key: String) = putEncrypted(KEY_TMDB_API_KEY, key)
     fun getTmdbApiKey(): String? = (readCachedString(KEY_TMDB_API_KEY) as? SecretReadResult.Present)?.value?.trim()?.takeIf { it.isNotEmpty() }

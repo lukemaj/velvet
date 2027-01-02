@@ -275,22 +275,24 @@ class VelvetDataIntegrationTest {
         credsStore = SecureCredentialsStore(context, cipher = cipher, prefsName = prefsName)
         stremioServer = MockWebServer().apply { start() }
         traktServer = MockWebServer().apply { start() }
-        client = DefaultVelvetDataClient.createForTesting(
-            database = db,
-            credentialsStore = credsStore,
-            addonClient = StremioAddonClient(),
-            accountClient = StremioAccountClient(
-                apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
-                linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
-            ),
-            traktClient = TraktClient(
-                apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-                authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
-            ),
-            clockMs = { clock.get() },
-            progressSyncIntervalMs = 30_000L,
-        )
+        client = createClient()
     }
+
+    private fun createClient() = DefaultVelvetDataClient.createForTesting(
+        database = db,
+        credentialsStore = credsStore,
+        addonClient = StremioAddonClient(),
+        accountClient = StremioAccountClient(
+            apiBaseUrl = stremioServer.url("/api").toString().trimEnd('/'),
+            linkApiBaseUrl = stremioServer.url("/link").toString().trimEnd('/'),
+        ),
+        traktClient = TraktClient(
+            apiBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+            authBaseUrl = traktServer.url("/").toString().trimEnd('/'),
+        ),
+        clockMs = { clock.get() },
+        progressSyncIntervalMs = 30_000L,
+    )
 
     @After
     fun tearDown() {
@@ -1128,6 +1130,53 @@ class VelvetDataIntegrationTest {
     @Test
     fun traktRefresh401DisconnectsWithoutRemovingAppKeys(): Unit = runBlocking {
         assertTraktRefreshRejectionDisconnects(401)
+    }
+
+    @Test
+    fun traktReconnectRestoresChosenListsAndReplaysQueuedScrobblesAfterRestart(): Unit = runBlocking {
+        val now = clock.get()
+        credsStore.saveTraktCredentials(TraktClientCredentials("client-id", "client-secret"))
+        credsStore.saveTraktSession("fixture", TraktToken("old-access", "old-refresh", 600L, now / 1000))
+        fun enqueueListSync() {
+            traktServer.enqueue(MockResponse().setBody("{}"))
+            traktServer.enqueue(MockResponse().setBody("[]"))
+            traktServer.enqueue(MockResponse().setBody("""[{"name":"Fixture List","ids":{"trakt":42,"slug":"fixture-list"}}]"""))
+            traktServer.enqueue(MockResponse().setBody("[]"))
+        }
+        enqueueListSync()
+        client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+        client.watchlist.setPersonalListEnabledOnHome("42", true)
+        traktServer.enqueue(MockResponse().setResponseCode(503))
+        val stop = TraktScrobbleRequest(
+            TraktScrobbleAction.STOP, TraktMediaType.MOVIE, TraktMediaIds(imdb = "tt1234567"),
+            progressPercent = 95.0, sessionId = "fixture-play", occurredAtEpochMs = now,
+        )
+        assertTrue(client.scrobble.scrobble(stop) is ScrobbleExecutionResult.QueuedOffline)
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+        clock.addAndGet(601_000L)
+        traktServer.enqueue(MockResponse().setResponseCode(400))
+        client.account.flushOfflineQueue()
+        assertFalse(client.account.observeAccountState().first().traktConnected)
+        assertEquals(1, db.offlineMutationDao().getPendingCount())
+
+        client.closeActor()
+        client = createClient()
+        assertTrue(client.watchlist.observeHomePersonalLists().first().isEmpty())
+        val requestsBeforeFlush = traktServer.requestCount
+        assertEquals(1, client.account.flushOfflineQueue().skippedByGuard)
+        assertEquals(requestsBeforeFlush, traktServer.requestCount)
+
+        traktServer.enqueue(MockResponse().setBody("""{"access_token":"new-access","refresh_token":"new-refresh","expires_in":86400,"created_at":${clock.get() / 1000}}"""))
+        traktServer.enqueue(MockResponse().setBody("""{"user":{"ids":{"slug":"fixture"}}}"""))
+        assertTrue(client.account.pollTraktDeviceAuth("fixture-code") is TraktDevicePollResult.Authorized)
+        traktServer.enqueue(MockResponse().setBody("[]"))
+        traktServer.enqueue(MockResponse().setBody("""{"id":123,"action":"scrobble","progress":95}"""))
+        assertEquals(1, client.account.flushOfflineQueue().succeeded)
+        assertEquals(0, db.offlineMutationDao().getPendingCount())
+        enqueueListSync()
+        client.watchlist.syncWatchlistAndLists(forceRefresh = true)
+        assertEquals(listOf("42"), client.watchlist.observeHomePersonalLists().first().map { it.id })
     }
 
     private suspend fun assertTraktRefreshRejectionDisconnects(status: Int): Unit = coroutineScope {

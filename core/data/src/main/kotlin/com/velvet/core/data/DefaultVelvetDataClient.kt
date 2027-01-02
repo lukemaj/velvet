@@ -428,7 +428,9 @@ class DefaultVelvetDataClient private constructor(
                 val traktToken = (tokenRes as? SecretReadResult.Present)?.value
                 val traktAccountId = (accountRes as? SecretReadResult.Present)?.value
                 val roomOwner = database.syncMetadataDao().get(KEY_TRAKT_DATA_OWNER)?.value
-                if ((traktToken == null) != (traktAccountId == null)) {
+                val tokenWithoutOwner = traktToken != null && traktAccountId == null
+                val unverifiedReconnectOwner = traktToken == null && traktAccountId != null && roomOwner != traktAccountId
+                if (tokenWithoutOwner || unverifiedReconnectOwner) {
                     credentialsStore.clearTraktToken(); clearTraktLocalDataInActor()
                 } else if (traktAccountId != null) {
                     if (roomOwner != null && roomOwner != traktAccountId) clearTraktLocalDataInActor()
@@ -531,7 +533,7 @@ class DefaultVelvetDataClient private constructor(
         return if (creds != null && token != null && slug != null) {
             TraktSessionState.Connected(TraktSessionKey(slug, traktSessionGen), creds, token, slug)
         } else {
-            TraktSessionState.Disconnected(TraktSessionKey(null, traktSessionGen), creds)
+            TraktSessionState.Disconnected(TraktSessionKey(slug.takeIf { token == null }, traktSessionGen), creds)
         }
     }
 
@@ -854,17 +856,6 @@ class DefaultVelvetDataClient private constructor(
         return if (traktSessionGen == expectedGen) token else null
     }
 
-    private suspend fun disconnectTraktInActor(): Boolean {
-        if (!credentialsStore.clearTraktToken()) return false
-        traktSessionGen++
-        try {
-            clearTraktLocalDataInActor()
-        } finally {
-            notifyAccountChangedInActor()
-        }
-        return true
-    }
-
     private suspend fun invalidateTraktSession(rejected: TraktSessionState.Connected): Boolean = runActorNonCancellable {
         val current = readTraktSessionInActor()
         if (current !is TraktSessionState.Connected || current.key != rejected.key ||
@@ -872,7 +863,10 @@ class DefaultVelvetDataClient private constructor(
         ) {
             return@runActorNonCancellable false
         }
-        disconnectTraktInActor()
+        if (!credentialsStore.clearRejectedTraktToken()) return@runActorNonCancellable false
+        traktSessionGen++
+        notifyAccountChangedInActor()
+        true
     }
 
     private suspend fun <T> withTraktSession(
@@ -1194,8 +1188,14 @@ class DefaultVelvetDataClient private constructor(
         }
         traktCommitFailure?.let { failure ->
             if (failure == WatchlistToggleResult.SessionChanged) {
-                runActorNonCancellable { database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) }
-                return TraktMutationSendResult.SESSION_CHANGED
+                return runActorNonCancellable {
+                    if (readTraktSessionInActor().key?.accountScope == ready.trakt.accountScope) {
+                        TraktMutationSendResult.QUEUED_OFFLINE
+                    } else {
+                        database.offlineMutationDao().deleteByIdAndType(rowId, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE)
+                        TraktMutationSendResult.SESSION_CHANGED
+                    }
+                }
             }
             return TraktMutationSendResult.QUEUED_OFFLINE
         }
@@ -2656,10 +2656,19 @@ class DefaultVelvetDataClient private constructor(
             val prep = runActorNonCancellable {
                 val live = captureSessionInActor()
                 if (live.trakt.isUnreadable) return@runActorNonCancellable null to if (existingRowId != null) ScrobbleExecutionResult.QueuedOffline(playId) else ScrobbleExecutionResult.Skipped("credentials_unreadable")
-                if (live.trakt !is TraktSessionState.Connected) { existingRowId?.let { database.offlineMutationDao().deleteById(it) }; return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped("trakt_disconnected") }
-                if ((expectedTraktKey != null && live.trakt.key != expectedTraktKey) || live.trakt.accountScope != expectedAccountScope) {
+                if (live.trakt !is TraktSessionState.Connected) {
+                    if (existingRowId != null && live.trakt.key?.accountScope == expectedAccountScope) {
+                        return@runActorNonCancellable null to ScrobbleExecutionResult.QueuedOffline(playId)
+                    }
+                    existingRowId?.let { database.offlineMutationDao().deleteById(it) }
+                    return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped("trakt_disconnected")
+                }
+                if (live.trakt.accountScope != expectedAccountScope) {
                     existingRowId?.let { database.offlineMutationDao().deleteById(it) }
                     return@runActorNonCancellable null to ScrobbleExecutionResult.Skipped("account_scope_mismatch")
+                }
+                if (expectedTraktKey != null && live.trakt.key != expectedTraktKey) {
+                    return@runActorNonCancellable null to if (existingRowId != null) ScrobbleExecutionResult.QueuedOffline(playId) else ScrobbleExecutionResult.Skipped("trakt_disconnected")
                 }
                 if (originStremioGen != null &&
                     (live.stremioGen != originStremioGen || (originStremioOwnerKnown && live.stremioOwnerKnown && live.stremioOwner != originStremioOwner))
@@ -3039,7 +3048,10 @@ class DefaultVelvetDataClient private constructor(
         }
 
         override suspend fun disconnectTrakt() {
-            val persisted = runActorNonCancellable { disconnectTraktInActor() }
+            val persisted = runActorNonCancellable {
+                if (!credentialsStore.clearTraktToken()) return@runActorNonCancellable false
+                traktSessionGen++; clearTraktLocalDataInActor(); notifyAccountChangedInActor(); true
+            }
             if (!persisted) throw CredentialsNotPersistedException("trakt_disconnect")
         }
 
@@ -3068,16 +3080,17 @@ class DefaultVelvetDataClient private constructor(
                 if (trakt.isUnreadable) return@runActor FlushSnap(trakt, emptyList(), 0, all.size)
                 val owned = mutableListOf<OfflineMutationEntity>(); var dropped = 0
                 for (entity in all) {
-                    if (entity.mutationType !in OfflineMutationTypes.TRAKT_TYPES || trakt !is TraktSessionState.Connected || entity.accountScope != trakt.accountScope) {
+                    if (entity.mutationType !in OfflineMutationTypes.TRAKT_TYPES || entity.accountScope != trakt.key?.accountScope) {
                         database.offlineMutationDao().deleteById(entity.id); dropped++
                     } else owned.add(entity)
                 }
                 FlushSnap(trakt, owned, dropped, 0)
             }
             if (snap.trakt.isUnreadable) return@withLock OfflineQueueFlushResult(0, 0, 0, snap.unreadableCount)
+            if (snap.trakt !is TraktSessionState.Connected) return@withLock OfflineQueueFlushResult(0, 0, snap.dropped, snap.owned.size)
 
             var succeeded = 0; var failed = 0; var droppedAsStale = snap.dropped; var skipped = 0; var alreadyHandled = 0; var rejected = 0
-            val connectedKey = (snap.trakt as? TraktSessionState.Connected)?.key
+            val connectedKey = snap.trakt.key
             val scrobbleRepo = scrobble as DefaultTraktScrobbleRepository
             var watchlistBlocked = false
 
@@ -3104,7 +3117,6 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                     OfflineMutationTypes.TRAKT_WATCHLIST_ADD, OfflineMutationTypes.TRAKT_WATCHLIST_REMOVE, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE -> {
-                        if (connectedKey == null) { droppedAsStale++; continue }
                         if (watchlistBlocked) { failed++; continue }
                         val res = if (entity.mutationType == OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE) flushDeferredWatchlistRowLocked(connectedKey, entity.id)
                         else flushWatchlistRowLocked(connectedKey, entity.id, entity.dedupeKey)
