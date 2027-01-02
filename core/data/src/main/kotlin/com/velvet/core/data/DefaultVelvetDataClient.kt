@@ -2237,6 +2237,18 @@ class DefaultVelvetDataClient private constructor(
                             return@runActor WatchlistToggleResult.NotSaved("credentials_unreadable")
                         }
                         startTrakt = live.trakt as? TraktSessionState.Connected
+                        if (live.trakt is TraktSessionState.Disconnected) {
+                            // Reconnect can drain the queue while the Stremio write is in flight.
+                            live.trakt.key.accountScope?.let { scope ->
+                                database.withTransaction {
+                                    val queue = database.offlineMutationDao()
+                                    OfflineMutationTypes.TRAKT_WATCHLIST_TYPES.forEach { type ->
+                                        queue.deleteByDedupeKey(scope, type, key.storageKey)
+                                    }
+                                    queue.deleteByDedupeKey(scope, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, key.storageKey)
+                                }
+                            }
+                        }
                         activeStremioKey = live.stremio.key!!
                         null
                     }
@@ -2410,19 +2422,7 @@ class DefaultVelvetDataClient private constructor(
                         }
                     }
                 }
-            } else {
-                {
-                    // A saved Stremio-only toggle replaces this title's older Trakt intent.
-                    val disconnected = readTraktSessionInActor() as? TraktSessionState.Disconnected
-                    disconnected?.key?.accountScope?.let { scope ->
-                        val queue = database.offlineMutationDao()
-                        OfflineMutationTypes.TRAKT_WATCHLIST_TYPES.forEach { type ->
-                            queue.deleteByDedupeKey(scope, type, key.storageKey)
-                        }
-                        queue.deleteByDedupeKey(scope, OfflineMutationTypes.DEFERRED_WATCHLIST_TOGGLE, key.storageKey)
-                    }
-                }
-            }
+            } else null
             OnlineLibraryTransformResult.Write(OnlineLibraryTransformOutcome(subPlan.stremioLibraryMutation, mirror, traktCommit))
         }
 
