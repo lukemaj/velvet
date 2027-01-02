@@ -59,7 +59,7 @@ class SettingsState(
                 SettingRow("Test connection", serverStatus.ifEmpty { "Checks that Velvet can reach the streaming server" }, "Test") { testServer() },
                 when {
                     state.traktConnected -> SettingRow("Trakt", "Connected. Plays are scrobbled and the watchlist syncs", "Disconnect") { disconnectTrakt() }
-                    state.traktCredentialsConfigured -> SettingRow("Trakt", "App keys saved. Not connected yet", "Connect") { nav.openTraktConnect() }
+                    state.traktCredentialsConfigured -> SettingRow("Trakt", "Disconnected. Connect using your saved app keys", "Connect") { nav.openTraktConnect() }
                     else -> SettingRow("Trakt", "Needs the client ID and secret of your own Trakt API app", "Set up") { enterTraktKeys() }
                 },
                 SettingRow("Trakt app keys", "Replace the client ID and secret", "Change") { enterTraktKeys() }.takeIf { state.traktCredentialsConfigured },

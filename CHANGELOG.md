@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.2] - 2027-01-02
+
+### Changed
+
+- Prompt to reconnect when Trakt rejects a session
+
 ## [0.14.1] - 2027-01-01
 
 ### Changed
